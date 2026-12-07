@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -504,6 +505,458 @@ func TestSmartPendingSameTopicProgressedOralReplyRecedesOldOpt(t *testing.T) {
 	if got := pendingIDs(t, call); !slices.Equal(got, []string{sibB.ID, optNoUser.ID, untaggedOld.ID, optB.ID, chkSame.ID}) {
 		t.Fatalf("untagged exchange must NEVER auto-recede untagged >5m --opt, got %v", got)
 	}
+}
+
+type fakeSyncResolvedCall struct {
+	receipt OutboundReceipt
+	summary string
+}
+
+type fakeSyncResolvedAdapter struct {
+	kind string
+	ch   chan fakeSyncResolvedCall
+}
+
+func (f *fakeSyncResolvedAdapter) Kind() string { return f.kind }
+func (f *fakeSyncResolvedAdapter) Run(context.Context, IntegrationConfig, EventSink) error {
+	return nil
+}
+func (f *fakeSyncResolvedAdapter) Health() IntegrationHealth { return IntegrationHealth{} }
+func (f *fakeSyncResolvedAdapter) Test(context.Context, IntegrationConfig) TestResult {
+	return TestResult{OK: true}
+}
+func (f *fakeSyncResolvedAdapter) SendReply(context.Context, *Entry, string) (OutboundReceipt, error) {
+	return OutboundReceipt{}, nil
+}
+func (f *fakeSyncResolvedAdapter) SyncResolved(_ context.Context, receipt OutboundReceipt, summary string) error {
+	f.ch <- fakeSyncResolvedCall{receipt: receipt, summary: summary}
+	return nil
+}
+
+func TestSmartPendingSameTopicOptionIterationSupersedesOldOpt(t *testing.T) {
+	t.Parallel()
+
+	sayPost := func(t *testing.T, call func(string, string, any) *httptest.ResponseRecorder, payload map[string]any) string {
+		t.Helper()
+		rec := call(http.MethodPost, "/api/super/say", payload)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/super/say(%+v) = %d: %s", payload, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Entry string `json:"entry"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Entry
+	}
+
+	t.Run("reworded_iteration_upgrades_receded_and_compresses_chain", func(t *testing.T) {
+		t.Parallel()
+		sp, db, call := newPendingTestEnv(t)
+
+		// Wire a fake outbound adapter to verify SyncResolved fires on topic supersession.
+		sec, err := openSecretStore(sp.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr := newIntegrationManager(sp, db, sec)
+		adapter := &fakeSyncResolvedAdapter{kind: feishuKind, ch: make(chan fakeSyncResolvedCall, 8)}
+		mgr.Register(adapter)
+		sp.mu.Lock()
+		sp.integrations = mgr
+		sp.mu.Unlock()
+
+		// v1 option card in a named topic.
+		v1, _ := sp.ReplyWithTopic(mainThread, "配色方案第一版：选浅色还是深色？", "", []string{"浅色方案", "深色方案"}, false, nil, SourceMeta{}, false, "配色方案")
+		if err := saveIntegrationMessage(db, IntegrationMessage{
+			EntryID:    v1.ID,
+			Kind:       feishuKind,
+			ChatID:     "oc_test",
+			ExternalID: "om_v1",
+			CreatedAt:  time.Now().Unix(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Human sends an unquoted follow-up within 5m asking to reword and expand options.
+		// Inside ReplyWithTopic for v2, bindEntryTopicLocked(u1, "配色方案") runs first and
+		// marks v1 as receded; supersedeTopicProgressedOptionsLocked must then upgrade v1
+		// from receded -> superseded pointing at v2.
+		u1 := sayPost(t, call, map[string]any{"text": "再加个跟随系统，按钮文字精简一点"})
+		v2, _ := sp.ReplyWithTopic(mainThread, "配色方案第二版：按你的建议改成三选一。", u1, []string{"亮色", "暗色", "自动"}, false, nil, SourceMeta{}, false, "配色方案")
+		if err := saveIntegrationMessage(db, IntegrationMessage{
+			EntryID:    v2.ID,
+			Kind:       feishuKind,
+			ChatID:     "oc_test",
+			ExternalID: "om_v2",
+			CreatedAt:  time.Now().Unix(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := pendingIDs(t, call); !slices.Equal(got, []string{v2.ID}) {
+			t.Fatalf("pending after v2 = %v, want [%s]", got, v2.ID)
+		}
+		sp.mu.Lock()
+		eV1 := sp.findEntryLocked(v1.ID)
+		v1Dismissed := sp.st.Dismissed[v1.ID]
+		sp.mu.Unlock()
+		if eV1.Pick == nil || eV1.Pick.State != PickStateSuperseded || eV1.Pick.By != v2.ID {
+			t.Fatalf("v1.Pick = %+v, want superseded by %s", eV1.Pick, v2.ID)
+		}
+		if !v1Dismissed {
+			t.Fatal("v1 must be durably marked Dismissed after supersession")
+		}
+		select {
+		case gotSync := <-adapter.ch:
+			if gotSync.receipt.ExternalID != "om_v1" {
+				t.Fatalf("SyncResolved external ID = %q, want om_v1", gotSync.receipt.ExternalID)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for SyncResolved on v1")
+		}
+
+		// Interleave another topic + backdate v2 past 5m, then iterate to v3:
+		// Signal (a) still supersedes v2 AND chain-compresses v1.Pick.By -> v3.ID!
+		sp.mu.Lock()
+		v2.At = time.Now().Add(-20 * time.Minute)
+		sp.mu.Unlock()
+		otherOpt, _ := sp.ReplyWithTopic(mainThread, "日志归档要保留 7 天吗？", "", []string{"保留 7 天", "保留 30 天"}, false, nil, SourceMeta{}, false, "日志归档")
+		u2 := sayPost(t, call, map[string]any{"text": "配色方案最后收成两套吧"})
+		v3, _ := sp.ReplyWithTopic(mainThread, "配色方案终版：收拢成经典和极简两套。", u2, []string{"经典款", "极简款"}, false, nil, SourceMeta{}, false, "配色方案")
+
+		if got := pendingIDs(t, call); !slices.Equal(got, []string{v3.ID, otherOpt.ID}) {
+			t.Fatalf("pending after v3 = %v, want [%s %s]", got, v3.ID, otherOpt.ID)
+		}
+		sp.mu.Lock()
+		eV1After := sp.findEntryLocked(v1.ID)
+		eV2After := sp.findEntryLocked(v2.ID)
+		eOther := sp.findEntryLocked(otherOpt.ID)
+		sp.mu.Unlock()
+		if eV1After.Pick == nil || eV1After.Pick.State != PickStateSuperseded || eV1After.Pick.By != v3.ID {
+			t.Fatalf("v1 chain compression failed: Pick = %+v, want By=%s", eV1After.Pick, v3.ID)
+		}
+		if eV2After.Pick == nil || eV2After.Pick.State != PickStateSuperseded || eV2After.Pick.By != v3.ID {
+			t.Fatalf("v2.Pick = %+v, want superseded by %s", eV2After.Pick, v3.ID)
+		}
+		if eOther.Pick != nil {
+			t.Fatalf("cross-topic otherOpt must remain untouched, got Pick=%+v", eOther.Pick)
+		}
+		select {
+		case gotSync := <-adapter.ch:
+			if gotSync.receipt.ExternalID != "om_v2" {
+				t.Fatalf("SyncResolved external ID = %q, want om_v2", gotSync.receipt.ExternalID)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for SyncResolved on v2")
+		}
+
+		// Immediate SQLite persistence across reload without an extra manual flush.
+		reloaded, err := loadState(db, sp.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv2 := &Server{token: "test-tok", home: sp.dir, web: fstest.MapFS{}}
+		sp2 := &Super{s: srv2, db: db, dir: sp.dir, st: reloaded, subs: map[chan struct{}]bool{}}
+		srv2.sup = sp2
+		snap := srv2.superState(t.Context())
+		var relIDs []string
+		for _, p := range snap.Pending {
+			relIDs = append(relIDs, p.ID)
+		}
+		if !slices.Equal(relIDs, []string{v3.ID, otherOpt.ID}) {
+			t.Fatalf("reloaded pending = %v, want [%s %s]", relIDs, v3.ID, otherOpt.ID)
+		}
+		for _, e := range snap.Entries {
+			if e.ID == v1.ID || e.ID == v2.ID {
+				if e.Pick == nil || e.Pick.State != PickStateSuperseded || e.Pick.By != v3.ID {
+					t.Fatalf("reloaded %s Pick = %+v, want superseded by %s", e.ID, e.Pick, v3.ID)
+				}
+			}
+		}
+	})
+
+	t.Run("plain_reply_keeps_receded_then_newer_opt_upgrades_to_superseded", func(t *testing.T) {
+		t.Parallel()
+		sp, _, call := newPendingTestEnv(t)
+
+		oldOpt, _ := sp.ReplyWithTopic(mainThread, "部署节奏选 10% 还是全量？", "", []string{"灰度 10%", "直接全量"}, false, nil, SourceMeta{}, false, "部署节奏")
+		u1 := sayPost(t, call, map[string]any{"text": "先等下，我想看看更保守的方案"})
+		// Plain text reply (no --opt): must preserve soft receded semantics.
+		sp.ReplyWithTopic(mainThread, "好的，我先整理一版更保守的灰度梯度。", u1, nil, false, nil, SourceMeta{}, false, "部署节奏")
+
+		sp.mu.Lock()
+		pMid := sp.findEntryLocked(oldOpt.ID).Pick
+		dMid := sp.st.Dismissed[oldOpt.ID]
+		sp.mu.Unlock()
+		if pMid == nil || pMid.State != PickStateReceded || dMid {
+			t.Fatalf("after plain reply: Pick=%+v Dismissed=%v, want receded & not dismissed", pMid, dMid)
+		}
+
+		// Subsequent human turn + new --opt card upgrades the previously receded card to superseded.
+		u2 := sayPost(t, call, map[string]any{"text": "出个新选项给我选吧"})
+		newOpt, _ := sp.ReplyWithTopic(mainThread, "新版保守部署选项：", u2, []string{"5% 起步", "1% 金丝雀", "暂缓"}, false, nil, SourceMeta{}, false, "部署节奏")
+
+		sp.mu.Lock()
+		pAfter := sp.findEntryLocked(oldOpt.ID).Pick
+		dAfter := sp.st.Dismissed[oldOpt.ID]
+		sp.mu.Unlock()
+		if pAfter == nil || pAfter.State != PickStateSuperseded || pAfter.By != newOpt.ID || !dAfter {
+			t.Fatalf("after newer --opt: Pick=%+v Dismissed=%v, want superseded by %s & dismissed", pAfter, dAfter, newOpt.ID)
+		}
+		if got := pendingIDs(t, call); !slices.Equal(got, []string{newOpt.ID}) {
+			t.Fatalf("pending = %v, want [%s]", got, newOpt.ID)
+		}
+	})
+
+	t.Run("e36076_burst_inversion_and_reworded_iteration", func(t *testing.T) {
+		t.Parallel()
+		sp, db, call := newPendingTestEnv(t)
+
+		sec, err := openSecretStore(sp.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr := newIntegrationManager(sp, db, sec)
+		adapter := &fakeSyncResolvedAdapter{kind: feishuKind, ch: make(chan fakeSyncResolvedCall, 4)}
+		mgr.Register(adapter)
+		sp.mu.Lock()
+		sp.integrations = mgr
+		sp.mu.Unlock()
+
+		// Reproduces e36076 burst inversion:
+		//   1. Human sends u1 (T0)
+		//   2. Human bursts unquoted u2 (T0 + 30s) before Collie finishes replying to u1
+		//   3. Collie finishes u1 -> posts cand (--opt, re=u1, topic="卡片治理", T0 + 60s)
+		//      Order in timeline: idx(u1) < idx(u2) < idx(cand)!
+		//   4. Collie finishes u2 -> posts newE (--opt, re=u2, topic="卡片治理", reworded opts, T0 + 90s)
+		//      Zero user messages exist in (idx(cand), idx(newE)).
+		base := time.Now().Add(-2 * time.Minute)
+		u1 := sayPost(t, call, map[string]any{"text": "旧决策卡片没自动划掉，给个修复方案"})
+		u2 := sayPost(t, call, map[string]any{"text": "顺便考虑下连发消息时序倒挂的情况"})
+		cand, _ := sp.ReplyWithTopic(mainThread, "第一版方案：按方案一或方案二推进？", u1, []string{"只做淡化", "仅保留最新"}, false, nil, SourceMeta{}, false, "卡片治理")
+		if err := saveIntegrationMessage(db, IntegrationMessage{
+			EntryID:    cand.ID,
+			Kind:       feishuKind,
+			ChatID:     "oc_burst",
+			ExternalID: "om_e36076",
+			CreatedAt:  base.Add(60 * time.Second).Unix(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sp.mu.Lock()
+		sp.findEntryLocked(u1).At = base
+		sp.findEntryLocked(u2).At = base.Add(30 * time.Second)
+		cand.At = base.Add(60 * time.Second)
+		sp.mu.Unlock()
+
+		// Also keep an unrelated-topic card and a same-topic pure --check card open.
+		otherTopicOpt, _ := sp.ReplyWithTopic(mainThread, "其他话题：要升级 Go 版本吗？", "", []string{"升级", "暂缓"}, false, nil, SourceMeta{}, false, "工具链升级")
+		sameTopicCheck, _ := sp.ReplyWithTopic(mainThread, "上线后请手工复核一次线上卡片折叠效果。", u1, nil, true, nil, SourceMeta{}, false, "卡片治理")
+
+		// Now Collie posts the revised --opt replying to burst message u2.
+		newE, _ := sp.ReplyWithTopic(mainThread, "综合连发时序倒挂后的修订方案：", u2, []string{"最小后端顶替方案", "连带重构前端状态"}, false, nil, SourceMeta{}, false, "卡片治理")
+
+		if got := pendingIDs(t, call); !slices.Equal(got, []string{newE.ID, otherTopicOpt.ID, sameTopicCheck.ID}) {
+			t.Fatalf("pending after burst inversion = %v, want [%s %s %s]", got, newE.ID, otherTopicOpt.ID, sameTopicCheck.ID)
+		}
+		sp.mu.Lock()
+		eCand := sp.findEntryLocked(cand.ID)
+		candDismissed := sp.st.Dismissed[cand.ID]
+		eOther := sp.findEntryLocked(otherTopicOpt.ID)
+		eCheck := sp.findEntryLocked(sameTopicCheck.ID)
+		sp.mu.Unlock()
+
+		if eCand.Pick == nil || eCand.Pick.State != PickStateSuperseded || eCand.Pick.By != newE.ID || !candDismissed {
+			t.Fatalf("burst-inverted cand Pick=%+v Dismissed=%v, want superseded by %s & dismissed", eCand.Pick, candDismissed, newE.ID)
+		}
+		if eOther.Pick != nil {
+			t.Fatalf("other-topic opt must stay untouched, got Pick=%+v", eOther.Pick)
+		}
+		if eCheck.Pick != nil {
+			t.Fatalf("same-topic pure --check must NEVER be auto-closed, got Pick=%+v", eCheck.Pick)
+		}
+		select {
+		case gotSync := <-adapter.ch:
+			if gotSync.receipt.ExternalID != "om_e36076" {
+				t.Fatalf("SyncResolved external ID = %q, want om_e36076", gotSync.receipt.ExternalID)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for SyncResolved on burst-inverted cand")
+		}
+
+		// Idempotency: running supersedeTopicProgressedOptionsLocked again closes 0 entries.
+		sp.mu.Lock()
+		if again := sp.supersedeTopicProgressedOptionsLocked(newE, time.Now()); len(again) != 0 {
+			sp.mu.Unlock()
+			t.Fatalf("supersedeTopicProgressedOptionsLocked not idempotent, closed %v on 2nd pass", again)
+		}
+		sp.mu.Unlock()
+
+		// Persistence across SQLite reload.
+		reloaded, err := loadState(db, sp.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv2 := &Server{token: "test-tok", home: sp.dir, web: fstest.MapFS{}}
+		sp2 := &Super{s: srv2, db: db, dir: sp.dir, st: reloaded, subs: map[chan struct{}]bool{}}
+		srv2.sup = sp2
+		snap := srv2.superState(t.Context())
+		var relIDs []string
+		for _, p := range snap.Pending {
+			relIDs = append(relIDs, p.ID)
+		}
+		if !slices.Equal(relIDs, []string{newE.ID, otherTopicOpt.ID, sameTopicCheck.ID}) {
+			t.Fatalf("reloaded pending = %v, want [%s %s %s]", relIDs, newE.ID, otherTopicOpt.ID, sameTopicCheck.ID)
+		}
+	})
+
+	t.Run("burst_inversion_over_5m_and_quoted_uNew_do_not_trigger", func(t *testing.T) {
+		t.Parallel()
+
+		// Case 1: user burst gap u2 - u1 > 5m (6m) -> must NOT supersede.
+		sp1, _, call1 := newPendingTestEnv(t)
+		now := time.Now()
+		u1a := sayPost(t, call1, map[string]any{"text": "先看下任务一"})
+		u2a := sayPost(t, call1, map[string]any{"text": "六分钟后补充另一个子任务"})
+		candA, _ := sp1.ReplyWithTopic(mainThread, "任务一方案：", u1a, []string{"方案一", "方案二"}, false, nil, SourceMeta{}, false, "长链路话题")
+		sp1.mu.Lock()
+		sp1.findEntryLocked(u1a).At = now.Add(-7 * time.Minute)
+		sp1.findEntryLocked(u2a).At = now.Add(-1 * time.Minute) // 6m after u1a (>5m)
+		candA.At = now.Add(-30 * time.Second)
+		sp1.mu.Unlock()
+		newA, _ := sp1.ReplyWithTopic(mainThread, "子任务方案：", u2a, []string{"立刻做", "排后"}, false, nil, SourceMeta{}, false, "长链路话题")
+		if got := pendingIDs(t, call1); !slices.Equal(got, []string{newA.ID, candA.ID}) {
+			t.Fatalf(">5m user gap must keep both pending, got %v", got)
+		}
+
+		// Case 2: inversion gap cand - u2 > 5m (6m) -> must NOT supersede.
+		sp2, _, call2 := newPendingTestEnv(t)
+		u1b := sayPost(t, call2, map[string]any{"text": "任务二开始"})
+		u2b := sayPost(t, call2, map[string]any{"text": "三十秒后补一句"})
+		candB, _ := sp2.ReplyWithTopic(mainThread, "任务二慢速返回方案：", u1b, []string{"接受", "驳回"}, false, nil, SourceMeta{}, false, "慢速任务")
+		sp2.mu.Lock()
+		sp2.findEntryLocked(u1b).At = now.Add(-7*time.Minute - 30*time.Second)
+		sp2.findEntryLocked(u2b).At = now.Add(-7 * time.Minute)
+		candB.At = now.Add(-1 * time.Minute) // 6m after u2b (>5m)
+		sp2.mu.Unlock()
+		newB, _ := sp2.ReplyWithTopic(mainThread, "补一句的方案：", u2b, []string{"加字段", "保持原样"}, false, nil, SourceMeta{}, false, "慢速任务")
+		if got := pendingIDs(t, call2); !slices.Equal(got, []string{newB.ID, candB.ID}) {
+			t.Fatalf(">5m inversion gap must keep both pending, got %v", got)
+		}
+
+		// Case 3: u2 is a QUOTED user message (u2.Re != nil) -> must NOT trigger Signal (b).
+		sp3, _, call3 := newPendingTestEnv(t)
+		sideNote, _ := sp3.ReplyWithTopic(mainThread, "前置背景说明。", "", nil, false, nil, SourceMeta{}, false, "引用隔离")
+		u1c := sayPost(t, call3, map[string]any{"text": "主线决策怎么走？"})
+		u2c := sayPost(t, call3, map[string]any{"text": "顺便针对背景说明追问一句", "re": sideNote.ID})
+		candC, _ := sp3.ReplyWithTopic(mainThread, "主线决策方案：", u1c, []string{"上线", "回滚"}, false, nil, SourceMeta{}, false, "引用隔离")
+		newC, _ := sp3.ReplyWithTopic(mainThread, "背景追问对应方案：", u2c, []string{"补文档", "暂不补"}, false, nil, SourceMeta{}, false, "引用隔离")
+		if got := pendingIDs(t, call3); !slices.Equal(got, []string{newC.ID, candC.ID}) {
+			t.Fatalf("quoted uNew must NOT trigger burst-inversion supersede, got %v", got)
+		}
+	})
+
+	t.Run("iron_rules_protect_untagged_cross_thread_upstream_siblings_and_special_cards", func(t *testing.T) {
+		t.Parallel()
+		sp, _, call := newPendingTestEnv(t)
+
+		// 1) Parallel sibling --opt cards in same topic with NO intervening user message stay open.
+		sibA, _ := sp.ReplyWithTopic(mainThread, "并行问题一：先合 PR 吗？", "", []string{"合 PR", "暂缓"}, false, nil, SourceMeta{}, false, "并行双卡")
+		sibB, _ := sp.ReplyWithTopic(mainThread, "并行问题二：顺手清分支吗？", "", []string{"清理", "保留"}, false, nil, SourceMeta{}, false, "并行双卡")
+		if got := pendingIDs(t, call); !slices.Equal(got, []string{sibB.ID, sibA.ID}) {
+			t.Fatalf("no-gap sibling cards must both stay pending, got %v", got)
+		}
+
+		// Two parallel --opt cards replying to the SAME user message (originIdx == uNewIdx) must both stay open.
+		uSame := sayPost(t, call, map[string]any{"text": "帮我同时确认两件事"})
+		sameA, _ := sp.ReplyWithTopic(mainThread, "事项 A：", uSame, []string{"执行 A", "跳过 A"}, false, nil, SourceMeta{}, false, "同轮双卡")
+		sameB, _ := sp.ReplyWithTopic(mainThread, "事项 B：", uSame, []string{"执行 B", "跳过 B"}, false, nil, SourceMeta{}, false, "同轮双卡")
+		sp.mu.Lock()
+		pSameA, pSameB := sp.findEntryLocked(sameA.ID).Pick, sp.findEntryLocked(sameB.ID).Pick
+		sp.mu.Unlock()
+		if pSameA != nil || pSameB != nil {
+			t.Fatalf("parallel cards replying to same user turn must both stay open: A=%+v B=%+v", pSameA, pSameB)
+		}
+
+		// User picks sibA and Collie replies with a NEW --opt card -> sibling sibB must stay open!
+		sibPickRec := call(http.MethodPost, "/api/super/say", map[string]any{"text": "合 PR", "re": sibA.ID, "pick": true})
+		if sibPickRec.Code != http.StatusOK {
+			t.Fatalf("pick sibA status = %d", sibPickRec.Code)
+		}
+		sibFollowOpt, _ := sp.ReplyWithTopic(mainThread, "PR 合完后要顺手打 tag 吗？", sibA.ID, []string{"打 tag", "先不打"}, false, nil, SourceMeta{}, false, "并行双卡")
+		sp.mu.Lock()
+		pSibB := sp.findEntryLocked(sibB.ID).Pick
+		sp.mu.Unlock()
+		if pSibB != nil {
+			t.Fatalf("targeted pick on sibA + new --opt must NOT supersede sibling sibB, got Pick=%+v", pSibB)
+		}
+		_ = sibFollowOpt
+
+		// 2) #t26614 no downward cascade: quoting upstream ancestor + Collie replying with new --opt
+		//    must NOT supersede later descendant descOpt!
+		ancRoot, _ := sp.ReplyWithTopic(mainThread, "前置背景分析。", "", nil, false, nil, SourceMeta{}, false, "上下游链路")
+		ancUser := sayPost(t, call, map[string]any{"text": "那下一步怎么走？", "re": ancRoot.ID})
+		descOpt, _ := sp.ReplyWithTopic(mainThread, "下游决策：开启全量回填吗？", ancUser, []string{"全量回填", "先抽样"}, false, nil, SourceMeta{}, false, "上下游链路")
+		sideQ := sayPost(t, call, map[string]any{"text": "刚才背景里的口径要调整吗？", "re": ancRoot.ID})
+		_, _ = sp.ReplyWithTopic(mainThread, "口径调整选哪种？", sideQ, []string{"按天汇总", "按小时汇总"}, false, nil, SourceMeta{}, false, "上下游链路")
+		sp.mu.Lock()
+		pDesc := sp.findEntryLocked(descOpt.ID).Pick
+		sp.mu.Unlock()
+		if pDesc != nil {
+			t.Fatalf("#t26614: replying to upstream side-question with --opt must NOT supersede descOpt, got Pick=%+v", pDesc)
+		}
+
+		// 3) Untagged isolation: burst inversion without any topic never triggers topic supersession.
+		uUntag1 := sayPost(t, call, map[string]any{"text": "无话题消息一"})
+		uUntag2 := sayPost(t, call, map[string]any{"text": "无话题消息二"})
+		untagCand, _ := sp.Reply(mainThread, "无话题选项一：", uUntag1, []string{"选项甲", "选项乙"})
+		_, _ = sp.Reply(mainThread, "无话题选项二：", uUntag2, []string{"选项丙", "选项丁"})
+		sp.mu.Lock()
+		pUntag := sp.findEntryLocked(untagCand.ID).Pick
+		sp.mu.Unlock()
+		if pUntag != nil {
+			t.Fatalf("untagged burst must NOT supersede untagCand, got Pick=%+v", pUntag)
+		}
+
+		// 4) Cross-thread isolation: identical topic name in another thread stays untouched.
+		otherThOpt, _ := sp.ReplyWithTopic("github:org/repo#99", "外部线程决策：", "", []string{"合并", "关闭"}, false, nil, SourceMeta{}, false, "跨线程同名")
+		uMainTh := sayPost(t, call, map[string]any{"text": "主线程推进同名话题"})
+		_, _ = sp.ReplyWithTopic(mainThread, "主线程新版决策：", uMainTh, []string{"发布", "等待"}, false, nil, SourceMeta{}, false, "跨线程同名")
+		sp.mu.Lock()
+		pOtherTh := sp.findEntryLocked(otherThOpt.ID).Pick
+		sp.mu.Unlock()
+		if pOtherTh != nil {
+			t.Fatalf("other-thread same-topic card must stay untouched, got Pick=%+v", pOtherTh)
+		}
+
+		// 5) SwitchOptions and peer-note entries must never trigger topic supersession.
+		guardOpt, _ := sp.ReplyWithTopic(mainThread, "待保护选项：", "", []string{"继续", "停止"}, false, nil, SourceMeta{}, false, "特殊卡片保护")
+		uGuard := sayPost(t, call, map[string]any{"text": "继续聊特殊卡片保护"})
+		sp.mu.Lock()
+		sp.bindEntryTopicLocked(uGuard, "特殊卡片保护")
+		// Reset guardOpt.Pick to nil so we isolate SwitchOptions/peer-note checks directly.
+		guardOpt.Pick = nil
+		switchE := sp.addEntryReplyLocked("collie", mainThread, "额度耗尽，切模型吗？", routerName, "quota-switch", nil, []string{"切模型 A", "切模型 B"}, false)
+		switchE.Topic = "特殊卡片保护"
+		switchE.SwitchOptions = []RouterSwitchOption{{Label: "切模型 A", Kind: "claude", Model: "sonnet"}}
+		if got := sp.supersedeTopicProgressedOptionsLocked(switchE, time.Now()); len(got) != 0 {
+			sp.mu.Unlock()
+			t.Fatalf("SwitchOptions card must never supersede topic options, got %v", got)
+		}
+		peerNoteE := sp.addEntryReplyLocked("collie", mainThread, "转述一条外部消息", "", "peer-note", nil, []string{"同意", "拒绝"}, false)
+		peerNoteE.Topic = "特殊卡片保护"
+		if got := sp.supersedeTopicProgressedOptionsLocked(peerNoteE, time.Now()); len(got) != 0 {
+			sp.mu.Unlock()
+			t.Fatalf("peer-note card must never supersede topic options, got %v", got)
+		}
+		if guardOpt.Pick != nil {
+			sp.mu.Unlock()
+			t.Fatalf("guardOpt must remain untouched, got Pick=%+v", guardOpt.Pick)
+		}
+		sp.mu.Unlock()
+	})
 }
 
 func TestSmartPendingRule3DismissAllBatchIdempotentAndPersisted(t *testing.T) {

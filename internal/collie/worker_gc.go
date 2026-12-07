@@ -50,8 +50,17 @@ type gcReconcile struct {
 type workerGCCandidate struct {
 	worker                                                    *Worker
 	name, paneID, workspaceID, machine, session, rule, reason string
-	fault                                                     bool
+	fault, emergency                                          bool
+	idleLimit                                                 time.Duration
 	lastAct, createdAt                                        time.Time
+}
+
+type workerGCOpts struct {
+	emergency     bool
+	filterMachine bool
+	machine       string
+	idleLimit     time.Duration
+	reason        string
 }
 
 var gcActiveFooterRe = regexp.MustCompile(
@@ -79,10 +88,31 @@ func gcInt(v, def int) int {
 	return def
 }
 
+// normalizeWorkerCreatedBy canonicalizes Router/Collie creator aliases
+// ("collie", "router", case/whitespace variants) to routerName ("collie"),
+// while preserving distinct non-router values ("you", "adopted", "cli", "") so
+// manual, adopted, and legacy workers remain exempt from managed-worker GC.
+func normalizeWorkerCreatedBy(by string) string {
+	trimmed := strings.TrimSpace(by)
+	if trimmed == "" {
+		return ""
+	}
+	switch strings.ToLower(trimmed) {
+	case routerName, "router":
+		return routerName
+	default:
+		return trimmed
+	}
+}
+
+func isRouterCreatedBy(by string) bool {
+	return normalizeWorkerCreatedBy(by) == routerName
+}
+
 // isManagedWorker reports whether w was spawned by Collie/Router and is eligible
 // for lossless hibernation GC. Manual, adopted, system, legacy, and Keep workers are exempt.
 func isManagedWorker(w *Worker) bool {
-	return w != nil && !isHubSystemName(w.Name) && !w.Keep && (w.CreatedBy == routerName || w.CreatedBy == "router")
+	return w != nil && !isHubSystemName(w.Name) && !w.Keep && isRouterCreatedBy(w.CreatedBy)
 }
 
 func workerMachineID(w *Worker) string {
@@ -206,11 +236,17 @@ func (sp *Super) workerSubscribersLocked(name string) []string {
 }
 
 func (sp *Super) workerVetoedLocked(name string, now time.Time) bool {
+	return sp.workerVetoedWithOptsLocked(name, now, false)
+}
+
+func (sp *Super) workerVetoedWithOptsLocked(name string, now time.Time, emergency bool) bool {
 	if until := sp.gc.backoff[name]; !until.IsZero() && now.Before(until) {
 		return true
 	}
-	if cd := gcDur(sp.gc.activityCooldown, defaultWorkerGCActivityCooldown); cd > 0 && !sp.gc.activity[name].IsZero() && now.Sub(sp.gc.activity[name]) < cd {
-		return true
+	if !emergency {
+		if cd := gcDur(sp.gc.activityCooldown, defaultWorkerGCActivityCooldown); cd > 0 && !sp.gc.activity[name].IsZero() && now.Sub(sp.gc.activity[name]) < cd {
+			return true
+		}
 	}
 	for _, t := range sp.st.Triggers {
 		if t == nil || t.Status != "queued" {
@@ -246,13 +282,24 @@ func (sp *Super) workerIdleLocked(w *Worker, now time.Time) (time.Duration, time
 
 func (sp *Super) gcReadyLocked(now time.Time) (time.Duration, bool) {
 	idleMin := gcInt(sp.st.Settings.WorkerIdleGCMinutes, int(defaultWorkerGCIdle/time.Minute))
-	if idleMin <= 0 || sp.st.Settings.Paused || sp.handover != nil || sp.dream != nil || sp.hubUpdating {
+	if idleMin <= 0 || sp.st.Settings.Paused || sp.handover != nil || sp.dream != nil || sp.isHubUpdatingLocked() {
 		return 0, false
 	}
-	if !sp.gc.startedAt.IsZero() && now.Sub(sp.gc.startedAt) < gcDur(sp.gc.gracePeriod, defaultWorkerGCGracePeriod) {
+	if grace := gcDur(sp.gc.gracePeriod, defaultWorkerGCGracePeriod); grace > 0 && !sp.gc.startedAt.IsZero() && now.Sub(sp.gc.startedAt) < grace {
 		return 0, false
 	}
 	return time.Duration(idleMin) * time.Minute, true
+}
+
+func (sp *Super) memGuardWindowReadyLocked() bool {
+	return !sp.st.Settings.Paused && sp.handover == nil && sp.dream == nil && !sp.isHubUpdatingLocked()
+}
+
+func (sp *Super) emergencyGCReadyLocked() bool {
+	if sp.st.Settings.WorkerIdleGCMinutes < 0 {
+		return false
+	}
+	return sp.memGuardWindowReadyLocked()
 }
 
 func cmpCandLRU(a, b workerGCCandidate) int {
@@ -266,11 +313,31 @@ func cmpCandLRU(a, b workerGCCandidate) int {
 }
 
 func (sp *Super) selectWorkerGCCandidatesLocked(live map[string]liveAgent, answered map[string]bool, now time.Time) []workerGCCandidate {
-	idleLimit, ok := sp.gcReadyLocked(now)
-	if !ok {
-		return nil
+	return sp.selectWorkerGCCandidatesWithOptsLocked(live, answered, now, workerGCOpts{})
+}
+
+func (sp *Super) selectWorkerGCCandidatesWithOptsLocked(live map[string]liveAgent, answered map[string]bool, now time.Time, opts workerGCOpts) []workerGCCandidate {
+	var idleLimit time.Duration
+	if opts.emergency {
+		if !sp.emergencyGCReadyLocked() {
+			return nil
+		}
+		idleLimit = opts.idleLimit
+		if idleLimit <= 0 {
+			idleLimit = 2 * time.Minute
+		}
+	} else {
+		var ok bool
+		idleLimit, ok = sp.gcReadyLocked(now)
+		if !ok {
+			return nil
+		}
 	}
-	maxLive := gcInt(sp.st.Settings.WorkerMaxLivePerMachine, defaultWorkerGCMaxLivePerMachine)
+	faultLimit := defaultWorkerGCFaultIdle
+	maxLive := 0
+	if !opts.emergency {
+		maxLive = gcInt(sp.st.Settings.WorkerMaxLivePerMachine, defaultWorkerGCMaxLivePerMachine)
+	}
 	liveByM, pickedByM := map[string]int{}, map[string]int{}
 	var tierFault, tierIdle, tierLRU []workerGCCandidate
 	lruPool := map[string][]workerGCCandidate{}
@@ -281,17 +348,28 @@ func (sp *Super) selectWorkerGCCandidatesLocked(live map[string]liveAgent, answe
 			continue
 		}
 		m := workerMachineID(w)
+		if opts.filterMachine && m != opts.machine {
+			continue
+		}
 		if answered != nil && !answered[m] {
 			continue
 		}
 		if !w.Ended {
 			liveByM[m]++
 		}
-		if sp.workerVetoedLocked(w.Name, now) {
+		if sp.workerVetoedWithOptsLocked(w.Name, now, opts.emergency) {
+			continue
+		}
+		if sp.isWorkerSpawningLocked(w) {
 			continue
 		}
 		a, hasLive := live[w.Name]
 		if isStartupEmptyShell(w) {
+			// Emergency hibernation only reaps safely resumable idle/done workers
+			// so starting/unsettled workers still within spawn budget are never killed.
+			if opts.emergency {
+				continue
+			}
 			if hasLive && (a.Status == "working" || strings.TrimSpace(a.Session) != "") {
 				continue
 			}
@@ -299,10 +377,11 @@ func (sp *Super) selectWorkerGCCandidatesLocked(live map[string]liveAgent, answe
 			if w.IdleSince != nil && !w.IdleSince.IsZero() {
 				ref = *w.IdleSince
 			}
-			if now.Sub(ref) >= defaultWorkerGCFaultIdle {
+			if now.Sub(ref) >= faultLimit {
 				tierFault = append(tierFault, workerGCCandidate{
 					worker: w, name: w.Name, paneID: w.PaneID, workspaceID: w.WorkspaceID, machine: m,
-					rule: "fault", reason: "未能正常启动", fault: true, lastAct: ref, createdAt: w.CreatedAt,
+					rule: "fault", reason: "未能正常启动", fault: true, emergency: opts.emergency, idleLimit: faultLimit,
+					lastAct: ref, createdAt: w.CreatedAt,
 				})
 				if !w.Ended {
 					pickedByM[m]++
@@ -324,10 +403,14 @@ func (sp *Super) selectWorkerGCCandidatesLocked(live map[string]liveAgent, answe
 		}
 		cand := workerGCCandidate{
 			worker: w, name: w.Name, paneID: w.PaneID, workspaceID: w.WorkspaceID, machine: m,
-			session: sess, lastAct: lastAct, createdAt: w.CreatedAt,
+			session: sess, emergency: opts.emergency, idleLimit: idleLimit, lastAct: lastAct, createdAt: w.CreatedAt,
 		}
 		if idleDur >= idleLimit {
-			cand.rule, cand.reason = "idle", "长时间闲置"
+			cand.rule = "idle"
+			cand.reason = "长时间闲置"
+			if opts.reason != "" {
+				cand.reason = opts.reason
+			}
 			tierIdle = append(tierIdle, cand)
 			pickedByM[m]++
 		} else if maxLive > 0 && idleDur >= defaultWorkerGCCapIdle {
@@ -352,7 +435,7 @@ func (sp *Super) selectWorkerGCCandidatesLocked(live map[string]liveAgent, answe
 		}
 	}
 	out := append(append(tierFault, tierIdle...), tierLRU...)
-	if len(out) > workerGCMaxPerCycle {
+	if !opts.emergency && len(out) > workerGCMaxPerCycle {
 		out = out[:workerGCMaxPerCycle]
 	}
 	return out
@@ -385,6 +468,44 @@ func (sp *Super) maybeRunWorkerGC(parent context.Context, live map[string]liveAg
 	}()
 }
 
+// maybeRunEmergencyWorkerGC triggers an immediate lossless hibernation pass for
+// one pressured machine, skipping the 2m sweep/activity cooldown and per-cycle
+// cap of 2 while keeping every safety veto intact (managed only, idle/done,
+// resumable session, no queued triggers, no background screen tasks, 1-pane ws).
+func (sp *Super) maybeRunEmergencyWorkerGC(parent context.Context, live map[string]liveAgent, answered map[string]bool, machine string, idleLimit time.Duration, reason string, now time.Time) int {
+	if sp == nil || sp.s == nil || sp.s.herdr == nil {
+		return 0
+	}
+	opts := workerGCOpts{
+		emergency:     true,
+		filterMachine: true,
+		machine:       machine,
+		idleLimit:     idleLimit,
+		reason:        reason,
+	}
+	sp.mu.Lock()
+	if sp.gc.running {
+		sp.mu.Unlock()
+		return 0
+	}
+	cands := sp.selectWorkerGCCandidatesWithOptsLocked(live, answered, now, opts)
+	if len(cands) == 0 {
+		sp.mu.Unlock()
+		return 0
+	}
+	sp.gc.running = true
+	sp.mu.Unlock()
+	go func() {
+		defer func() { sp.mu.Lock(); sp.gc.running = false; sp.mu.Unlock() }()
+		for _, cand := range cands {
+			cctx, cancel := context.WithTimeout(parent, workerGCCloseTimeout)
+			sp.hibernateWorker(cctx, cand, time.Now())
+			cancel()
+		}
+	}()
+	return len(cands)
+}
+
 // runWorkerGCSweep executes one GC sweep synchronously (used by tests).
 func (sp *Super) runWorkerGCSweep(ctx context.Context, live map[string]liveAgent, answered map[string]bool, now time.Time) int {
 	sp.mu.Lock()
@@ -399,16 +520,53 @@ func (sp *Super) runWorkerGCSweep(ctx context.Context, live map[string]liveAgent
 	return closed
 }
 
+// runEmergencyWorkerGCSweep executes one emergency lossless GC sweep
+// synchronously for a single pressured machine (used by tests & direct callers).
+func (sp *Super) runEmergencyWorkerGCSweep(ctx context.Context, live map[string]liveAgent, answered map[string]bool, machine string, idleLimit time.Duration, reason string, now time.Time) int {
+	opts := workerGCOpts{
+		emergency:     true,
+		filterMachine: true,
+		machine:       machine,
+		idleLimit:     idleLimit,
+		reason:        reason,
+	}
+	sp.mu.Lock()
+	cands := sp.selectWorkerGCCandidatesWithOptsLocked(live, answered, now, opts)
+	sp.mu.Unlock()
+	closed := 0
+	for _, cand := range cands {
+		if sp.hibernateWorker(ctx, cand, now) {
+			closed++
+		}
+	}
+	return closed
+}
+
 func (sp *Super) reverifyCandidateLocked(cand workerGCCandidate, now time.Time) (*Worker, bool) {
-	idleLimit, ok := sp.gcReadyLocked(now)
-	if !ok {
-		return nil, false
+	var idleLimit time.Duration
+	if cand.emergency {
+		if !sp.emergencyGCReadyLocked() {
+			return nil, false
+		}
+		idleLimit = cand.idleLimit
+		if idleLimit <= 0 {
+			idleLimit = 2 * time.Minute
+		}
+	} else {
+		var ok bool
+		idleLimit, ok = sp.gcReadyLocked(now)
+		if !ok {
+			return nil, false
+		}
 	}
 	w, ok := sp.workerMatchesGenerationLocked(cand.name, cand.worker, cand.createdAt)
-	if !ok || !isManagedWorker(w) || w.Hibernating || w.Stopped || w.PaneID != cand.paneID || w.WorkspaceID != cand.workspaceID || w.PaneID == "" || w.WorkspaceID == "" || sp.workerVetoedLocked(w.Name, now) {
+	if !ok || !isManagedWorker(w) || w.Hibernating || w.Stopped || sp.isWorkerSpawningLocked(w) || w.PaneID != cand.paneID || w.WorkspaceID != cand.workspaceID || w.PaneID == "" || w.WorkspaceID == "" || sp.workerVetoedWithOptsLocked(w.Name, now, cand.emergency) {
 		return nil, false
 	}
 	if cand.fault {
+		if cand.emergency {
+			return nil, false
+		}
 		return w, isStartupEmptyShell(w)
 	}
 	if w.Ended || (w.Status != "idle" && w.Status != "done") {
@@ -654,7 +812,6 @@ func (sp *Super) finalizeHibernatedWorker(name string, old *Worker, createdAt ti
 		sp.mu.Unlock()
 		return false
 	}
-	sp.cancelWorkerRetryLocked(name)
 	if latest := sp.workerLastActiveLocked(w); latest.After(lastAct) {
 		lastAct = latest
 	}
@@ -663,6 +820,7 @@ func (sp *Super) finalizeHibernatedWorker(name string, old *Worker, createdAt ti
 			w.Machine = m
 		}
 	}
+	sp.clearWorkerEndedRuntimeLocked(name)
 	w.markEnded(now)
 	w.Hibernating, w.StartupFailed = false, false
 	if !lastAct.IsZero() {
@@ -671,11 +829,11 @@ func (sp *Super) finalizeHibernatedWorker(name string, old *Worker, createdAt ti
 	}
 	w.PaneID, w.WorkspaceID = "", ""
 	if fault {
-		w.Status = "failed"
+		sp.transitionWorkerStatusLocked(w, workerStatusFailed, workerTransitionGCReapFault)
 	} else if !w.ReportAt.IsZero() {
-		w.Status = "done"
+		sp.transitionWorkerStatusLocked(w, workerStatusDone, workerTransitionGCHibernated)
 	} else {
-		w.Status = "idle"
+		sp.transitionWorkerStatusLocked(w, workerStatusIdle, workerTransitionGCHibernated)
 	}
 	for _, th := range sp.st.Threads {
 		if th != nil {

@@ -530,6 +530,72 @@ func (sp *Super) recedeAdjacentOptionForEntryLocked(eid string) string {
 	return sp.recedeAdjacentOptionLocked(u.Thread, idx, u, u.At)
 }
 
+type topicUserFollow struct {
+	idx     int
+	reID    string
+	reIdx   int
+	reIsDec bool
+	reKnown bool
+}
+
+// collectTopicUserFollowsLocked gathers all user messages before beforeIdx in
+// the same thread and canonical topic, along with metadata about any entry they
+// quote, so both recedeTopicProgressedOptionsLocked and
+// supersedeTopicProgressedOptionsLocked share the exact same Signal (a)
+// progression predicate. Caller holds sp.mu.
+func (sp *Super) collectTopicUserFollowsLocked(th, rTopic string, beforeIdx int, byID map[string]*Entry, idxByID map[string]int) []topicUserFollow {
+	var userFollows []topicUserFollow
+	for j := 0; j < beforeIdx; j++ {
+		u := sp.st.Entries[j]
+		if u == nil || u.Role != "user" || normalizeThreadID(u.Thread) != th {
+			continue
+		}
+		if effectiveEntryTopicInMap(u, byID, sp.st.Workers) != rTopic {
+			continue
+		}
+		uf := topicUserFollow{idx: j, reIdx: -1}
+		if u.Re != nil && u.Re.Entry != "" {
+			uf.reID = u.Re.Entry
+			if reEntry := byID[uf.reID]; reEntry != nil {
+				uf.reKnown = true
+				uf.reIdx = idxByID[uf.reID]
+				uf.reIsDec = reEntry.Role == "collie" && (len(cleanOptions(reEntry.Options)) > 0 || reEntry.Check)
+			}
+		}
+		userFollows = append(userFollows, uf)
+	}
+	return userFollows
+}
+
+// hasTopicUserProgression reports whether userFollows contains at least one
+// qualifying same-topic user message strictly after candIdx. A user message
+// quoting an earlier upstream entry (reIdx < candIdx) or a different decision
+// card is a side-branch / targeted reply and must never recede or supersede a
+// later open --opt card.
+func hasTopicUserProgression(candID string, candIdx int, userFollows []topicUserFollow) bool {
+	for k := len(userFollows) - 1; k >= 0; k-- {
+		uf := userFollows[k]
+		if uf.idx <= candIdx {
+			break
+		}
+		if uf.reID == "" || uf.reID == candID || (uf.reKnown && !uf.reIsDec && uf.reIdx > candIdx) {
+			return true
+		}
+	}
+	return false
+}
+
+func withinBurstWindow(a, b time.Time, max time.Duration) bool {
+	if a.IsZero() || b.IsZero() {
+		return false
+	}
+	d := b.Sub(a)
+	if d < 0 {
+		d = -d
+	}
+	return d <= max
+}
+
 // recedeTopicProgressedOptionsLocked relaxes Rule 2 for named-topic threads:
 // when Collie posts a substantive progression reply in a named topic, any
 // earlier still-open --opt card in the exact same thread and canonical topic
@@ -577,33 +643,7 @@ func (sp *Super) recedeTopicProgressedOptionsLocked(collieReply *Entry, now time
 		return nil
 	}
 
-	type userFollow struct {
-		idx     int
-		reID    string
-		reIdx   int
-		reIsDec bool
-		reKnown bool
-	}
-	var userFollows []userFollow
-	for j := 0; j < rIdx; j++ {
-		u := sp.st.Entries[j]
-		if u == nil || u.Role != "user" || normalizeThreadID(u.Thread) != th {
-			continue
-		}
-		if effectiveEntryTopicInMap(u, byID, sp.st.Workers) != rTopic {
-			continue
-		}
-		uf := userFollow{idx: j, reIdx: -1}
-		if u.Re != nil && u.Re.Entry != "" {
-			uf.reID = u.Re.Entry
-			if reEntry := byID[uf.reID]; reEntry != nil {
-				uf.reKnown = true
-				uf.reIdx = idxByID[uf.reID]
-				uf.reIsDec = reEntry.Role == "collie" && (len(cleanOptions(reEntry.Options)) > 0 || reEntry.Check)
-			}
-		}
-		userFollows = append(userFollows, uf)
-	}
+	userFollows := sp.collectTopicUserFollowsLocked(th, rTopic, rIdx, byID, idxByID)
 	if len(userFollows) == 0 {
 		return nil
 	}
@@ -616,7 +656,7 @@ func (sp *Super) recedeTopicProgressedOptionsLocked(collieReply *Entry, now time
 			continue
 		}
 		// Strictly --opt cards only: pure --check todos never auto-recede.
-		if len(cleanOptions(cand.Options)) == 0 {
+		if len(cleanOptions(cand.Options)) == 0 || len(cand.SwitchOptions) > 0 {
 			continue
 		}
 		if cand.Pick != nil || sp.st.Dismissed[cand.ID] {
@@ -625,21 +665,7 @@ func (sp *Super) recedeTopicProgressedOptionsLocked(collieReply *Entry, now time
 		if effectiveEntryTopicInMap(cand, byID, sp.st.Workers) != rTopic {
 			continue
 		}
-		hasQualifyingUser := false
-		for k := len(userFollows) - 1; k >= 0; k-- {
-			uf := userFollows[k]
-			if uf.idx <= i {
-				break
-			}
-			// A user message quoting an earlier upstream entry (reIdx < i) or a
-			// different decision card is a side-branch / targeted reply and must
-			// never recede a later open --opt card.
-			if uf.reID == "" || uf.reID == cand.ID || (uf.reKnown && !uf.reIsDec && uf.reIdx > i) {
-				hasQualifyingUser = true
-				break
-			}
-		}
-		if !hasQualifyingUser {
+		if !hasTopicUserProgression(cand.ID, i, userFollows) {
 			continue
 		}
 		cand.Pick = &DecisionPick{State: PickStateReceded, At: now}
@@ -653,6 +679,124 @@ func (sp *Super) recedeTopicProgressedOptionsLocked(collieReply *Entry, now time
 		sp.changedLocked()
 	}
 	return receded
+}
+
+// supersedeTopicProgressedOptionsLocked upgrades earlier open or softly
+// receded --opt cards in the exact same thread and canonical named topic to
+// PickStateSuperseded (pointing at newE, with chain compression) when Collie
+// writes a newer --opt card backed by one of two human progression signals:
+//
+//  1. Regular same-topic progression: a qualifying same-topic user message
+//     appeared in (idx(cand), idx(newE)), reusing hasTopicUserProgression so
+//     upstream quotes (#t26614) and sibling decision cards remain protected.
+//  2. Burst-inversion progression: cand replied to a user message candOrigin
+//     (originIdx < idx(cand)), while newE explicitly replies to an unquoted
+//     same-topic user message uNew (newE.Re.Entry == uNew.ID && uNew.Re == nil)
+//     that arrived in (originIdx, idx(cand)) within adjacentRecedeMaxAge (5m)
+//     of both candOrigin and cand.
+//
+// Safety invariants:
+//   - Requires a non-empty canonical topic on newE (cross-topic and untagged
+//     cards are strictly isolated).
+//   - Skips SwitchOptions and peer-note replies; never touches pure --check
+//     cards or SwitchOptions cards.
+//   - Protects parallel sibling --opt cards emitted without a qualifying human
+//     progression signal (including two cards replying to the same user turn).
+//
+// Caller holds sp.mu.
+func (sp *Super) supersedeTopicProgressedOptionsLocked(newE *Entry, now time.Time) []string {
+	if sp == nil || sp.st == nil || newE == nil || newE.Role != "collie" || newE.ID == "" {
+		return nil
+	}
+	if len(cleanOptions(newE.Options)) == 0 || len(newE.SwitchOptions) > 0 || newE.Tone == "peer-note" {
+		return nil
+	}
+	if newE.Pick != nil && newE.Pick.State == PickStateSuperseded {
+		return nil
+	}
+	newIdx := sp.entryIndexLocked(newE.ID)
+	if newIdx <= 0 {
+		return nil
+	}
+	if now.IsZero() {
+		now = newE.At
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	th := normalizeThreadID(newE.Thread)
+	byID := make(map[string]*Entry, len(sp.st.Entries))
+	idxByID := make(map[string]int, len(sp.st.Entries))
+	for idx, x := range sp.st.Entries {
+		if x != nil && x.ID != "" {
+			byID[x.ID] = x
+			idxByID[x.ID] = idx
+		}
+	}
+	rTopic := effectiveEntryTopicInMap(newE, byID, sp.st.Workers)
+	if rTopic == "" {
+		return nil
+	}
+
+	userFollows := sp.collectTopicUserFollowsLocked(th, rTopic, newIdx, byID, idxByID)
+
+	// Signal (b) pre-check: newE explicitly replies to an unquoted same-topic
+	// user message uNew in the same thread.
+	var uNew *Entry
+	uNewIdx := -1
+	if newE.Re != nil && newE.Re.Entry != "" {
+		if u := byID[newE.Re.Entry]; u != nil && u.Role == "user" &&
+			normalizeThreadID(u.Thread) == th && u.Re == nil &&
+			effectiveEntryTopicInMap(u, byID, sp.st.Workers) == rTopic {
+			if idx, ok := idxByID[u.ID]; ok && idx < newIdx {
+				uNew = u
+				uNewIdx = idx
+			}
+		}
+	}
+	if len(userFollows) == 0 && uNew == nil {
+		return nil
+	}
+
+	var superseded []string
+	supersededSet := map[string]bool{}
+	for i := 0; i < newIdx; i++ {
+		cand := sp.st.Entries[i]
+		if cand == nil || cand.ID == "" || cand.ID == newE.ID || normalizeThreadID(cand.Thread) != th {
+			continue
+		}
+		if len(cand.SwitchOptions) > 0 || !sp.optionCardOpenLocked(cand) {
+			continue
+		}
+		if effectiveEntryTopicInMap(cand, byID, sp.st.Workers) != rTopic {
+			continue
+		}
+
+		progressed := hasTopicUserProgression(cand.ID, i, userFollows)
+		if !progressed && uNew != nil && uNewIdx < i && cand.Re != nil && cand.Re.Entry != "" {
+			if candOrigin := byID[cand.Re.Entry]; candOrigin != nil &&
+				candOrigin.Role == "user" && normalizeThreadID(candOrigin.Thread) == th &&
+				!topicsConflict(effectiveEntryTopicInMap(candOrigin, byID, sp.st.Workers), rTopic) {
+				if originIdx, ok := idxByID[candOrigin.ID]; ok && originIdx < uNewIdx &&
+					withinBurstWindow(candOrigin.At, uNew.At, adjacentRecedeMaxAge) &&
+					withinBurstWindow(uNew.At, cand.At, adjacentRecedeMaxAge) {
+					progressed = true
+				}
+			}
+		}
+		if !progressed {
+			continue
+		}
+		if sp.markSupersededLocked(cand, newE.ID, now) {
+			superseded = append(superseded, cand.ID)
+			supersededSet[cand.ID] = true
+		}
+	}
+	if len(superseded) > 0 {
+		sp.dropNotifyBufLocked(supersededSet)
+		sp.changedLocked()
+	}
+	return superseded
 }
 
 // DismissAll implements Rule 3: idempotently marks all currently pending items

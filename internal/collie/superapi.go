@@ -58,6 +58,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("GET /api/super/memory/done", s.superMemoryDone)
 	api("GET /api/super/memory/search", s.superMemorySearch)
 	api("POST /api/super/memory", s.superSaveMemory)
+	api("POST /api/super/memory/task-state", s.superMemoryTaskState)
 	api("GET /api/memory/export", s.memoryExport)
 	api("POST /api/memory/import", s.memoryImport)
 	api("POST /api/super/dream", s.superDream)
@@ -130,7 +131,7 @@ func (s *Server) machineByName(n string) string {
 		return ""
 	}
 	for _, m := range s.herdr.Machines() {
-		if m.ID == n || strings.EqualFold(m.Name, n) {
+		if m.ID == n || strings.EqualFold(m.Name, n) || (strings.TrimSpace(m.Alias) != "" && strings.EqualFold(strings.TrimSpace(m.Alias), n)) {
 			return m.ID
 		}
 	}
@@ -145,6 +146,7 @@ func (sp *Super) settingsSnapshotLocked() Settings {
 	st.RouterArgs = slices.Clone(st.RouterArgs)
 	st.EngineOverrides = cloneEngineOverrides(st.EngineOverrides)
 	st.MorningBrief, st.WeeklyReview, st.StaleFollow, st.ProactiveCheckin = st.effectiveRoutines()
+	st.AutoUpdate = newBool(st.autoUpdateEnabled())
 	return st
 }
 
@@ -242,6 +244,13 @@ type superView struct {
 	PairedBrowsers int `json:"paired_browsers,omitempty"`
 	// NotifyConfigured: true when a legacy webhook or Lark notification channel is configured.
 	NotifyConfigured bool `json:"notify_configured,omitempty"`
+	// PendingUpdate surfaces an active queued/pre-downloading/restarting Hub update.
+	PendingUpdate *PendingUpdateView `json:"pending_update,omitempty"`
+	// UpdateError surfaces a brief failure notice when a manual queued update fails pre-download/rename.
+	UpdateError *UpdateErrorView `json:"update_error,omitempty"`
+	// TasksSig is a lightweight signature (count + mtime hash) of memory/tasks/*.md
+	// so live clients refresh the notebook automatically on background task edits.
+	TasksSig string `json:"tasks_sig,omitempty"`
 }
 
 type followView struct {
@@ -507,10 +516,13 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 	}
 	var processingEntries map[string]bool
 	v.MsgStates, processingEntries = sp.computeMsgStatesLocked(v.Router, retrying, now)
+	v.PendingUpdate = sp.pendingUpdateViewLocked()
+	v.UpdateError = sp.lastUpdateErrorViewLocked(now)
 	if start > 0 {
 		v.Topics = sp.superTopicsLocked(now, start, v.Pending, processingEntries)
 	}
 	sp.mu.Unlock()
+	v.TasksSig = memoryTasksDirSig(sp.memDir())
 	v.Router.QuotaKind = s.resolveRouterQuotaKind(activeRouterKind, effEngineOverrides)
 	if v.Router.ContextWindow <= 0 {
 		if cfgWin := s.resolveConfiguredRouterWindow(activeRouterKind, v.Router.Model, effEngineOverrides, effAskPermissions).effectiveWindow(); cfgWin > 0 {

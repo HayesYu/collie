@@ -305,17 +305,8 @@ func (s *Server) stopWorkerGuarded(ctx context.Context, workerName string, force
 	wk.Hibernating = false
 	wk.StartupFailed = false
 	wk.IdleSince = nil
-	wk.Status = "gone"
-	sp.cancelWorkerRetryLocked(wk.Name)
-	sp.cancelWorkerSpawnLocked(wk.Name)
-	delete(sp.noAgent, wk.Name)
-	delete(sp.workerBgCheckAt, wk.Name)
-	delete(sp.workerReadyAt, wk.Name)
-	delete(sp.workerSeenLive, wk.Name)
-	delete(sp.workerMissed, wk.Name)
-	delete(sp.workerReportState, wk.Name)
-	delete(sp.workerStartupWarned, wk.Name)
-	sp.clearWorkerBlockedLocked(wk.Name)
+	sp.clearWorkerEndedRuntimeLocked(wk.Name)
+	sp.transitionWorkerStatusLocked(wk, workerStatusGone, workerTransitionStopRequested)
 	if wkCopy.PaneID != "" {
 		sp.recordRecentlyClosedPaneLocked(wkCopy.PaneID, now)
 	}
@@ -593,9 +584,8 @@ func (s *Server) stopWorkerGuarded(ctx context.Context, workerName string, force
 			cur.Ended, cur.EndedAt = prevEnded, wkCopy.EndedAt
 			cur.Hibernating = prevHibernating
 			cur.StartupFailed = prevStartupFailed
-			cur.Status = prevStatus
 			cur.IdleSince = prevIdleSince
-			if !cur.Ended && (cur.Status == "idle" || cur.Status == "done") && cur.IdleSince == nil {
+			if !cur.Ended && (prevStatus == workerStatusIdle || prevStatus == workerStatusDone) && cur.IdleSince == nil {
 				t := time.Now()
 				cur.IdleSince = &t
 			}
@@ -615,6 +605,7 @@ func (s *Server) stopWorkerGuarded(ctx context.Context, workerName string, force
 				}
 			}
 			cur.WorkspaceHistory = failedCloseWS
+			sp.transitionWorkerStatusLocked(cur, prevStatus, workerTransitionStopRollback)
 			if !cur.Ended {
 				for _, tid := range subs {
 					if th := sp.st.Threads[tid]; th != nil && !slices.Contains(th.Subscribers, cur.Name) {
@@ -639,12 +630,7 @@ func (s *Server) stopWorkerGuarded(ctx context.Context, workerName string, force
 	sp.mu.Lock()
 	cur, sameGen := sp.workerMatchesGenerationLocked(workerName, wk, createdAt)
 	if sameGen {
-		sp.cancelWorkerRetryLocked(cur.Name)
-		sp.cancelWorkerSpawnLocked(cur.Name)
-		delete(sp.noAgent, cur.Name)
-		delete(sp.workerBgCheckAt, cur.Name)
-		delete(sp.workerStartupWarned, cur.Name)
-		sp.clearWorkerBlockedLocked(cur.Name)
+		sp.clearWorkerEndedRuntimeLocked(cur.Name)
 		for _, pid := range closedPanes {
 			sp.recordRecentlyClosedPaneLocked(pid, closeAt)
 		}
@@ -653,10 +639,10 @@ func (s *Server) stopWorkerGuarded(ctx context.Context, workerName string, force
 		cur.Hibernating = false
 		cur.StartupFailed = false
 		cur.IdleSince = nil
-		cur.Status = "gone"
 		cur.PaneID = ""
 		cur.WorkspaceID = ""
 		cur.WorkspaceHistory = nil
+		sp.transitionWorkerStatusLocked(cur, workerStatusGone, workerTransitionStopCompleted)
 		for _, th := range sp.st.Threads {
 			if th != nil {
 				th.Subscribers = remove(th.Subscribers, cur.Name)
@@ -726,7 +712,7 @@ func (s *Server) cleanupSupersededErrorWorkers(ctx context.Context, newW *Worker
 		sp.mu.Unlock()
 		return nil
 	}
-	if cur.CreatedBy != "" && cur.CreatedBy != routerName {
+	if cur.CreatedBy != "" && !isRouterCreatedBy(cur.CreatedBy) {
 		sp.mu.Unlock()
 		return nil
 	}

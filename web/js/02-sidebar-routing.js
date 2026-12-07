@@ -686,6 +686,8 @@
       cancelActiveJump();
       cancelCollieLayoutLock();
       cancelInitialAnchor();
+      this.clearProgExpect();
+      if (typeof cancelFoldRevealScroll === "function") cancelFoldRevealScroll(viewScroller("collie"));
       clearKbFlip();
       if (flushParked && typeof flushParkedSuperRows === "function") flushParkedSuperRows();
       this.releaseBottomStick({ clearRestore: true, cancelRAF: true });
@@ -755,7 +757,7 @@
     return null;
   }
   const COLLIE_ANCHOR_SKIP_CLS = [
-    "msg-acts", "pin-ind", "src-badge", "re", "inplace-receipts",
+    "msg-acts", "pin-eyebrow", "pin-ind", "src-badge", "re", "inplace-receipts",
     "reply-opts", "decision-wrap", "reply-receipt", "thumbs",
     "file-gallery-wrap", "file-gallery", "md-gallery", "att-video-wrap",
     "artifact-chips", "uf-toggle",
@@ -1575,7 +1577,7 @@
     if (view === "ext" && (next !== "ext" || id !== extCur)) { closeExt(); extCur = null; }
     if (view === "pane" && (next !== "pane" || id !== current)) { detailPeekMode = ""; closeStream(); }
     if (view === "auto" && next !== "auto") { clearInterval(autoTimer); clearMemoryHighlights(); disconnectInboxObserver(); }
-    if (view === "devices" && next !== "devices") clearInterval(devTimer);
+    if (view === "devices" && next !== "devices") { clearInterval(devTimer); disconnectDevAgentsObserver(); }
     if (prevView === "collie" && next !== "collie") {
       if (replyTo && isSuperComposerEmpty()) setReply(null);
       if (activeThreadRoot) {
@@ -1601,6 +1603,7 @@
       cancelActiveJump();
       ScrollController.clearRestore();
       skippedUnreadReturn = null;
+      preservedUpdateUnreadMarkerId = "";
       ScrollController.clearProgExpect();
       pendingUnreadAnchorOnVisible = false;
       pendingResumeAnchor = false;
@@ -1694,7 +1697,7 @@
         ScrollController.clearRestore();
         skippedUnreadReturn = null;
         unreadAnchorApplied = false;
-        sessionUnreadMarkerId = "";
+        sessionUnreadMarkerId = preservedUpdateUnreadMarkerId || "";
         renderSuper({ force: needRebuild, unreadAnchor: true });
       }
       if (!cachePreAuth) {

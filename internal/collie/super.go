@@ -8,11 +8,14 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Super is Collie's super-agent: one resident Router session (the herdr agent
@@ -52,6 +55,7 @@ type Super struct {
 	dreamHandover
 	deliveryQueue
 	searchSync
+	memGuard memGuardState
 
 	secrets       *SecretStore
 	integrations  *IntegrationManager
@@ -102,6 +106,7 @@ type routerRuntime struct {
 	routerFallbackLoaded  bool
 	routerBlockedTriggers []string
 	routerBlockedLoaded   bool
+	routerHandledTriggers map[string]time.Time // trigger IDs already handled by a router session (prevents duplicate re-delivery on switch/handover)
 	quotaModelProbe       func(ctx context.Context, canonKind string) *ModelInfo
 	routerNudged          bool // the watchdog interrupted this turn once already
 	routerUsage           ctxUsage
@@ -258,6 +263,14 @@ type dreamHandover struct {
 	proactiveState            *routineState            // cached multi-run daytime state for proactive_checkin
 	hubUpdating               bool                     // set while Hub self-update has reserved an idle restart window
 	hubRestartWaiters         int                      // count of Hub self-update restart paths currently waiting for an active dream to finish
+	pendingUpdate             *pendingUpdate           // active queued/pre-downloading/cutting-over Hub self-update
+	pendingUpdateSeq          uint64                   // monotonic sequence for pendingUpdate instances
+	pendingUpdWG              sync.WaitGroup           // tracks active pendingUpdate background goroutines (clean shutdown / tests)
+	lastUpdateErr             *UpdateErrorView         // ephemeral manual queued-update failure surfaced to UI
+	autoUpdTag                string                   // release tag tracked for auto-update failure backoff / explicit cancel skip
+	autoUpdFailures           int                      // consecutive auto-update failure count for autoUpdTag
+	autoUpdNextTryAt          time.Time                // earliest retry timestamp for autoUpdTag
+	autoUpdWakeCh             chan struct{}            // non-blocking wake signal for auto-update evaluation in Run()
 }
 
 // deliveryQueue tracks router delivery in-flight/ack/debounce/wake state,
@@ -293,6 +306,7 @@ type searchSync struct {
 	memGen             atomic.Uint64
 	msgWriteMu         sync.Mutex
 	taskIndexWriteMu   sync.Mutex
+	memTaskMoveMu      sync.Mutex
 	searchSyncMu       sync.Mutex
 	walCheckpointMu    sync.Mutex
 	lastWALPassive     time.Time
@@ -954,6 +968,7 @@ const (
 	maxReplyOptions     = 6
 	maxReplyOptionRunes = 240
 	maxReplyFiles       = 12
+	topicInputMaxRunes  = 40
 	sayDedupTTL         = 2 * time.Minute
 	maxSayDedup         = 512
 	// autoSourceReMaxAge bounds how old the human's latest external chat:main
@@ -993,6 +1008,256 @@ func cleanFiles(raw []string) []string {
 		}
 	}
 	return out
+}
+
+// ---------------------------------------------------------------- router tool guardrails
+
+var externalChannelRoutingTagRe = regexp.MustCompile(
+	`(?i)(?:\[|【)\s*(?:` +
+		`群只读反馈` +
+		`|受控回群(?:指引)?` +
+		`|(?:好?狗友|好友边牧)来信` +
+		`|模式[:：]\s*(?:无在线订阅\s*Agent[，,]?\s*降级为)?只读调研建议` +
+		`|(?:(?:collie\s+|friend\s+collie\s+)?pal|peer)\s+mail` +
+		`|(?:(?:feishu|lark)\s+)?(?:read[- ]?only\s+)?group\s+(?:read[- ]?only\s+)?feedback` +
+		`|(?:feishu|lark)\s+read[- ]?only\s+feedback` +
+		`|read[- ]?only\s+feedback` +
+		`|controlled\s+group\s+reply` +
+		`|mode[:：]\s*read[- ]?only\s+advise` +
+		`)(?:\s*[\]】]|[\s·:：\-—–|/….,][^\r\n\]】]*[\]】])`,
+)
+
+func stripInlineBackticks(line string) string {
+	if !strings.ContainsRune(line, '`') {
+		return line
+	}
+	var b strings.Builder
+	b.Grow(len(line))
+	for i := 0; i < len(line); {
+		if line[i] != '`' {
+			b.WriteByte(line[i])
+			i++
+			continue
+		}
+		j := i
+		for j < len(line) && line[j] == '`' {
+			j++
+		}
+		ticks := j - i
+		closeEnd := -1
+		for k := j; k < len(line); {
+			if line[k] != '`' {
+				k++
+				continue
+			}
+			m := k
+			for m < len(line) && line[m] == '`' {
+				m++
+			}
+			if m-k == ticks {
+				closeEnd = m
+				break
+			}
+			k = m
+		}
+		if closeEnd >= 0 {
+			b.WriteByte(' ')
+			i = closeEnd
+		} else {
+			b.WriteString(line[i:j])
+			i = j
+		}
+	}
+	return b.String()
+}
+
+func stripMarkdownCodeSpans(s string) string {
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	inFence := false
+	var fenceChar byte
+	fenceLen := 0
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		if !inFence {
+			if len(trim) >= 3 && (trim[0] == '`' || trim[0] == '~') {
+				ch := trim[0]
+				n := 0
+				for n < len(trim) && trim[n] == ch {
+					n++
+				}
+				if n >= 3 && (ch == '~' || !strings.ContainsRune(trim[n:], '`')) {
+					inFence = true
+					fenceChar = ch
+					fenceLen = n
+					continue
+				}
+			}
+			out = append(out, stripInlineBackticks(line))
+		} else if len(trim) >= fenceLen && trim[0] == fenceChar {
+			n := 0
+			for n < len(trim) && trim[n] == fenceChar {
+				n++
+			}
+			if n >= fenceLen && strings.TrimSpace(trim[n:]) == "" {
+				inFence = false
+			}
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+// findExternalChannelRoutingTag scans a worker brief or send payload for copied
+// router-only external channel routing tags (Feishu group feedback, Pal mail,
+// GitForge read-only advise headers, and their English forms), ignoring code
+// spans/fences and Markdown links.
+func findExternalChannelRoutingTag(text string) string {
+	cleaned := stripMarkdownCodeSpans(text)
+	for _, loc := range externalChannelRoutingTagRe.FindAllStringIndex(cleaned, -1) {
+		// Skip Markdown links like [Group feedback](https://...).
+		if loc[1] < len(cleaned) && cleaned[loc[1]] == '(' {
+			continue
+		}
+		return cleaned[loc[0]:loc[1]]
+	}
+	return ""
+}
+
+// validateWorkerBrief rejects router-only external channel routing headers
+// accidentally copied verbatim into `collie spawn` or `collie send`.
+func validateWorkerBrief(text string) error {
+	if tag := findExternalChannelRoutingTag(text); tag != "" {
+		return fmt.Errorf(
+			"brief contains copied external channel routing tag %q; remove router-only channel wrappers and write a self-contained worker brief (goal, context, constraints, done criteria; wrap literal tag names in backticks if referencing them in code)",
+			clip(oneLine(tag), 64),
+		)
+	}
+	return nil
+}
+
+// validateReplyCheckOptExclusion enforces mutual exclusion between --check
+// (pure offline wrap-up) and --opt (actionable buttons that wake Collie).
+func validateReplyCheckOptExclusion(check bool, options []string) error {
+	if check && len(options) > 0 {
+		return fmt.Errorf("--check and --opt cannot be used together (use --check alone for a pure offline finish needing no Collie follow-up, or --opt alone when Collie should act on the human's pick)")
+	}
+	return nil
+}
+
+const (
+	topicDatePattern = `(?:` +
+		`20\d{2}[-/.](?:1[0-2]|0?[1-9])[-/.](?:3[01]|[12]\d|0?[1-9])` +
+		`|20\d{2}(?:1[0-2]|0[1-9])(?:3[01]|[12]\d|0[1-9])` +
+		`|20\d{2}-?[Ww](?:5[0-3]|[1-4]\d|0?[1-9])` +
+		`|(?:1[0-2]|0?[1-9])[-/](?:3[01]|[12]\d|0?[1-9])(?:[-/]20\d{2})?` +
+		`|(?:20\d{2}年)?(?:1[0-2]|0?[1-9])月(?:3[01]|[12]\d|0?[1-9])[日号]` +
+		`|(?:[Jj]an(?:uary)?|[Ff]eb(?:ruary)?|[Mm]ar(?:ch)?|[Aa]pr(?:il)?|[Mm]ay|[Jj]un(?:e)?|[Jj]ul(?:y)?|[Aa]ug(?:ust)?|[Ss]ep(?:t(?:ember)?)?|[Oo]ct(?:ober)?|[Nn]ov(?:ember)?|[Dd]ec(?:ember)?)\.?\s+(?:3[01]|[12]\d|0?[1-9])(?:st|nd|rd|th)?(?:,\s*20\d{2})?` +
+		`)`
+	topicTimePattern = `(?:2[0-3]|1\d|0?\d):[0-5]\d(?::[0-5]\d)?(?:\s*[AaPp][Mm])?`
+)
+
+var topicDateTimeExprRe = regexp.MustCompile(`^(?:` + topicDatePattern + `(?:\s+` + topicTimePattern + `)?|` + topicTimePattern + `)`)
+
+func cleanTopicSpaces(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func trimTopicPrefixSeparators(s string) string {
+	return strings.TrimLeft(s, " \t-–—:：·|/_、，,")
+}
+
+func isTopicPrefixBoundary(rest string) bool {
+	if rest == "" {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(rest)
+	if strings.ContainsRune(" \t-–—:：·|/_、，,", r) {
+		return true
+	}
+	return r >= 0x80 && !unicode.IsDigit(r)
+}
+
+func stripLeadingTopicDateTime(s string) (string, bool) {
+	cur := strings.TrimSpace(s)
+	stripped := false
+	for pass := 0; pass < 3 && cur != ""; pass++ {
+		var closeStr string
+		var openLen int
+		switch {
+		case strings.HasPrefix(cur, "["):
+			closeStr, openLen = "]", 1
+		case strings.HasPrefix(cur, "("):
+			closeStr, openLen = ")", 1
+		case strings.HasPrefix(cur, "【"):
+			closeStr, openLen = "】", len("【")
+		case strings.HasPrefix(cur, "（"):
+			closeStr, openLen = "）", len("（")
+		}
+		if openLen > 0 {
+			if idx := strings.Index(cur[openLen:], closeStr); idx > 0 {
+				inner := strings.TrimSpace(cur[openLen : openLen+idx])
+				if loc := topicDateTimeExprRe.FindStringIndex(inner); loc != nil && loc[1] == len(inner) {
+					cur = trimTopicPrefixSeparators(cur[openLen+idx+len(closeStr):])
+					stripped = true
+					continue
+				}
+			}
+		}
+		loc := topicDateTimeExprRe.FindStringIndex(cur)
+		if loc == nil {
+			break
+		}
+		rest := cur[loc[1]:]
+		if !isTopicPrefixBoundary(rest) {
+			break
+		}
+		cur = trimTopicPrefixSeparators(rest)
+		stripped = true
+	}
+	return strings.TrimSpace(cur), stripped
+}
+
+// normalizeTopicInput cleans an explicit --topic value from CLI/API callers:
+// collapses control characters/whitespace, strips leading date/time prefixes
+// (rejecting pure date/time topics), and enforces topicInputMaxRunes.
+func normalizeTopicInput(raw string) (topic, warn string, err error) {
+	orig := cleanTopicSpaces(raw)
+	if orig == "" {
+		return "", "", nil
+	}
+	cleaned, stripped := stripLeadingTopicDateTime(orig)
+	if stripped && cleaned == "" {
+		return "", "", fmt.Errorf("--topic %q contains only a date/time; pass a short fixed title without a date/time prefix", orig)
+	}
+	if n := utf8.RuneCountInString(cleaned); n > topicInputMaxRunes {
+		return "", "", fmt.Errorf("--topic is too long (%d chars, max %d); pass a concise title (4–12 CJK chars or a few English words)", n, topicInputMaxRunes)
+	}
+	if stripped {
+		warn = fmt.Sprintf("stripped date/time prefix from --topic (%q -> %q); routines should use a fixed title without a date/time prefix", orig, cleaned)
+	}
+	return cleaned, warn, nil
+}
+
+func joinWarnings(parts ...string) string {
+	var out []string
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return strings.Join(out, "; ")
 }
 
 func (sp *Super) lookupSayDedupLocked(id string, now time.Time) (sayReceipt, bool) {
@@ -1069,6 +1334,9 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 		thread = mainThread
 	}
 	opts := cleanOptions(options)
+	if check && len(opts) > 0 {
+		check = false
+	}
 	fs := cleanFiles(files)
 	sm := cleanSourceMeta(src)
 	tp := cleanTopic(topic)
@@ -1108,10 +1376,21 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 		}
 		sp.clearMissedEntryLocked(reIDClean)
 	}
+	var explicitReTrig *Trigger
+	if reTrigID := strings.TrimPrefix(strings.TrimSpace(effReID), "#"); reTrigID != "" {
+		explicitReTrig = sp.findTriggerLocked(reTrigID)
+		if explicitReTrig != nil {
+			sp.markRouterTriggersHandledLocked([]string{explicitReTrig.ID}, now)
+		}
+	}
 	if len(sp.routerTurnTriggers) > 0 {
 		answeredNow, _ := sp.classifyChatTriggersLocked(sp.routerTurnTriggers, sp.routerAskedAt, sp.routerTurnDeliverAfter)
 		if len(answeredNow) > 0 {
-			sp.clearMissedForTriggersLocked(triggerIDSlice(answeredNow))
+			answeredIDs := triggerIDSlice(answeredNow)
+			sp.clearMissedForTriggersLocked(answeredIDs)
+			if explicitReTrig == nil || explicitReTrig.Source == "chat" {
+				sp.markRouterTriggersHandledLocked(answeredIDs, now)
+			}
 		}
 	}
 	sp.cancelRouterRetryLocked()
@@ -1201,11 +1480,21 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 	// #t17087: a new option card that duplicates an open card in the same
 	// thread auto-supersedes the older one(s) before the snapshot is served.
 	supersededIDs := sp.supersedeDuplicatesOnWriteLocked(e)
-	// #t23607: once the human follows up in the same named topic and Collie
-	// replies substantively to progress it, older open --opt cards in that
-	// same topic recede automatically even past 5 minutes or across interleaved
-	// topics (cross-topic cards and pure --check items are never touched).
-	progressedRecededIDs := sp.recedeTopicProgressedOptionsLocked(e, now)
+	var topicSupersededIDs, progressedRecededIDs []string
+	if len(opts) > 0 {
+		// Same-topic option iteration: when Collie posts a newer --opt card in
+		// a named topic after human progression (regular follow-up or a <=5m
+		// burst-inverted user turn), upgrade older open/receded --opt cards in
+		// that same topic to "superseded" pointing to this new card.
+		topicSupersededIDs = sp.supersedeTopicProgressedOptionsLocked(e, now)
+	} else {
+		// #t23607: once the human follows up in the same named topic and Collie
+		// replies substantively without --opt to progress it, older open --opt
+		// cards in that same topic recede automatically even past 5 minutes or
+		// across interleaved topics (cross-topic cards and pure --check items
+		// are never touched).
+		progressedRecededIDs = sp.recedeTopicProgressedOptionsLocked(e, now)
+	}
 	seenURL := sp.seenURL
 	eCopy := *e
 	if cleanTopic(eCopy.Topic) == "" && effectiveTopic != "" {
@@ -1223,16 +1512,25 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 		link := sp.resolveJumpLink(seenURL, "")
 		go sp.integrations.SendReply(context.Background(), &eCopy, link)
 	}
-	if (len(supersededIDs) > 0 || len(progressedRecededIDs) > 0) && sp.db != nil {
+	if (len(supersededIDs) > 0 || len(topicSupersededIDs) > 0 || len(progressedRecededIDs) > 0) && sp.db != nil {
 		// Persist the supersession/recede receipts promptly (the 2s flush loop
 		// is a backstop).
 		sp.flush()
 	}
-	if len(supersededIDs) > 0 && sp.integrations != nil {
-		summary := "相同选项组已被更新的重复提问自动顶替"
-		for _, id := range supersededIDs {
-			id := id
-			go sp.integrations.SyncResolved(context.Background(), id, summary, "")
+	if sp.integrations != nil {
+		if len(supersededIDs) > 0 {
+			summary := "相同选项组已被更新的重复提问自动顶替"
+			for _, id := range supersededIDs {
+				id := id
+				go sp.integrations.SyncResolved(context.Background(), id, summary, "")
+			}
+		}
+		if len(topicSupersededIDs) > 0 {
+			summary := "已被同话题更新的选项提问自动顶替"
+			for _, id := range topicSupersededIDs {
+				id := id
+				go sp.integrations.SyncResolved(context.Background(), id, summary, "")
+			}
 		}
 	}
 	var warn string
@@ -1490,6 +1788,7 @@ func (sp *Super) isPeerFYIEntry(entryID string) bool {
 }
 
 func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref string) *Trigger {
+	text = strings.ToValidUTF8(text, "\ufffd")
 	if key != "" {
 		for i := len(sp.st.Triggers) - 1; i >= 0 && i > len(sp.st.Triggers)-400; i-- {
 			if sp.st.Triggers[i].Key == key {

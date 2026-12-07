@@ -451,19 +451,16 @@ func TestRouterDocTopicAggregationGuidance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ROUTER.md: %v", err)
 	}
-	if len(rb) > 12700 {
-		t.Fatalf("ROUTER.md exceeded 12700 byte budget: %d", len(rb))
+	if len(rb) > 8200 {
+		t.Fatalf("ROUTER.md exceeded 8200 byte budget: %d", len(rb))
 	}
 	doc := string(rb)
 	for _, want := range []string{
-		"Always pass `--re t123` when answering a human message (UI hides redundant quotes automatically).",
-		"when a worker event carries `[topic: X]`, pass `--topic \"X\"` verbatim",
-		"24h `Active topics` list",
-		"only when continuing the same item",
-		"Give each specific task, issue, or deliverable one dedicated 4–12 char title",
-		"pivots to a brand-new standalone task",
-		"mint a NEW title on subject switch",
-		"never stuff old buckets",
+		"Pass `--re t123`",
+		"`[topic: X]`",
+		"`Active topics`",
+		"fixed title per task/routine",
+		"mint new on switch",
 	} {
 		if !strings.Contains(doc, want) {
 			t.Fatalf("ROUTER.md missing topic aggregation rule %q:\n%s", want, doc)

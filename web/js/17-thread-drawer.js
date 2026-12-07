@@ -1204,6 +1204,12 @@
     if (!el || !it?.canPatchCollieInPlace) return false;
     const textEl = el.querySelector?.(".td-text");
     if (!textEl) return false;
+    const workersChanged = it.workersSig !== undefined && el._tdWorkersSig !== it.workersSig;
+    if (workersChanged) {
+      const beforeOptsEl = textEl.querySelector?.(":scope > .decision-wrap, :scope > .reply-opts, :scope > .reply-receipt, :scope > .reply-receipt-wrap") || null;
+      patchMsgWorkersInPlace(textEl, it.attachedWorkers, beforeOptsEl);
+      el._tdWorkersSig = it.workersSig;
+    }
     const optsChanged = it.optsSig !== undefined
       ? el._tdOptsSig !== it.optsSig
       : (it.optsHtml !== undefined && el._tdOptsHtml !== it.optsHtml);
@@ -1274,6 +1280,7 @@
         el._tdKey = it.key;
         el._tdSig = it.sig;
         if (it.msgSig !== undefined) el._tdMsgSig = it.msgSig;
+        if (it.workersSig !== undefined) el._tdWorkersSig = it.workersSig;
         if (it.optsHtml !== undefined) el._tdOptsHtml = it.optsHtml;
         if (it.optsSig !== undefined) el._tdOptsSig = it.optsSig;
         nodeMap.set(it.key, el);
@@ -1331,6 +1338,7 @@
         el._tdKey = it.key;
         el._tdSig = it.sig;
         if (it.msgSig !== undefined) el._tdMsgSig = it.msgSig;
+        if (it.workersSig !== undefined) el._tdWorkersSig = it.workersSig;
         if (it.optsHtml !== undefined) el._tdOptsHtml = it.optsHtml;
         if (it.optsSig !== undefined) el._tdOptsSig = it.optsSig;
         nodeMap.set(it.key, el);
@@ -1359,6 +1367,7 @@
             fresh._tdKey = it.key;
             fresh._tdSig = it.sig;
             if (it.msgSig !== undefined) fresh._tdMsgSig = it.msgSig;
+            if (it.workersSig !== undefined) fresh._tdWorkersSig = it.workersSig;
             if (it.optsHtml !== undefined) fresh._tdOptsHtml = it.optsHtml;
             if (it.optsSig !== undefined) fresh._tdOptsSig = it.optsSig;
             carryRichVisualState(el, fresh);
@@ -1453,6 +1462,21 @@
     const curDayStamp = dayBounds();
     const tdSlice = th.list.slice(sliceStart, sliceEnd);
     const tdMsgCtx = computeMsgStateContext(tdSlice, { inDrawer: true, atBottom: false });
+    const tdWorkerByNameMap = getWorkerLookup().byName;
+    const tdAttachedSpawns = computeSuperAttachedSpawns(allEntries, info, tdWorkerByNameMap);
+    const tdWorkersByMsgKey = new Map();
+    const tdWorkersSigByMsgKey = new Map();
+    for (let i = 0; i < tdSlice.length; i++) {
+      const m = tdSlice[i];
+      if (!m || m.role !== "collie") continue;
+      const mk = entryKey(m);
+      if (!mk) continue;
+      const list = resolveAttachedWorkerInfos(tdAttachedSpawns.byCollieKey.get(mk), tdWorkerByNameMap);
+      if (list.length) {
+        tdWorkersByMsgKey.set(mk, list);
+        tdWorkersSigByMsgKey.set(mk, list.map((w) => w.sig).join("\x1f"));
+      }
+    }
     const sig = JSON.stringify([
       th.rootId,
       sliceStart,
@@ -1475,7 +1499,8 @@
         const coUsed = !!(coTarget && isCopyOpenUsed(m.id));
         const hasCoCheck = !!(coTarget && isPureCheckEntry(m));
         const tdMsSig = msgStateSlotSig(resolveEntryMicroState(m, tdMsgCtx));
-        return [k, m.id || "", m.role, m.text, m.source_label || "", m.source_url || "", m.source_handoff ? 1 : 0, m.no_copy_open ? 1 : 0, coTarget ? `${coTarget.url}:${coTarget.handoff ? 1 : 0}:${coUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}` : "", m.re?.entry || "", m.at || "", hasPendingOpts ? 1 : 0, picked ? `${picked.sending ? 1 : 0}:${picked.state || "picked"}:${picked.text}` : "", srvPick, m.id && m.id === openInlineDecisionId ? 1 : 0, filesSig, m.role === "collie" && m.id ? effectiveClaps(m.id, m) : 0, tdMsSig];
+        const tdWkSig = m.role === "collie" ? (tdWorkersSigByMsgKey.get(k) || "") : "";
+        return [k, m.id || "", m.role, m.text, m.source_label || "", m.source_url || "", m.source_handoff ? 1 : 0, m.no_copy_open ? 1 : 0, m.approval_action || "", coTarget ? `${coTarget.url}:${coTarget.handoff ? 1 : 0}:${coUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}` : "", m.re?.entry || "", m.at || "", hasPendingOpts ? 1 : 0, picked ? `${picked.sending ? 1 : 0}:${picked.state || "picked"}:${picked.text}` : "", srvPick, m.id && m.id === openInlineDecisionId ? 1 : 0, filesSig, m.role === "collie" && m.id ? effectiveClaps(m.id, m) : 0, tdMsSig, tdWkSig];
       }),
     ]);
     if (sig !== tdLastSig || opts.force) {
@@ -1539,17 +1564,20 @@
         const tdOptsArg = hasCoCheck ? { inDrawer: true, copyOpenTarget, msgCtx: tdMsgCtx } : { inDrawer: true, msgCtx: tdMsgCtx };
         const optsSig = entryIdx >= 0 ? replyOptsSig(m, entryIdx, allEntries, pendIds, tdOptsArg) : "";
         const renderOpts = () => (entryIdx >= 0 ? replyOptsMarkup(m, entryIdx, allEntries, pendIds, tdOptsArg) : "");
+        const attachedWorkers = m.role === "collie" ? (tdWorkersByMsgKey.get(k) || []) : [];
+        const workersSig = m.role === "collie" ? (tdWorkersSigByMsgKey.get(k) || "") : "";
         const tdUserMs = m.role === "user" ? resolveEntryMicroState(m, tdMsgCtx) : null;
         const tdUserMsSig = msgStateSlotSig(tdUserMs);
         const itemSig = [
           k, m.id || "", at ? sepTime(at) : "", msgSig,
           hasPendingOpts ? 1 : 0, pickedSig, srvPickSig, m.id && m.id === openInlineDecisionId ? 1 : 0,
-          copyOpenUsed ? 1 : 0, optsSig, tdUserMsSig,
+          copyOpenUsed ? 1 : 0, optsSig, tdUserMsSig, workersSig,
         ].join("\x1f");
         const renderActs = () => m.id
           ? `<div class="td-node-acts">
               ${copyOpenTarget && !hasCoCheck ? renderCopyOpenBtnHtml(m.id, copyOpenTarget, "drawer") : ""}
               <button type="button" class="td-act" data-td-reply="${esc(m.id)}" title="${esc(tx("drawer.threadReplyTitle", "回复这条（新建分支）"))}" aria-label="${esc(tx("drawer.threadReplyAria", "回复这条"))}">${ICON_TD_REPLY}<span>${esc(tx("drawer.threadReplyBtn", "回复"))}</span></button>
+          ${m.role === "collie" ? `<button type="button" class="td-act" data-share="${esc(m.id)}" title="${esc(tx("share.btnTitle", "生成分享图"))}" aria-label="${esc(tx("share.btnTitle", "生成分享图"))}">${ICON_SHARE}<span>${esc(tx("share.btn", "分享图"))}</span></button>` : ""}
           <button type="button" class="td-act" data-td-locate="${esc(m.id)}" title="${esc(tx("drawer.threadLocateTitle", "在主聊天流中定位"))}" aria-label="${esc(tx("drawer.threadLocateTitle", "在主聊天流中定位"))}">${ICON_TD_LOCATE}<span>${esc(tx("drawer.threadLocateBtn", "定位"))}</span></button>
             </div>`
           : "";
@@ -1559,6 +1587,8 @@
           msgSig,
           entryId: m.id || "",
           at,
+          attachedWorkers,
+          workersSig,
           optsSig,
           renderOpts,
           copyOpenTarget,
@@ -1588,6 +1618,7 @@
               : "";
             const artifactsHtml = renderEntryArtifacts(m);
             const srcBadgeHtml = renderSourceBadgeHtml(m, "td-src-badge");
+            const attachedWorkersHtml = m.role === "collie" ? renderAttachedWorkersHtml(attachedWorkers) : "";
             const optsHtml = m.role === "collie" ? renderOpts() : "";
             const tdUserPawHtml = tdUserMs ? renderUserLeftPawSlotHtml(tdUserMs, { entering: tdUserMs.kind === "silent_ack" && isSilentAckEntering(m.id || ""), variant: "drawer" }) : "";
             const tdUserBarHtml = tdUserMs ? renderUserBelowStateBarHtml(tdUserMs) : "";
@@ -1595,7 +1626,7 @@
             const tdMsCls = tdUserMs && tdUserMs.kind !== "silent_ack" ? " has-msg-state" : "";
             const bodyHtml = m.role === "user"
               ? `<div class="td-text td-user-text">${rootQuoteHtml}${userText(m.text)}</div>`
-              : `<div class="td-text msg assistant">${rootQuoteHtml}${renderCollieBody(m.text, m.files, m.tone === "peer-note")}${artifactsHtml}${optsHtml}</div>`;
+              : `<div class="td-text msg assistant">${rootQuoteHtml}${renderCollieBody(m.text, m.files, m.tone === "peer-note")}${artifactsHtml}${attachedWorkersHtml}${optsHtml}</div>`;
             return `<article class="td-node${isBranch ? " is-branch" : ""}${tdAckCls}${tdMsCls}" data-td-id="${esc(k)}" data-entry-id="${esc(m.id || "")}">
           ${branchBreakHtml}
           <div class="td-rail">${avHtml}</div>
@@ -1695,7 +1726,16 @@
     cancelInitialAnchor();
     const allEntries = allKnownEntries();
     const info = computeReplyThreads(allEntries);
-    const resolved = resolveThread(info, rootId, anchorId || focusMsgId || rootId);
+    let resolved = resolveThread(info, rootId, anchorId || focusMsgId || rootId);
+    if (focusMsgId) {
+      const hasFocus = !!(resolved && resolved.list.some((m) => entryKey(m) === focusMsgId || m.id === focusMsgId));
+      if (!hasFocus) {
+        const focusRoot = info.allMsgToRoot?.get(focusMsgId) || "";
+        if (focusRoot && info.allThreads?.has(focusRoot)) {
+          resolved = info.allThreads.get(focusRoot);
+        }
+      }
+    }
     if (!resolved) {
       if (!opts._loaded && (canLoadOlder() || anchorWin || sup.earlier)) {
         (async () => {
@@ -2007,8 +2047,16 @@
       (async () => {
         const res = await fetchThreadWindowIntoCache(focusMsgId);
         if (myOpenSeq !== tdOpenSeq || activeThreadRoot !== realRoot) return;
-        if (res.added) renderThreadDrawer({ focusMsgId, instantFocus: true, urgentTone: opts.urgentTone || "", force: true });
-        const curTh = resolveThread(computeReplyThreads(allKnownEntries()), activeThreadRoot, activeThreadAnchor);
+        const curInfo = computeReplyThreads(allKnownEntries());
+        if (res.added) {
+          const nextRoot = curInfo.allMsgToRoot?.get(focusMsgId) || "";
+          if (nextRoot && nextRoot !== activeThreadRoot && curInfo.allThreads?.has(nextRoot)) {
+            openThreadDrawer(nextRoot, focusMsgId, focusMsgId, { ...opts, _focusLoaded: true, immediate: true });
+            return;
+          }
+          renderThreadDrawer({ focusMsgId, instantFocus: true, urgentTone: opts.urgentTone || "", force: true });
+        }
+        const curTh = resolveThread(curInfo, activeThreadRoot, activeThreadAnchor);
         if (curTh?.missingRoot && canLoadOlder()) ensureThreadRootLoaded(activeThreadRoot, false);
       })();
     } else if (resolved.missingRoot && canLoadOlder()) {
@@ -2247,7 +2295,7 @@
     tdListEl?.addEventListener("click", (e) => {
       const tdDis = e.target.closest("[data-dismiss]");
       if (tdDis) { e.preventDefault(); e.stopPropagation(); dismissPending(tdDis.dataset.dismiss); return; }
-      if (e.target.closest(".reply-ack[data-ack], .reply-ack-inline[data-ack], .reply-opt[data-opt], [data-toggle-inline], [data-inline-send], [data-inline-cancel], [data-open-file]")) {
+      if (e.target.closest(".reply-ack[data-ack], .reply-ack-inline[data-ack], .reply-opt[data-opt], [data-toggle-inline], [data-inline-send], [data-inline-cancel], [data-open-file], [data-superseded-goto]")) {
         handleQuickOptionClick(e, { scrollBottom: false, inDrawer: true });
         return;
       }

@@ -35,7 +35,12 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body.Label = cleanWorkerLabel(body.Label)
-	body.Topic = cleanTopic(body.Topic)
+	topic, topicWarn, err := normalizeTopicInput(body.Topic)
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	body.Topic = topic
 	session := ""
 	if body.Resume != "" {
 		old, err := s.sup.resumeFrom(body.Resume)
@@ -70,10 +75,15 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "task is required"})
 		return
 	}
+	if err := validateWorkerBrief(body.Task); err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
 	if !modelNameRe.MatchString(body.Model) || !modelNameRe.MatchString(body.Effort) {
 		writeJSON(w, 400, map[string]any{"error": "invalid model or effort"})
 		return
 	}
+	body.By = normalizeWorkerCreatedBy(body.By)
 	if body.By == "" {
 		body.By = routerName
 	}
@@ -138,6 +148,9 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 	if wk.OriginEntry != "" {
 		res["origin_entry"] = wk.OriginEntry
 	}
+	if topicWarn != "" {
+		res["warning"] = topicWarn
+	}
 	writeJSON(w, 202, res)
 }
 
@@ -148,6 +161,14 @@ func (s *Server) superSend(w http.ResponseWriter, r *http.Request) {
 		Thread string `json:"thread"`
 	}
 	if !decode(w, r, &body) {
+		return
+	}
+	if strings.TrimSpace(body.Text) == "" {
+		writeJSON(w, 400, map[string]any{"error": "text is required"})
+		return
+	}
+	if err := validateWorkerBrief(body.Text); err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
 	}
 	sp := s.sup
@@ -163,10 +184,14 @@ func (s *Server) superSend(w http.ResponseWriter, r *http.Request) {
 	}
 	t := sp.ingestLocked("router", body.Thread, routerName, body.Text, "", body.To, "")
 	sp.cancelWorkerRetryLocked(body.To)
-	if wk.Status == "retrying" || wk.Status == "error" {
-		wk.Status = "idle"
+	delete(sp.workerStaleWorking, body.To)
+	if wk.Status == workerStatusRetrying || wk.Status == workerStatusError {
+		sp.clearWorkerBlockedLocked(body.To)
+		delete(sp.workerBgCheckAt, body.To)
+		delete(sp.workerStartupWarned, body.To)
 		wk.LastError = ""
 		wk.RetryCount = 0
+		sp.transitionWorkerStatusLocked(wk, workerStatusIdle, workerTransitionManualSend)
 		sp.changedLocked()
 	}
 	sp.touchWorkerActivityLocked(body.To, time.Now(), true)
@@ -257,8 +282,17 @@ func (s *Server) superAnswer(w http.ResponseWriter, r *http.Request) {
 	sp := s.sup
 	sp.mu.Lock()
 	wk := sp.st.Workers[body.Worker]
+	var paneID, workerName, workerThread string
+	var wkCreatedAt time.Time
+	valid := wk != nil && !wk.Ended && !wk.Stopped && wk.PaneID != ""
+	if valid {
+		paneID = wk.PaneID
+		workerName = wk.Name
+		workerThread = wk.Thread
+		wkCreatedAt = wk.CreatedAt
+	}
 	sp.mu.Unlock()
-	if wk == nil || wk.Ended || wk.PaneID == "" {
+	if !valid {
 		writeJSON(w, 404, map[string]any{"error": "no running worker " + body.Worker})
 		return
 	}
@@ -267,9 +301,9 @@ func (s *Server) superAnswer(w http.ResponseWriter, r *http.Request) {
 	if strings.EqualFold(strings.TrimSpace(body.Choice), "esc") {
 		// Always allow escaping non-standard submenus/banners (e.g. Codex hooks
 		// detail tables or startup overlays) even when screenAsks() is false.
-		err = s.herdr.Call(r.Context(), "pane.send_keys", map[string]any{"pane_id": wk.PaneID, "keys": []string{"esc"}}, nil)
+		err = s.herdr.Call(r.Context(), "pane.send_keys", map[string]any{"pane_id": paneID, "keys": []string{"esc"}}, nil)
 	} else {
-		rr, readErr := s.herdr.Read(r.Context(), wk.PaneID, "detection", "text", 0)
+		rr, readErr := s.herdr.Read(r.Context(), paneID, "detection", "text", 0)
 		if readErr != nil {
 			fail(w, readErr)
 			return
@@ -288,21 +322,53 @@ func (s *Server) superAnswer(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 400, map[string]any{"error": "no single choice matches " + strconv.Quote(body.Choice), "choices": list})
 			return
 		}
-		label, err = strings.Join(strings.Fields(c.Label), " "), sp.choose(r.Context(), wk.PaneID, c)
+		label, err = strings.Join(strings.Fields(c.Label), " "), sp.choose(r.Context(), paneID, c)
 	}
 	if err != nil {
 		fail(w, err)
 		return
 	}
 	sp.mu.Lock()
-	sp.noteAnsweredLocked(wk)
-	sp.addEntryLocked("event", wk.Thread, "替 "+wk.Name+" 选了："+clip(label, 80), wk.Name, "info")
+	if cur, ok := sp.workerMatchesGenerationLocked(workerName, wk, wkCreatedAt); ok && !cur.Ended && !cur.Stopped {
+		sp.noteAnsweredLocked(cur)
+		sp.addEntryLocked("event", workerThread, "替 "+workerName+" 选了："+clip(label, 80), workerName, "info")
+	}
 	sp.mu.Unlock()
 	writeJSON(w, 200, map[string]any{"ok": true, "picked": label})
 }
 
+const (
+	defaultShowScreenLines = 80
+	maxShowScreenLines     = 2000
+)
+
+func normalizeShowScreenSource(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.ReplaceAll(s, "-", "_")
+	switch s {
+	case "", "visible", "recent_unwrapped", "recent", "detection":
+		return s, true
+	default:
+		return "", false
+	}
+}
+
+func queryBoolTrue(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) superShow(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	q := r.URL.Query()
+	if queryBoolTrue(q.Get("screen")) {
+		s.superShowWorkerScreen(w, r, id)
+		return
+	}
 	if out, ok := s.sup.Show(id); ok {
 		if strings.HasPrefix(out, "thread ") {
 			if older := threadHistory(s.sup.db, id, 1<<62, 40); len(older) > 15 {
@@ -314,6 +380,70 @@ func (s *Server) superShow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Error(w, "nothing found for "+id+" (ids look like t12, a thread like chat:main, or a worker name)", 404)
+}
+
+func (s *Server) superShowWorkerScreen(w http.ResponseWriter, r *http.Request, name string) {
+	q := r.URL.Query()
+	src, ok := normalizeShowScreenSource(q.Get("source"))
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid screen source (supported: visible | recent-unwrapped | recent | detection)"})
+		return
+	}
+	lines := -1
+	if rawLines := strings.TrimSpace(q.Get("lines")); rawLines != "" {
+		n, err := strconv.Atoi(rawLines)
+		if err != nil || n <= 0 || n > maxShowScreenLines {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("lines must be an integer between 1 and %d", maxShowScreenLines)})
+			return
+		}
+		lines = n
+	}
+
+	sp := s.sup
+	sp.mu.Lock()
+	wk := sp.st.Workers[name]
+	if wk == nil {
+		sp.mu.Unlock()
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "unknown worker " + name})
+		return
+	}
+	ended := wk.Ended || wk.Stopped || wk.Hibernating
+	paneID := wk.PaneID
+	status := wk.Status
+	sp.mu.Unlock()
+
+	if ended || paneID == "" {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": fmt.Sprintf("worker %s has no live terminal pane (status=%s)", name, status)})
+		return
+	}
+	if s.herdr == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "herdr unavailable"})
+		return
+	}
+	if src == "" {
+		if status == workerStatusWorking || status == workerStatusStarting {
+			src = "visible"
+		} else {
+			src = "recent_unwrapped"
+		}
+	}
+	if lines < 0 {
+		if src == "detection" {
+			lines = 0
+		} else {
+			lines = defaultShowScreenLines
+		}
+	}
+	res, err := s.herdr.Read(r.Context(), paneID, src, "text", lines)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	io.WriteString(w, res.Text)
+	if res.Text != "" && !strings.HasSuffix(res.Text, "\n") {
+		io.WriteString(w, "\n")
+	}
 }
 
 // superWorker returns the full, unslimmed detail for one worker (including full

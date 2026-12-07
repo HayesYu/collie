@@ -889,7 +889,7 @@ assert.ok(mStart > 0 && mEnd > mStart, "could not locate fallback helpers block 
 const helperEnd = appSrc.indexOf("  async function fillRouterFallback(", mStart);
 const fieldStart = appSrc.indexOf("  function routerFallbackFieldHTML(", mStart);
 const fieldEnd = appSrc.indexOf("\n  }", fieldStart) + 4;
-const snippet = appSrc.slice(mStart, helperEnd) + "\n" + appSrc.slice(fieldStart, fieldEnd) + "\n;({ normRouterFallbackKind, encodeRouterFallback, parseRouterFallback, formatRouterFallbackLabel, routerFallbackFieldHTML })";
+const snippet = appSrc.slice(mStart, helperEnd) + "\n" + appSrc.slice(fieldStart, fieldEnd) + "\n;({ normRouterFallbackKind, encodeRouterFallback, parseRouterFallback, formatRouterFallbackLabel, routerFallbackModelBaseKey, routerFallbackFieldHTML })";
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const tx = (k, def, vars) => I.t(k, vars) || def;
 const fbCtx = {
@@ -902,6 +902,57 @@ assert.strictEqual(fb.encodeRouterFallback("agy", "gemini-4-neon-medium"), "anti
 assert.deepStrictEqual({ ...fb.parseRouterFallback("") }, { kind: "", model: "" });
 assert.deepStrictEqual({ ...fb.parseRouterFallback("antigravity|gemini-4-neon-medium") }, { kind: "antigravity", model: "gemini-4-neon-medium" });
 assert.deepStrictEqual({ ...fb.parseRouterFallback("codex|") }, { kind: "codex", model: "" });
+assert.strictEqual(fb.routerFallbackModelBaseKey("gemini-4-neon-medium"), "gemini-4-neon");
+assert.strictEqual(fb.routerFallbackModelBaseKey("gemini-4-neon-high"), "gemini-4-neon");
+assert.strictEqual(fb.routerFallbackModelBaseKey("gemini-4-neon-xhigh"), "gemini-4-neon");
+assert.strictEqual(fb.routerFallbackModelBaseKey("Gemini 4 Neon (High)"), "gemini-4-neon");
+assert.strictEqual(fb.routerFallbackModelBaseKey("claude-opus-4-6[1m]:thinking"), "claude-opus-4-6");
+assert.strictEqual(fb.routerFallbackModelBaseKey("Claude Opus 4.6 (Thinking)"), "claude-opus-4-6");
+
+// Verify fillRouterFallback excludes same-baseModel thinking variants and matching default.
+const fillEnd = appSrc.indexOf("  function routerFallbackFieldHTML(", helperEnd);
+assert.ok(fillEnd > helperEnd, "could not locate fillRouterFallback body");
+const fillSnippet = appSrc.slice(mStart, fillEnd) + "\n;({ fillRouterFallback })";
+const fillEnv = {
+  esc,
+  tx,
+  chpEngines: [{ kind: "antigravity", label: "Antigravity" }, { kind: "codex", label: "Codex" }],
+  chpEnginesLoaded: true,
+  latestSettingsBase: { router_kind: "antigravity", router_model: "gemini-4-neon-medium" },
+  normModelKind: (k) => (k === "antigravity" ? "agy" : k),
+  modelInfoResolved: {
+    "agy@": {
+      default: "gemini-4-neon-medium",
+      models: [
+        { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)" },
+        { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+        { id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (XHigh)" },
+        { id: "gemini-3-flash", label: "Gemini 3 Flash" },
+        { id: "claude-opus-4-6-thinking", label: "Claude Opus 4.6 (Thinking)" },
+        { id: "claude-opus-4-6-thinking-high", label: "Claude Opus 4.6 (High)" },
+      ],
+    },
+  },
+  standalonePluginsFor: () => [],
+  pluginLabelOf: (k) => k,
+  pluginGlyphKey: () => "plugin",
+  friendlyCatalogModelName: (m) => m.label || m.id,
+  syncPick: () => {},
+};
+const fillMod = vm.runInNewContext(fillSnippet, fillEnv, { filename: "fill-fallback.js" });
+const fakeSel = { dataset: { value: "" }, value: "", innerHTML: "", isConnected: true };
+const fakeForm = {
+  router_kind: { value: "antigravity" },
+  router_model: { value: "gemini-4-neon-medium", dataset: {} },
+  router_fallback: fakeSel,
+};
+fillMod.fillRouterFallback(fakeForm);
+assert.strictEqual(fakeSel.innerHTML.includes("gemini-4-neon-high"), false, "fallback select must exclude high thinking variant");
+assert.strictEqual(fakeSel.innerHTML.includes("gemini-4-neon-xhigh"), false, "fallback select must exclude xhigh thinking variant");
+assert.strictEqual(fakeSel.innerHTML.includes('value="antigravity|"'), false, "fallback select must exclude default option matching current baseModel");
+assert.strictEqual(fakeSel.innerHTML.includes("claude-opus-4-6-thinking"), true, "fallback select keeps cross-pool model");
+assert.strictEqual(fakeSel.innerHTML.includes("claude-opus-4-6-thinking-high"), false, "fallback select deduplicates effort variants of other models");
+assert.strictEqual(fakeSel.innerHTML.includes('value="codex|"'), true, "fallback select keeps other engines");
 
 // Verify default (off) settings row renders accessible label/for/id/aria-describedby and default off label.
 I.setLang("zh", { persist: false, notify: false });
@@ -936,12 +987,14 @@ assert.ok(htmlSetEn.includes('value="antigravity|gemini-4-neon-medium"') && html
 		strings.Join([]string{"llm", "box"}, ""),
 	}
 	filesToAudit := []string{
+		"internal/collie/quota_pool_match.go",
 		"internal/collie/router_fallback.go",
 		"internal/collie/worker_error.go",
 		"internal/collie/store.go",
 		"internal/collie/onboarding.go",
 		"internal/collie/engine_switch.go",
 		"web/i18n.js",
+		"web/js/10-inbox-timers-settings.js",
 	}
 	for _, rel := range filesToAudit {
 		low := strings.ToLower(read(rel))
@@ -951,4 +1004,763 @@ assert.ok(htmlSetEn.includes('value="antigravity|gemini-4-neon-medium"') && html
 			}
 		}
 	}
+}
+
+func seedTestQuotaSnapshot(srv *Server, dir string, snap QuotaSnapshot, fetchedAt time.Time) {
+	qm := newQuotaManager(dir, dir)
+	qm.mu.Lock()
+	qm.loaded = true
+	qm.fetchedAt = fetchedAt
+	qm.snapshot = snap
+	qm.mu.Unlock()
+	srv.quota = qm
+}
+
+func TestNormalizeModelBaseKeyAndResolveModelQuotaPool(t *testing.T) {
+	t.Parallel()
+
+	baseCases := map[string]string{
+		"gemini-4-neon-medium":          "gemini-4-neon",
+		"gemini-4-neon-high":            "gemini-4-neon",
+		"gemini-4-neon-xhigh":           "gemini-4-neon",
+		"Gemini 4 Neon (Medium)":        "gemini-4-neon",
+		"Gemini 4 Neon (XHigh)":         "gemini-4-neon",
+		"claude-opus-4-6-thinking":      "claude-opus-4-6",
+		"claude-opus-4-6:thinking":      "claude-opus-4-6",
+		"claude-opus-4-6[1m]":           "claude-opus-4-6",
+		"claude-opus-4-6[1m]:thinking":  "claude-opus-4-6",
+		"Claude Opus 4.6 (Thinking)":    "claude-opus-4-6",
+		"Claude Opus 4.6 [1m] (High)":   "claude-opus-4-6",
+		"gemini-3-flash-off":            "gemini-3-flash",
+		"gemini-3-flash-none":           "gemini-3-flash",
+		"gemini-3-flash-minimal":        "gemini-3-flash",
+		"gemini-3-flash-low":            "gemini-3-flash",
+		"gemini-3-flash-max":            "gemini-3-flash",
+		"gemini-3-flash-ultra":          "gemini-3-flash",
+		"gemini-3-flash-auto":           "gemini-3-flash",
+		"openai/gpt-5.4 (high)":         "gpt-5-4",
+		"gpt-5.3-codex-spark (minimal)": "gpt-5-3-codex-spark",
+	}
+	for in, want := range baseCases {
+		if got := normalizeModelBaseKey(in); got != want {
+			t.Errorf("normalizeModelBaseKey(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	past := now.Add(-5 * time.Minute).Format(time.RFC3339)
+	future := now.Add(2 * time.Hour).Format(time.RFC3339)
+
+	snap := QuotaSnapshot{
+		UpdatedAt: now.Format(time.RFC3339),
+		Agents: []AgentQuota{
+			{
+				Kind:   "agy",
+				Status: "ok",
+				Pools: []QuotaPool{
+					{
+						Group:  "Gemini",
+						Models: []string{"gemini-4-neon-medium", "gemini-3-flash"},
+						Windows: []QuotaWindow{
+							{ID: "5h", RemainingPct: 0, ResetsAt: &past}, // expired -> ignored
+							{ID: "weekly", RemainingPct: 75, ResetsAt: &future},
+						},
+					},
+					{
+						Group:   "Claude / GPT",
+						Models:  []string{"claude-opus-4-6-thinking"},
+						Windows: []QuotaWindow{{ID: "5h", RemainingPct: 0, ResetsAt: &future}},
+					},
+				},
+			},
+			{
+				Kind:   "codex",
+				Status: "ok",
+				Pools: []QuotaPool{
+					{Group: "", Windows: []QuotaWindow{{ID: "5h", RemainingPct: 80, ResetsAt: &future}}},
+					{Group: "GPT-5.3-Codex-Spark", Models: []string{"gpt-5.3-codex-spark"}, Windows: []QuotaWindow{{ID: "5h", RemainingPct: 0, ResetsAt: &future}}},
+				},
+			},
+		},
+	}
+
+	// Expired 0% window is ignored; sibling thinking effort hits the same Gemini pool.
+	pk, pct, scoped := resolveModelQuotaPool(snap, true, "antigravity", "gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)", now)
+	if pk != "snap:agy:#0" || pct != 75 || !scoped {
+		t.Fatalf("agy gemini-4-neon-xhigh = (%q, %d, %v), want (snap:agy:#0, 75, true)", pk, pct, scoped)
+	}
+	// All-named-subpool engine with unknown model must NOT fall back to global min (0%).
+	pk, pct, scoped = resolveModelQuotaPool(snap, true, "agy", "custom-model-high", "", now)
+	if pk != "struct:agy:base:custom-model" || pct != -1 || scoped {
+		t.Fatalf("agy unhit named subpools = (%q, %d, %v), want (struct:agy:base:custom-model, -1, false)", pk, pct, scoped)
+	}
+	// Empty model on all-named-subpool engine also refuses global min fallback.
+	pk, pct, scoped = resolveModelQuotaPool(snap, true, "agy", "", "", now)
+	if pct != -1 || scoped {
+		t.Fatalf("agy empty model = (%q, %d, %v), want pct=-1 scoped=false", pk, pct, scoped)
+	}
+	// Codex default model maps to unscoped Pool 0 (80%), NOT Spark Pool 1 (0%).
+	pk, pct, _ = resolveModelQuotaPool(snap, true, "codex", "gpt-5.4", "GPT-5.4", now)
+	if pk != "snap:codex:#0" || pct != 80 {
+		t.Fatalf("codex gpt-5.4 = (%q, %d), want (snap:codex:#0, 80)", pk, pct)
+	}
+	pk, pct, scoped = resolveModelQuotaPool(snap, true, "codex", "gpt-5.3-codex-spark", "", now)
+	if pk != "snap:codex:#1" || pct != 0 || !scoped {
+		t.Fatalf("codex spark = (%q, %d, %v), want (snap:codex:#1, 0, true)", pk, pct, scoped)
+	}
+
+	// Structural fallback without snapshot.
+	if pk, pct, _ := resolveModelQuotaPool(QuotaSnapshot{}, false, "agy", "gemini-3-flash", "", now); pk != "struct:agy:gemini" || pct != -1 {
+		t.Fatalf("struct agy gemini = (%q, %d)", pk, pct)
+	}
+	if pk, pct, _ := resolveModelQuotaPool(QuotaSnapshot{}, false, "agy", "claude-opus-4-6-thinking", "", now); pk != "struct:agy:third-party" || pct != -1 {
+		t.Fatalf("struct agy third-party = (%q, %d)", pk, pct)
+	}
+	if pk, pct, _ := resolveModelQuotaPool(QuotaSnapshot{}, false, "claude", "opus", "", now); pk != "struct:claude:account" || pct != -1 {
+		t.Fatalf("struct claude = (%q, %d)", pk, pct)
+	}
+	if pk, pct, _ := resolveModelQuotaPool(QuotaSnapshot{}, false, "cursor", "sonnet", "", now); pk != "struct:cursor:account" || pct != -1 {
+		t.Fatalf("struct cursor = (%q, %d)", pk, pct)
+	}
+	if pk, pct, _ := resolveModelQuotaPool(QuotaSnapshot{}, false, "codex", "gpt-5.4", "", now); pk != "struct:codex:default" || pct != -1 {
+		t.Fatalf("struct codex = (%q, %d)", pk, pct)
+	}
+	if pk, pct, _ := resolveModelQuotaPool(QuotaSnapshot{}, false, "custom-agent", "my-model-high", "", now); pk != "struct:custom-agent:base:my-model" || pct != -1 {
+		t.Fatalf("struct other = (%q, %d)", pk, pct)
+	}
+}
+
+func TestQuotaSwitchAgyPoolFilteringCrossPoolAndDualExhaustion(t *testing.T) {
+	richAgyProbe := func(_ context.Context, canonKind string) *ModelInfo {
+		switch canonKind {
+		case "agy":
+			return &ModelInfo{
+				Kind:    "agy",
+				Default: "gemini-4-neon-medium",
+				Models: []ModelOpt{
+					{ID: "gemini-4-neon-xhigh", Label: "Gemini 4 Neon (XHigh)"},
+					{ID: "gemini-4-neon-high", Label: "Gemini 4 Neon (High)"},
+					{ID: "gemini-4-neon-medium", Label: "Gemini 4 Neon (Medium)"},
+					{ID: "gemini-3-flash", Label: "Gemini 3 Flash"},
+					{ID: "claude-opus-4-6-thinking", Label: "Claude Opus 4.6 (Thinking)"},
+					{ID: "claude-opus-4-6-thinking-high", Label: "Claude Opus 4.6 (High)"},
+					{ID: "claude-sonnet-4-6-thinking", Label: "Claude Sonnet 4.6 (Thinking)"},
+				},
+			}
+		case "codex":
+			return &ModelInfo{Kind: "codex", Default: "gpt-5.4", Models: []ModelOpt{{ID: "gpt-5.4", Label: "GPT-5.4"}}}
+		case "claude":
+			return &ModelInfo{Kind: "claude", Default: "sonnet", Models: []ModelOpt{{ID: "sonnet", Label: "Sonnet"}}}
+		default:
+			return &ModelInfo{Kind: canonKind}
+		}
+	}
+
+	t.Run("agy Gemini exhausted never recommends thinking variants or sibling Gemini; crosses to healthy sub-pool with baseModel dedup", func(t *testing.T) {
+		for _, withSnap := range []bool{false, true} {
+			name := "no-snapshot"
+			if withSnap {
+				name = "with-snapshot"
+			}
+			t.Run(name, func(t *testing.T) {
+				srv, sp, _, _ := newQuotaFallbackTestEnv(t, "")
+				sp.quotaModelProbe = richAgyProbe
+				if withSnap {
+					seedTestQuotaSnapshot(srv, sp.dir, QuotaSnapshot{
+						UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+						Agents: []AgentQuota{
+							{
+								Kind:   "agy",
+								Status: "ok",
+								Pools: []QuotaPool{
+									{Group: "Gemini", Models: []string{"gemini-4-neon-medium", "gemini-3-flash"}, Windows: []QuotaWindow{{ID: "5h", RemainingPct: 0}}},
+									{Group: "Claude / GPT", Models: []string{"claude-opus-4-6-thinking", "claude-sonnet-4-6-thinking"}, Windows: []QuotaWindow{{ID: "5h", RemainingPct: 90}}},
+								},
+							},
+							{Kind: "codex", Status: "ok", Pools: []QuotaPool{{Group: "", Windows: []QuotaWindow{{ID: "5h", RemainingPct: 80}}}}},
+						},
+					}, time.Now())
+				}
+
+				opts := sp.buildQuotaSwitchOptions(
+					context.Background(),
+					"antigravity",
+					"gemini-4-neon-medium",
+					map[string]bool{routerTargetKey("antigravity", "gemini-4-neon-medium"): true},
+					"Gemini quota reached. Resets in 2h.",
+				)
+				if len(opts) < 2 {
+					t.Fatalf("expected >=2 options, got %+v", opts)
+				}
+				if opts[0].Kind != "antigravity" || !strings.Contains(opts[0].Model, "claude") {
+					t.Fatalf("slot 1 should cross to healthy Claude/third-party sub-pool, got %+v (all=%+v)", opts[0], opts)
+				}
+				seenClaudeOpus := 0
+				for _, opt := range opts {
+					if opt.Kind == "antigravity" {
+						if strings.Contains(strings.ToLower(opt.Model), "gemini") || opt.Model == "" {
+							t.Fatalf("must never suggest Gemini thinking variant, sibling Gemini, or default model in exhausted Gemini pool: %+v", opts)
+						}
+						if normalizeModelBaseKey(opt.Model) == "claude-opus-4-6" {
+							seenClaudeOpus++
+						}
+					}
+				}
+				if seenClaudeOpus > 1 {
+					t.Fatalf("must deduplicate thinking variants by baseModel, got %+v", opts)
+				}
+			})
+		}
+	})
+
+	t.Run("agy third-party exhausted deduplicates healthy Gemini thinking variants keeping best default representative", func(t *testing.T) {
+		srv, sp, _, _ := newQuotaFallbackTestEnv(t, "")
+		srv.engineLookup = engineTestLookup("agy", "codex") // 1 other engine -> up to 2 same-engine + 1 other
+		sp.quotaModelProbe = richAgyProbe
+		seedTestQuotaSnapshot(srv, sp.dir, QuotaSnapshot{
+			UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+			Agents: []AgentQuota{
+				{
+					Kind:   "agy",
+					Status: "ok",
+					Pools: []QuotaPool{
+						{Group: "Gemini", Models: []string{"gemini-4-neon-medium", "gemini-3-flash"}, Windows: []QuotaWindow{{ID: "5h", RemainingPct: 100}}},
+						{Group: "Claude / GPT", Models: []string{"claude-opus-4-6-thinking", "claude-sonnet-4-6-thinking"}, Windows: []QuotaWindow{{ID: "5h", RemainingPct: 0}}},
+					},
+				},
+				{Kind: "codex", Status: "ok", Pools: []QuotaPool{{Group: "", Windows: []QuotaWindow{{ID: "5h", RemainingPct: 80}}}}},
+			},
+		}, time.Now())
+
+		opts := sp.buildQuotaSwitchOptions(
+			context.Background(),
+			"antigravity",
+			"claude-opus-4-6-thinking",
+			map[string]bool{routerTargetKey("antigravity", "claude-opus-4-6-thinking"): true},
+			"Third-party quota reached. Please switch to Gemini models.",
+		)
+		if len(opts) != 3 {
+			t.Fatalf("expected 3 options (2 distinct Gemini baseModels + Codex), got %+v", opts)
+		}
+		if opts[0].Model != "gemini-4-neon-medium" {
+			t.Fatalf("best gemini-4-neon representative should be default medium, got %+v", opts[0])
+		}
+		if opts[1].Model != "gemini-3-flash" {
+			t.Fatalf("second same-engine option should be distinct baseModel gemini-3-flash (not -high/-xhigh), got %+v", opts[1])
+		}
+		if opts[2].Kind != "codex" {
+			t.Fatalf("third option should be Codex, got %+v", opts[2])
+		}
+		for _, opt := range opts {
+			if opt.Kind == "antigravity" && strings.Contains(strings.ToLower(opt.Model), "claude") {
+				t.Fatalf("exhausted third-party sibling must be excluded: %+v", opts)
+			}
+		}
+	})
+
+	t.Run("agy both pools exhausted skips default-model fallback and jumps Slot 1 straight to Codex", func(t *testing.T) {
+		srv, sp, _, _ := newQuotaFallbackTestEnv(t, "")
+		srv.engineLookup = engineTestLookup("agy", "codex", "claude")
+		sp.quotaModelProbe = richAgyProbe
+		seedTestQuotaSnapshot(srv, sp.dir, QuotaSnapshot{
+			UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+			Agents: []AgentQuota{
+				{
+					Kind:   "agy",
+					Status: "ok",
+					Pools: []QuotaPool{
+						{Group: "Gemini", Models: []string{"gemini-4-neon-medium", "gemini-3-flash"}, Windows: []QuotaWindow{{ID: "5h", RemainingPct: 0}}},
+						{Group: "Claude / GPT", Models: []string{"claude-opus-4-6-thinking"}, Windows: []QuotaWindow{{ID: "5h", RemainingPct: 0}}},
+					},
+				},
+				{Kind: "codex", Status: "ok", Pools: []QuotaPool{{Group: "", Windows: []QuotaWindow{{ID: "5h", RemainingPct: 85}}}}},
+				{Kind: "claude", Status: "ok", Pools: []QuotaPool{{Group: "", Windows: []QuotaWindow{{ID: "5h", RemainingPct: 60}}}}},
+			},
+		}, time.Now())
+
+		opts := sp.buildQuotaSwitchOptions(
+			context.Background(),
+			"antigravity",
+			"gemini-4-neon-medium",
+			map[string]bool{
+				routerTargetKey("antigravity", "gemini-4-neon-medium"):     true,
+				routerTargetKey("antigravity", "claude-opus-4-6-thinking"): true,
+			},
+			"Quota reached",
+		)
+		if len(opts) < 1 {
+			t.Fatalf("expected healthy other-engine options, got empty")
+		}
+		if opts[0].Kind != "codex" {
+			t.Fatalf("Slot 1 must jump directly to healthiest other engine Codex, got %+v (all=%+v)", opts[0], opts)
+		}
+		for _, opt := range opts {
+			if opt.Kind == "antigravity" {
+				t.Fatalf("must NOT emit any antigravity option (including default model) when all agy pools are exhausted: %+v", opts)
+			}
+		}
+	})
+}
+
+func TestQuotaSwitchClaudeAndCodexPoolBoundaries(t *testing.T) {
+	t.Run("claude single account pool jumps directly to next healthy engine without sonnet/haiku/default", func(t *testing.T) {
+		srv, sp, _, _ := newQuotaFallbackTestEnv(t, "")
+		srv.engineLookup = engineTestLookup("claude", "codex", "agy")
+		opts := sp.buildQuotaSwitchOptions(
+			context.Background(),
+			"claude",
+			"opus",
+			map[string]bool{routerTargetKey("claude", "opus"): true},
+			"You've hit your 5-hour usage limit.",
+		)
+		if len(opts) == 0 {
+			t.Fatal("expected other installed engines")
+		}
+		for _, opt := range opts {
+			if opt.Kind == "claude" {
+				t.Fatalf("claude shares one account pool; must NOT suggest sonnet/haiku/default: %+v", opts)
+			}
+		}
+	})
+
+	t.Run("codex without Spark sub-pool jumps directly to next healthy engine", func(t *testing.T) {
+		srv, sp, _, _ := newQuotaFallbackTestEnv(t, "")
+		srv.engineLookup = engineTestLookup("codex", "claude", "agy")
+		sp.quotaModelProbe = func(_ context.Context, canonKind string) *ModelInfo {
+			if canonKind == "codex" {
+				return &ModelInfo{
+					Kind:    "codex",
+					Default: "gpt-5.4",
+					Models: []ModelOpt{
+						{ID: "gpt-5.4", Label: "GPT-5.4"},
+						{ID: "gpt-5.4-high", Label: "GPT-5.4 (High)"},
+						{ID: "gpt-5.3-codex", Label: "GPT-5.3 Codex"},
+					},
+				}
+			}
+			return &ModelInfo{Kind: canonKind}
+		}
+		opts := sp.buildQuotaSwitchOptions(
+			context.Background(),
+			"codex",
+			"gpt-5.4",
+			map[string]bool{routerTargetKey("codex", "gpt-5.4"): true},
+			"You've hit your usage limit.",
+		)
+		if len(opts) == 0 {
+			t.Fatal("expected other installed engines")
+		}
+		for _, opt := range opts {
+			if opt.Kind == "codex" {
+				t.Fatalf("codex single default pool must NOT suggest sibling or default codex model: %+v", opts)
+			}
+		}
+	})
+
+	t.Run("codex with healthy Spark sub-pool allows cross-pool switch to Spark while excluding default siblings", func(t *testing.T) {
+		srv, sp, _, _ := newQuotaFallbackTestEnv(t, "")
+		srv.engineLookup = engineTestLookup("codex", "claude")
+		sp.quotaModelProbe = func(_ context.Context, canonKind string) *ModelInfo {
+			if canonKind == "codex" {
+				return &ModelInfo{
+					Kind:    "codex",
+					Default: "gpt-5.4",
+					Models: []ModelOpt{
+						{ID: "gpt-5.4", Label: "GPT-5.4"},
+						{ID: "gpt-5.3-codex", Label: "GPT-5.3 Codex"},
+						{ID: "gpt-5.3-codex-spark", Label: "GPT-5.3 Codex Spark"},
+					},
+				}
+			}
+			return &ModelInfo{Kind: canonKind}
+		}
+		seedTestQuotaSnapshot(srv, sp.dir, QuotaSnapshot{
+			UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+			Agents: []AgentQuota{
+				{
+					Kind:   "codex",
+					Status: "ok",
+					Pools: []QuotaPool{
+						{Group: "", Windows: []QuotaWindow{{ID: "5h", RemainingPct: 0}}},
+						{Group: "GPT-5.3-Codex-Spark", Models: []string{"gpt-5.3-codex-spark"}, Windows: []QuotaWindow{{ID: "5h", RemainingPct: 90}}},
+					},
+				},
+			},
+		}, time.Now())
+
+		opts := sp.buildQuotaSwitchOptions(
+			context.Background(),
+			"codex",
+			"gpt-5.4",
+			map[string]bool{routerTargetKey("codex", "gpt-5.4"): true},
+			"You've hit your usage limit.",
+		)
+		if len(opts) < 2 || opts[0].Kind != "codex" || opts[0].Model != "gpt-5.3-codex-spark" {
+			t.Fatalf("expected healthy Spark sub-pool as Slot 1, got %+v", opts)
+		}
+		for _, opt := range opts {
+			if opt.Kind == "codex" && opt.Model == "gpt-5.3-codex" {
+				t.Fatalf("default-pool sibling gpt-5.3-codex must be excluded: %+v", opts)
+			}
+		}
+	})
+}
+
+func TestRouterQuotaCrossPoolGuardAndPendingConfig(t *testing.T) {
+	oldWait := routerRetryWait
+	routerRetryWait = []time.Duration{5 * time.Second, 10 * time.Second, 15 * time.Second}
+	defer func() { routerRetryWait = oldWait }()
+
+	t.Run("active agy Gemini does NOT trip on explicit third-party or Claude quota error", func(t *testing.T) {
+		for _, screen := range []string{
+			"reply with collie reply if needed.\nThird-party quota reached. Please switch to Gemini models.\n❯ \n",
+			"reply with collie reply if needed.\nError: Claude quota limit reached. Resets in 2h.\n❯ \n",
+		} {
+			_, sp, _, _ := newQuotaFallbackTestEnv(t, screen)
+			t.Cleanup(sp.cancelRouterRetry)
+			sp.mu.Lock()
+			sp.st.Settings.RouterKind = "antigravity"
+			sp.st.Settings.RouterModel = "gemini-4-neon-medium"
+			sp.setRouterLaunch(routerLaunchOf(sp.st.Settings))
+			sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+			sp.mu.Unlock()
+
+			sp.routerSettled(context.Background(), "w1:p1")
+
+			sp.mu.Lock()
+			retries := sp.routerRetries
+			retrying := sp.routerRetrying
+			fb := sp.routerFallbackLocked()
+			var hasQuotaCard bool
+			for _, e := range sp.st.Entries {
+				if e.Role == "collie" && e.Tone == "quota-switch" {
+					hasQuotaCard = true
+				}
+			}
+			sp.mu.Unlock()
+
+			if hasQuotaCard {
+				t.Fatalf("must NOT emit quota-switch card for cross-pool error on healthy Gemini: %q", screen)
+			}
+			if fb != nil && len(fb.ExhaustedKeys) > 0 {
+				t.Fatalf("must NOT mark Gemini exhausted: %+v", fb)
+			}
+			if retries != 1 || !retrying {
+				t.Fatalf("expected downgrade to normal backoff retry (retries=1, retrying=true), got retries=%d retrying=%v", retries, retrying)
+			}
+		}
+	})
+
+	t.Run("fresh snapshot with healthy active sub-pool and 0% other sub-pool downgrades generic quota error to retry", func(t *testing.T) {
+		screen := "reply with collie reply if needed.\nError: usage limit reached\n❯ \n"
+		srv, sp, _, _ := newQuotaFallbackTestEnv(t, screen)
+		t.Cleanup(sp.cancelRouterRetry)
+		seedTestQuotaSnapshot(srv, sp.dir, QuotaSnapshot{
+			UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+			Agents: []AgentQuota{
+				{
+					Kind:      "agy",
+					Status:    "ok",
+					UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+					Pools: []QuotaPool{
+						{Group: "Gemini", Models: []string{"gemini-4-neon-medium"}, Windows: []QuotaWindow{{ID: "5h", RemainingPct: 85}}},
+						{Group: "Claude / GPT", Models: []string{"claude-opus-4-6-thinking"}, Windows: []QuotaWindow{{ID: "5h", RemainingPct: 0}}},
+					},
+				},
+			},
+		}, time.Now())
+
+		sp.mu.Lock()
+		sp.st.Settings.RouterKind = "antigravity"
+		sp.st.Settings.RouterModel = "gemini-4-neon-medium"
+		sp.setRouterLaunch(routerLaunchOf(sp.st.Settings))
+		sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+		sp.mu.Unlock()
+
+		sp.routerSettled(context.Background(), "w1:p1")
+
+		sp.mu.Lock()
+		retries := sp.routerRetries
+		retrying := sp.routerRetrying
+		var hasQuotaCard bool
+		for _, e := range sp.st.Entries {
+			if e.Role == "collie" && e.Tone == "quota-switch" {
+				hasQuotaCard = true
+			}
+		}
+		sp.mu.Unlock()
+		if hasQuotaCard || retries != 1 || !retrying {
+			t.Fatalf("expected silent backoff retry instead of false quota card: hasQuotaCard=%v retries=%d retrying=%v", hasQuotaCard, retries, retrying)
+		}
+
+		// When error explicitly names the active pool ("Gemini"), still short-circuit even if snapshot looks healthy.
+		if !sp.confirmRouterQuotaErrorMatchesActivePool("antigravity", "gemini-4-neon-medium", "Gemini quota reached. Resets in 2h.") {
+			t.Fatal("explicit error naming active Gemini pool must still be confirmed")
+		}
+		// When snapshot is stale, do NOT suppress generic quota error.
+		seedTestQuotaSnapshot(srv, sp.dir, QuotaSnapshot{
+			UpdatedAt: time.Now().Add(-20 * time.Minute).UTC().Format(time.RFC3339),
+			Agents: []AgentQuota{
+				{
+					Kind:      "agy",
+					Status:    "ok",
+					UpdatedAt: time.Now().Add(-20 * time.Minute).UTC().Format(time.RFC3339),
+					Pools: []QuotaPool{
+						{Group: "Gemini", Models: []string{"gemini-4-neon-medium"}, Windows: []QuotaWindow{{ID: "5h", RemainingPct: 85}}},
+						{Group: "Claude / GPT", Models: []string{"claude-opus-4-6-thinking"}, Windows: []QuotaWindow{{ID: "5h", RemainingPct: 0}}},
+					},
+				},
+			},
+		}, time.Now().Add(-20*time.Minute))
+		if !sp.confirmRouterQuotaErrorMatchesActivePool("antigravity", "gemini-4-neon-medium", "Error: usage limit reached") {
+			t.Fatal("stale snapshot must NOT suppress generic quota exhaustion")
+		}
+	})
+
+	t.Run("pending settings edit does NOT mislabel healthy pending model; attributes exhaustion to live running launch/run model", func(t *testing.T) {
+		screen := "reply with collie reply if needed.\nThird-party quota reached. Please switch to Gemini models.\n❯ \n"
+		_, sp, _, _ := newQuotaFallbackTestEnv(t, screen)
+		sp.mu.Lock()
+		// Live running router is claude-opus-4-6-thinking; user edited Settings to pending gemini-4-neon-medium.
+		sp.setRouterLaunch(routerLaunchConfig{Kind: "agy", Model: "claude-opus-4-6-thinking"})
+		sp.st.Settings.RouterKind = "antigravity"
+		sp.st.Settings.RouterModel = "gemini-4-neon-medium"
+		sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+		sp.mu.Unlock()
+
+		sp.routerSettled(context.Background(), "w1:p1")
+
+		sp.mu.Lock()
+		fb := sp.routerFallbackLocked().clone()
+		var card *Entry
+		for _, e := range sp.st.Entries {
+			if e.Role == "collie" && e.Tone == "quota-switch" {
+				card = e
+			}
+		}
+		sp.mu.Unlock()
+
+		if card == nil {
+			t.Fatal("expected quota-switch card for live exhausted claude-opus-4-6-thinking")
+		}
+		if !strings.Contains(card.Text, "claude-opus-4-6-thinking") {
+			t.Fatalf("card should attribute exhaustion to live running model, got %q", card.Text)
+		}
+		if fb == nil || !fb.hasExhausted(routerTargetKey("antigravity", "claude-opus-4-6-thinking")) {
+			t.Fatalf("live model must be marked exhausted, got %+v", fb)
+		}
+		if fb.hasExhausted(routerTargetKey("antigravity", "gemini-4-neon-medium")) {
+			t.Fatalf("pending healthy gemini-4-neon-medium must NOT be marked exhausted: %+v", fb)
+		}
+		if len(card.SwitchOptions) == 0 || card.SwitchOptions[0].Model != "gemini-4-neon-medium" {
+			t.Fatalf("healthy pending gemini-4-neon-medium should remain available as Slot 1, got %+v", card.SwitchOptions)
+		}
+	})
+}
+
+func TestRouterQuotaAutoFallbackBlocksSamePoolSwitch(t *testing.T) {
+	cases := []struct {
+		name       string
+		kind       string
+		model      string
+		fbKind     string
+		fbModel    string
+		screen     string
+		wantAutoSw bool
+	}{
+		{
+			name:       "agy gemini-medium to gemini-high blocked (same base and pool)",
+			kind:       "antigravity",
+			model:      "gemini-4-neon-medium",
+			fbKind:     "antigravity",
+			fbModel:    "gemini-4-neon-high",
+			screen:     "reply with collie reply if needed.\nGemini quota reached.\n❯ \n",
+			wantAutoSw: false,
+		},
+		{
+			name:       "agy gemini-medium to gemini-3-flash blocked (same Gemini pool)",
+			kind:       "antigravity",
+			model:      "gemini-4-neon-medium",
+			fbKind:     "antigravity",
+			fbModel:    "gemini-3-flash",
+			screen:     "reply with collie reply if needed.\nGemini quota reached.\n❯ \n",
+			wantAutoSw: false,
+		},
+		{
+			name:       "agy gemini-medium to agy default model blocked (default is gemini-medium)",
+			kind:       "antigravity",
+			model:      "gemini-4-neon-medium",
+			fbKind:     "antigravity",
+			fbModel:    "",
+			screen:     "reply with collie reply if needed.\nGemini quota reached.\n❯ \n",
+			wantAutoSw: false,
+		},
+		{
+			name:       "claude opus to claude sonnet blocked (same account pool)",
+			kind:       "claude",
+			model:      "opus",
+			fbKind:     "claude",
+			fbModel:    "sonnet",
+			screen:     "reply with collie reply if needed.\nYou've hit your usage limit.\n❯ \n",
+			wantAutoSw: false,
+		},
+		{
+			name:       "codex gpt-5.4 to codex gpt-5.3-codex blocked (same default pool)",
+			kind:       "codex",
+			model:      "gpt-5.4",
+			fbKind:     "codex",
+			fbModel:    "gpt-5.3-codex",
+			screen:     "reply with collie reply if needed.\nYou've hit your usage limit.\n❯ \n",
+			wantAutoSw: false,
+		},
+		{
+			name:       "agy gemini-medium to agy claude-opus allowed (distinct sub-pool)",
+			kind:       "antigravity",
+			model:      "gemini-4-neon-medium",
+			fbKind:     "antigravity",
+			fbModel:    "claude-opus-4-6-thinking",
+			screen:     "reply with collie reply if needed.\nGemini quota reached.\n❯ \n",
+			wantAutoSw: true,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			_, sp, _, _ := newQuotaFallbackTestEnv(t, tc.screen)
+			sp.mu.Lock()
+			sp.st.Settings.RouterKind = tc.kind
+			sp.st.Settings.RouterModel = tc.model
+			sp.st.Settings.RouterFallbackKind = tc.fbKind
+			sp.st.Settings.RouterFallbackModel = tc.fbModel
+			sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+			sp.mu.Unlock()
+
+			sp.routerSettled(context.Background(), "w1:p1")
+			waitRouterLaunchSettled(t, sp)
+
+			sp.mu.Lock()
+			fb := sp.routerFallbackLocked().clone()
+			var hasCard bool
+			for _, e := range sp.st.Entries {
+				if e.Role == "collie" && e.Tone == "quota-switch" {
+					hasCard = true
+				}
+			}
+			sp.mu.Unlock()
+
+			gotActive := fb != nil && fb.Active
+			if gotActive != tc.wantAutoSw {
+				t.Fatalf("autoSwitch active=%v, want %v (fb=%+v)", gotActive, tc.wantAutoSw, fb)
+			}
+			if !tc.wantAutoSw && !hasCard {
+				t.Fatal("blocked same-pool auto-fallback must fall through to one-click switch card")
+			}
+		})
+	}
+}
+
+func TestQuotaSwitchOtherEngineMultiPoolHealthyRetention(t *testing.T) {
+	t.Run("multi-pool agy with healthy default Gemini pool and 0% Claude pool is retained", func(t *testing.T) {
+		srv, sp, _, _ := newQuotaFallbackTestEnv(t, "")
+		srv.engineLookup = engineTestLookup("claude", "agy", "codex")
+		seedTestQuotaSnapshot(srv, sp.dir, QuotaSnapshot{
+			UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+			Agents: []AgentQuota{
+				{
+					Kind:   "agy",
+					Status: "ok",
+					Pools: []QuotaPool{
+						{Group: "Claude / GPT", Models: []string{"claude-opus-4-6-thinking"}, Windows: []QuotaWindow{{ID: "5h", RemainingPct: 0}}},
+						{Group: "Gemini", Models: []string{"gemini-4-neon-medium"}, Windows: []QuotaWindow{{ID: "5h", RemainingPct: 100}}},
+					},
+				},
+				{
+					Kind:   "codex",
+					Status: "ok",
+					Pools: []QuotaPool{
+						{Group: "", Windows: []QuotaWindow{{ID: "5h", RemainingPct: 80}}},
+						{Group: "GPT-5.3-Codex-Spark", Models: []string{"gpt-5.3-codex-spark"}, Windows: []QuotaWindow{{ID: "5h", RemainingPct: 0}}},
+					},
+				},
+			},
+		}, time.Now())
+
+		opts := sp.buildQuotaSwitchOptions(
+			context.Background(),
+			"claude",
+			"opus",
+			map[string]bool{routerTargetKey("claude", "opus"): true},
+			"You've hit your usage limit.",
+		)
+		hasAgy, hasCodex := false, false
+		for _, opt := range opts {
+			if opt.Kind == "antigravity" {
+				hasAgy = true
+			}
+			if opt.Kind == "codex" {
+				hasCodex = true
+			}
+		}
+		if !hasAgy || !hasCodex {
+			t.Fatalf("both multi-pool engines with healthy default/active sub-pools must be retained, got %+v", opts)
+		}
+	})
+
+	t.Run("multi-pool agy without default model uses max active sub-pool remaining pct", func(t *testing.T) {
+		srv, sp, _, _ := newQuotaFallbackTestEnv(t, "")
+		srv.engineLookup = engineTestLookup("claude", "agy")
+		sp.quotaModelProbe = func(_ context.Context, canonKind string) *ModelInfo {
+			return &ModelInfo{Kind: canonKind} // no Default set
+		}
+		seedTestQuotaSnapshot(srv, sp.dir, QuotaSnapshot{
+			UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+			Agents: []AgentQuota{
+				{
+					Kind:   "agy",
+					Status: "ok",
+					Pools: []QuotaPool{
+						{Group: "Claude / GPT", Models: []string{"claude-opus-4-6-thinking"}, Windows: []QuotaWindow{{ID: "5h", RemainingPct: 0}}},
+						{Group: "Gemini", Models: []string{"gemini-4-neon-medium"}, Windows: []QuotaWindow{{ID: "5h", RemainingPct: 95}}},
+					},
+				},
+			},
+		}, time.Now())
+
+		opts := sp.buildQuotaSwitchOptions(
+			context.Background(),
+			"claude",
+			"opus",
+			map[string]bool{routerTargetKey("claude", "opus"): true},
+			"You've hit your usage limit.",
+		)
+		if len(opts) != 1 || opts[0].Kind != "antigravity" {
+			t.Fatalf("expected antigravity retained via max valid sub-pool pct (95%%), got %+v", opts)
+		}
+
+		// When ALL sub-pools are 0%, antigravity IS excluded.
+		seedTestQuotaSnapshot(srv, sp.dir, QuotaSnapshot{
+			UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+			Agents: []AgentQuota{
+				{
+					Kind:   "agy",
+					Status: "ok",
+					Pools: []QuotaPool{
+						{Group: "Claude / GPT", Models: []string{"claude-opus-4-6-thinking"}, Windows: []QuotaWindow{{ID: "5h", RemainingPct: 0}}},
+						{Group: "Gemini", Models: []string{"gemini-4-neon-medium"}, Windows: []QuotaWindow{{ID: "5h", RemainingPct: 0}}},
+					},
+				},
+			},
+		}, time.Now())
+		optsAllZero := sp.buildQuotaSwitchOptions(
+			context.Background(),
+			"claude",
+			"opus",
+			map[string]bool{routerTargetKey("claude", "opus"): true},
+			"You've hit your usage limit.",
+		)
+		if len(optsAllZero) != 0 {
+			t.Fatalf("engine with ALL sub-pools at 0%% must be excluded, got %+v", optsAllZero)
+		}
+	})
 }

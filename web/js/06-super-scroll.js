@@ -532,6 +532,32 @@
       }
     };
     bindHorizontalStrip($("#td-workers"));
+    const resumePassiveReadOnVisibleFocus = () => {
+      if (document.hidden || cachePreAuth || isLoginVisible() || isMainChatObscuredForRead(true)) return;
+      if (flushPendingUnreadAnchor()) return;
+      if (!pendingResumeAnchor) maybeScheduleReadAtBottom({ deferCursor: true });
+      if (view === "collie" && _hasAnyTopicCursorUnread) {
+        syncTopicReadFromMainViewport({ allowDwellArm: true });
+      }
+    };
+    const UPDATE_RELOAD_INTERACT_EVENTS = ["pointerdown", "wheel", "keydown", "touchstart"];
+    const onFirstUpdateReloadInteraction = (e) => {
+      const wasPaused = updateReloadPassiveReadPaused;
+      clearUpdateReloadPassiveReadPause();
+      if (!wasPaused) return;
+      if (e?.type === "wheel" && Number(e.deltaY) < 0) return;
+      resumePassiveReadOnVisibleFocus();
+    };
+    if (updateReloadPassiveReadPaused) {
+      for (const evName of UPDATE_RELOAD_INTERACT_EVENTS) {
+        document.addEventListener?.(evName, onFirstUpdateReloadInteraction, { capture: true, passive: true });
+      }
+      _unbindUpdateReloadInteract = () => {
+        for (const evName of UPDATE_RELOAD_INTERACT_EVENTS) {
+          document.removeEventListener?.(evName, onFirstUpdateReloadInteraction, true);
+        }
+      };
+    }
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
         if (clearAllTopicDwellTimers(true) && thPopList) renderCollieThreadsMenu();
@@ -547,7 +573,19 @@
         }
       }
     });
-    addEventListener("pagehide", () => { flushSnapCacheWrite(); flushPendingChatRead(true); flushAllPendingClaps(true); flushAllPendingDownvotes(true); });
+    addEventListener("focus", resumePassiveReadOnVisibleFocus);
+    addEventListener("blur", () => {
+      if (clearAllTopicDwellTimers(true) && thPopList) renderCollieThreadsMenu();
+      if (pendingReadDeferCursor) cancelPendingChatRead();
+    });
+    addEventListener("pagehide", () => {
+      flushSnapCacheWrite();
+      if (clearAllTopicDwellTimers(true) && thPopList) renderCollieThreadsMenu();
+      if (pendingReadDeferCursor) cancelPendingChatRead();
+      else flushPendingChatRead(true);
+      flushAllPendingClaps(true);
+      flushAllPendingDownvotes(true);
+    });
     $("#super-jump")?.addEventListener("click", async () => {
       if (!sc) return;
       const seq = ++jumpSeq;

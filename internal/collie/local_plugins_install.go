@@ -215,20 +215,419 @@ func resolvePluginUpdateSourceInHome(it *discoveredLocalPlugin, home string) (so
 	return src, ref, "", true
 }
 
-func pluginHasUpdate(it *discoveredLocalPlugin, mf *LocalPluginPreviewManifest, latestCommit string, diff *LocalPluginUpdateDiff) bool {
+type pluginSubpathCompare struct {
+	subpath           string
+	latestTreeHash    string
+	installedTreeHash string
+	hasGitDiffResult  bool
+	gitDiffChanged    bool
+	hasFileDiffResult bool
+	fileDiffChanged   bool
+	workingTreeDirty  bool
+}
+
+var errStagedPluginDiff = errors.New("staged plugin file differs")
+
+func normalizePluginSubpath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\\", "/")
+	if strings.HasPrefix(s, "/") || filepath.IsAbs(s) {
+		return ""
+	}
+	s = strings.TrimRight(s, "/")
+	if s == "" || s == "." {
+		return ""
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(s))
+	if cleaned == "." || cleaned == "/" || strings.HasPrefix(cleaned, "/") || filepath.IsAbs(cleaned) || hasPathTraversalSegment(cleaned) {
+		return ""
+	}
+	return cleaned
+}
+
+func isGitTreeHash(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if len(s) < 7 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeGitTreeHash(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if !isGitTreeHash(s) {
+		return ""
+	}
+	return s
+}
+
+func pluginCommitsEqual(installedCommit, latestCommit string) bool {
+	a := strings.TrimSpace(installedCommit)
+	b := strings.TrimSpace(latestCommit)
+	if a == "" || b == "" {
+		return false
+	}
+	if isHexCommitHash(a) && isHexCommitHash(b) {
+		return gitCommitMatches(a, b)
+	}
+	return a == b
+}
+
+func (m *LocalPluginManager) gitRunner() func(ctx context.Context, cwd string, args ...string) (string, error) {
+	if m != nil && m.runGitFn != nil {
+		return m.runGitFn
+	}
+	return pluginRunGitReadOnlyFn
+}
+
+func (m *LocalPluginManager) gitSubpathTreeHash(ctx context.Context, repoDir, rev, subpath string) (string, bool) {
+	sub := normalizePluginSubpath(subpath)
+	rev = strings.TrimSpace(rev)
+	if repoDir == "" || sub == "" || (rev != "HEAD" && !isHexCommitHash(rev)) {
+		return "", false
+	}
+	out, err := m.gitRunner()(ctx, repoDir, "rev-parse", rev+":"+sub)
+	if err != nil {
+		return "", false
+	}
+	h := normalizeGitTreeHash(out)
+	if h == "" {
+		return "", false
+	}
+	return h, true
+}
+
+func (m *LocalPluginManager) gitSubpathWorkingTreeDirty(ctx context.Context, repoDir, subpath string) bool {
+	sub := normalizePluginSubpath(subpath)
+	if repoDir == "" || sub == "" {
+		return false
+	}
+	out, err := m.gitRunner()(ctx, repoDir, "status", "--porcelain", "--", ":(top)"+sub)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(out) != ""
+}
+
+func (m *LocalPluginManager) gitSubpathDiffChanged(ctx context.Context, repoDir, installedCommit, subpath string) (changed bool, ok bool) {
+	sub := normalizePluginSubpath(subpath)
+	commit := strings.TrimSpace(installedCommit)
+	if repoDir == "" || sub == "" || !isHexCommitHash(commit) {
+		return false, false
+	}
+	out, err := m.gitRunner()(ctx, repoDir, "diff", "--name-only", commit, "HEAD", "--", ":(top)"+sub)
+	if err != nil {
+		return false, false
+	}
+	return strings.TrimSpace(out) != "", true
+}
+
+func (m *LocalPluginManager) populateStagedSubpathState(ctx context.Context, stagedSrc stagedSourceResult, st *stagedPreviewItem) {
+	if st == nil {
+		return
+	}
+	sub := normalizePluginSubpath(st.subpath)
+	st.subpath = sub
+	if sub == "" || !stagedSrc.isGitRepo || stagedSrc.resolvedDir == "" {
+		return
+	}
+	if h, ok := m.gitSubpathTreeHash(ctx, stagedSrc.resolvedDir, "HEAD", sub); ok {
+		st.subpathTreeHash = h
+		if stagedSrc.sourceType == "local" {
+			st.subpathDirty = m.gitSubpathWorkingTreeDirty(ctx, stagedSrc.resolvedDir, sub)
+		}
+	}
+}
+
+func filesByteEqual(pathA, pathB string) (bool, error) {
+	fa, err := os.Open(pathA)
+	if err != nil {
+		return false, err
+	}
+	defer fa.Close()
+	fb, err := os.Open(pathB)
+	if err != nil {
+		return false, err
+	}
+	defer fb.Close()
+
+	bufA := make([]byte, 32*1024)
+	bufB := make([]byte, 32*1024)
+	for {
+		nA, errA := io.ReadFull(fa, bufA)
+		nB, errB := io.ReadFull(fb, bufB)
+		if errA != nil && !errors.Is(errA, io.EOF) && !errors.Is(errA, io.ErrUnexpectedEOF) {
+			return false, errA
+		}
+		if errB != nil && !errors.Is(errB, io.EOF) && !errors.Is(errB, io.ErrUnexpectedEOF) {
+			return false, errB
+		}
+		if nA != nB || !bytes.Equal(bufA[:nA], bufB[:nB]) {
+			return false, nil
+		}
+		eofA := errors.Is(errA, io.EOF) || errors.Is(errA, io.ErrUnexpectedEOF)
+		eofB := errors.Is(errB, io.EOF) || errors.Is(errB, io.ErrUnexpectedEOF)
+		if eofA || eofB {
+			return eofA && eofB, nil
+		}
+	}
+}
+
+func (m *LocalPluginManager) stagedPluginFilesDiffer(stagedDir string, it *discoveredLocalPlugin) (differ bool, ok bool) {
+	if strings.TrimSpace(stagedDir) == "" || it == nil || strings.TrimSpace(it.resolvedDir) == "" {
+		return false, false
+	}
+	srcEval, err := filepath.EvalSymlinks(stagedDir)
+	if err != nil {
+		return false, false
+	}
+	dstEval, err := filepath.EvalSymlinks(it.resolvedDir)
+	if err != nil {
+		return false, false
+	}
+	srcFI, err := os.Stat(srcEval)
+	if err != nil || !srcFI.IsDir() {
+		return false, false
+	}
+	dstFI, err := os.Stat(dstEval)
+	if err != nil || !dstFI.IsDir() {
+		return false, false
+	}
+	if srcEval == dstEval {
+		return false, true
+	}
+
+	var cfgSkipRel string
+	if m != nil {
+		if cfgPath, cerr := m.resolveConfigPath(it); cerr == nil && isWithinDir(cfgPath, dstEval) {
+			if rel, rerr := filepath.Rel(dstEval, cfgPath); rerr == nil && rel != "." && !hasPathTraversalSegment(rel) {
+				cfgSkipRel = filepath.ToSlash(rel)
+			}
+		}
+	}
+
+	walkErr := filepath.WalkDir(srcEval, func(path string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		rel, err := filepath.Rel(srcEval, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		base := filepath.Base(path)
+		if base == ".git" || base == ".meta.json" {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		if relSlash == "config.json" || (cfgSkipRel != "" && relSlash == cfgSkipRel) {
+			return nil
+		}
+
+		srcInfo, err := d.Info()
+		if err != nil {
+			return err
+		}
+		dstPath := filepath.Join(dstEval, rel)
+		dstInfo, err := os.Lstat(dstPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return errStagedPluginDiff
+			}
+			return err
+		}
+
+		if srcInfo.Mode()&os.ModeSymlink != 0 {
+			if dstInfo.Mode()&os.ModeSymlink == 0 {
+				return errStagedPluginDiff
+			}
+			srcTarget, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			dstTarget, err := os.Readlink(dstPath)
+			if err != nil {
+				return err
+			}
+			if srcTarget != dstTarget {
+				return errStagedPluginDiff
+			}
+			return nil
+		}
+		if d.IsDir() {
+			if dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.IsDir() {
+				return errStagedPluginDiff
+			}
+			return nil
+		}
+		if !srcInfo.Mode().IsRegular() {
+			return nil
+		}
+		if !dstInfo.Mode().IsRegular() {
+			return errStagedPluginDiff
+		}
+		if (srcInfo.Mode().Perm() & 0o100) != (dstInfo.Mode().Perm() & 0o100) {
+			return errStagedPluginDiff
+		}
+		if srcInfo.Size() != dstInfo.Size() {
+			return errStagedPluginDiff
+		}
+		eq, err := filesByteEqual(path, dstPath)
+		if err != nil {
+			return err
+		}
+		if !eq {
+			return errStagedPluginDiff
+		}
+		return nil
+	})
+	if errors.Is(walkErr, errStagedPluginDiff) {
+		return true, true
+	}
+	if walkErr != nil {
+		return false, false
+	}
+	return false, true
+}
+
+func (m *LocalPluginManager) buildPluginSubpathCompare(ctx context.Context, it *discoveredLocalPlugin, st *stagedPreviewItem, stagedSrc stagedSourceResult) pluginSubpathCompare {
+	var sub string
+	if it != nil {
+		sub = normalizePluginSubpath(it.meta.Subpath)
+	}
+	if sub == "" && st != nil {
+		sub = normalizePluginSubpath(st.subpath)
+	}
+	if sub == "" {
+		return pluginSubpathCompare{}
+	}
+
+	cmp := pluginSubpathCompare{
+		subpath: sub,
+	}
+	if it != nil {
+		cmp.installedTreeHash = normalizeGitTreeHash(it.meta.SubpathTreeHash)
+	}
+	if st != nil {
+		cmp.latestTreeHash = normalizeGitTreeHash(st.subpathTreeHash)
+		cmp.workingTreeDirty = st.subpathDirty
+	}
+
+	if cmp.latestTreeHash == "" && stagedSrc.isGitRepo && stagedSrc.resolvedDir != "" {
+		if h, ok := m.gitSubpathTreeHash(ctx, stagedSrc.resolvedDir, "HEAD", sub); ok {
+			cmp.latestTreeHash = h
+			if stagedSrc.sourceType == "local" && !cmp.workingTreeDirty {
+				cmp.workingTreeDirty = m.gitSubpathWorkingTreeDirty(ctx, stagedSrc.resolvedDir, sub)
+			}
+		}
+	}
+
+	// Priority 1: Both installed and candidate subpath git tree hashes are known.
+	if cmp.installedTreeHash != "" && cmp.latestTreeHash != "" {
+		if cmp.workingTreeDirty && st != nil && st.srcDir != "" && it != nil && it.resolvedDir != "" {
+			if differed, ok := m.stagedPluginFilesDiffer(st.srcDir, it); ok {
+				cmp.hasFileDiffResult = true
+				cmp.fileDiffChanged = differed
+			}
+		}
+		return cmp
+	}
+
+	// Priority 2 (legacy installs without recorded subpath_tree_hash):
+	// Compare <installedCommit>:<subpath> against HEAD:<subpath> (or git diff fallback)
+	// when the staged git repository has history for installedCommit.
+	if cmp.installedTreeHash == "" && stagedSrc.isGitRepo && stagedSrc.resolvedDir != "" && it != nil && isHexCommitHash(it.meta.Commit) {
+		installedCommit := strings.TrimSpace(it.meta.Commit)
+		if stagedSrc.commit != "" && pluginCommitsEqual(installedCommit, stagedSrc.commit) {
+			if !cmp.workingTreeDirty && cmp.latestTreeHash != "" {
+				cmp.installedTreeHash = cmp.latestTreeHash
+				return cmp
+			}
+		} else {
+			if h, ok := m.gitSubpathTreeHash(ctx, stagedSrc.resolvedDir, installedCommit, sub); ok {
+				cmp.installedTreeHash = h
+			} else if changed, ok := m.gitSubpathDiffChanged(ctx, stagedSrc.resolvedDir, installedCommit, sub); ok {
+				cmp.hasGitDiffResult = true
+				cmp.gitDiffChanged = changed
+			}
+		}
+	}
+
+	if ((cmp.installedTreeHash != "" && cmp.latestTreeHash != "") || cmp.hasGitDiffResult) && !cmp.workingTreeDirty {
+		return cmp
+	}
+
+	// Priority 3 (fallback for legacy shallow remote clones, dirty local git subpaths,
+	// or non-git local packs): compare candidate subpath files against installed files.
+	if st != nil && st.srcDir != "" && it != nil && it.resolvedDir != "" {
+		if differed, ok := m.stagedPluginFilesDiffer(st.srcDir, it); ok {
+			cmp.hasFileDiffResult = true
+			cmp.fileDiffChanged = differed
+		}
+	}
+	return cmp
+}
+
+func pluginHasUpdate(it *discoveredLocalPlugin, mf *LocalPluginPreviewManifest, latestCommit string, diff *LocalPluginUpdateDiff, sub pluginSubpathCompare) bool {
 	if it == nil || mf == nil {
 		return false
 	}
 	if mf.Version != it.manifest.Version {
 		return true
 	}
-	if latestCommit != "" && it.meta.Commit != "" && latestCommit != it.meta.Commit {
-		return true
-	}
 	if mf.ManifestSHA256 != "" && it.meta.ManifestSHA256 != "" && mf.ManifestSHA256 != it.meta.ManifestSHA256 {
 		return true
 	}
-	return diff != nil && diff.HasChanges
+	if diff != nil && diff.HasChanges {
+		return true
+	}
+
+	// Single-repo plugin (no subpath): keep original HEAD commit comparison.
+	if normalizePluginSubpath(sub.subpath) == "" {
+		if latestCommit != "" && it.meta.Commit != "" && !pluginCommitsEqual(it.meta.Commit, latestCommit) {
+			return true
+		}
+		return false
+	}
+
+	// Monorepo subpath plugin: decide based on real subpath content changes rather
+	// than unrelated commits elsewhere in the repository.
+	if sub.installedTreeHash != "" && sub.latestTreeHash != "" {
+		if sub.installedTreeHash != sub.latestTreeHash {
+			return true
+		}
+		if sub.workingTreeDirty && sub.hasFileDiffResult {
+			return sub.fileDiffChanged
+		}
+		return false
+	}
+	if sub.hasGitDiffResult {
+		if sub.gitDiffChanged {
+			return true
+		}
+		if sub.workingTreeDirty && sub.hasFileDiffResult {
+			return sub.fileDiffChanged
+		}
+		return false
+	}
+	if sub.hasFileDiffResult {
+		return sub.fileDiffChanged
+	}
+	return false
 }
 
 func (m *LocalPluginManager) pruneExpiredPreviewsLocked(now time.Time) {
@@ -324,6 +723,7 @@ func (m *LocalPluginManager) stageSourceReadOnly(ctx context.Context, source, re
 			commit:      "local directory",
 		}
 		if inside, gerr := runGit(ctx, norm, "rev-parse", "--is-inside-work-tree"); gerr == nil && strings.TrimSpace(inside) == "true" {
+			res.isGitRepo = true
 			if out, cerr := runGit(ctx, norm, "rev-parse", "--short", "HEAD"); cerr == nil && strings.TrimSpace(out) != "" {
 				res.commit = strings.TrimSpace(out)
 			}
@@ -378,6 +778,7 @@ func (m *LocalPluginManager) stageSourceReadOnly(ctx context.Context, source, re
 		tempDir:     tmp,
 		resolvedRef: resolvedRef,
 		commit:      commit,
+		isGitRepo:   true,
 	}, nil
 }
 
@@ -583,9 +984,14 @@ func joinRepoSubpath(prefix, sub string) string {
 }
 
 func (m *LocalPluginManager) createPreview(ctx context.Context, source, ref, forPlugin, subpathHint string) (LocalPluginPreviewResponse, error) {
+	resp, _, _, err := m.createPreviewDetailed(ctx, source, ref, forPlugin, subpathHint)
+	return resp, err
+}
+
+func (m *LocalPluginManager) createPreviewDetailed(ctx context.Context, source, ref, forPlugin, subpathHint string) (LocalPluginPreviewResponse, *stagedPreviewItem, stagedSourceResult, error) {
 	stagedSrc, err := m.stageSourceReadOnly(ctx, source, ref)
 	if err != nil {
-		return LocalPluginPreviewResponse{}, err
+		return LocalPluginPreviewResponse{}, nil, stagedSourceResult{}, err
 	}
 	staged, scanErr := m.scanStagedManifests(stagedSrc.resolvedDir)
 	if scanErr != nil {
@@ -599,7 +1005,7 @@ func (m *LocalPluginManager) createPreview(ctx context.Context, source, ref, for
 			if stagedSrc.tempDir != "" {
 				_ = os.RemoveAll(stagedSrc.tempDir)
 			}
-			return LocalPluginPreviewResponse{}, scanErr
+			return LocalPluginPreviewResponse{}, nil, stagedSourceResult{}, scanErr
 		}
 	} else if forPlugin != "" {
 		foundTarget := false
@@ -635,7 +1041,7 @@ func (m *LocalPluginManager) createPreview(ctx context.Context, source, ref, for
 		if stagedSrc.tempDir != "" {
 			_ = os.RemoveAll(stagedSrc.tempDir)
 		}
-		return LocalPluginPreviewResponse{}, err
+		return LocalPluginPreviewResponse{}, nil, stagedSourceResult{}, err
 	}
 
 	pv := &pendingPluginPreview{
@@ -652,18 +1058,23 @@ func (m *LocalPluginManager) createPreview(ctx context.Context, source, ref, for
 	}
 
 	respPlugins := make([]LocalPluginPreviewManifest, 0, len(staged))
+	var matchedItem *stagedPreviewItem
 	for _, st := range staged {
 		if forPlugin != "" && st.id != forPlugin {
 			continue
 		}
+		m.populateStagedSubpathState(ctx, stagedSrc, st)
 		pv.items[st.id] = st
+		if forPlugin != "" && st.id == forPlugin {
+			matchedItem = st
+		}
 		respPlugins = append(respPlugins, m.buildPreviewManifest(st, existingByID[st.id]))
 	}
 	if len(respPlugins) == 0 {
 		if stagedSrc.tempDir != "" {
 			_ = os.RemoveAll(stagedSrc.tempDir)
 		}
-		return LocalPluginPreviewResponse{}, &localPluginNotFoundError{fmt.Sprintf("plugin %q not found in source", forPlugin)}
+		return LocalPluginPreviewResponse{}, nil, stagedSourceResult{}, &localPluginNotFoundError{fmt.Sprintf("plugin %q not found in source", forPlugin)}
 	}
 
 	m.mu.Lock()
@@ -677,7 +1088,7 @@ func (m *LocalPluginManager) createPreview(ctx context.Context, source, ref, for
 		ResolvedRef:  stagedSrc.resolvedRef,
 		Commit:       stagedSrc.commit,
 		Plugins:      respPlugins,
-	}, nil
+	}, matchedItem, stagedSrc, nil
 }
 
 func (m *LocalPluginManager) takePreview(token string) (*pendingPluginPreview, error) {
@@ -905,19 +1316,24 @@ func (m *LocalPluginManager) installStagedItem(ctx context.Context, pv *pendingP
 	if repoURL == "" {
 		repoURL = sanitizePluginRepoURL(pv.source)
 	}
+	subpathTreeHash := ""
+	if !st.subpathDirty {
+		subpathTreeHash = normalizeGitTreeHash(st.subpathTreeHash)
+	}
 	newMeta := LocalPluginMeta{
-		Managed:        true,
-		Source:         pv.source,
-		SourceType:     pv.sourceType,
-		RepoURL:        repoURL,
-		Ref:            pv.ref,
-		Commit:         pv.commit,
-		Subpath:        st.subpath,
-		ManifestSHA256: st.manifestSHA256,
-		InstalledAt:    installedAt,
-		UpdatedAt:      nowStr,
-		Disabled:       oldMeta.Disabled,
-		AutoStart:      oldMeta.AutoStart,
+		Managed:         true,
+		Source:          pv.source,
+		SourceType:      pv.sourceType,
+		RepoURL:         repoURL,
+		Ref:             pv.ref,
+		Commit:          pv.commit,
+		Subpath:         normalizePluginSubpath(st.subpath),
+		SubpathTreeHash: subpathTreeHash,
+		ManifestSHA256:  st.manifestSHA256,
+		InstalledAt:     installedAt,
+		UpdatedAt:       nowStr,
+		Disabled:        oldMeta.Disabled,
+		AutoStart:       oldMeta.AutoStart,
 	}
 	if err := writeLocalPluginMeta(stageDir, newMeta); err != nil {
 		if stoppedBeforeSwap && len(oldStartCmd) > 0 && existingBefore != nil {

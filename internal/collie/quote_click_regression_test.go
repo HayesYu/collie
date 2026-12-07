@@ -593,7 +593,8 @@ assert.ok(pinBtn0.classList.contains("on"), "P2b-1: pin button toggled on in pla
 assert.equal(pinBtn0.getAttribute("aria-pressed"), "true");
 assert.equal(clapBtn0.dataset.claps, "4", "P2b-1: clap count updated in place");
 assert.ok(acts0.querySelector(".copy-open-btn"), "P2b-1: copy-open button inserted in place");
-assert.ok(msg0.querySelector(".pin-ind"), "P2b-1: pin indicator inserted");
+assert.equal(row0.querySelector(".pin-eyebrow .pin-ind") !== null, true, "P2b-1: pin eyebrow inserted on .say row above avatar/msg");
+assert.equal(msg0.querySelector(".pin-ind") === null, true, "P2b-1: pin indicator lifted out of .msg.assistant");
 assert.ok(msg0.querySelector(".reply-receipt"), "P2b-1: decision card settled into receipt");
 
 // 2) Multi-message thread growth keeps bare .msg-acts (zero .msg-foot / .thread-entry) and reuses .msg-acts, .re-btn & .focus-btn in place

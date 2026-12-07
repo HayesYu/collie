@@ -977,8 +977,10 @@
       cancelActiveJump();
       ScrollController.cancelUnreadAnchor({ clearAllRestore: true });
       unreadAnchorApplied = true;
+      clearUpdateReloadPassiveReadPause();
       if (!preserveSkippedUnread) {
         sessionUnreadMarkerId = "";
+        preservedUpdateUnreadMarkerId = "";
         skippedUnreadReturn = null;
       } else if (!sessionUnreadMarkerId && unreadBefore.firstUnreadId) {
         sessionUnreadMarkerId = unreadBefore.firstUnreadId;
@@ -1626,6 +1628,11 @@
         if (rec?.ok) addInlineFileEntries(id, [{ candidates: [{ prebuilt: rec }] }], "paste");
         else toast(tx("up.pasteStaleToast", "剪贴板里的图片已失效或受限，请重新复制或直接拖入/选择文件"), "attn");
       });
+      return;
+    }
+    const richText = extractPastedRichLinks(html, plain);
+    if (richText !== null && insertPastedText(inp, richText)) {
+      ev.preventDefault();
     }
   });
   document.addEventListener("submit", (ev) => {

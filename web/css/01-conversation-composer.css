@@ -13,16 +13,6 @@
 .thread > .tools + .msg, .thread > .tools + .say { margin-top: calc(22px - var(--thread-gap)); }
 #super-thread > .say, #super-thread > .mine, #super-thread > .event { contain: layout style; }
 #super-thread > .event { contain: layout style paint; }
-@supports (content-visibility: auto) and (overflow-anchor: auto) and (contain-intrinsic-size: auto none auto 7rem) and (not (-webkit-touch-callout: none)) and (not (hanging-punctuation: first)) {
-  #super-thread > :is(.say, .mine):nth-last-child(n+25):not(.is-layout-parked):not(:has(.rv-html-card)):not(:has(> .msg.flash)):not(:has(.msg.flash)):not(:hover):not(:focus-within):not(.has-claps):not(.has-downvote):not(.has-copy-open):not(.in-active-thread):not(:has(> .msg.show-time)):not(:has(.msg.show-time)):not(:has(.silent-ack-slot.is-revealed)) {
-    content-visibility: auto;
-    contain-intrinsic-size: auto none auto 7rem;
-  }
-  #super-thread > :is(.event):nth-last-child(n+25):not(.is-layout-parked) {
-    content-visibility: auto;
-    contain-intrinsic-size: auto none auto 2.25rem;
-  }
-}
 @supports (content-visibility: hidden) {
   #super-thread > .is-layout-parked {
     content-visibility: hidden;
@@ -258,8 +248,8 @@
 }
 .msg.user.is-collapsible.is-expanded .wd-prompt-body::after { opacity: 0; }
 @keyframes wd-prompt-reveal {
-  from { opacity: .68; transform: translate3d(0, -4px, 0); }
-  to { opacity: 1; transform: translate3d(0, 0, 0); }
+  from { opacity: .68; }
+  to { opacity: 1; }
 }
 @media (prefers-reduced-motion: no-preference) {
   .msg.user.is-collapsible.is-just-expanded .wd-prompt-body {
@@ -315,8 +305,8 @@
 }
 .msg.user.is-user-fold.is-expanded .uf-body::after { opacity: 0; }
 @keyframes uf-reveal {
-  from { opacity: .78; transform: translateY(-4px); }
-  to { opacity: 1; transform: translateY(0); }
+  from { opacity: .78; }
+  to { opacity: 1; }
 }
 @keyframes uf-collapse {
   from { opacity: .86; }
@@ -514,13 +504,20 @@
 #v-collie .mine:hover .msg-acts, #v-collie .mine .msg.show-time + .msg-acts, #v-collie .mine .msg-acts:focus-within { opacity: 1; visibility: visible; pointer-events: auto; }
 #v-collie .mine .msg.show-time ~ .msg-acts, #v-collie .mine:has(.msg.show-time) > .msg-acts { opacity: 1; visibility: visible; pointer-events: auto; }
 .msg-acts button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 7px; background: none; color: inherit; cursor: pointer; transition: background-color 140ms ease, color 140ms ease; }
-.msg-acts button:hover { background: var(--bg-2, rgba(127,127,127,.12)); color: var(--fg); }
+.msg-acts button:hover { background: var(--st-tint); color: var(--fg); }
 .msg-acts button:focus-visible { outline: 2px solid color-mix(in srgb, var(--fg) 35%, transparent); outline-offset: 1px; }
 .msg-acts .act-sep { width: 1px; height: 12px; margin: 0 2px; background: var(--line-2); opacity: .72; flex: none; pointer-events: none; }
+.msg-acts button.copy-btn .ic-ok { display: none; stroke-width: 2.1; }
+.msg-acts button.copy-btn[data-copied] { color: var(--ok-fg); background: var(--ok-tint); }
+.msg-acts button.copy-btn[data-copied]:hover { color: var(--ok-fg); background: var(--ok-tint); }
+.msg-acts button.copy-btn[data-copied] .ic-copy { display: none; }
+.msg-acts button.copy-btn[data-copied] .ic-ok { display: block; }
 .msg-acts button.pin-btn svg { stroke-width: 1.6; }
-.msg-acts button.pin-btn.on { color: var(--pin); }
-.msg-acts button.pin-btn.on .pin-body { fill: color-mix(in srgb, currentColor 18%, transparent); }
-.msg-acts button.focus-btn.active { color: var(--fg); background: var(--bg-3); }
+.msg-acts button.pin-btn .pin-body { fill: transparent; transition: fill .16s ease; }
+.msg-acts button.pin-btn.on { color: var(--pin); background: var(--st-tint); }
+.msg-acts button.pin-btn.on:hover { color: var(--fg); background: var(--st-tint-strong); }
+.msg-acts button.pin-btn.on .pin-body { fill: currentColor; }
+.msg-acts button.focus-btn.active { color: var(--fg); background: var(--st-tint-strong); }
 .msg-acts svg { width: 15.5px; height: 15.5px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 .msg-acts .t { margin-left: 10px; font-size: 12px; font-variant-numeric: tabular-nums; opacity: .82; }
 .msg-acts button.clap-btn {
@@ -542,11 +539,14 @@
 }
 .clap-btn.on {
   gap: 4px;
-  padding: 0 7px 0 5.5px;
-  color: color-mix(in srgb, var(--fg) 84%, var(--fg-2));
+  padding: 0 8.5px 0 7px;
+  border-radius: 999px;
+  color: var(--like-fg);
+  background: var(--like-tint);
 }
 .clap-btn.on:hover {
-  color: var(--fg);
+  color: var(--like-fg-hover);
+  background: var(--like-tint-hover);
 }
 .clap-ico-wrap {
   position: relative;
@@ -578,17 +578,17 @@
   transition: stroke .16s ease;
 }
 .clap-btn.on .clap-ico {
-  stroke-width: 1.4;
+  stroke-width: 1.35;
 }
 .clap-btn.on .clap-ico .clap-body {
   fill: currentColor;
 }
 .clap-btn.on .clap-ico .clap-seam {
-  stroke: var(--bg);
+  stroke: var(--like-seam);
   stroke-width: 1.65;
 }
 .clap-btn.on:hover .clap-ico .clap-seam {
-  stroke: var(--bg-2, var(--bg));
+  stroke: var(--like-seam-hover);
 }
 .clap-n {
   position: relative;
@@ -597,7 +597,7 @@
   justify-content: center;
   height: 15px;
   overflow: clip;
-  font: 500 11.5px/15px var(--sans);
+  font: 550 11.5px/15px var(--sans);
   font-variant-numeric: tabular-nums;
   letter-spacing: -.01em;
   color: inherit;
@@ -621,10 +621,12 @@
   transition: color .14s ease, background-color .14s ease;
 }
 .downvote-btn.on {
-  color: color-mix(in srgb, var(--fg) 76%, var(--fg-2));
+  color: var(--fg-2);
+  background: var(--st-tint);
 }
 .downvote-btn.on:hover {
   color: var(--fg);
+  background: var(--st-tint-strong);
 }
 .dv-ico {
   width: 15px;
@@ -653,11 +655,11 @@
   fill: currentColor;
 }
 .downvote-btn.on .dv-ico .dv-seam {
-  stroke: var(--bg);
+  stroke: var(--st-seam);
   stroke-width: 1.65;
 }
 .downvote-btn.on:hover .dv-ico .dv-seam {
-  stroke: var(--bg-2, var(--bg));
+  stroke: var(--st-seam-hover);
 }
 .msg-acts button.dv-note-btn {
   position: relative;
@@ -847,7 +849,7 @@
   #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .time-sep, .day-sep, .unread-sep, .tools))) .msg-acts {
     height: 23px; padding-top: 3px;
   }
-  #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .time-sep, .day-sep, .unread-sep, .tools))) .msg.assistant:has(> :is(.reply-receipt, .decision-wrap, .reply-opts, .inplace-receipts, pre, .snap-card, .rv-card, .thumbs, .md-gallery, .file-gallery-wrap, .file-videos, .reply-receipt-wrap) + .msg-acts) > .msg-acts {
+  #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .time-sep, .day-sep, .unread-sep, .tools))) .msg.assistant:has(> :is(.reply-receipt, .decision-wrap, .reply-opts, .inplace-receipts, pre, .snap-card, .rv-card, .thumbs, .md-gallery, .file-gallery-wrap, .file-videos, .reply-receipt-wrap, .msg-workers) + .msg-acts) > .msg-acts {
     height: 25px; padding-top: 5px;
   }
 }
@@ -874,8 +876,8 @@
   bottom: calc(100% + 4px);
   padding: 2.5px 6px;
   border-radius: 999px;
-  background: var(--fg);
-  color: var(--bg);
+  background: var(--like-fg);
+  color: var(--like-on-solid);
   font: 600 10.5px/1.1 var(--sans);
   font-variant-numeric: tabular-nums;
   letter-spacing: -.01em;
@@ -1043,18 +1045,66 @@
   .msg-acts .t { margin-left: 6px; font-size: 11.5px; line-height: 1; white-space: nowrap; flex-shrink: 0; }
   #v-collie .mine .msg-acts .t { margin: 0 6px 0 0; }
   .msg-acts button.clap-btn { width: auto; min-width: 28px; height: 22px; padding: 0 6px; }
-  .msg-acts button.clap-btn.on { padding: 0 7px 0 6px; }
+  .msg-acts button.clap-btn.on { padding: 0 8px 0 6.5px; border-radius: 999px; }
   .msg-acts button.downvote-btn { width: 28px; min-width: 28px; height: 22px; padding: 0; }
   .msg-acts button.dv-note-btn { width: auto; min-inline-size: 28px; height: 22px; min-block-size: 22px; padding: 0 6px; font-size: 12px; }
   .msg-acts button.dv-note-btn::after { content: ""; position: absolute; inset: -7px -2px; }
+}
+#v-collie .say:not(.working-row) {
+  row-gap: 0;
+}
+#v-collie .say:not(.working-row) > .avatar {
+  grid-column: 1;
+  grid-row: 2;
+}
+#v-collie .say:not(.working-row) > .msg.assistant {
+  grid-column: 2;
+  grid-row: 2;
+}
+.pin-eyebrow {
+  display: grid;
+  grid-template-rows: 1fr;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms ease;
+}
+.pin-eyebrow.is-open {
+  opacity: 1;
+  pointer-events: auto;
+}
+.pin-eyebrow.is-closing {
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.pin-eyebrow-inner {
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  align-items: flex-start;
+}
+#v-collie .say > .pin-eyebrow {
+  grid-column: 2;
+  grid-row: 1;
+  justify-self: start;
+}
+#v-collie .mine > .pin-eyebrow {
+  align-self: flex-end;
+}
+#v-collie .mine > .pin-eyebrow > .pin-eyebrow-inner {
+  justify-content: flex-end;
 }
 .pin-ind {
   display: inline-flex; align-items: center; gap: 4px; margin: 0 0 4px;
   font-size: 11.5px; font-weight: 500; line-height: 16px; color: var(--pin); user-select: none;
 }
 .pin-ind svg { width: 13px; height: 13px; stroke-width: 1.6; }
-.pin-ind .pin-body { fill: none; }
-#v-collie .mine > .pin-ind { align-self: flex-end; margin: 0 2px 4px; }
+.pin-ind .pin-body { fill: currentColor; }
+#v-collie .mine > .pin-ind,
+#v-collie .mine > .pin-eyebrow .pin-ind { align-self: flex-end; margin: 0 2px 4px; }
 .src-badge {
   display: inline-flex; align-items: center; gap: 4.5px; max-width: min(100%, 300px); min-block-size: 22px;
   padding: 2px 8px 2px 6.5px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg-2);
@@ -1093,11 +1143,11 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
 }
 .msg-acts .copy-open-btn.is-copied :is(.co-ico, .co-ext) { opacity: .72; }
 .msg-acts .copy-open-btn:is(:hover, :focus-visible),
-.msg-acts .copy-open-btn.is-copied:is(:hover, :focus-visible),
-.msg-acts .copy-open-btn.is-just-copied { background: var(--bg-2); border-color: var(--line-2); color: var(--fg); }
+.msg-acts .copy-open-btn.is-copied:is(:hover, :focus-visible) { background: var(--bg-2); border-color: var(--line-2); color: var(--fg); }
+.msg-acts .copy-open-btn.is-just-copied { background: var(--ok-tint); border-color: transparent; color: var(--ok-fg); font-weight: 550; }
 .msg-acts .copy-open-btn:is(:hover, :focus-visible) :is(.co-ico, .co-ext),
 .msg-acts .copy-open-btn.is-copied:is(:hover, :focus-visible) :is(.co-ico, .co-ext) { opacity: 1; color: var(--fg-2); }
-.msg-acts .copy-open-btn.is-just-copied :is(.co-ico, .co-ext) { opacity: 1; color: var(--fg); }
+.msg-acts .copy-open-btn.is-just-copied :is(.co-ico, .co-ext) { opacity: 1; color: var(--ok-fg); }
 .msg-acts .copy-open-btn .co-ico { width: 13px; height: 13px; flex: none; transition: color .14s ease, opacity .14s ease; }
 .td-copy-open { gap: 3px; color: var(--fg-2); font-weight: 500; white-space: nowrap; }
 .td-copy-open .co-ico { width: 12.5px; height: 12.5px; flex: none; transition: color .14s ease, opacity .14s ease; }
@@ -1105,11 +1155,11 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
 .td-copy-open.is-copied { color: color-mix(in oklab, var(--fg-3) 78%, transparent); font-weight: 450; }
 .td-copy-open.is-copied :is(.co-ico, .co-ext) { opacity: .72; }
 .td-copy-open:is(:hover, :focus-visible),
-.td-copy-open.is-copied:is(:hover, :focus-visible),
-.td-copy-open.is-just-copied { color: var(--fg); }
+.td-copy-open.is-copied:is(:hover, :focus-visible) { color: var(--fg); }
+.td-copy-open.is-just-copied { color: var(--ok-fg); background: var(--ok-tint); }
 .td-copy-open:is(:hover, :focus-visible) :is(.co-ico, .co-ext),
-.td-copy-open.is-copied:is(:hover, :focus-visible) :is(.co-ico, .co-ext),
-.td-copy-open.is-just-copied :is(.co-ico, .co-ext) { opacity: 1; color: var(--fg); }
+.td-copy-open.is-copied:is(:hover, :focus-visible) :is(.co-ico, .co-ext) { opacity: 1; color: var(--fg); }
+.td-copy-open.is-just-copied :is(.co-ico, .co-ext) { opacity: 1; color: var(--ok-fg); }
 .reply-opts.reply-check-co {
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
   min-block-size: 30px; margin: -2px 0 4px;
@@ -1134,15 +1184,17 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
 }
 .reply-check-co .copy-open-btn.is-copied :is(.co-ico, .co-ext) { opacity: .72; }
 .reply-check-co .copy-open-btn:not(.is-check-primary):is(:hover, :focus-visible),
-.reply-check-co .copy-open-btn.is-copied:not(.is-check-primary):is(:hover, :focus-visible),
-.reply-check-co .copy-open-btn:not(.is-check-primary).is-just-copied {
+.reply-check-co .copy-open-btn.is-copied:not(.is-check-primary):is(:hover, :focus-visible) {
   background: var(--bg-2); border-color: var(--line-2); color: var(--fg);
+}
+.reply-check-co .copy-open-btn:not(.is-check-primary).is-just-copied {
+  background: var(--ok-tint); border-color: transparent; color: var(--ok-fg); font-weight: 550;
 }
 .reply-check-co .copy-open-btn:not(.is-check-primary):is(:hover, :focus-visible) :is(.co-ico, .co-ext),
 .reply-check-co .copy-open-btn.is-copied:not(.is-check-primary):is(:hover, :focus-visible) :is(.co-ico, .co-ext) {
   opacity: 1; color: var(--fg-2);
 }
-.reply-check-co .copy-open-btn:not(.is-check-primary).is-just-copied :is(.co-ico, .co-ext) { opacity: 1; color: var(--fg); }
+.reply-check-co .copy-open-btn:not(.is-check-primary).is-just-copied :is(.co-ico, .co-ext) { opacity: 1; color: var(--ok-fg); }
 .reply-check-co .copy-open-btn.is-check-primary {
   gap: 5px;
   min-block-size: 30px; padding: 5px 12px 5px 10px;
@@ -1215,6 +1267,8 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
   .reply-ack-inline::after { content: ""; position: absolute; inset: -4px 0; }
 }
 @media (prefers-reduced-motion: reduce) {
+  .pin-eyebrow,
+  .pin-eyebrow.is-closing { transition: none; }
   :is(.src-badge.is-link, .src-badge-ico, .src-badge-ext, .copy-open-btn, .co-ico, .co-ext) { transition: none; }
   :is(a.src-badge.is-link, .copy-open-btn, .td-copy-open):is(:hover, :active),
   :is(a.src-badge.is-link, .copy-open-btn, .td-copy-open):hover :is(.src-badge-ext, .co-ext) { transform: none; }
@@ -1242,8 +1296,14 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
   .reply-check-co .copy-open-btn.is-check-primary { border: 2px solid ButtonText; background: ButtonFace; color: ButtonText; box-shadow: none; }
   .reply-ack-inline { border: 1px solid transparent; color: ButtonText; }
   .reply-ack-inline:focus-visible { outline-color: Highlight; }
-  .downvote-btn.on { color: Highlight; }
+  .clap-btn.on { color: Highlight; background: transparent; outline: 1px solid Highlight; }
+  .clap-btn.on .clap-ico .clap-seam { stroke: Canvas; }
+  .downvote-btn.on { color: Highlight; background: transparent; outline: 1px solid Highlight; }
   .downvote-btn.on .dv-ico .dv-seam { stroke: Canvas; }
+  .msg-acts button.copy-btn[data-copied] { color: Highlight; background: transparent; outline: 1px solid Highlight; }
+  .msg-acts button.pin-btn.on, .pin-ind { color: Highlight; }
+  .msg-acts button.pin-btn.on { background: transparent; outline: 1px solid Highlight; }
+  .msg-acts button.focus-btn.active { outline: 1px solid Highlight; }
   .msg-acts button.dv-note-btn { color: LinkText; }
   .msg-acts button.dv-note-btn:focus-visible,
   #v-collie :is(a.re[href], button.re):focus-visible { outline-color: Highlight; }
@@ -1354,14 +1414,12 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
   #v-collie .thread > .say + .tools {
     margin-top: calc(24px - var(--thread-gap));
   }
-  .msg-acts button:not(.focus-btn.active):hover {
+  .msg-acts button:not(.clap-btn.on, .downvote-btn.on, .pin-btn.on, .focus-btn.active, .copy-btn[data-copied], .copy-open-btn):hover {
     background: none;
-  }
-  .msg-acts button:not(.clap-btn.on, .downvote-btn.on, .pin-btn.on, .focus-btn.active, .copy-open-btn):hover {
     color: inherit;
   }
-  .msg-acts button:not(.copy-open-btn):active {
-    background: var(--bg-2, rgba(127, 127, 127, .14));
+  .msg-acts button:not(.clap-btn.on, .downvote-btn.on, .pin-btn.on, .focus-btn.active, .copy-btn[data-copied], .copy-open-btn):active {
+    background: var(--st-tint);
     color: var(--fg);
   }
   .msg-acts button.pin-btn.on:active {
@@ -1376,7 +1434,7 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
     height: 24px;
     padding-top: 2px;
   }
-  #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .unread-sep, .tools))) .msg.assistant:has(> :is(.reply-receipt, .decision-wrap, .reply-opts, .inplace-receipts, pre, .snap-card, .rv-card, .thumbs, .md-gallery, .file-gallery-wrap, .file-videos, .reply-receipt-wrap) + .msg-acts) > .msg-acts {
+  #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .unread-sep, .tools))) .msg.assistant:has(> :is(.reply-receipt, .decision-wrap, .reply-opts, .inplace-receipts, pre, .snap-card, .rv-card, .thumbs, .md-gallery, .file-gallery-wrap, .file-videos, .reply-receipt-wrap, .msg-workers) + .msg-acts) > .msg-acts {
     height: 25px;
     padding-top: 3px;
   }
@@ -1392,7 +1450,7 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
     height: 25px;
     padding-top: 3px;
   }
-  #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .unread-sep, .tools))) .msg.assistant:has(> :is(.reply-receipt, .decision-wrap, .reply-opts, .inplace-receipts, pre, .snap-card, .rv-card, .thumbs, .md-gallery, .file-gallery-wrap, .file-videos, .reply-receipt-wrap) + .msg-acts) > .msg-acts {
+  #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .unread-sep, .tools))) .msg.assistant:has(> :is(.reply-receipt, .decision-wrap, .reply-opts, .inplace-receipts, pre, .snap-card, .rv-card, .thumbs, .md-gallery, .file-gallery-wrap, .file-videos, .reply-receipt-wrap, .msg-workers) + .msg-acts) > .msg-acts {
     height: 26px;
     padding-top: 4px;
   }
@@ -1456,6 +1514,22 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
 #v-collie .say:focus-within, #v-collie .mine:focus-within { z-index: 4; }
 #v-collie .viewer.chatbg.is-scrolling :is(.say, .mine):hover:not(:focus-within) { z-index: auto; }
 #v-collie .viewer.chatbg.is-scrolling :is(.msg-acts, .msg-acts > *, .re, .re-tail) { transition: none !important; }
+#v-collie .viewer.chatbg.is-scrolling :is(.msg-worker-row, .msg-worker-row .dl-chev, .event.is-dispatch, .event.is-dispatch .dl-chev) { transition: none !important; }
+#v-collie .viewer.chatbg.is-scrolling .msg-worker-row:hover:not(:focus-visible):not(:active),
+#v-collie .viewer.chatbg.is-scrolling .event.is-dispatch:hover:not(:focus-visible):not(:active) {
+  background: transparent;
+  color: var(--fg-3);
+}
+#v-collie .viewer.chatbg.is-scrolling .msg-worker-row:hover:not(:focus-visible):not(:active) .dl-label,
+#v-collie .viewer.chatbg.is-scrolling .event.is-dispatch:hover:not(:focus-visible):not(:active) .dl-label {
+  color: var(--fg-2);
+}
+#v-collie .viewer.chatbg.is-scrolling .msg-worker-row:hover:not(:focus-visible):not(:active) .dl-chev,
+#v-collie .viewer.chatbg.is-scrolling .event.is-dispatch:hover:not(:focus-visible):not(:active) .dl-chev {
+  opacity: .56;
+  color: var(--fg-3);
+  transform: none;
+}
 @media (hover: hover) {
   #v-collie .viewer.chatbg.is-scrolling .say:is(:not(.has-claps, .has-downvote, .has-copy-open), .has-copy-open.has-co-check:not(.has-claps, .has-downvote)):hover .msg:not(.show-time) .msg-acts:not(:focus-within),
   #v-collie .viewer.chatbg.is-scrolling .mine:not(:has(.msg.show-time)):hover > .msg-acts:not(:focus-within) {
@@ -1670,10 +1744,10 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
 }
 .reply-opts.reply-picked { margin: -2px 0 6px; }
 .reply-picked-tag {
-  display: inline-flex; align-items: flex-start; gap: 5px;
+  display: inline-flex; align-items: flex-start; gap: 6px;
   max-inline-size: 100%; padding: 4px 11px 4px 9px;
-  border: 1px solid var(--line); border-radius: 14px;
-  background: var(--bg-2); color: var(--fg-2);
+  border: 0; border-radius: 999px;
+  background: var(--st-tint); color: var(--fg-2);
   font-size: 12.5px; line-height: 1.45; overflow-wrap: anywhere;
   transition: opacity .16s ease;
   animation: reply-picked-in .18s ease-out;
@@ -1681,15 +1755,15 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
 .reply-picked.is-sending .reply-picked-tag { opacity: .68; }
 .reply-picked-tag svg {
   width: 13px; height: 13px; flex: none; margin-top: 2.5px;
-  stroke: var(--ok); stroke-width: 2.1; fill: none;
+  stroke: var(--ok-fg); stroke-width: 2.1; fill: none;
   stroke-linecap: round; stroke-linejoin: round;
 }
 .reply-picked-text { min-width: 0; }
 .reply-picked-lbl { color: var(--fg-3); }
-.reply-picked-val { color: var(--fg-2); font-weight: 500; }
+.reply-picked-val { color: var(--fg); font-weight: 500; }
 @keyframes reply-picked-in {
-  from { opacity: 0; transform: translateY(-2px) scale(.98); }
-  to { opacity: 1; transform: translateY(0) scale(1); }
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
   .reply-picked-tag { animation: none; transition: none; }
@@ -1833,13 +1907,55 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
 .avatar { width: var(--say-av, 26px); height: var(--say-av, 26px); border-radius: 8px; border: 1px solid var(--line); display: grid; place-items: center; background: var(--bg); margin-top: 2px; }
 .avatar img { display: block; width: 20px; height: 20px; }
 
-/* The floating reaction bar sits in the whitespace below its own message.
-   Keep consecutive Collie continuations tighter than speaker turns (32px vs
-   34px human→Collie and 40px Collie→human/new group) while leaving clearly
-   more breathing room below the 21–25px floating bar than intra-message
-   prose→receipt spacing (6px). Margins are static, so desktop hover reveals
-   the bar without any layout shift. */
-#v-collie .thread > .say.cont { margin-top: calc(32px - var(--thread-gap)); }
+/* Consecutive same-run Collie turns stay frameless (zero bubble, zero meta row,
+   zero left-rail anchor) and separate with balanced whitespace plus a whisper-
+   light 1px body-column-aligned fading hairline that never cuts across the
+   avatar rail. Desktop balances 25px above the hairline (clearing the 21px
+   floating .msg-acts bar with 4px headroom and 22px touch pills with 3px)
+   against 22px air below (--say-cont-pt: 23px = 1px line + 22px air), tapering
+   smoothly from the left text edge to transparent by 48% width. Margins stay
+   static so hover reveals .msg-acts with zero layout shift and zero flicker. */
+#v-collie .thread > .say:not(.working-row) + .say.cont {
+  --say-cont-pt: 23px;
+  --say-cont-line-a: 90%;
+  --say-cont-line-m: 56%;
+  margin-top: calc(25px - var(--thread-gap));
+  padding-top: var(--say-cont-pt);
+}
+:root[data-theme="dark"] #v-collie .thread > .say:not(.working-row) + .say.cont {
+  --say-cont-line-a: 84%;
+  --say-cont-line-m: 50%;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) #v-collie .thread > .say:not(.working-row) + .say.cont {
+    --say-cont-line-a: 84%;
+    --say-cont-line-m: 50%;
+  }
+}
+#v-collie .thread > .say:not(.working-row) + .say.cont::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: calc(var(--say-av, 26px) + var(--say-gap, 12px));
+  right: 0;
+  height: 1px;
+  background: linear-gradient(to right, var(--line) 0%, transparent 48%);
+  background: linear-gradient(
+    to right,
+    color-mix(in oklab, var(--line) var(--say-cont-line-a, 90%), transparent) 0%,
+    color-mix(in oklab, var(--line) var(--say-cont-line-m, 56%), transparent) 25%,
+    transparent 48%
+  );
+  pointer-events: none;
+}
+#v-collie .thread > .say:not(.working-row) + .say.cont.in-active-thread::before {
+  top: calc(var(--say-cont-pt, 23px) + 4px);
+}
+@media (forced-colors: active) {
+  #v-collie .thread > .say:not(.working-row) + .say.cont::after {
+    background: GrayText;
+  }
+}
 #v-collie .thread > .mine + .say:not(.working-row) { margin-top: calc(34px - var(--thread-gap)); }
 #v-collie .thread > .say:not(.working-row) + .say:not(.cont):not(.working-row),
 #v-collie .thread > .say:not(.working-row) + .mine { margin-top: calc(40px - var(--thread-gap)); }
@@ -1872,7 +1988,7 @@ button.event:focus-visible { outline: 1.5px solid color-mix(in srgb, var(--fg) 4
 a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible .ev-chev { opacity: .9; color: var(--fg-2); transform: translateX(2px); }
 .event.error {
   align-items: start; border-radius: 12px; padding: 8px;
-  color: var(--attn); border-color: color-mix(in srgb, var(--attn) 30%, var(--line)); background: color-mix(in srgb, var(--attn) 6%, var(--bg));
+  color: var(--danger-fg); border-color: color-mix(in oklab, var(--danger-fg) 30%, var(--line)); background: color-mix(in oklab, var(--danger-fg) 6%, var(--bg));
 }
 .event.error .ev-text, .event.error span:last-child { white-space: normal; overflow-wrap: anywhere; line-height: 1.5; }
 .event.error .ev-chev { align-self: start; margin-top: 2px; }
@@ -1889,7 +2005,7 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 .tool summary::-webkit-details-marker { display: none; }
 .tool summary:hover { background: var(--bg-2); }
 .tool summary::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--fg-3); flex: none; }
-.tool.err summary::before { background: var(--attn); }
+.tool.err summary::before { background: var(--danger-fg); }
 .tool.pending summary::before { background: none; box-shadow: inset 0 0 0 1.5px var(--fg-3); }
 .tool .tname { font-weight: 500; color: var(--fg-2); flex: none; }
 .tool .targ { font: 12px var(--mono); color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
@@ -1919,7 +2035,7 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   background: var(--bg-2); overflow: hidden; contain: layout style; transition: border-color .14s ease;
 }
 .tool.subagent:hover, .tool.subagent[open] { border-color: var(--line-2); }
-.tool.subagent.err { border-color: color-mix(in srgb, var(--attn) 38%, var(--line)); }
+.tool.subagent.err { border-color: color-mix(in oklab, var(--danger-fg) 38%, var(--line)); }
 .tool.subagent > summary.sub-sum {
   display: grid; grid-template-columns: 14px minmax(0, 1fr); column-gap: 7px; row-gap: 2px;
   align-items: center; margin: 0; padding: 8px 11px; border-radius: 0;
@@ -1934,11 +2050,11 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   rotate: -90deg;
 }
 .tool.subagent[open] > summary.sub-sum::before { rotate: 0deg; background: var(--fg-2); }
-.tool.subagent.err > summary.sub-sum::before { background: var(--attn); }
+.tool.subagent.err > summary.sub-sum::before { background: var(--danger-fg); }
 .tool.subagent.pending > summary.sub-sum::before { background: var(--fg-3); box-shadow: none; }
 @keyframes fold-reveal {
-  from { opacity: 0; transform: translate3d(0, -4px, 0); }
-  to { opacity: 1; transform: translate3d(0, 0, 0); }
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 @media (prefers-reduced-motion: no-preference) {
   .tool.subagent > summary.sub-sum::before { transition: rotate .16s ease; }
@@ -1953,7 +2069,7 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   width: 6px; height: 6px; border-radius: 50%; background: var(--fg-3); flex: none;
 }
 .tool.subagent.pending .sub-dot { background: none; box-shadow: inset 0 0 0 1.5px var(--fg-3); }
-.tool.subagent.err .sub-dot { background: var(--attn); }
+.tool.subagent.err .sub-dot { background: var(--danger-fg); }
 .sub-role {
   font-weight: 500; color: var(--fg); font-size: 13px; min-width: 0;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -1968,7 +2084,7 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 .sub-state {
   margin-left: auto; font: 500 11px/1.3 var(--sans); color: var(--fg-3); flex: none;
 }
-.tool.subagent.err .sub-state { color: var(--attn); }
+.tool.subagent.err .sub-state { color: var(--danger-fg); }
 .sub-brief {
   grid-column: 2; font: 12.5px/1.45 var(--sans); color: var(--fg-2);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
@@ -2013,12 +2129,50 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   align-self: stretch;
 }
 .msg.user.is-task-fold + .wd-startup-note.is-startup-rail,
-.mine-group + .wd-startup-note.is-startup-rail {
+.mine-group + .wd-startup-note.is-startup-rail,
+.msg.user.is-task-fold + .wd-startup-note.is-ready,
+.mine-group + .wd-startup-note.is-ready {
   margin-top: calc(11px - var(--thread-gap, 20px));
 }
 .msg.user.is-task-fold + .wd-startup-fallback,
 .mine-group + .wd-startup-fallback {
   margin-top: calc(12px - var(--thread-gap, 20px));
+}
+.wd-startup-note.is-ready {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  align-self: stretch;
+  min-width: 0;
+  padding: 6px 2px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--fg-2);
+}
+.wd-startup-note.is-ready.is-solo {
+  justify-content: center;
+  margin: auto 0;
+  align-self: stretch;
+}
+.wd-startup-ready-msg {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.wd-startup-note.is-ready .dot.idle {
+  margin-left: 1px;
+  flex: none;
+}
+.wd-startup-note.is-ready .wd-startup-label {
+  font-size: 13px;
+  font-weight: 450;
+  color: var(--fg-2);
 }
 .wd-startup-note.is-startup-rail .tl-step.is-startup-node {
   position: relative;
@@ -2074,6 +2228,8 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   justify-content: space-between;
   gap: 8px 12px;
   align-self: stretch;
+  min-width: 0;
+  max-width: 100%;
   padding: 8px 11px;
   border-radius: 10px;
   border: 1px solid var(--line);
@@ -2089,8 +2245,23 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   color: var(--fg);
 }
 .wd-startup-fallback > .wd-startup-note.is-delayed.is-alert-error {
-  border-color: color-mix(in srgb, var(--danger) 38%, var(--line));
+  border-color: color-mix(in oklab, var(--danger) 38%, var(--line));
   background: var(--danger-soft);
+}
+.wd-startup-detail {
+  flex: 1 0 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding-left: 16px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  font: 12px/1.45 var(--mono);
+  color: var(--fg-2);
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 .wd-startup-msg {
   display: inline-flex;
@@ -2171,8 +2342,23 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 }
 @media (max-width: 760px) {
   .msg.user.is-task-fold + .wd-startup-note.is-startup-rail,
-  .mine-group + .wd-startup-note.is-startup-rail {
+  .mine-group + .wd-startup-note.is-startup-rail,
+  .msg.user.is-task-fold + .wd-startup-note.is-ready,
+  .mine-group + .wd-startup-note.is-ready {
     margin-top: calc(9px - var(--thread-gap, 16px));
+  }
+  .wd-startup-detail {
+    padding-left: 0;
+    font-size: 11.5px;
+  }
+}
+@media (forced-colors: active) {
+  .wd-startup-fallback > .wd-startup-note.is-delayed {
+    border: 1px solid CanvasText;
+  }
+  .wd-startup-note.is-ready .dot.idle {
+    border: 1.5px solid CanvasText;
+    opacity: 1;
   }
 }
 @media (max-width: 760px), (pointer: coarse) {
@@ -2289,12 +2475,14 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   min-inline-size: 26px; min-block-size: 26px; padding: 0 4px; border-radius: 6px;
   border: 1px solid transparent; background: transparent; color: var(--fg-2); cursor: pointer;
 }
-.router-auth-note .ra-copy:hover { color: var(--fg); background: var(--bg); border-color: var(--attn-line); }
+.router-auth-note .ra-copy:hover { color: var(--fg); background: var(--st-tint); border-color: transparent; }
+.router-auth-note .ra-copy[data-copied] { color: var(--ok-fg); background: var(--ok-tint); border-color: transparent; }
 .router-auth-note .ra-copy:focus-visible { outline: 2px solid var(--attn); outline-offset: 2px; }
 .router-auth-note .ra-copy svg { width: 14px; height: 14px; }
 .router-auth-note .ra-copy-tip {
   font-size: 11.5px; color: var(--attn); opacity: 0; pointer-events: none; transition: opacity .15s ease; white-space: nowrap;
 }
+.router-auth-note .ra-copy[data-copied] + .ra-copy-tip { color: var(--ok-fg); }
 .router-auth-note .ra-copy:is([data-copied], [data-failed]) + .ra-copy-tip { opacity: 1; }
 .router-auth-note .ra-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: none; }
 .router-auth-note .ask-login-retry { margin-left: 0; }
@@ -2614,7 +2802,7 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   display: grid;
   place-items: center;
   border: 1px solid color-mix(in oklab, var(--line-2) 82%, var(--line));
-  background: color-mix(in oklab, var(--bg) 96%, transparent);
+  background: var(--bg);
   color: var(--fg-2);
   box-shadow: 0 2px 10px rgba(0, 0, 0, .07), 0 1px 2px rgba(0, 0, 0, .04);
   transition:
@@ -2645,13 +2833,13 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 .super-jump[hidden] { display: none; }
 :root[data-theme="dark"] .super-jump {
   border-color: color-mix(in oklab, var(--line-2) 92%, var(--fg-3));
-  background: color-mix(in oklab, var(--bg-2) 95%, transparent);
+  background: var(--bg-2);
   box-shadow: 0 3px 12px rgba(0, 0, 0, .48), 0 1px 2px rgba(0, 0, 0, .36);
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .super-jump {
     border-color: color-mix(in oklab, var(--line-2) 92%, var(--fg-3));
-    background: color-mix(in oklab, var(--bg-2) 95%, transparent);
+    background: var(--bg-2);
     box-shadow: 0 3px 12px rgba(0, 0, 0, .48), 0 1px 2px rgba(0, 0, 0, .36);
   }
 }
@@ -3098,7 +3286,7 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   .pending-list { animation: none; }
 }
 .cbox {
-  display: flex; flex-direction: column; border: 1px solid var(--line-2); border-radius: 18px; background: var(--bg);
+  display: flex; flex-direction: column; border: 1px solid var(--line-2); border-radius: 18px; background: var(--composer-bg, var(--bg));
   box-shadow: var(--shadow); transition: border-color .15s;
 }
 .cbox:focus-within { border-color: var(--fg-3); }
@@ -3208,18 +3396,18 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   0%, 100% { opacity: 1; }
   50% { opacity: .45; }
 }
-.file.err { max-width: min(300px, 100%); border-color: color-mix(in srgb, var(--attn) 40%, var(--line)); background: color-mix(in srgb, var(--attn) 5%, var(--bg-2)); }
-.file.err > svg.fi-ico { background: color-mix(in srgb, var(--attn) 13%, var(--bg-2)); color: var(--attn); }
-.file.err .fs { color: var(--attn); }
+.file.err { max-width: min(300px, 100%); border-color: color-mix(in oklab, var(--danger-fg) 40%, var(--line)); background: color-mix(in oklab, var(--danger-fg) 5%, var(--bg-2)); }
+.file.err > svg.fi-ico { background: color-mix(in oklab, var(--danger-fg) 13%, var(--bg-2)); color: var(--danger-fg); }
+.file.err .fs { color: var(--danger-fg); }
 .file button.retry {
-  flex: none; border: 1px solid color-mix(in srgb, var(--attn) 38%, var(--line-2));
-  background: color-mix(in srgb, var(--attn) 10%, transparent); color: var(--attn);
+  flex: none; border: 1px solid color-mix(in oklab, var(--danger-fg) 38%, var(--line-2));
+  background: color-mix(in oklab, var(--danger-fg) 10%, transparent); color: var(--danger-fg);
   height: 22px; padding: 0 7px; border-radius: 6px; font: 500 11.5px/1 var(--sans); cursor: pointer;
   transition: background .12s, border-color .12s, transform .08s;
 }
-.file button.retry:hover { background: color-mix(in srgb, var(--attn) 18%, transparent); border-color: color-mix(in srgb, var(--attn) 58%, var(--line-2)); }
+.file button.retry:hover { background: color-mix(in oklab, var(--danger-fg) 18%, transparent); border-color: color-mix(in oklab, var(--danger-fg) 58%, var(--line-2)); }
 .file button.retry:active { transform: scale(.96); }
-.file button.retry:focus-visible { outline: 2px solid var(--attn); outline-offset: -1px; }
+.file button.retry:focus-visible { outline: 2px solid var(--danger-fg); outline-offset: -1px; }
 .file button.rm {
   flex: none; display: inline-grid; place-items: center;
   border: 0; background: none; color: var(--fg-3); width: 20px; height: 20px; border-radius: 6px; font-size: 15px; line-height: 1; cursor: pointer;

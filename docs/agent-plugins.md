@@ -47,7 +47,7 @@ Key fields:
 | `models` | Optional static model list (strings or `{ "id", "label", "note", "efforts" }` objects). |
 | `models_command` | Optional dynamic model query. If the first entry starts with `-` (e.g. `["--models", "--json"]`), Collie invokes `<command> --models --json`; otherwise it invokes `models_command[0]` with `models_command[1:]`. Supports JSON arrays of strings, arrays of objects (`id`/`key`, `label`/`display_name`/`name`, `compatible`), or `{ "models": [...] }`. |
 | `default_model` | Default model ID used when the user leaves model selection on default. |
-| `model_env` | Optional environment variable name set to the chosen model (or `default_model`), for ACP servers that read model selection from the environment rather than `session/new`. Collie also sends ACP `session/config/set` (`configId: "model"`) when the server reports a different model and ignores `-32601` if unsupported. |
+| `model_env` | Optional environment variable name set to the chosen model (or `default_model`), for ACP servers that read model selection from the environment rather than `session/new`. Collie also negotiates ACP v1.4 `session/set_config_option` (falling back to `session/config/set`) for model and reasoning effort config options, `session/resume` / `session/load` for session resume, and `session/close` on graceful shutdown, ignoring `-32601` when unsupported. |
 | `model_flag` / `effort_flag` / `cwd_flag` / `bypass_args` | Optional CLI flags passed when launching the ACP child process. |
 
 ---

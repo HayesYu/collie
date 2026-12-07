@@ -213,10 +213,18 @@ var (
 	pressEnterMultiKeyRe = regexp.MustCompile(`(?i)(?:\bconfirm\b|\bselect\b|\bnavigate\b|\bcancel\b|\bnumber\b|\besc\b|\btab\b|↑|↓)`)
 	blockArtOnlyRe       = regexp.MustCompile(`^[\s.*░▒▓█▀▄\x{2580}-\x{259F}╔╗╚╝═║╭╮╰╯┌┐└┘─━│┃]+$`)
 	blockArtGlyphRe      = regexp.MustCompile(`[░▒▓█▀▄\x{2580}-\x{259F}╔╗╚╝]|(?:[.*]\s*){4,}`)
-	idleBelowRe          = regexp.MustCompile(`(?i)^\s*[❯›>]\s*$|\?\s*for shortcuts\b|\bshift\+tab to cycle\b|⏎\s*send\b`)
+	idleBelowRe          = regexp.MustCompile(`(?i)^\s*[❯›>]\s*$`)
 	frameRe              = regexp.MustCompile(`^[\s│┃|╭╮╰╯─━═┌┐└┘╌┄┈]*$`)
 	ruleRe               = regexp.MustCompile(`[─━═]{12,}`)
 )
+
+// isIdleBelowLine reports whether l is a bare idle input prompt or a known
+// agent idle/mode footer (unified with dream.go's idleFooterLineRe so numbered
+// lists above mode bars like "bypass permissions on" are never misread as
+// interactive approval menus).
+func isIdleBelowLine(l string) bool {
+	return idleBelowRe.MatchString(l) || idleFooterLineRe.MatchString(l)
+}
 
 func isPressEnterOnlyHint(s string) bool {
 	t := strings.TrimSpace(s)
@@ -303,7 +311,7 @@ func parseApproval(screen string) Approval {
 	if end < 0 {
 		if hintIdx >= 0 && isPressEnterOnlyHint(a.Hint) {
 			for _, l := range lines[hintIdx+1:] {
-				if idleBelowRe.MatchString(l) {
+				if isIdleBelowLine(l) {
 					a.idleBelow = true
 				}
 				if strings.TrimSpace(l) != "" && !hintRe.MatchString(l) && !isPressEnterOnlyHint(l) {
@@ -335,7 +343,7 @@ func parseApproval(screen string) Approval {
 	}
 	softWrapped := func(l string) bool {
 		t := strings.TrimSpace(l)
-		return t != "" && !numberedRe.MatchString(l) && !hintRe.MatchString(l) && !idleBelowRe.MatchString(l)
+		return t != "" && !numberedRe.MatchString(l) && !hintRe.MatchString(l) && !isIdleBelowLine(l)
 	}
 	digit := func(l string) int {
 		if m := numberedRe.FindStringSubmatch(l); m != nil {
@@ -414,11 +422,11 @@ func parseApproval(screen string) Approval {
 	}
 	// Cursor menus may continue below the ❯ line.
 	for !numbered && end+1 < len(lines) && strings.HasPrefix(lines[end+1], "  ") && strings.TrimSpace(lines[end+1]) != "" &&
-		!hintRe.MatchString(lines[end+1]) && !idleBelowRe.MatchString(lines[end+1]) {
+		!hintRe.MatchString(lines[end+1]) && !isIdleBelowLine(lines[end+1]) {
 		end++
 	}
 	for _, l := range lines[end+1:] {
-		if idleBelowRe.MatchString(l) {
+		if isIdleBelowLine(l) {
 			a.idleBelow = true
 		}
 		if strings.TrimSpace(l) != "" && !hintRe.MatchString(l) && !isPressEnterOnlyHint(l) {

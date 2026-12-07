@@ -145,7 +145,7 @@ func formatFeishuGroupFeedbackWithBin(bin, senderLabel, chatID, messageID, text,
 		fmt.Fprintf(&b, "\n消息 ID：%s", messageID)
 	}
 	if chatID != "" && messageID != "" {
-		fmt.Fprintf(&b, "\n[受控回群指引：私下用 `%s reply` 汇报结论、草稿与 --opt；仅经人类点选确认获得审批令牌后，才可调用 `%s feishu reply --chat %s --reply-to %s --confirm=<approval_token> \"…\"` 原地回群]", bin, bin, chatID, messageID)
+		fmt.Fprintf(&b, "\n[受控回群指引：私下用 `%s reply --approval-action feishu_reply --approval-target %s:%s` 汇报结论、草稿与 --opt（可选 `--approve-opt 1`）；仅经人类点选确认获得审批令牌后，才可调用 `%s feishu reply --chat %s --reply-to %s --confirm=<approval_token> \"…\"` 原地回群]", bin, chatID, messageID, bin, chatID, messageID)
 	}
 	fmt.Fprintf(&b, "\n反馈内容：\n%s", strings.TrimSpace(text))
 	if ctxBlock := strings.TrimSpace(groupCtx); ctxBlock != "" {

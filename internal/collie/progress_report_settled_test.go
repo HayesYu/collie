@@ -385,6 +385,147 @@ func TestClosingReportSuppressesDuplicateTurnSettled(t *testing.T) {
 			t.Fatalf("brief closing reply on no-transcript worker must stay deduped, got %d triggers: %+v", len(trigs), trigs)
 		}
 	})
+
+	t.Run("closing report settling to herdr idle transitions to sticky done across polls", func(t *testing.T) {
+		t.Parallel()
+		t0 := time.Date(2026, 12, 6, 10, 17, 0, 0, time.UTC)
+		var clockMu sync.Mutex
+		curNow := t0
+		setNow := func(ts time.Time) { clockMu.Lock(); curNow = ts; clockMu.Unlock() }
+
+		_, sp, mock := newWorkerErrTestEnv(t, []workerErrMockPane{
+			{name: "wk-idle-done", paneID: "w5:p1", wsID: "w5", kind: "codex", status: "working", cwd: "/tmp", screen: "Working..."},
+		})
+		sp.nowFn = func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return curNow }
+		sp.mu.Lock()
+		sp.st.Workers["wk-idle-done"] = &Worker{
+			Name: "wk-idle-done", Kind: "codex", Cwd: "/tmp", Task: "fix race",
+			Thread: mainThread, PaneID: "w5:p1", WorkspaceID: "w5",
+			CreatedBy: routerName, CreatedAt: t0.Add(-time.Minute), Status: "working",
+		}
+		sp.initWorkerRetryMapsLocked()
+		sp.workerTurnAt["wk-idle-done"] = t0.Add(-20 * time.Second)
+		sp.mu.Unlock()
+
+		if err := sp.Report("wk-idle-done", "Race fixed and verified."); err != nil {
+			t.Fatalf("Report: %v", err)
+		}
+		// Herdr reports "idle" (sitting at prompt) after the closing report.
+		setNow(t0.Add(2 * time.Second))
+		mock.setPane("wk-idle-done", "idle", "● Reported.\n› ")
+		sp.tick(ctx)
+
+		sp.mu.Lock()
+		st1 := sp.st.Workers["wk-idle-done"].Status
+		_, trackStillPresent := sp.workerReportState["wk-idle-done"]
+		sp.mu.Unlock()
+		if st1 != workerStatusDone {
+			t.Fatalf("status after closing report + herdr idle = %q, want done", st1)
+		}
+		if trackStillPresent {
+			t.Fatal("workerReportState should be cleared after closing report settles")
+		}
+
+		// Subsequent ticks where herdr continues reporting "idle" must NOT revert "done" -> "idle".
+		setNow(t0.Add(5 * time.Second))
+		sp.tick(ctx)
+		sp.mu.Lock()
+		st2 := sp.st.Workers["wk-idle-done"].Status
+		trigs := append([]*Trigger(nil), sp.st.Triggers...)
+		sp.mu.Unlock()
+		if st2 != workerStatusDone {
+			t.Fatalf("status on subsequent idle poll = %q, want sticky done", st2)
+		}
+		if len(trigs) != 1 || countFinishedTurnTriggers(trigs) != 0 {
+			t.Fatalf("expected only report trigger (no duplicate finished-a-turn), got %d: %+v", len(trigs), trigs)
+		}
+	})
+
+	t.Run("fast-turn starting or idle worker reporting before working tick still settles to done", func(t *testing.T) {
+		t.Parallel()
+		t0 := time.Date(2026, 12, 6, 10, 18, 0, 0, time.UTC)
+		var clockMu sync.Mutex
+		curNow := t0
+		setNow := func(ts time.Time) { clockMu.Lock(); curNow = ts; clockMu.Unlock() }
+
+		_, sp, mock := newWorkerErrTestEnv(t, []workerErrMockPane{
+			{name: "wk-fast-start", paneID: "w6:p1", wsID: "w6", kind: "claude", status: "idle", cwd: "/tmp", screen: "● Done.\n❯ "},
+			{name: "wk-fast-idle", paneID: "w7:p1", wsID: "w7", kind: "claude", status: "idle", cwd: "/tmp", screen: "● Done.\n❯ "},
+		})
+		sp.nowFn = func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return curNow }
+		sp.mu.Lock()
+		sp.st.Workers["wk-fast-start"] = &Worker{
+			Name: "wk-fast-start", Kind: "claude", Cwd: "/tmp", Task: "quick check",
+			Thread: mainThread, PaneID: "w6:p1", WorkspaceID: "w6",
+			CreatedBy: routerName, CreatedAt: t0.Add(-10 * time.Second), Status: workerStatusStarting,
+		}
+		sp.st.Workers["wk-fast-idle"] = &Worker{
+			Name: "wk-fast-idle", Kind: "claude", Cwd: "/tmp", Task: "quick follow-up",
+			Thread: mainThread, PaneID: "w7:p1", WorkspaceID: "w7",
+			CreatedBy: routerName, CreatedAt: t0.Add(-30 * time.Second), Status: workerStatusIdle,
+		}
+		sp.initWorkerRetryMapsLocked()
+		sp.workerTurnAt["wk-fast-start"] = t0.Add(-5 * time.Second)
+		sp.workerTurnAt["wk-fast-idle"] = t0.Add(-5 * time.Second)
+		sp.mu.Unlock()
+
+		if err := sp.Report("wk-fast-start", "Quick check complete."); err != nil {
+			t.Fatalf("Report fast-start: %v", err)
+		}
+		if err := sp.Report("wk-fast-idle", "Quick follow-up complete."); err != nil {
+			t.Fatalf("Report fast-idle: %v", err)
+		}
+
+		// Tick right away settles starting -> done; after fastSettleDelay settles idle -> done.
+		setNow(t0.Add(1 * time.Second))
+		sp.tick(ctx)
+		setNow(t0.Add(6 * time.Second))
+		sp.tick(ctx)
+
+		sp.mu.Lock()
+		stStart := sp.st.Workers["wk-fast-start"].Status
+		stIdle := sp.st.Workers["wk-fast-idle"].Status
+		_, trStart := sp.workerReportState["wk-fast-start"]
+		_, trIdle := sp.workerReportState["wk-fast-idle"]
+		sp.mu.Unlock()
+		if stStart != workerStatusDone || trStart {
+			t.Fatalf("wk-fast-start: status=%q hasReportState=%v, want done/false", stStart, trStart)
+		}
+		if stIdle != workerStatusDone || trIdle {
+			t.Fatalf("wk-fast-idle: status=%q hasReportState=%v, want done/false", stIdle, trIdle)
+		}
+
+		// Delivering a new follow-up prompt unsticks "done" on the next idle poll.
+		sp.mu.Lock()
+		follow := sp.ingestLocked("router", mainThread, routerName, "Run one more check", "", "wk-fast-idle", "")
+		sp.mu.Unlock()
+		sp.deliverWithLive(ctx, "wk-fast-idle", []*Trigger{follow}, nil, false)
+		setNow(t0.Add(7 * time.Second))
+		sp.tick(ctx)
+		sp.mu.Lock()
+		stAfterSend := sp.st.Workers["wk-fast-idle"].Status
+		sp.mu.Unlock()
+		if stAfterSend != workerStatusIdle {
+			t.Fatalf("status after follow-up delivery to done worker = %q, want idle", stAfterSend)
+		}
+		_ = mock
+	})
+
+	t.Run("parseReport preserves backwards compatibility and supports trailing worker flag", func(t *testing.T) {
+		t.Parallel()
+		b1, err := parseReport([]string{"All done"}, nil, true)
+		if err != nil || b1["worker"] != "" || b1["text"] != "All done" {
+			t.Fatalf("parseReport plain = (%+v, %v)", b1, err)
+		}
+		b2, err := parseReport([]string{"--worker", "wk-1", "Phase 1 done"}, nil, true)
+		if err != nil || b2["worker"] != "wk-1" || b2["text"] != "Phase 1 done" {
+			t.Fatalf("parseReport leading flag = (%+v, %v)", b2, err)
+		}
+		b3, err := parseReport([]string{"Phase 2 done", "--worker", "wk-2"}, nil, true)
+		if err != nil || b3["worker"] != "wk-2" || b3["text"] != "Phase 2 done" {
+			t.Fatalf("parseReport trailing flag = (%+v, %v)", b3, err)
+		}
+	})
 }
 
 func TestMidTurnReportFollowedByWorkTriggersTurnSettled(t *testing.T) {

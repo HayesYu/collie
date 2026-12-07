@@ -257,12 +257,16 @@ for (const [name, html] of [["web/index.html", htmlSrc], ["docs/demo/index.html"
 }
 
 for (const [name, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCssSrc]]) {
-  // #t30682: Older rows under content-visibility: auto MUST release paint containment on hover/focus/active bars
-  const cvLine = css.split("\n").find((l) => l.includes("#super-thread > :is(.say, .mine):nth-last-child(n+25)"));
-  assert.ok(cvLine, name + ": content-visibility selector for older main-chat rows must exist");
-  for (const guard of [":not(:hover)", ":not(:focus-within)", ":not(.has-claps)", ":not(.has-downvote)", ":not(.has-copy-open)", ":not(.in-active-thread)", ":not(:has(> .msg.show-time))"]) {
-    assert.ok(cvLine.includes(guard), name + ": #t30682 content-visibility selector must exclude " + guard + " so .msg-acts is never paint-clipped on jumped older messages");
-  }
+  // #t30682: Bounded #super-thread rows never apply content-visibility: auto (nor paint containment on .say/.mine),
+  // guaranteeing .msg-acts is never paint-clipped on jumped older messages and preventing collapse jitter.
+  assert.ok(
+    !/#super-thread[^{]*\{[^}]*content-visibility:\s*auto/s.test(css),
+    name + ": #super-thread rows must not use content-visibility: auto so .msg-acts is never paint-clipped or collapsed",
+  );
+  assert.ok(
+    css.includes("#super-thread > .say, #super-thread > .mine, #super-thread > .event { contain: layout style; }"),
+    name + ": #super-thread .say/.mine rows keep layout+style containment without paint clipping",
+  );
   assert.ok(css.includes(".chp-maint-fold"), name + ": popover secondary maintenance fold styled");
   assert.ok(css.includes(".wd-topic-btn") && css.includes(".wd-status-txt"), name + ": worker drawer topbar topic entry and single-line status styled");
 }

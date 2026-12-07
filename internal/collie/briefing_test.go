@@ -41,7 +41,17 @@ func TestRoutinesSettingsAPIAndBackwardsCompat(t *testing.T) {
 	t.Parallel()
 	sp, db, call := newPendingTestEnv(t)
 
-	// 1) GET /api/super/settings on fresh DB exposes all 4 official routines disabled with defaults.
+	// 1) GET /api/super/settings on fresh DB exposes all 4 official routines enabled with defaults,
+	//    while zero-value Settings{}.effectiveRoutines() still treats nil pointers as disabled.
+	{
+		zm, zw, zs, zp := (Settings{}).effectiveRoutines()
+		if zm.Enabled || zw.Enabled || zs.Enabled || zp.Enabled {
+			t.Fatalf("nil routine pointers must remain disabled in effectiveRoutines(): mb=%+v wr=%+v sf=%+v pc=%+v", zm, zw, zs, zp)
+		}
+		if zp.IntervalHours != 4 {
+			t.Fatalf("nil proactive_checkin fallback interval = %d, want 4", zp.IntervalHours)
+		}
+	}
 	rec := call("GET", "/api/super/settings", nil)
 	if rec.Code != 200 {
 		t.Fatalf("GET /api/super/settings = %d: %s", rec.Code, rec.Body.String())
@@ -52,19 +62,19 @@ func TestRoutinesSettingsAPIAndBackwardsCompat(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Settings.MorningBrief == nil || got.Settings.MorningBrief.Enabled || got.Settings.MorningBrief.At != "09:00" || got.Settings.MorningBrief.Day != "" {
-		t.Fatalf("default morning_brief = %+v, want disabled 09:00", got.Settings.MorningBrief)
+	if got.Settings.MorningBrief == nil || !got.Settings.MorningBrief.Enabled || got.Settings.MorningBrief.At != "09:00" || got.Settings.MorningBrief.Day != "" {
+		t.Fatalf("default morning_brief = %+v, want enabled 09:00", got.Settings.MorningBrief)
 	}
-	if got.Settings.WeeklyReview == nil || got.Settings.WeeklyReview.Enabled || got.Settings.WeeklyReview.Day != "mon" || got.Settings.WeeklyReview.At != "09:00" {
-		t.Fatalf("default weekly_review = %+v, want disabled mon 09:00", got.Settings.WeeklyReview)
+	if got.Settings.WeeklyReview == nil || !got.Settings.WeeklyReview.Enabled || got.Settings.WeeklyReview.Day != "mon" || got.Settings.WeeklyReview.At != "09:00" {
+		t.Fatalf("default weekly_review = %+v, want enabled mon 09:00", got.Settings.WeeklyReview)
 	}
-	if got.Settings.StaleFollow == nil || got.Settings.StaleFollow.Enabled || got.Settings.StaleFollow.At != "17:30" || got.Settings.StaleFollow.Day != "" {
-		t.Fatalf("default stale_follow = %+v, want disabled 17:30", got.Settings.StaleFollow)
+	if got.Settings.StaleFollow == nil || !got.Settings.StaleFollow.Enabled || got.Settings.StaleFollow.At != "17:30" || got.Settings.StaleFollow.Day != "" {
+		t.Fatalf("default stale_follow = %+v, want enabled 17:30", got.Settings.StaleFollow)
 	}
-	if got.Settings.ProactiveCheckin == nil || got.Settings.ProactiveCheckin.Enabled ||
+	if got.Settings.ProactiveCheckin == nil || !got.Settings.ProactiveCheckin.Enabled ||
 		got.Settings.ProactiveCheckin.StartAt != "09:00" || got.Settings.ProactiveCheckin.EndAt != "22:00" ||
-		got.Settings.ProactiveCheckin.IntervalHours != 3 || got.Settings.ProactiveCheckin.Prompt != "" {
-		t.Fatalf("default proactive_checkin = %+v, want disabled 09:00-22:00 every 3h", got.Settings.ProactiveCheckin)
+		got.Settings.ProactiveCheckin.IntervalHours != 4 || got.Settings.ProactiveCheckin.Prompt != "" {
+		t.Fatalf("default proactive_checkin = %+v, want enabled 09:00-22:00 every 4h", got.Settings.ProactiveCheckin)
 	}
 
 	// 2) POST /api/super/settings saves and normalizes custom schedules (including malformed fallbacks).
@@ -142,8 +152,8 @@ func TestRoutinesSettingsAPIAndBackwardsCompat(t *testing.T) {
 	if !afterInvalid.Settings.ProactiveCheckin.Enabled ||
 		afterInvalid.Settings.ProactiveCheckin.StartAt != "09:00" ||
 		afterInvalid.Settings.ProactiveCheckin.EndAt != "22:00" ||
-		afterInvalid.Settings.ProactiveCheckin.IntervalHours != 3 {
-		t.Fatalf("inverted proactive_checkin = %+v, want fallback 09:00-22:00 every 3h", afterInvalid.Settings.ProactiveCheckin)
+		afterInvalid.Settings.ProactiveCheckin.IntervalHours != 4 {
+		t.Fatalf("inverted proactive_checkin = %+v, want fallback 09:00-22:00 every 4h", afterInvalid.Settings.ProactiveCheckin)
 	}
 
 	// Restore custom proactive_checkin before legacy client test.
@@ -227,7 +237,13 @@ func TestMorningBriefZeroTokenGateSignalsAndDedup(t *testing.T) {
 	loc := time.FixedZone("CST", 8*3600)
 	sp, db, _ := newPendingTestEnv(t)
 
-	// Disabled by default: even with open tasks at 09:05, must do nothing.
+	// Explicitly disabled: even with open tasks at 09:05, must do nothing.
+	sp.mu.Lock()
+	sp.st.Settings.MorningBrief = &RoutineConfig{Enabled: false, At: "09:00"}
+	sp.st.Settings.WeeklyReview = &RoutineConfig{Enabled: false, Day: "mon", At: "09:00"}
+	sp.st.Settings.StaleFollow = &RoutineConfig{Enabled: false, At: "17:30"}
+	sp.st.Settings.ProactiveCheckin = &RoutineConfig{Enabled: false, StartAt: "09:00", EndAt: "22:00", IntervalHours: 4}
+	sp.mu.Unlock()
 	day1 := time.Date(2026, 11, 23, 9, 5, 0, 0, loc)
 	taskPath := filepath.Join(sp.memDir(), "tasks", "release-v1.md")
 	mustWriteFileWithMod(t, taskPath, "# Release v1\n- finish checks\n", day1.Add(-2*time.Hour))
@@ -696,13 +712,19 @@ func TestProactiveCheckinWindowGateSilenceAndCustomPrompt(t *testing.T) {
 	day1 := time.Date(2026, 12, 3, 10, 0, 0, 0, loc)
 	mustWriteFileWithMod(t, okrPath, "# Goals\n\n## O1 · Quality\n- `[ ]` **Ship mobile perf fix**：触发＝条件已就绪（索引合入后即可开工）。\n", day1.Add(-1*time.Hour))
 
-	// 1) Disabled by default: even inside 09:00-22:00 with a ready OKR item, must do nothing.
+	// 1) Explicitly disabled: even inside 09:00-22:00 with a ready OKR item, must do nothing.
+	sp.mu.Lock()
+	sp.st.Settings.MorningBrief = &RoutineConfig{Enabled: false, At: "09:00"}
+	sp.st.Settings.WeeklyReview = &RoutineConfig{Enabled: false, Day: "mon", At: "09:00"}
+	sp.st.Settings.StaleFollow = &RoutineConfig{Enabled: false, At: "17:30"}
+	sp.st.Settings.ProactiveCheckin = &RoutineConfig{Enabled: false, StartAt: "09:00", EndAt: "22:00", IntervalHours: 4}
+	sp.mu.Unlock()
 	sp.checkRoutinesAt(context.Background(), day1, nil, false)
 	if got := routineTriggers(sp, "routine:proactive_checkin"); len(got) != 0 {
 		t.Fatalf("disabled proactive_checkin unexpectedly triggered: %+v", got)
 	}
 
-	// 2) Enable proactive_checkin (default 09:00-22:00, every 3h); outside daytime window must not evaluate.
+	// 2) Enable proactive_checkin (09:00-22:00, every 3h); outside daytime window must not evaluate.
 	sp.mu.Lock()
 	sp.st.Settings.ProactiveCheckin = &RoutineConfig{Enabled: true, StartAt: "09:00", EndAt: "22:00", IntervalHours: 3}
 	sp.mu.Unlock()
@@ -716,15 +738,18 @@ func TestProactiveCheckinWindowGateSilenceAndCustomPrompt(t *testing.T) {
 		t.Fatalf("proactive_checkin should not evaluate outside window, got state %+v", rs)
 	}
 
-	// 3) Empty workspace inside daytime window -> silent skip (0 tokens) and cooldown recorded.
+	// 3) First in-window tick anchors cooldown baseline without firing (0 tokens, no spurious runs).
 	_ = os.Remove(okrPath)
 	t0900 := time.Date(2026, 12, 3, 9, 0, 0, 0, loc)
+	if proactiveDueAt(sp.st.Settings.ProactiveCheckin, routineState{}, t0900) {
+		t.Fatalf("proactiveDueAt must return false when prev.At is zero")
+	}
 	sp.checkRoutinesAt(context.Background(), t0900, nil, false)
 	if got := routineTriggers(sp, "routine:proactive_checkin"); len(got) != 0 {
-		t.Fatalf("empty workspace triggered proactive_checkin: %+v", got)
+		t.Fatalf("first in-window observation triggered proactive_checkin: %+v", got)
 	}
-	if rs := sp.loadRoutineState(routineProactiveCheckin); rs.Outcome != "skipped" || !rs.At.Equal(t0900) {
-		t.Fatalf("expected skipped state at 09:00, got %+v", rs)
+	if rs := sp.loadRoutineState(routineProactiveCheckin); rs.Outcome != "baseline" || !rs.At.Equal(t0900) || len(rs.Runs) != 0 {
+		t.Fatalf("expected baseline state at 09:00 with 0 runs, got %+v", rs)
 	}
 
 	// 4) Within 3h cooldown (11:30): even if ready OKR appears, does not re-evaluate until >=3h elapsed.
@@ -760,13 +785,23 @@ func TestProactiveCheckinWindowGateSilenceAndCustomPrompt(t *testing.T) {
 		"memory/tasks/*.md",
 		"memory/messages.md",
 		"1–2",
-		"Strict silence rule",
-		"stay strictly silent",
+		"Proactive nudge guideline",
+		"high-value progress",
+		"blocker or stalled item",
+		"timely next step",
+		"cross-task insight",
+		"stay silent when verification shows no substantive progress",
+		"routine/trivial churn",
 		"one fixed topic title with no date/time prefix",
 		"anti-duplicate `--opt` rule",
 	} {
 		if !strings.Contains(ts[0].Text, want) {
 			t.Fatalf("proactive_checkin prompt missing %q:\n%s", want, ts[0].Text)
+		}
+	}
+	for _, forbidden := range []string{"Strict silence rule", "stay strictly silent"} {
+		if strings.Contains(ts[0].Text, forbidden) {
+			t.Fatalf("proactive_checkin default prompt retained overly strict phrase %q:\n%s", forbidden, ts[0].Text)
 		}
 	}
 	if ts[0].Source != "system" || ts[0].Thread != mainThread || ts[0].From != "routine:proactive_checkin" {
@@ -839,10 +874,17 @@ func TestProactiveCheckinWindowGateSilenceAndCustomPrompt(t *testing.T) {
 		"Custom check-in instructions from the human:",
 		"Prioritize open PR reviews and release readiness checks.",
 		"release-check",
-		"Strict silence rule",
+		"Proactive nudge guideline",
+		"no substantive progress",
+		"routine/trivial churn",
 	} {
 		if !strings.Contains(ts[2].Text, want) {
 			t.Fatalf("custom prompt trigger missing %q:\n%s", want, ts[2].Text)
+		}
+	}
+	for _, forbidden := range []string{"Strict silence rule", "stay strictly silent"} {
+		if strings.Contains(ts[2].Text, forbidden) {
+			t.Fatalf("custom prompt retained overly strict phrase %q:\n%s", forbidden, ts[2].Text)
 		}
 	}
 
@@ -865,4 +907,511 @@ func TestProactiveCheckinWindowGateSilenceAndCustomPrompt(t *testing.T) {
 	} else if !strings.Contains(got[3].Text, "外部协作") {
 		t.Fatalf("collab trigger missing collaboration signal:\n%s", got[3].Text)
 	}
+}
+
+func TestBuildProactiveCheckinPromptBalancedCadence(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 7, 14, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	signals := []string{
+		"近期 worker 进展：api-fix[done]",
+		"近期 worker 进展：api-fix[done]",
+		"当前进行中任务（1 项）：release-check.md",
+	}
+
+	defPrompt := buildProactiveCheckinPrompt("", now, "", signals)
+	if strings.Count(defPrompt, "近期 worker 进展：api-fix[done]") != 1 {
+		t.Fatalf("duplicate signals were not compacted:\n%s", defPrompt)
+	}
+	for _, want := range []string{
+		"`collie reply`",
+		"Progress, loose ends & blockers",
+		"Concrete next moves & cross-task insights",
+		"Proactive nudge guideline: send 1 brief, scannable message",
+		"high-value progress",
+		"blocker or stalled item",
+		"timely next step",
+		"cross-task insight",
+		"no substantive progress, only routine/trivial churn",
+		"already covered recently in memory/messages.md",
+	} {
+		if !strings.Contains(defPrompt, want) {
+			t.Fatalf("default proactive prompt missing %q:\n%s", want, defPrompt)
+		}
+	}
+	for _, forbidden := range []string{"Strict silence rule", "stay strictly silent", "ONLY when"} {
+		if strings.Contains(defPrompt, forbidden) {
+			t.Fatalf("default proactive prompt must not contain overly strict %q:\n%s", forbidden, defPrompt)
+		}
+	}
+
+	customPrompt := buildProactiveCheckinPrompt("/usr/local/bin/collie", now, "Focus on release blockers and test flakes.", signals)
+	for _, want := range []string{
+		"Custom check-in instructions from the human:\nFocus on release blockers and test flakes.",
+		"`/usr/local/bin/collie reply`",
+		"Proactive nudge guideline: send 1 brief, scannable message",
+		"no substantive progress, only routine/trivial churn",
+	} {
+		if !strings.Contains(customPrompt, want) {
+			t.Fatalf("custom proactive prompt missing %q:\n%s", want, customPrompt)
+		}
+	}
+	for _, forbidden := range []string{"Strict silence rule", "stay strictly silent", "ONLY when"} {
+		if strings.Contains(customPrompt, forbidden) {
+			t.Fatalf("custom proactive prompt must not contain overly strict %q:\n%s", forbidden, customPrompt)
+		}
+	}
+}
+
+func TestMorningBriefPureChatGate(t *testing.T) {
+	t.Parallel()
+	loc := time.FixedZone("CST", 8*3600)
+	sp, _, _ := newPendingTestEnv(t)
+	now := time.Date(2026, 12, 7, 9, 5, 0, 0, loc)
+
+	// Empty workspace: silent skip.
+	if sig := sp.evalMorningBriefGate(now, time.Time{}); sig.Fired {
+		t.Fatalf("empty workspace must skip morning brief: %+v", sig)
+	}
+
+	// 1 casual greeting + Collie reply: must skip (no wake next morning after "你好").
+	sp.mu.Lock()
+	sp.st.Entries = append(sp.st.Entries,
+		&Entry{ID: sp.st.nextID("e"), Role: "user", Thread: mainThread, Text: "你好", At: now.Add(-12 * time.Hour)},
+		&Entry{ID: sp.st.nextID("e"), Role: "collie", Thread: mainThread, Text: "你好，有什么可以帮你的？", At: now.Add(-12*time.Hour + 5*time.Second)},
+	)
+	sp.mu.Unlock()
+	if sig := sp.evalMorningBriefGate(now, time.Time{}); sig.Fired {
+		t.Fatalf("single casual user message must not fire morning brief: %+v", sig)
+	}
+
+	// 2 user messages + 2 Collie replies: still below pure-chat threshold (3).
+	sp.mu.Lock()
+	sp.st.Entries = append(sp.st.Entries,
+		&Entry{ID: sp.st.nextID("e"), Role: "user", Thread: mainThread, Text: "测试一下", At: now.Add(-10 * time.Hour)},
+		&Entry{ID: sp.st.nextID("e"), Role: "collie", Thread: mainThread, Text: "收到。", At: now.Add(-10*time.Hour + 5*time.Second)},
+	)
+	sp.mu.Unlock()
+	if sig := sp.evalMorningBriefGate(now, time.Time{}); sig.Fired {
+		t.Fatalf("two user messages without substantive work must not fire morning brief: %+v", sig)
+	}
+
+	// 3rd user message within 24h: multi-turn conversation fires morning brief.
+	sp.mu.Lock()
+	sp.st.Entries = append(sp.st.Entries,
+		&Entry{ID: sp.st.nextID("e"), Role: "user", Thread: mainThread, Text: "帮我看看下周排期", At: now.Add(-8 * time.Hour)},
+	)
+	sp.mu.Unlock()
+	if sig := sp.evalMorningBriefGate(now, time.Time{}); !sig.Fired {
+		t.Fatalf("three user messages within 24h should fire morning brief")
+	}
+
+	// Clear chat and verify substantive open task fires even with 0 human messages.
+	sp.mu.Lock()
+	sp.st.Entries = nil
+	sp.mu.Unlock()
+	mustWriteFileWithMod(t, filepath.Join(sp.memDir(), "tasks", "ship-v2.md"), "# Ship v2\n- verify release\n", now.Add(-2*time.Hour))
+	if sig := sp.evalMorningBriefGate(now, time.Time{}); !sig.Fired {
+		t.Fatalf("open task must fire morning brief even with 0 human messages")
+	}
+}
+
+func TestProactiveCheckinDefaultOnGuardrails(t *testing.T) {
+	t.Parallel()
+	loc := time.FixedZone("CST", 8*3600)
+	sp, _, _ := newPendingTestEnv(t)
+
+	// Fresh install defaults: proactive_checkin is enabled with 4h interval (09:00-22:00).
+	_, _, _, pc := sp.st.Settings.effectiveRoutines()
+	if !pc.Enabled || pc.StartAt != "09:00" || pc.EndAt != "22:00" || pc.IntervalHours != 4 {
+		t.Fatalf("default proactive_checkin = %+v, want enabled 09:00-22:00 4h", pc)
+	}
+
+	// Disable the other 3 routines here so assertions isolate proactive_checkin cleanly.
+	sp.mu.Lock()
+	sp.st.Settings.MorningBrief = &RoutineConfig{Enabled: false, At: "09:00"}
+	sp.st.Settings.WeeklyReview = &RoutineConfig{Enabled: false, Day: "mon", At: "09:00"}
+	sp.st.Settings.StaleFollow = &RoutineConfig{Enabled: false, At: "17:30"}
+	sp.mu.Unlock()
+
+	// Guardrail 1: even when a user sends first chat AND a ready OKR exists right at 10:00,
+	// first in-window observation anchors baseline and MUST NOT wake immediately.
+	t1000 := time.Date(2026, 12, 7, 10, 0, 0, 0, loc)
+	okrPath := filepath.Join(sp.memDir(), "okr.md")
+	mustWriteFileWithMod(t, okrPath, "# Goals\n\n## O1 · Launch\n- `[ ]` **Ship CLI v2**：触发＝条件已就绪。\n", t1000.Add(-10*time.Minute))
+	sp.mu.Lock()
+	sp.st.Entries = append(sp.st.Entries, &Entry{
+		ID: sp.st.nextID("e"), Role: "user", Thread: mainThread, Text: "你好，刚装好 Collie", At: t1000,
+	})
+	sp.mu.Unlock()
+
+	if proactiveDueAt(pc, routineState{}, t1000) {
+		t.Fatalf("proactiveDueAt must return false when prev.At is zero")
+	}
+	sp.checkRoutinesAt(context.Background(), t1000, nil, false)
+	if got := routineTriggers(sp, "routine:proactive_checkin"); len(got) != 0 {
+		t.Fatalf("first chat must not immediately trigger proactive_checkin: %+v", got)
+	}
+	if rs := sp.loadRoutineState(routineProactiveCheckin); rs.Outcome != "baseline" || !rs.At.Equal(t1000) {
+		t.Fatalf("expected baseline anchor at 10:00, got %+v", rs)
+	}
+
+	// Still inside 4h cooldown at 10:05 and 13:59 -> must NOT trigger.
+	sp.checkRoutinesAt(context.Background(), t1000.Add(5*time.Minute), nil, false)
+	sp.checkRoutinesAt(context.Background(), t1000.Add(4*time.Hour-time.Minute), nil, false)
+	if got := routineTriggers(sp, "routine:proactive_checkin"); len(got) != 0 {
+		t.Fatalf("proactive_checkin bypassed 4h baseline cooldown: %+v", got)
+	}
+
+	// Guardrail 2: remove OKR so only plain human chat exists -> at 14:00 (4h later) MUST skip (0 tokens).
+	_ = os.Remove(okrPath)
+	t1400 := t1000.Add(4 * time.Hour)
+	sp.mu.Lock()
+	for i := 1; i <= 5; i++ {
+		sp.st.Entries = append(sp.st.Entries, &Entry{
+			ID: sp.st.nextID("e"), Role: "user", Thread: mainThread, Text: "随便聊聊", At: t1000.Add(time.Duration(i) * 20 * time.Minute),
+		})
+	}
+	sp.mu.Unlock()
+	sp.checkRoutinesAt(context.Background(), t1400, nil, false)
+	if got := routineTriggers(sp, "routine:proactive_checkin"); len(got) != 0 {
+		t.Fatalf("pure chat without tasks/okr/workers/collab must not trigger proactive_checkin: %+v", got)
+	}
+	if rs := sp.loadRoutineState(routineProactiveCheckin); rs.Outcome != "skipped" || !rs.At.Equal(t1400) {
+		t.Fatalf("expected skipped state at 14:00 for pure chat, got %+v", rs)
+	}
+
+	// Guardrail 3: substantive work signal (worker completion) fires cleanly after next 4h cooldown (18:00).
+	t1800 := t1400.Add(4 * time.Hour)
+	sp.mu.Lock()
+	sp.st.Workers["build-check"] = &Worker{
+		Name: "build-check", Label: "回归测试", Status: "done", Ended: true,
+		CreatedAt: t1400.Add(30 * time.Minute), ReportAt: t1400.Add(45 * time.Minute),
+	}
+	sp.mu.Unlock()
+	sp.checkRoutinesAt(context.Background(), t1800, nil, false)
+	if got := routineTriggers(sp, "routine:proactive_checkin"); len(got) != 1 {
+		t.Fatalf("expected 1 trigger at 18:00 for substantive worker signal, got %d", len(got))
+	} else if !strings.Contains(got[0].Text, "build-check") {
+		t.Fatalf("18:00 trigger missing worker detail:\n%s", got[0].Text)
+	}
+}
+
+func TestDefaultRoutinesInitAndMigrationV1(t *testing.T) {
+	t.Parallel()
+	loc := time.FixedZone("CST", 8*3600)
+
+	openFreshDB := func(t *testing.T) (*Super, string) {
+		t.Helper()
+		dir := t.TempDir()
+		db, err := openDB(filepath.Join(dir, "herd.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		st, err := initState(db, dir, defaultSettings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &Server{token: "test-tok", home: dir}
+		sp := &Super{s: srv, db: db, dir: dir, st: st, subs: map[chan struct{}]bool{}}
+		return sp, dir
+	}
+
+	t.Run("fresh_empty_db_enables_all_four_and_empty_gates_skip", func(t *testing.T) {
+		t.Parallel()
+		sp, _ := openFreshDB(t)
+		mb, wr, sf, pc := sp.st.Settings.effectiveRoutines()
+		if !mb.Enabled || mb.At != "09:00" {
+			t.Fatalf("fresh morning_brief = %+v, want enabled 09:00", mb)
+		}
+		if !wr.Enabled || wr.Day != "mon" || wr.At != "09:00" {
+			t.Fatalf("fresh weekly_review = %+v, want enabled mon 09:00", wr)
+		}
+		if !sf.Enabled || sf.At != "17:30" {
+			t.Fatalf("fresh stale_follow = %+v, want enabled 17:30", sf)
+		}
+		if !pc.Enabled || pc.StartAt != "09:00" || pc.EndAt != "22:00" || pc.IntervalHours != 4 {
+			t.Fatalf("fresh proactive_checkin = %+v, want enabled 09:00-22:00 4h", pc)
+		}
+		if sp.st.Settings.DreamAt != "" {
+			t.Fatalf("fresh dream_at = %q, want empty (default 04:00)", sp.st.Settings.DreamAt)
+		}
+		var flag string
+		if err := sp.db.QueryRow(`SELECT v FROM kv WHERE k=?`, routinesDefaultOnV1KVKey).Scan(&flag); err != nil || flag != "1" {
+			t.Fatalf("kv[%s] = %q err=%v, want 1", routinesDefaultOnV1KVKey, flag, err)
+		}
+
+		// Empty workspace: all 4 pure-Go gates skip 100% (0 tokens, 0 triggers).
+		mon0905 := time.Date(2026, 12, 7, 9, 5, 0, 0, loc)
+		mon1735 := time.Date(2026, 12, 7, 17, 35, 0, 0, loc)
+		if sig := sp.evalMorningBriefGate(mon0905, time.Time{}); sig.Fired {
+			t.Fatalf("empty fresh DB fired morning brief gate: %+v", sig)
+		}
+		if sig := sp.evalWeeklyReviewGate(mon0905); sig.Fired {
+			t.Fatalf("empty fresh DB fired weekly review gate: %+v", sig)
+		}
+		if sig := sp.evalStaleFollowGate(mon1735); sig.Fired {
+			t.Fatalf("empty fresh DB fired stale follow gate: %+v", sig)
+		}
+		if sig, _ := sp.evalProactiveCheckinGate(mon1735, pc, routineState{At: mon0905}); sig.Fired {
+			t.Fatalf("empty fresh DB fired proactive check-in gate: %+v", sig)
+		}
+		sp.checkRoutinesAt(context.Background(), mon0905, nil, false)
+		sp.checkRoutinesAt(context.Background(), mon1735, nil, false)
+		if got := routineTriggers(sp, ""); len(got) != 0 {
+			t.Fatalf("empty fresh DB must fire 0 triggers across all 4 routines, got %d: %+v", len(got), got)
+		}
+	})
+
+	t.Run("legacy_nil_routines_auto_enabled_once", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		db, err := openDB(filepath.Join(dir, "herd.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		// Legacy settings row omitting all 4 routine fields.
+		raw := `{"router_kind":"claude","worker_kind":"codex","worker_cwd":"~","notify_level":"quiet","reply_chars":200}`
+		if _, err := db.Exec(`INSERT INTO kv(k,v) VALUES('settings',?)`, raw); err != nil {
+			t.Fatal(err)
+		}
+
+		// loadState keeps nil -> disabled via effectiveRoutines() without mutating.
+		loaded, err := loadState(db, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if loaded.Settings.MorningBrief != nil || loaded.Settings.WeeklyReview != nil ||
+			loaded.Settings.StaleFollow != nil || loaded.Settings.ProactiveCheckin != nil {
+			t.Fatalf("loadState must keep omitted legacy routine pointers nil: %+v", loaded.Settings)
+		}
+		lm, lw, ls, lp := loaded.Settings.effectiveRoutines()
+		if lm.Enabled || lw.Enabled || ls.Enabled || lp.Enabled {
+			t.Fatalf("effectiveRoutines on nil legacy settings must return disabled")
+		}
+
+		// initState applies routines_default_on_v1 once.
+		st, err := initState(db, dir, func(string) Settings {
+			t.Fatal("detector must not run on existing DB")
+			return Settings{}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mb, wr, sf, pc := st.Settings.effectiveRoutines()
+		if !mb.Enabled || !wr.Enabled || !sf.Enabled || !pc.Enabled || pc.IntervalHours != 4 {
+			t.Fatalf("expected all 4 enabled (proactive 4h) after migration, got mb=%+v wr=%+v sf=%+v pc=%+v", mb, wr, sf, pc)
+		}
+		if st.Settings.WorkerKind != "codex" {
+			t.Fatalf("migration altered unrelated settings: %+v", st.Settings)
+		}
+	})
+
+	t.Run("legacy_model_save_default_false_without_history_auto_enabled", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		db, err := openDB(filepath.Join(dir, "herd.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		// Simulates an active old user who switched models/notify so the frontend
+		// wrote back GET /api/super/settings's default-off snapshot (interval_hours=3)
+		// without ever enabling or running any routine (no routine_state_* rows in kv).
+		raw := `{"router_kind":"antigravity","router_model":"gemini-4-neon-medium","worker_kind":"codex","worker_cwd":"~","notify_level":"normal","reply_chars":240,"morning_brief":{"enabled":false,"at":"09:00"},"weekly_review":{"enabled":false,"day":"mon","at":"09:00"},"stale_follow":{"enabled":false,"at":"17:30"},"proactive_checkin":{"enabled":false,"start_at":"09:00","end_at":"22:00","interval_hours":3}}`
+		if _, err := db.Exec(`INSERT INTO kv(k,v) VALUES('settings',?)`, raw); err != nil {
+			t.Fatal(err)
+		}
+
+		st, err := initState(db, dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mb, wr, sf, pc := st.Settings.effectiveRoutines()
+		if !mb.Enabled || mb.At != "09:00" ||
+			!wr.Enabled || wr.Day != "mon" || wr.At != "09:00" ||
+			!sf.Enabled || sf.At != "17:30" ||
+			!pc.Enabled || pc.StartAt != "09:00" || pc.EndAt != "22:00" || pc.IntervalHours != 4 {
+			t.Fatalf("passively-written factory defaults should auto-enable (proactive upgraded to 4h), got mb=%+v wr=%+v sf=%+v pc=%+v", mb, wr, sf, pc)
+		}
+		if st.Settings.RouterModel != "gemini-4-neon-medium" || st.Settings.NotifyLevel != "normal" {
+			t.Fatalf("unrelated user settings altered: %+v", st.Settings)
+		}
+	})
+
+	t.Run("legacy_previously_run_then_disabled_stays_off", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		db, err := openDB(filepath.Join(dir, "herd.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		// User previously ran morning_brief and proactive_checkin (so routine_state_* exists)
+		// and later manually disabled them; weekly_review and stale_follow were never touched.
+		raw := `{"router_kind":"claude","worker_kind":"claude","worker_cwd":"~","notify_level":"quiet","reply_chars":200,"morning_brief":{"enabled":false,"at":"09:00"},"weekly_review":{"enabled":false,"day":"mon","at":"09:00"},"stale_follow":{"enabled":false,"at":"17:30"},"proactive_checkin":{"enabled":false,"start_at":"09:00","end_at":"22:00","interval_hours":3}}`
+		if _, err := db.Exec(`INSERT INTO kv(k,v) VALUES('settings',?)`, raw); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO kv(k,v) VALUES('routine_state_morning_brief',?)`, `{"date":"2026-12-01","outcome":"triggered"}`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO kv(k,v) VALUES('routine_state_proactive_checkin',?)`, `{"date":"2026-12-01","outcome":"skipped"}`); err != nil {
+			t.Fatal(err)
+		}
+
+		st, err := initState(db, dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mb, wr, sf, pc := st.Settings.effectiveRoutines()
+		if mb.Enabled {
+			t.Fatalf("morning_brief with prior routine_state must remain disabled: %+v", mb)
+		}
+		if pc.Enabled || pc.IntervalHours != 3 {
+			t.Fatalf("proactive_checkin with prior routine_state must remain disabled with original interval 3: %+v", pc)
+		}
+		if !wr.Enabled || !sf.Enabled {
+			t.Fatalf("untouched weekly_review and stale_follow should auto-enable: wr=%+v sf=%+v", wr, sf)
+		}
+	})
+
+	t.Run("legacy_customized_then_disabled_stays_off", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		db, err := openDB(filepath.Join(dir, "herd.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		// Non-default schedules/prompts disabled without routine_state_* must remain strictly off.
+		raw := `{"router_kind":"claude","worker_kind":"claude","worker_cwd":"~","notify_level":"quiet","reply_chars":200,"morning_brief":{"enabled":false,"at":"08:30"},"weekly_review":{"enabled":false,"day":"fri","at":"09:00"},"stale_follow":{"enabled":false,"at":"18:00"},"proactive_checkin":{"enabled":false,"start_at":"09:00","end_at":"22:00","interval_hours":3,"prompt":"Only review open PRs"}}`
+		if _, err := db.Exec(`INSERT INTO kv(k,v) VALUES('settings',?)`, raw); err != nil {
+			t.Fatal(err)
+		}
+
+		st, err := initState(db, dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mb, wr, sf, pc := st.Settings.effectiveRoutines()
+		if mb.Enabled || mb.At != "08:30" {
+			t.Fatalf("customized disabled morning_brief overwritten: %+v", mb)
+		}
+		if wr.Enabled || wr.Day != "fri" {
+			t.Fatalf("customized disabled weekly_review overwritten: %+v", wr)
+		}
+		if sf.Enabled || sf.At != "18:00" {
+			t.Fatalf("customized disabled stale_follow overwritten: %+v", sf)
+		}
+		if pc.Enabled || pc.Prompt != "Only review open PRs" {
+			t.Fatalf("customized disabled proactive_checkin overwritten: %+v", pc)
+		}
+	})
+
+	t.Run("legacy_active_custom_timer_collision_guard", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		db, err := openDB(filepath.Join(dir, "herd.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		raw := `{"router_kind":"claude","worker_kind":"claude","worker_cwd":"~","notify_level":"quiet","reply_chars":200}`
+		if _, err := db.Exec(`INSERT INTO kv(k,v) VALUES('settings',?)`, raw); err != nil {
+			t.Fatal(err)
+		}
+		tmMorning, _ := json.Marshal(&Timer{ID: "tm1", Spec: "daily 09:00", Text: "每天汇总一份每日晨报发给我", Enabled: true})
+		tmWeekly, _ := json.Marshal(&Timer{ID: "tm2", Spec: "weekly fri 18:00", Text: "Send weekly review summary", Enabled: true})
+		if _, err := db.Exec(`INSERT INTO timers(id,data) VALUES('tm1',?),('tm2',?)`, string(tmMorning), string(tmWeekly)); err != nil {
+			t.Fatal(err)
+		}
+
+		st, err := initState(db, dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mb, wr, sf, pc := st.Settings.effectiveRoutines()
+		if mb.Enabled {
+			t.Fatalf("morning_brief must skip auto-enable when an active custom morning brief timer exists: %+v", mb)
+		}
+		if wr.Enabled {
+			t.Fatalf("weekly_review must skip auto-enable when an active custom weekly review timer exists: %+v", wr)
+		}
+		if !sf.Enabled || !pc.Enabled || pc.IntervalHours != 4 {
+			t.Fatalf("non-colliding stale_follow & proactive_checkin should still auto-enable: sf=%+v pc=%+v", sf, pc)
+		}
+
+		// Verify disabled custom morning timer + active unrelated timer do NOT block auto-enable.
+		dir2 := t.TempDir()
+		db2, err := openDB(filepath.Join(dir2, "herd.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db2.Close()
+		if _, err := db2.Exec(`INSERT INTO kv(k,v) VALUES('settings',?)`, raw); err != nil {
+			t.Fatal(err)
+		}
+		tmDisabled, _ := json.Marshal(&Timer{ID: "tm1", Spec: "daily 09:00", Text: "每日晨报", Enabled: false})
+		tmUnrelated, _ := json.Marshal(&Timer{ID: "tm2", Spec: "daily 09:00", Text: "检查 CI 构建状态", Enabled: true})
+		if _, err := db2.Exec(`INSERT INTO timers(id,data) VALUES('tm1',?),('tm2',?)`, string(tmDisabled), string(tmUnrelated)); err != nil {
+			t.Fatal(err)
+		}
+		st2, err := initState(db2, dir2, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mb2, wr2, _, _ := st2.Settings.effectiveRoutines()
+		if !mb2.Enabled || !wr2.Enabled {
+			t.Fatalf("disabled or unrelated custom timers must not block migration: mb=%+v wr=%+v", mb2, wr2)
+		}
+	})
+
+	t.Run("second_boot_never_reruns_migration", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		db, err := openDB(filepath.Join(dir, "herd.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		// 1st boot on legacy nil DB runs migration and writes kv marker.
+		raw := `{"router_kind":"claude","worker_kind":"claude","worker_cwd":"~","notify_level":"quiet","reply_chars":200}`
+		if _, err := db.Exec(`INSERT INTO kv(k,v) VALUES('settings',?)`, raw); err != nil {
+			t.Fatal(err)
+		}
+		st1, err := initState(db, dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mb, _, _, _ := st1.Settings.effectiveRoutines(); !mb.Enabled {
+			t.Fatalf("expected first boot migration to enable morning_brief")
+		}
+
+		// User manually turns all 4 off afterwards (even with factory defaults & no routine_state_*).
+		st1.Settings.MorningBrief = &RoutineConfig{Enabled: false, At: "09:00"}
+		st1.Settings.WeeklyReview = &RoutineConfig{Enabled: false, Day: "mon", At: "09:00"}
+		st1.Settings.StaleFollow = &RoutineConfig{Enabled: false, At: "17:30"}
+		st1.Settings.ProactiveCheckin = &RoutineConfig{Enabled: false, StartAt: "09:00", EndAt: "22:00", IntervalHours: 3}
+		if err := saveState(db, st1, nil); err != nil {
+			t.Fatal(err)
+		}
+
+		// 2nd boot must respect routines_default_on_v1 marker and keep all 4 off permanently.
+		st2, err := initState(db, dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mb, wr, sf, pc := st2.Settings.effectiveRoutines()
+		if mb.Enabled || wr.Enabled || sf.Enabled || pc.Enabled {
+			t.Fatalf("second boot re-enabled routines after user disabled them: mb=%+v wr=%+v sf=%+v pc=%+v", mb, wr, sf, pc)
+		}
+	})
 }

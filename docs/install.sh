@@ -391,23 +391,29 @@ check_herdr() {
     return 0
   fi
   if ! "$hb" status 2>/dev/null | grep -q "status: running"; then
-    # Collie needs herdr's server (its socket), not a terminal UI.
-    herdr_path=$PATH
-    if [ "$os" = darwin ] && ! command -v codex >/dev/null 2>&1; then
-      for apps in "$HOME/Applications" /Applications; do
-        dir="$apps/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS"
-        if [ -f "$dir/codex" ] && [ -x "$dir/codex" ]; then
-          herdr_path="${herdr_path:+$herdr_path:}$dir"
-          break
-        fi
-      done
-    fi
-    PATH="$herdr_path" nohup "$hb" server >/dev/null 2>&1 </dev/null &
-    sleep 2
-    if "$hb" status 2>/dev/null | grep -q "status: running"; then
-      step "已在后台启动 herdr 服务端（herdr server）；之后运行 herdr 会直接接上它"
+    if [ "$os" = linux ] && has_systemd_user; then
+      # Avoid racing ahead of Collie with a bare `nohup herdr server &` that
+      # would bypass Collie's memory-guarded systemd-run --user --scope.
+      step "检测到 systemd 用户服务：herdr 服务端将由 Collie 在独立 systemd scope 内按需自动拉起"
     else
-      warn "herdr 服务端没起来：运行一次 herdr 或 herdr server（Collie 连的是它的 socket）。"
+      # Collie needs herdr's server (its socket), not a terminal UI.
+      herdr_path=$PATH
+      if [ "$os" = darwin ] && ! command -v codex >/dev/null 2>&1; then
+        for apps in "$HOME/Applications" /Applications; do
+          dir="$apps/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS"
+          if [ -f "$dir/codex" ] && [ -x "$dir/codex" ]; then
+            herdr_path="${herdr_path:+$herdr_path:}$dir"
+            break
+          fi
+        done
+      fi
+      PATH="$herdr_path" nohup "$hb" server >/dev/null 2>&1 </dev/null &
+      sleep 2
+      if "$hb" status 2>/dev/null | grep -q "status: running"; then
+        step "已在后台启动 herdr 服务端（herdr server）；之后运行 herdr 会直接接上它"
+      else
+        warn "herdr 服务端没起来：运行一次 herdr 或 herdr server（Collie 连的是它的 socket）。"
+      fi
     fi
   fi
   st=$("$hb" integration status 2>/dev/null) || return 0

@@ -16,7 +16,7 @@ import (
 
 func TestBundleFSCompliance(t *testing.T) {
 	t.Parallel()
-	if err := fstest.TestFS(FS, "index.html", "app.js", "app.css", "i18n.js", "cache.js", "quota.js", "quota.css", AppJSFiles[0], AppCSSFiles[0]); err != nil {
+	if err := fstest.TestFS(FS, "index.html", "app.js", "app.css", "i18n.js", "cache.js", "quota.js", "quota.css", "share-card.js", "share-card.css", AppJSFiles[0], AppCSSFiles[0]); err != nil {
 		t.Fatalf("fstest.TestFS(web.FS): %v", err)
 	}
 }

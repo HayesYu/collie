@@ -1,0 +1,2666 @@
+/* Collie — Chat Message Share Card Studio (Standalone zero-dependency module)
+   Pure frontend Canvas 2D 2x Retina renderer with true pixel redaction,
+   context switching (with-q / reply-only / multi), auto-sanitization,
+   scannable ISO 18004 QR footer, 6 official coats x light/dark sync,
+   and Safari-safe synchronous ClipboardItem + fallback PNG preview.
+   Bridged with app.js via window.__collieShareCard. */
+(() => {
+  "use strict";
+
+  const REPO_URL = "https://github.com/lihuanyu0w0/collie";
+  const REPO_DISPLAY = "github.com/lihuanyu0w0/collie";
+  const MAX_MULTI_SELECT = 8;
+  const MAX_MULTI_CANDIDATES = 12;
+  const MAX_CODE_LINES = 44;
+  const SAFARI_MAX_CANVAS_AREA = 16000000;
+
+  const $ = (s, el = document) => (el && typeof el.querySelector === "function" ? el.querySelector(s) : null);
+  const $$ = (s, el = document) => (el && typeof el.querySelectorAll === "function" ? Array.from(el.querySelectorAll(s)) : []);
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+  const interp = (tpl, vars) => (!vars ? String(tpl ?? "") : String(tpl ?? "").replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (vars[k] !== undefined && vars[k] !== null ? String(vars[k]) : m)));
+  const tr = (key, fallback, vars) => (typeof window !== "undefined" && window.CollieI18n ? window.CollieI18n.t(key, vars, fallback) : interp(fallback, vars));
+  const curLang = () => (typeof window !== "undefined" && window.CollieI18n ? window.CollieI18n.getLang() : "zh");
+
+  const COLLIE_MARK_PATHS = [
+    "M9.5 31.5c6.5-1.4 12-3.2 17-6.2 2.6-3 5.2-5 8.4-5.9L38.4 10l6.4 10.4c4.6 3.2 7.2 8.4 7.4 14.6.2 3.6 1.4 6 2.8 8.2-1.6 1.4-2.4 3.4-2.4 5.8 0 2.2-.6 4-1.6 5.6",
+    "M38.4 10l-3.6 3.2",
+    "M9.5 31.5c1.2 2.6 4.6 4 10 4 3.4 0 6.4 1 8.8 3",
+    "M28.3 38.5c-.4 2.8.6 4.6 2.6 5.8-.8 2.2-.2 4.2 1.8 5.6-.2 1.8.4 3.2 1.6 4.4",
+    "M37 37c2 2.4 2.6 5.2 2 8.4M44 35c2.2 2.6 3 5.6 2.4 9",
+  ];
+  const COLLIE_SVG = `<svg viewBox="0 0 64 64" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">${COLLIE_MARK_PATHS.map((d) => `<path d="${d}"/>`).join("")}</g><circle cx="30.6" cy="26.2" r="1.5" fill="currentColor"/><circle cx="10" cy="31.6" r="1.85" fill="currentColor"/></svg>`;
+  const STEP_DONE_SVG = `<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.4 6.2 5 8.8 9.7 3.6"/></svg>`;
+  const STEP_ERR_SVG = `<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 3.1v3.4"/><circle cx="6" cy="9" r=".8" fill="currentColor" stroke="none"/></svg>`;
+
+  /* ──────────────────────────────────────────────────────────────────────────
+     1. Real ISO/IEC 18004 QR Code Generator (Version 1–4, EC Level L, Byte)
+        100% pure JS, zero dependencies, genuinely scannable by phone cameras.
+     ────────────────────────────────────────────────────────────────────────── */
+  const GF_EXP = new Uint8Array(512);
+  const GF_LOG = new Uint8Array(256);
+  (() => {
+    let x = 1;
+    for (let i = 0; i < 255; i++) {
+      GF_EXP[i] = x;
+      GF_LOG[x] = i;
+      x <<= 1;
+      if (x & 0x100) x ^= 0x11d;
+    }
+    for (let i = 255; i < 512; i++) GF_EXP[i] = GF_EXP[i - 255];
+  })();
+
+  function gfMul(a, b) {
+    if (a === 0 || b === 0) return 0;
+    return GF_EXP[GF_LOG[a] + GF_LOG[b]];
+  }
+
+  function rsGeneratorPoly(degree) {
+    let poly = [1];
+    for (let i = 0; i < degree; i++) {
+      const next = new Array(poly.length + 1).fill(0);
+      const factor = GF_EXP[i];
+      for (let j = 0; j < poly.length; j++) {
+        next[j] ^= poly[j];
+        next[j + 1] ^= gfMul(poly[j], factor);
+      }
+      poly = next;
+    }
+    return poly;
+  }
+
+  function rsRemainder(data, ecLen) {
+    const gen = rsGeneratorPoly(ecLen);
+    const rem = new Uint8Array(ecLen);
+    for (let i = 0; i < data.length; i++) {
+      const factor = data[i] ^ rem[0];
+      for (let j = 0; j < ecLen - 1; j++) rem[j] = rem[j + 1];
+      rem[ecLen - 1] = 0;
+      if (factor !== 0) {
+        for (let j = 0; j < ecLen; j++) {
+          rem[j] ^= gfMul(gen[j + 1], factor);
+        }
+      }
+    }
+    return rem;
+  }
+
+  const QR_VERSIONS_L = [
+    { ver: 1, size: 21, dataCW: 19, ecCW: 7, maxBytes: 17, align: [] },
+    { ver: 2, size: 25, dataCW: 34, ecCW: 10, maxBytes: 32, align: [18] },
+    { ver: 3, size: 29, dataCW: 55, ecCW: 15, maxBytes: 53, align: [22] },
+    { ver: 4, size: 33, dataCW: 80, ecCW: 20, maxBytes: 78, align: [26] },
+  ];
+
+  function encodeUtf8Bytes(str) {
+    const s = String(str ?? "");
+    if (typeof TextEncoder === "function") return Array.from(new TextEncoder().encode(s));
+    const out = [];
+    for (let i = 0; i < s.length; i++) {
+      let c = s.charCodeAt(i);
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+      else out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+    }
+    return out;
+  }
+
+  function qrMaskBit(mask, r, c) {
+    switch (mask) {
+      case 0: return (r + c) % 2 === 0;
+      case 1: return r % 2 === 0;
+      case 2: return c % 3 === 0;
+      case 3: return (r + c) % 3 === 0;
+      case 4: return (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0;
+      case 5: return ((r * c) % 2) + ((r * c) % 3) === 0;
+      case 6: return (((r * c) % 2) + ((r * c) % 3)) % 2 === 0;
+      case 7: return (((r + c) % 2) + ((r * c) % 3)) % 2 === 0;
+      default: return false;
+    }
+  }
+
+  function qrFormatBitsL(mask) {
+    const data5 = (0b01 << 3) | (mask & 7);
+    let rem = data5 << 10;
+    for (let b = 14; b >= 10; b--) {
+      if ((rem >> b) & 1) rem ^= (0x537 << (b - 10));
+    }
+    return ((data5 << 10) | rem) ^ 0x5412;
+  }
+
+  function qrWriteFormat(grid, N, fmt) {
+    const bit = (i) => (fmt >> i) & 1;
+    // Copy 1 (top-left finder perimeter)
+    for (let i = 0; i <= 5; i++) grid[8][i] = bit(14 - i);
+    grid[8][7] = bit(8);
+    grid[8][8] = bit(7);
+    grid[7][8] = bit(6);
+    for (let i = 0; i <= 5; i++) grid[5 - i][8] = bit(5 - i);
+    // Copy 2 (bottom-left & top-right)
+    for (let i = 0; i < 7; i++) grid[N - 1 - i][8] = bit(14 - i);
+    for (let i = 0; i < 8; i++) grid[8][N - 8 + i] = bit(7 - i);
+  }
+
+  function qrPenalty(grid, N) {
+    let score = 0;
+    // Rule 1: runs of 5+ same-color modules
+    for (let r = 0; r < N; r++) {
+      let run = 1;
+      for (let c = 1; c < N; c++) {
+        if (grid[r][c] === grid[r][c - 1]) {
+          run++;
+          if (run === 5) score += 3;
+          else if (run > 5) score += 1;
+        } else {
+          run = 1;
+        }
+      }
+    }
+    for (let c = 0; c < N; c++) {
+      let run = 1;
+      for (let r = 1; r < N; r++) {
+        if (grid[r][c] === grid[r - 1][c]) {
+          run++;
+          if (run === 5) score += 3;
+          else if (run > 5) score += 1;
+        } else {
+          run = 1;
+        }
+      }
+    }
+    // Rule 2: 2x2 blocks
+    for (let r = 0; r < N - 1; r++) {
+      for (let c = 0; c < N - 1; c++) {
+        const v = grid[r][c];
+        if (v === grid[r][c + 1] && v === grid[r + 1][c] && v === grid[r + 1][c + 1]) score += 3;
+      }
+    }
+    // Rule 3: finder-like 1:1:3:1:1 patterns
+    const matchFinderRun = (arr, idx) => {
+      const p1 = arr[idx] === 1 && arr[idx + 1] === 0 && arr[idx + 2] === 1 && arr[idx + 3] === 1 && arr[idx + 4] === 1 && arr[idx + 5] === 0 && arr[idx + 6] === 1;
+      if (!p1) return false;
+      const leftW = idx >= 4 && !arr[idx - 1] && !arr[idx - 2] && !arr[idx - 3] && !arr[idx - 4];
+      const rightW = idx + 10 < N && !arr[idx + 7] && !arr[idx + 8] && !arr[idx + 9] && !arr[idx + 10];
+      return leftW || rightW;
+    };
+    for (let r = 0; r < N; r++) {
+      for (let c = 0; c <= N - 7; c++) if (matchFinderRun(grid[r], c)) score += 40;
+    }
+    const colArr = new Uint8Array(N);
+    for (let c = 0; c < N; c++) {
+      for (let r = 0; r < N; r++) colArr[r] = grid[r][c];
+      for (let r = 0; r <= N - 7; r++) if (matchFinderRun(colArr, r)) score += 40;
+    }
+    // Rule 4: dark/light balance
+    let dark = 0;
+    for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) dark += grid[r][c];
+    const pct = (dark * 100) / (N * N);
+    score += Math.floor(Math.abs(pct - 50) / 5) * 10;
+    return score;
+  }
+
+  const qrMatrixCache = new Map();
+
+  function buildQrMatrix(text) {
+    const key = String(text ?? "");
+    if (qrMatrixCache.has(key)) return qrMatrixCache.get(key);
+
+    let bytes = encodeUtf8Bytes(key);
+    let spec = QR_VERSIONS_L.find((v) => bytes.length <= v.maxBytes);
+    if (!spec) {
+      spec = QR_VERSIONS_L[QR_VERSIONS_L.length - 1];
+      bytes = bytes.slice(0, spec.maxBytes);
+    }
+
+    const N = spec.size;
+    const bits = [];
+    const pushBits = (val, len) => {
+      for (let i = len - 1; i >= 0; i--) bits.push((val >> i) & 1);
+    };
+    pushBits(0b0100, 4); // Byte mode
+    pushBits(bytes.length, 8);
+    for (let i = 0; i < bytes.length; i++) pushBits(bytes[i], 8);
+    const maxDataBits = spec.dataCW * 8;
+    const termLen = Math.min(4, maxDataBits - bits.length);
+    for (let i = 0; i < termLen; i++) bits.push(0);
+    while (bits.length % 8 !== 0) bits.push(0);
+
+    const dataCW = new Uint8Array(spec.dataCW);
+    let cwIdx = 0;
+    for (let i = 0; i < bits.length; i += 8) {
+      let b = 0;
+      for (let k = 0; k < 8; k++) b = (b << 1) | bits[i + k];
+      dataCW[cwIdx++] = b;
+    }
+    const padBytes = [0xec, 0x11];
+    let padI = 0;
+    while (cwIdx < spec.dataCW) {
+      dataCW[cwIdx++] = padBytes[padI & 1];
+      padI++;
+    }
+
+    const ecCW = rsRemainder(dataCW, spec.ecCW);
+    const allCW = new Uint8Array(spec.dataCW + spec.ecCW);
+    allCW.set(dataCW, 0);
+    allCW.set(ecCW, spec.dataCW);
+
+    const base = Array.from({ length: N }, () => new Uint8Array(N));
+    const reserved = Array.from({ length: N }, () => new Uint8Array(N));
+
+    const placeFinder = (r0, c0) => {
+      for (let r = -1; r <= 7; r++) {
+        for (let c = -1; c <= 7; c++) {
+          const rr = r0 + r, cc = c0 + c;
+          if (rr < 0 || rr >= N || cc < 0 || cc >= N) continue;
+          reserved[rr][cc] = 1;
+          const inBox = r >= 0 && r <= 6 && c >= 0 && c <= 6;
+          if (!inBox) { base[rr][cc] = 0; continue; }
+          const edge = r === 0 || r === 6 || c === 0 || c === 6;
+          const core = r >= 2 && r <= 4 && c >= 2 && c <= 4;
+          base[rr][cc] = (edge || core) ? 1 : 0;
+        }
+      }
+    };
+    placeFinder(0, 0);
+    placeFinder(0, N - 7);
+    placeFinder(N - 7, 0);
+
+    for (const a of spec.align) {
+      for (let dr = -2; dr <= 2; dr++) {
+        for (let dc = -2; dc <= 2; dc++) {
+          const rr = a + dr, cc = a + dc;
+          reserved[rr][cc] = 1;
+          base[rr][cc] = Math.max(Math.abs(dr), Math.abs(dc)) === 1 ? 0 : 1;
+        }
+      }
+    }
+
+    for (let i = 8; i < N - 8; i++) {
+      reserved[6][i] = 1;
+      reserved[i][6] = 1;
+      base[6][i] = i % 2 === 0 ? 1 : 0;
+      base[i][6] = i % 2 === 0 ? 1 : 0;
+    }
+
+    // Dark module & format info reservations
+    reserved[4 * spec.ver + 9][8] = 1;
+    base[4 * spec.ver + 9][8] = 1;
+    for (let i = 0; i <= 8; i++) {
+      reserved[8][i] = 1;
+      reserved[i][8] = 1;
+    }
+    for (let i = N - 8; i < N; i++) reserved[8][i] = 1;
+    for (let i = N - 7; i < N; i++) reserved[i][8] = 1;
+
+    // Place data + EC bits in standard upward/downward 2-col zig-zag
+    const totalBits = allCW.length * 8;
+    let bitIdx = 0;
+    let dir = -1;
+    for (let col = N - 1; col > 0; col -= 2) {
+      if (col === 6) col--;
+      for (let step = 0; step < N; step++) {
+        const r = dir === -1 ? (N - 1 - step) : step;
+        for (let d = 0; d < 2; d++) {
+          const c = col - d;
+          if (reserved[r][c]) continue;
+          const bit = bitIdx < totalBits ? ((allCW[bitIdx >> 3] >> (7 - (bitIdx & 7))) & 1) : 0;
+          base[r][c] = bit;
+          bitIdx++;
+        }
+      }
+      dir = -dir;
+    }
+
+    let bestGrid = null;
+    let bestScore = Infinity;
+    for (let mask = 0; mask < 8; mask++) {
+      const cand = base.map((row) => row.slice());
+      for (let r = 0; r < N; r++) {
+        for (let c = 0; c < N; c++) {
+          if (!reserved[r][c] && qrMaskBit(mask, r, c)) cand[r][c] ^= 1;
+        }
+      }
+      qrWriteFormat(cand, N, qrFormatBitsL(mask));
+      const sc = qrPenalty(cand, N);
+      if (sc < bestScore) {
+        bestScore = sc;
+        bestGrid = cand;
+      }
+    }
+
+    const result = bestGrid.map((row) => Array.from(row));
+    qrMatrixCache.set(key, result);
+    return result;
+  }
+
+  function qrToSvg(text) {
+    const m = buildQrMatrix(text);
+    const N = m.length;
+    const quiet = 2;
+    let rects = "";
+    for (let r = 0; r < N; r++) {
+      for (let c = 0; c < N; c++) {
+        if (m[r][c]) rects += `<rect x="${c + quiet}" y="${r + quiet}" width="1" height="1"/>`;
+      }
+    }
+    const vb = N + quiet * 2;
+    return `<svg viewBox="0 0 ${vb} ${vb}" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true">${rects}</svg>`;
+  }
+
+  /* ──────────────────────────────────────────────────────────────────────────
+     2. Calibrated 6 Coats × Light / Dark Palettes (mirrors 00-tokens-layout.css)
+     ────────────────────────────────────────────────────────────────────────── */
+  const PALETTE_PRESETS = {
+    "border-collie": {
+      light: {
+        bg: "#ffffff", bg2: "#f7f7f6", stageBg: "#f3f3f1", cardBg: "#ffffff",
+        line: "#e9e9e6", line2: "#dcdcd8", fg: "#111111", fg2: "#55554f", fg3: "#8e8e88",
+        accent: "#111111", onAccent: "#ffffff", humanBg: "#111111", humanFg: "#f7f7f5",
+        ok: "#15803d", danger: "#b42318", codeBg: "#f6f6f5", codeHead: "#efeff2",
+        codeFg: "#1f2328", codeLn: "#9b9b94", redactBg: "#e5e5e1", redactFg: "#6b6b64",
+      },
+      dark: {
+        bg: "#111113", bg2: "#151518", stageBg: "#0c0c0e", cardBg: "#141417",
+        line: "#26262b", line2: "#34343b", fg: "#ededeb", fg2: "#a8a8a3", fg3: "#858580",
+        accent: "#dcdcd9", onAccent: "#111113", humanBg: "#25252a", humanFg: "#ededeb",
+        ok: "#58c285", danger: "#e38c85", codeBg: "#161619", codeHead: "#1e1e23",
+        codeFg: "#e0e0da", codeLn: "#6a6a66", redactBg: "#242429", redactFg: "#90908a",
+      },
+    },
+    shiba: {
+      light: {
+        bg: "#faf4e8", bg2: "#f2e9d8", stageBg: "#efe6d4", cardBg: "#fdfaf2",
+        line: "#e4d8c3", line2: "#d0bf9f", fg: "#281f17", fg2: "#5c4d3e", fg3: "#705f4f",
+        accent: "#9e441f", onAccent: "#fffbf7", humanBg: "#423024", humanFg: "#fcf8f0",
+        ok: "#2f6b48", danger: "#b42318", codeBg: "#efe6d4", codeHead: "#e6dac4",
+        codeFg: "#382a1f", codeLn: "#857462", redactBg: "#e5dac5", redactFg: "#6c5b4a",
+      },
+      dark: {
+        bg: "#1c1713", bg2: "#241e19", stageBg: "#15110e", cardBg: "#201a15",
+        line: "#332b24", line2: "#463b31", fg: "#f1e9dc", fg2: "#b9ab9b", fg3: "#988a7a",
+        accent: "#d88354", onAccent: "#1b130e", humanBg: "#352b23", humanFg: "#f6efe4",
+        ok: "#6eb588", danger: "#e38c85", codeBg: "#201a15", codeHead: "#29221c",
+        codeFg: "#e9dfce", codeLn: "#7b6e60", redactBg: "#302821", redactFg: "#9c8e7e",
+      },
+    },
+    husky: {
+      light: {
+        bg: "#f4f7fa", bg2: "#ebf0f6", stageBg: "#e7eef5", cardBg: "#fbfdff",
+        line: "#dce4ee", line2: "#c3d0df", fg: "#151e29", fg2: "#475567", fg3: "#5a6a7e",
+        accent: "#335982", onAccent: "#f9fbfe", humanBg: "#233144", humanFg: "#f5f8fc",
+        ok: "#256a57", danger: "#b42318", codeBg: "#ebf0f6", codeHead: "#e1e8f1",
+        codeFg: "#1f2e40", codeLn: "#748499", redactBg: "#dbe4ef", redactFg: "#546478",
+      },
+      dark: {
+        bg: "#11161d", bg2: "#171e28", stageBg: "#0c1016", cardBg: "#141a23",
+        line: "#242e3c", line2: "#344356", fg: "#eaf0f7", fg2: "#a4b3c4", fg3: "#8596aa",
+        accent: "#7ba6d4", onAccent: "#0f151d", humanBg: "#212c3b", humanFg: "#eff4fa",
+        ok: "#63b49c", danger: "#e38c85", codeBg: "#151b24", codeHead: "#1c2430",
+        codeFg: "#dce6f2", codeLn: "#6a7b8f", redactBg: "#222c3a", redactFg: "#8798ac",
+      },
+    },
+    "russian-blue": {
+      light: {
+        bg: "#f3f6f6", bg2: "#e9efef", stageBg: "#e6eded", cardBg: "#fafcfc",
+        line: "#d9e2e2", line2: "#c1cfcf", fg: "#15201f", fg2: "#465756", fg3: "#586b6a",
+        accent: "#31615c", onAccent: "#f8fcfb", humanBg: "#233332", humanFg: "#f4f8f8",
+        ok: "#286b50", danger: "#b42318", codeBg: "#e9efef", codeHead: "#dfe7e7",
+        codeFg: "#1e302e", codeLn: "#728584", redactBg: "#d9e3e3", redactFg: "#516463",
+      },
+      dark: {
+        bg: "#111616", bg2: "#181f1f", stageBg: "#0c1010", cardBg: "#151c1c",
+        line: "#253030", line2: "#364646", fg: "#e9f1f1", fg2: "#a2b4b3", fg3: "#849897",
+        accent: "#79b0a9", onAccent: "#0f1616", humanBg: "#222e2e", humanFg: "#eff6f6",
+        ok: "#66b593", danger: "#e38c85", codeBg: "#151c1c", codeHead: "#1c2525",
+        codeFg: "#dae8e7", codeLn: "#697d7c", redactBg: "#222d2d", redactFg: "#869a99",
+      },
+    },
+    ragdoll: {
+      light: {
+        bg: "#f8f7fb", bg2: "#efedf5", stageBg: "#ece9f4", cardBg: "#fdfcfe",
+        line: "#e3dfee", line2: "#cfc9df", fg: "#1c1926", fg2: "#514c63", fg3: "#66607a",
+        accent: "#58507d", onAccent: "#fcfbfe", humanBg: "#322d42", humanFg: "#f8f7fc",
+        ok: "#286b5b", danger: "#b42318", codeBg: "#eeebf5", codeHead: "#e4e0ef",
+        codeFg: "#2b263b", codeLn: "#7d7792", redactBg: "#e1dceb", redactFg: "#5e5872",
+      },
+      dark: {
+        bg: "#14131b", bg2: "#1c1a25", stageBg: "#0f0e14", cardBg: "#181621",
+        line: "#2a2737", line2: "#3c384e", fg: "#efecf6", fg2: "#ada7c0", fg3: "#857f9b",
+        accent: "#a399ce", onAccent: "#14121c", humanBg: "#282536", humanFg: "#f3f1f9",
+        ok: "#65b6a2", danger: "#e38c85", codeBg: "#15131d", codeHead: "#221f2d",
+        codeFg: "#e2ddf0", codeLn: "#736d89", redactBg: "#282436", redactFg: "#8f89a6",
+      },
+    },
+    "black-cat": {
+      light: {
+        bg: "#f7f7f8", bg2: "#eeeef0", stageBg: "#ebebee", cardBg: "#fcfcfd",
+        line: "#e1e1e5", line2: "#ccccd2", fg: "#121215", fg2: "#4a4a52", fg3: "#62626c",
+        accent: "#8f6008", onAccent: "#fffdf8", humanBg: "#161619", humanFg: "#f8f8fa",
+        ok: "#25694b", danger: "#b42318", codeBg: "#ececf0", codeHead: "#e2e2e7",
+        codeFg: "#202026", codeLn: "#787884", redactBg: "#dfdfe4", redactFg: "#595962",
+      },
+      dark: {
+        bg: "#0d0d0f", bg2: "#151518", stageBg: "#08080a", cardBg: "#121216",
+        line: "#232329", line2: "#36363f", fg: "#f3f3f1", fg2: "#afafb5", fg3: "#83838c",
+        accent: "#dda642", onAccent: "#100d07", humanBg: "#202026", humanFg: "#f5f5f3",
+        ok: "#64b58d", danger: "#e38c85", codeBg: "#0f0f13", codeHead: "#1b1b20",
+        codeFg: "#e6e6e2", codeLn: "#71717a", redactBg: "#23232a", redactFg: "#909098",
+      },
+    },
+  };
+
+  const FONT_STACKS = {
+    sans: '-apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif',
+    serif: 'ui-serif, Georgia, "Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", serif',
+    mono: '"SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace',
+  };
+
+  function getActiveAppearance() {
+    const root = typeof document !== "undefined" ? document.documentElement : null;
+    const rawTheme = root?.dataset?.theme || "";
+    const isDark = rawTheme === "dark"
+      || (rawTheme !== "light" && typeof matchMedia === "function" && !!matchMedia("(prefers-color-scheme: dark)")?.matches);
+    const rawCoat = root?.dataset?.coat || "border-collie";
+    const coat = Object.prototype.hasOwnProperty.call(PALETTE_PRESETS, rawCoat) ? rawCoat : "border-collie";
+    const rawFont = root?.dataset?.font || "sans";
+    const fontKey = Object.prototype.hasOwnProperty.call(FONT_STACKS, rawFont) ? rawFont : "sans";
+    return { theme: isDark ? "dark" : "light", isDark, coat, fontKey };
+  }
+
+  function isConcreteColor(v) {
+    const s = String(v || "").trim();
+    if (!s || s.includes("var(") || s.includes("color-mix(")) return false;
+    return /^(?:#[0-9a-f]{3,8}|rgba?\([^)]+\)|hsla?\([^)]+\))$/i.test(s);
+  }
+
+  function resolvePalette() {
+    const app = getActiveAppearance();
+    const base = Object.assign({}, PALETTE_PRESETS[app.coat][app.theme]);
+    if (typeof getComputedStyle === "function" && typeof document !== "undefined" && document.documentElement) {
+      try {
+        const cs = getComputedStyle(document.documentElement);
+        const pick = (cssVar, key) => {
+          const val = cs.getPropertyValue(cssVar)?.trim();
+          if (isConcreteColor(val)) base[key] = val;
+        };
+        pick("--bg", "bg");
+        pick("--bg-2", "bg2");
+        pick("--sc-stage-bg", "stageBg");
+        pick("--sc-card-bg", "cardBg");
+        pick("--line", "line");
+        pick("--line-2", "line2");
+        pick("--fg", "fg");
+        pick("--fg-2", "fg2");
+        pick("--fg-3", "fg3");
+        pick("--accent", "accent");
+        pick("--on-accent", "onAccent");
+        pick("--user-bubble-bg", "humanBg");
+        pick("--user-bubble-fg", "humanFg");
+        pick("--ok", "ok");
+        pick("--danger", "danger");
+        pick("--code-bg", "codeBg");
+        pick("--code-head", "codeHead");
+        pick("--code-fg", "codeFg");
+        pick("--code-ln", "codeLn");
+        pick("--sc-redact-bg", "redactBg");
+        pick("--sc-redact-fg", "redactFg");
+      } catch {}
+    }
+    base.theme = app.theme;
+    base.isDark = app.isDark;
+    base.coat = app.coat;
+    base.bodyFont = FONT_STACKS[app.fontKey] || FONT_STACKS.sans;
+    base.monoFont = FONT_STACKS.mono;
+    return base;
+  }
+
+  function formatAppearanceBadge(app) {
+    const coatName = tr(`share.coat.${app.coat}`, app.coat);
+    const themeName = app.isDark ? tr("share.themeDark", "深色") : tr("share.themeLight", "浅色");
+    return `${coatName} · ${themeName}`;
+  }
+
+  /* ──────────────────────────────────────────────────────────────────────────
+     3. Auto-Sanitization & Markdown Block / Inline AST Parser
+     ────────────────────────────────────────────────────────────────────────── */
+  const SENSITIVE_PATTERNS = [
+    // API keys, bearer tokens, secret assignments
+    /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/g,
+    /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{12,})\b/g,
+    /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd)\s*[:=]\s*[^\s,;'"`]+/gi,
+    // Private & loopback IPs (with optional port)
+    /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|127\.0\.0\.1)(?::\d{1,5})?\b/g,
+    // Email addresses
+    /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
+    // File paths (Unix home/abs/relative repo paths & Windows drive paths)
+    /(?:~\/|\/(?:Users|home|data\d*|var|etc|opt|srv|tmp|mnt)\/|\.\.?\/|(?:src|pkg|internal|cmd|web|app|lib|config|migration|scripts)\/)[\w@./:+~-]+/g,
+    /[A-Za-z]:\\(?:[^\s\\'"`<>|]+\\)+[^\s\\'"`<>|]*/g,
+    // Schema.table, git branch prefixes, env var assignments
+    /\bpublic\.[a-zA-Z_][\w]*/g,
+    /\b(?:feat|fix|chore|hotfix|release)\/[A-Za-z0-9._/-]+/g,
+    /\b[A-Z][A-Z0-9_]{3,}=[^\s,;'"`]+/g,
+  ];
+
+  function splitSensitiveSegments(text, sanitize) {
+    const s = String(text ?? "");
+    if (!sanitize || !s) return [{ kind: "text", text: s }];
+    const ranges = [];
+    for (const re of SENSITIVE_PATTERNS) {
+      re.lastIndex = 0;
+      let m;
+      while ((m = re.exec(s)) !== null) {
+        if (!m[0]) break;
+        ranges.push([m.index, m.index + m[0].length]);
+      }
+    }
+    if (!ranges.length) return [{ kind: "text", text: s }];
+    ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+    const merged = [];
+    for (const r of ranges) {
+      if (!merged.length || r[0] > merged[merged.length - 1][1]) {
+        merged.push([r[0], r[1]]);
+      } else if (r[1] > merged[merged.length - 1][1]) {
+        merged[merged.length - 1][1] = r[1];
+      }
+    }
+    const out = [];
+    let pos = 0;
+    for (const [start, end] of merged) {
+      if (start > pos) out.push({ kind: "text", text: s.slice(pos, start) });
+      out.push({ kind: "masked", text: "•••" });
+      pos = end;
+    }
+    if (pos < s.length) out.push({ kind: "text", text: s.slice(pos) });
+    return out;
+  }
+
+  function isSensitiveInlineCode(code) {
+    const c = String(code || "");
+    if (!c) return false;
+    for (const re of SENSITIVE_PATTERNS) {
+      re.lastIndex = 0;
+      if (re.test(c)) return true;
+    }
+    return /(?:^|\/)[A-Za-z0-9._-]+\.[a-z0-9]{1,5}:\d+$/i.test(c) || /^(?:GET|POST|PUT|PATCH|DELETE)\s+\/\S+/.test(c);
+  }
+
+  function tokenizeInline(raw, sanitize = false) {
+    const s = String(raw ?? "");
+    if (!s) return [];
+    const tokens = [];
+    // Match: `code` | [image:path] | [label](url) | **bold** | __bold__ | *italic* | ~~strike~~
+    const re = /`([^`\n]+)`|\[image:([^\]]+)\]|\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)|\*\*([^*\n]+)\*\*|__([^_\n]+)__|(?<![\w*])\*([^*\n]+)\*(?![\w*])|~~([^~\n]+)~~/g;
+    let last = 0;
+    let m;
+    const pushPlain = (str, styleKind = "text") => {
+      if (!str) return;
+      if (!sanitize) {
+        tokens.push({ kind: styleKind, text: str });
+        return;
+      }
+      for (const seg of splitSensitiveSegments(str, true)) {
+        if (seg.kind === "masked") tokens.push({ kind: "masked", text: "•••" });
+        else if (seg.text) tokens.push({ kind: styleKind, text: seg.text });
+      }
+    };
+    while ((m = re.exec(s)) !== null) {
+      if (m.index > last) pushPlain(s.slice(last, m.index), "text");
+      if (m[1] !== undefined) {
+        const code = m[1];
+        if (sanitize && isSensitiveInlineCode(code)) {
+          tokens.push({ kind: "masked", text: "•••" });
+        } else {
+          tokens.push({ kind: "code", text: code });
+        }
+      } else if (m[2] !== undefined) {
+        const base = String(m[2]).split("/").pop() || tr("share.imageLabel", "图片");
+        tokens.push({ kind: "code", text: tr("share.imageChip", "图片 · {name}", { name: sanitize ? "•••" : base }) });
+      } else if (m[3] !== undefined) {
+        pushPlain(m[3], "text");
+      } else if (m[5] !== undefined || m[6] !== undefined) {
+        pushPlain(m[5] ?? m[6], "bold");
+      } else if (m[7] !== undefined) {
+        pushPlain(m[7], "italic");
+      } else if (m[8] !== undefined) {
+        pushPlain(m[8], "text");
+      }
+      last = re.lastIndex;
+    }
+    if (last < s.length) pushPlain(s.slice(last), "text");
+    return tokens;
+  }
+
+  function renderInlineHtml(raw, sanitize = false) {
+    return tokenizeInline(raw, sanitize).map((tok) => {
+      if (tok.kind === "masked") return `<span class="sc-sens-mask" aria-label="masked">•••</span>`;
+      if (tok.kind === "code") return `<code class="sc-inline-code">${esc(tok.text)}</code>`;
+      if (tok.kind === "bold") return `<strong>${esc(tok.text)}</strong>`;
+      if (tok.kind === "italic") return `<em>${esc(tok.text)}</em>`;
+      return esc(tok.text);
+    }).join("");
+  }
+
+  function renderCodeLineHtml(raw, sanitize = false) {
+    if (!sanitize) return esc(raw);
+    return splitSensitiveSegments(raw, true).map((seg) => (
+      seg.kind === "masked"
+        ? `<span class="sc-sens-mask" aria-label="masked">•••</span>`
+        : esc(seg.text)
+    )).join("");
+  }
+
+  function parseMetricsBlock(raw) {
+    const items = [];
+    for (const rawLine of String(raw || "").split("\n")) {
+      const line = rawLine.trim().replace(/^[-*•]\s+/, "");
+      if (!line) continue;
+      if (/^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/.test(line)) continue;
+      let label = "", value = "", delta = "";
+      if (line.includes("|")) {
+        const parts = line.replace(/^\|/, "").replace(/\|$/, "").split(/(?<!\\)\|/).map((s) => s.trim().replace(/\\\|/g, "|"));
+        if (parts.length < 2) continue;
+        label = parts[0];
+        value = parts[1];
+        delta = parts.slice(2).filter(Boolean).join(" · ");
+      } else {
+        const cm = line.match(/^([^:：]+?)\s*[:：]\s*(.+)$/);
+        if (!cm) continue;
+        label = cm[1].trim();
+        value = cm[2].trim();
+      }
+      if (!label || !value) continue;
+      const d = delta.trim();
+      const tone = /^(?:[+↑▲↗])/.test(d) ? "pos" : (/^(?:[-−↓▼↘])/.test(d) ? "neg" : "");
+      items.push({ label, value, delta: d, tone });
+    }
+    return items.length ? items : null;
+  }
+
+  function parseStepsBlock(raw) {
+    const items = [];
+    for (const rawLine of String(raw || "").split("\n")) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const m = line.match(/^(?:(?:[-*•]|\d+[.)])\s+)?\[([xX~*! ])\]\s+(.+)$/);
+      if (!m) continue;
+      const sig = m[1];
+      const status = (sig === "x" || sig === "X") ? "done"
+        : (sig === "~" || sig === "*") ? "active"
+        : sig === "!" ? "error"
+        : "todo";
+      const rest = m[2].trim();
+      const parts = rest.split(/(?<!\\)\|/).map((s) => s.trim().replace(/\\\|/g, "|"));
+      const title = parts[0] || "";
+      const note = parts.slice(1).filter(Boolean).join(" · ");
+      if (!title) continue;
+      items.push({ status, title, note });
+    }
+    return items.length ? items : null;
+  }
+
+  function stripUserAttachHeader(rawText) {
+    const s = String(rawText ?? "").replace(/\r\n?/g, "\n");
+    const m = s.match(/^(?:Attached files?|附件):\s*\n((?:[ \t]*[-•]\s+.+\n?)+)(?:\n([\s\S]*))?$/i);
+    if (!m) return { body: s, attachCount: 0 };
+    const paths = m[1].trim().split("\n").filter(Boolean);
+    return { body: (m[2] || "").trim(), attachCount: paths.length };
+  }
+
+  function parseTableRowCells(line) {
+    const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+    return trimmed.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
+  }
+
+  function isTableSepLine(line) {
+    return /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$|^\s*\|\s*:?-{2,}:?\s*\|\s*$/.test(line);
+  }
+
+  function parseMessageBlocks(entry, msgPrefix) {
+    const role = entry?.role === "user" ? "user" : "collie";
+    const fileCount = Array.isArray(entry?.files) ? entry.files.length : 0;
+
+    if (role === "user") {
+      const split = stripUserAttachHeader(entry?.text || "");
+      const body = split.body.trim();
+      const totalAttach = Math.max(split.attachCount, fileCount);
+      const blocks = [];
+      if (body) {
+        const paras = body.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
+        paras.forEach((p, idx) => {
+          blocks.push({ type: "paragraph", rid: `${msgPrefix}-p${idx}`, text: p });
+        });
+      }
+      if (totalAttach > 0) {
+        blocks.push({ type: "attach", rid: `${msgPrefix}-att`, count: totalAttach });
+      }
+      if (!blocks.length) {
+        blocks.push({ type: "paragraph", rid: `${msgPrefix}-p0`, text: "…" });
+      }
+      return blocks;
+    }
+
+    const src = String(entry?.text || "").replace(/\r\n?/g, "\n");
+    const lines = src.split("\n");
+    const blocks = [];
+    let bi = 0;
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) { i++; continue; }
+
+      // Fenced block (metrics, steps, code)
+      const fm = line.match(/^( {0,3})(`{3,}|~{3,})(.*)$/);
+      if (fm) {
+        const fenceChar = fm[2][0];
+        const fenceLen = fm[2].length;
+        const info = (fm[3] || "").trim();
+        const closeRe = new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}\\s*$`);
+        const codeLines = [];
+        i++;
+        while (i < lines.length && !closeRe.test(lines[i])) {
+          codeLines.push(lines[i]);
+          i++;
+        }
+        if (i < lines.length) i++;
+        const rawCode = codeLines.join("\n");
+        const tag = info.split(/[\s{:]/)[0].toLowerCase().replace(/^language-/, "");
+        const rid = `${msgPrefix}-b${bi++}`;
+        if (tag === "metrics" && rawCode.trim()) {
+          const items = parseMetricsBlock(rawCode);
+          if (items) {
+            blocks.push({ type: "metrics", rid, items });
+            continue;
+          }
+        }
+        if (tag === "steps" && rawCode.trim()) {
+          const items = parseStepsBlock(rawCode);
+          if (items) {
+            blocks.push({
+              type: "steps",
+              rid,
+              items: items.map((st, si) => ({
+                rid: `${rid}-st${si}`,
+                status: st.status,
+                title: st.title,
+                note: st.note,
+              })),
+            });
+            continue;
+          }
+        }
+        const capped = codeLines.slice(0, MAX_CODE_LINES);
+        blocks.push({
+          type: "code",
+          rid,
+          lang: info || "code",
+          lines: capped.map((ln, li) => ({ rid: `${rid}-ln${li}`, text: ln })),
+          omittedLines: Math.max(0, codeLines.length - capped.length),
+        });
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^\s*(?:[-*_]\s*){3,}$/.test(line)) {
+        blocks.push({ type: "hr" });
+        i++;
+        continue;
+      }
+
+      // Heading
+      const hm = line.match(/^\s*(#{1,4})\s+(.+?)\s*#*$/);
+      if (hm) {
+        blocks.push({ type: "heading", rid: `${msgPrefix}-b${bi++}`, level: hm[1].length, text: hm[2].trim() });
+        i++;
+        continue;
+      }
+
+      // Standalone [image:...] run
+      if (/^\s*(?:\[image:[^\]]+\]\s*)+$/.test(line)) {
+        const names = [];
+        const imgRe = /\[image:([^\]]+)\]/g;
+        let im;
+        while ((im = imgRe.exec(line)) !== null) {
+          names.push(im[1].split("/").pop() || tr("share.imageLabel", "图片"));
+        }
+        blocks.push({ type: "image", rid: `${msgPrefix}-b${bi++}`, names });
+        i++;
+        continue;
+      }
+
+      // GFM Pipe Table
+      if (line.includes("|") && i + 1 < lines.length && isTableSepLine(lines[i + 1])) {
+        const rid = `${msgPrefix}-b${bi++}`;
+        const headers = parseTableRowCells(line);
+        i += 2;
+        const rows = [];
+        let ri = 0;
+        while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+          rows.push({ rid: `${rid}-tr${ri++}`, cells: parseTableRowCells(lines[i]) });
+          i++;
+        }
+        blocks.push({ type: "table", rid, headers, rows });
+        continue;
+      }
+
+      // Blockquote
+      if (/^\s*>\s?/.test(line)) {
+        const qLines = [];
+        while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+          qLines.push(lines[i].replace(/^\s*>\s?/, ""));
+          i++;
+        }
+        blocks.push({ type: "quote", rid: `${msgPrefix}-b${bi++}`, text: qLines.join("\n").trim() });
+        continue;
+      }
+
+      // Lists (unordered / ordered)
+      const ulM = line.match(/^\s*[-*•]\s+(.+)$/);
+      const olM = line.match(/^\s*(\d+)[.)]\s+(.+)$/);
+      if (ulM || olM) {
+        const ordered = !!olM;
+        const rid = `${msgPrefix}-b${bi++}`;
+        const items = [];
+        let ii = 0;
+        while (i < lines.length) {
+          const cur = lines[i];
+          const mItem = ordered ? cur.match(/^\s*(\d+)[.)]\s+(.+)$/) : cur.match(/^\s*[-*•]\s+(.+)$/);
+          if (!mItem) break;
+          items.push({
+            rid: `${rid}-li${ii++}`,
+            marker: ordered ? `${mItem[1]}.` : "•",
+            text: (ordered ? mItem[2] : mItem[1]).trim(),
+          });
+          i++;
+        }
+        blocks.push({ type: "list", rid, ordered, items });
+        continue;
+      }
+
+      // Paragraph (accumulate consecutive plain lines until blank line or block start)
+      const pLines = [line.trim()];
+      i++;
+      while (i < lines.length) {
+        const nxt = lines[i];
+        if (!nxt.trim()) break;
+        if (/^( {0,3})(`{3,}|~{3,})/.test(nxt)
+          || /^\s*#{1,4}\s+/.test(nxt)
+          || /^\s*(?:[-*_]\s*){3,}$/.test(nxt)
+          || /^\s*>\s?/.test(nxt)
+          || /^\s*(?:[-*•]|\d+[.)])\s+/.test(nxt)
+          || (nxt.includes("|") && i + 1 < lines.length && isTableSepLine(lines[i + 1]))) {
+          break;
+        }
+        pLines.push(nxt.trim());
+        i++;
+      }
+      blocks.push({ type: "paragraph", rid: `${msgPrefix}-b${bi++}`, text: pLines.join("\n") });
+    }
+
+    if (fileCount > 0) {
+      blocks.push({ type: "attach", rid: `${msgPrefix}-att`, count: fileCount });
+    }
+    if (!blocks.length) {
+      blocks.push({ type: "paragraph", rid: `${msgPrefix}-b0`, text: "…" });
+    }
+    return blocks;
+  }
+
+  /* ──────────────────────────────────────────────────────────────────────────
+     4. Context Resolution (with-q | reply-only | multi)
+     ────────────────────────────────────────────────────────────────────────── */
+  function entryIdOf(e) {
+    return String(e?.id || "").trim();
+  }
+
+  function formatHHMM(rawAt) {
+    if (!rawAt) return "";
+    const d = new Date(rawAt);
+    if (Number.isNaN(d.getTime())) return "";
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    return `${hh}:${mm}`;
+  }
+
+  function snippetOf(entry) {
+    const raw = entry?.role === "user" ? stripUserAttachHeader(entry?.text || "").body : String(entry?.text || "");
+    const clean = raw
+      .replace(/```[\s\S]*?```/g, " [code] ")
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/[#>*`*_~]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!clean) return entry?.files?.length ? tr("share.attachChip", "附件 · {n} 个文件", { n: entry.files.length }) : "…";
+    return clean.length > 48 ? clean.slice(0, 48) + "…" : clean;
+  }
+
+  function resolveContextBundle(ctx) {
+    const target = ctx?.target || null;
+    if (!target) return null;
+    const targetId = entryIdOf(target);
+    const allEntries = Array.isArray(ctx?.entries)
+      ? ctx.entries.filter((e) => e && (e.role === "user" || e.role === "collie") && entryIdOf(e))
+      : [];
+    const byId = new Map();
+    for (const e of allEntries) byId.set(entryIdOf(e), e);
+    if (targetId && !byId.has(targetId)) byId.set(targetId, target);
+
+    const threadList = Array.isArray(ctx?.thread?.list)
+      ? ctx.thread.list.filter((e) => e && (e.role === "user" || e.role === "collie") && entryIdOf(e))
+      : [];
+    const pool = threadList.length >= 2 && threadList.some((e) => entryIdOf(e) === targetId)
+      ? threadList
+      : (allEntries.some((e) => entryIdOf(e) === targetId) ? allEntries : [target]);
+
+    const tIdx = Math.max(0, pool.findIndex((e) => entryIdOf(e) === targetId));
+
+    // Mode 1: with-q
+    let withQIds = [targetId];
+    if (target.role === "collie") {
+      let qEntry = null;
+      const reId = String(target.re?.entry || "").trim();
+      if (reId && byId.get(reId)?.role === "user") {
+        qEntry = byId.get(reId);
+      } else {
+        for (let i = tIdx - 1; i >= 0; i--) {
+          if (pool[i].role === "user") { qEntry = pool[i]; break; }
+        }
+      }
+      if (qEntry && entryIdOf(qEntry) !== targetId) {
+        withQIds = [entryIdOf(qEntry), targetId];
+      }
+    } else {
+      let aEntry = null;
+      for (let i = tIdx + 1; i < pool.length; i++) {
+        if (pool[i].role === "collie" && String(pool[i].re?.entry || "") === targetId) {
+          aEntry = pool[i];
+          break;
+        }
+      }
+      if (!aEntry) {
+        for (let i = tIdx + 1; i < pool.length; i++) {
+          if (pool[i].role === "user") break;
+          if (pool[i].role === "collie") { aEntry = pool[i]; break; }
+        }
+      }
+      if (aEntry && entryIdOf(aEntry) !== targetId) {
+        withQIds = [targetId, entryIdOf(aEntry)];
+      }
+    }
+
+    // Candidate window around target for Multi-select (up to MAX_MULTI_CANDIDATES)
+    let winStart = Math.max(0, tIdx - 4);
+    let winEnd = Math.min(pool.length, winStart + MAX_MULTI_CANDIDATES);
+    if (winEnd - winStart < MAX_MULTI_CANDIDATES) {
+      winStart = Math.max(0, winEnd - MAX_MULTI_CANDIDATES);
+    }
+    const candidates = pool.slice(winStart, winEnd);
+    // Make sure triggering question from outside window is included if linked by re.entry
+    for (const wid of withQIds) {
+      if (!candidates.some((e) => entryIdOf(e) === wid) && byId.has(wid)) {
+        candidates.unshift(byId.get(wid));
+      }
+    }
+
+    // Default multi selection: withQIds + up to 2 neighboring messages (follow-up or prior turn)
+    const defaultMultiSet = new Set(withQIds);
+    const candIdx = candidates.findIndex((e) => entryIdOf(e) === targetId);
+    for (let i = candIdx + 1; i < candidates.length && defaultMultiSet.size < 4; i++) {
+      defaultMultiSet.add(entryIdOf(candidates[i]));
+    }
+    for (let i = candIdx - 1; i >= 0 && defaultMultiSet.size < 4; i--) {
+      defaultMultiSet.add(entryIdOf(candidates[i]));
+    }
+    const defaultMultiIds = candidates.map(entryIdOf).filter((id) => defaultMultiSet.has(id));
+
+    const topicRaw = String(ctx?.topic || ctx?.thread?.title || target.topic || "").trim();
+    const fallbackTopic = snippetOf(byId.get(withQIds[0]) || target);
+    const topic = topicRaw || (fallbackTopic && fallbackTopic !== "…" ? fallbackTopic : tr("share.defaultTopic", "对话摘录"));
+
+    return {
+      target,
+      targetId,
+      byId,
+      candidates,
+      withQIds,
+      replyOnlyIds: [targetId],
+      defaultMultiIds,
+      topic,
+      assistantName: String(ctx?.assistantName || "Collie").trim() || "Collie",
+      userLabel: String(ctx?.userLabel || tr("share.userSelf", "我")).trim() || tr("share.userSelf", "我"),
+    };
+  }
+
+  function buildRenderModel(bundle, opts) {
+    if (!bundle) return null;
+    const mode = opts.contextMode || "with-q";
+    let ids;
+    if (mode === "reply-only") {
+      ids = bundle.replyOnlyIds;
+    } else if (mode === "multi") {
+      const picked = bundle.candidates
+        .map(entryIdOf)
+        .filter((id) => opts.multiSelectedIds && opts.multiSelectedIds.has(id));
+      ids = picked.length ? picked : bundle.defaultMultiIds;
+    } else {
+      ids = bundle.withQIds;
+    }
+    const messages = [];
+    for (let idx = 0; idx < ids.length; idx++) {
+      const e = bundle.byId.get(ids[idx]);
+      if (!e) continue;
+      const eid = entryIdOf(e) || `idx${idx}`;
+      messages.push({
+        id: eid,
+        role: e.role === "user" ? "user" : "collie",
+        time: formatHHMM(e.at),
+        blocks: parseMessageBlocks(e, `m${eid}`),
+      });
+    }
+    if (!messages.length) return null;
+
+    const firstTime = messages.find((m) => m.time)?.time || "";
+    const metaParts = [];
+    if (!opts.hideUser && firstTime) metaParts.push(firstTime);
+    metaParts.push(messages.length > 1
+      ? tr("share.multiCount", "已连选 {n} 条", { n: messages.length })
+      : tr("share.badgeSingle", "单条摘录"));
+
+    return {
+      topic: bundle.topic,
+      assistantName: bundle.assistantName,
+      userLabel: opts.hideUser ? tr("share.anonUser", "提问者 · 已匿名") : bundle.userLabel,
+      hideUser: !!opts.hideUser,
+      showEyebrow: !!opts.showEyebrow,
+      sanitize: !!opts.sanitize,
+      showStamp: !!opts.showStamp,
+      contextMode: mode,
+      redactedIds: opts.redactedIds || new Set(),
+      eyebrowMeta: metaParts.join(" · "),
+      messages,
+    };
+  }
+
+  /* ──────────────────────────────────────────────────────────────────────────
+     5. Live WYSIWYG DOM Card Renderer (Click any block to redact)
+     ────────────────────────────────────────────────────────────────────────── */
+  function buildDomCardHtml(model) {
+    const rLabel = esc(tr("share.redactOverlay", "已打码 · 点击恢复"));
+    const rTitle = esc(tr("share.redactClickTitle", "点击切换此段打码"));
+    const rAttrs = (rid) => {
+      const isR = model.redactedIds.has(rid);
+      return ` class="sc-redactable${isR ? " is-redacted" : ""}" data-rid="${esc(rid)}" data-redact-label="${rLabel}" title="${rTitle}"`;
+    };
+    const rCls = (base, rid) => {
+      const isR = model.redactedIds.has(rid);
+      return ` class="${base} sc-redactable${isR ? " is-redacted" : ""}" data-rid="${esc(rid)}" data-redact-label="${rLabel}" title="${rTitle}"`;
+    };
+
+    let html = "";
+    if (model.showEyebrow) {
+      const countPill = model.messages.length > 2
+        ? `<span class="sc-count-pill">${esc(tr("share.multiCount", "已连选 {n} 条", { n: model.messages.length }))}</span>`
+        : "";
+      html += `<div class="sc-eyebrow">
+        <span class="sc-topic">
+          <span class="sc-topic-hash" aria-hidden="true">#</span>
+          <span${rCls("sc-topic-txt", "topic")}>${renderInlineHtml(model.topic, model.sanitize)}</span>
+          ${countPill}
+        </span>
+        <span class="sc-eyebrow-meta">${esc(model.eyebrowMeta)}</span>
+      </div>`;
+    }
+
+    html += `<div class="sc-turns">`;
+    let prevRole = "";
+    for (let mi = 0; mi < model.messages.length; mi++) {
+      const m = model.messages[mi];
+      if (mi > 0 && prevRole === "collie" && m.role === "user") {
+        html += `<div class="sc-turn-sep" aria-hidden="true"></div>`;
+      }
+      if (m.role === "user") {
+        const timePart = !model.hideUser && m.time ? `<span>·</span><span class="sc-mono">${esc(m.time)}</span>` : "";
+        const singleBlock = m.blocks.length === 1;
+        const bubbleBody = m.blocks.map((b) => {
+          if (b.type === "attach") {
+            const label = tr("share.attachChip", "附件 · {n} 个文件", { n: b.count });
+            return singleBlock
+              ? `<span>${esc(label)}</span>`
+              : `<span${rCls("sc-user-p", b.rid)}>${esc(label)}</span>`;
+          }
+          return singleBlock
+            ? `<p class="sc-user-p">${renderInlineHtml(b.text, model.sanitize)}</p>`
+            : `<p${rCls("sc-user-p", b.rid)}>${renderInlineHtml(b.text, model.sanitize)}</p>`;
+        }).join("");
+        const bubbleAttr = singleBlock ? rCls("sc-user-bubble", m.blocks[0].rid) : ` class="sc-user-bubble"`;
+        html += `<div class="sc-turn-user">
+          <div class="sc-user-meta"><span>${esc(model.userLabel)}</span>${timePart}</div>
+          <div${bubbleAttr}>${bubbleBody}</div>
+        </div>`;
+      } else {
+        const showAiHead = prevRole !== "collie";
+        const badgeText = !model.hideUser && m.time
+          ? m.time
+          : (model.messages.length > 1 ? tr("share.badgeMulti", "对话摘录") : tr("share.badgeSingle", "单条摘录"));
+        let blocksHtml = "";
+        for (const b of m.blocks) {
+          if (b.type === "hr") {
+            blocksHtml += `<hr class="sc-hr">`;
+          } else if (b.type === "heading") {
+            blocksHtml += `<div${rCls(`sc-h sc-h-${b.level}`, b.rid)}>${renderInlineHtml(b.text, model.sanitize)}</div>`;
+          } else if (b.type === "paragraph") {
+            blocksHtml += `<p${rCls("sc-p", b.rid)}>${renderInlineHtml(b.text, model.sanitize).replace(/\n/g, "<br>")}</p>`;
+          } else if (b.type === "quote") {
+            blocksHtml += `<blockquote${rCls("sc-quote", b.rid)}>${renderInlineHtml(b.text, model.sanitize).replace(/\n/g, "<br>")}</blockquote>`;
+          } else if (b.type === "image") {
+            const label = b.names.map((nm) => tr("share.imageChip", "图片 · {name}", { name: model.sanitize ? "•••" : nm })).join(" · ");
+            blocksHtml += `<div${rCls("sc-chip-placeholder", b.rid)}>${esc(label)}</div>`;
+          } else if (b.type === "attach") {
+            blocksHtml += `<div${rCls("sc-chip-placeholder", b.rid)}>${esc(tr("share.attachChip", "附件 · {n} 个文件", { n: b.count }))}</div>`;
+          } else if (b.type === "metrics") {
+            const cols = Math.min(3, Math.max(1, b.items.length));
+            blocksHtml += `<div${rCls("sc-metrics", b.rid)} style="--sc-mcols:${cols}"><div class="sc-metrics-grid">${b.items.map((it) => `
+              <div class="sc-metric">
+                <span class="sc-metric-label">${esc(it.label)}</span>
+                <span class="sc-metric-val">${esc(it.value)}</span>
+                ${it.delta ? `<span class="sc-metric-delta${it.tone ? " is-" + it.tone : ""}">${esc(it.delta)}</span>` : ""}
+              </div>`).join("")}</div></div>`;
+          } else if (b.type === "steps") {
+            blocksHtml += `<ol class="sc-steps">${b.items.map((st) => {
+              const icon = st.status === "done"
+                ? STEP_DONE_SVG
+                : (st.status === "error" ? STEP_ERR_SVG : `<span class="sc-step-dot" aria-hidden="true"></span>`);
+              const notePart = st.note ? `：${renderInlineHtml(st.note, model.sanitize)}` : "";
+              return `<li class="sc-step is-${esc(st.status)}"><span class="sc-step-node" aria-hidden="true">${icon}</span><div${rCls("sc-step-body", st.rid)}><span class="sc-step-title">${renderInlineHtml(st.title, model.sanitize)}</span>${notePart}</div></li>`;
+            }).join("")}</ol>`;
+          } else if (b.type === "list") {
+            blocksHtml += `<ul class="sc-list">${b.items.map((it) => `
+              <li class="sc-list-item"><span class="sc-list-marker" aria-hidden="true">${esc(it.marker)}</span><div${rAttrs(it.rid)}>${renderInlineHtml(it.text, model.sanitize)}</div></li>`).join("")}</ul>`;
+          } else if (b.type === "code") {
+            const langDisplay = model.sanitize && isSensitiveInlineCode(b.lang) ? "code · •••" : b.lang;
+            blocksHtml += `<div class="sc-code">
+              <div class="sc-code-head"><span>${esc(langDisplay)}</span></div>
+              <div class="sc-code-body">${b.lines.map((ln, li) => `
+                <div${rCls("sc-code-line", ln.rid)}><span class="sc-code-ln">${li + 1}</span><span class="sc-code-txt">${renderCodeLineHtml(ln.text, model.sanitize)}</span></div>`).join("")}
+                ${b.omittedLines > 0 ? `<div class="sc-code-more">${esc(tr("share.moreLines", "… 其余 {n} 行已省略", { n: b.omittedLines }))}</div>` : ""}
+              </div>
+            </div>`;
+          } else if (b.type === "table") {
+            blocksHtml += `<div class="sc-table-wrap"><table class="sc-table">
+              <thead><tr>${b.headers.map((h) => `<th>${renderInlineHtml(h, model.sanitize)}</th>`).join("")}</tr></thead>
+              <tbody>${b.rows.map((row) => `<tr${rAttrs(row.rid)}>${b.headers.map((_, ci) => `<td>${renderInlineHtml(row.cells[ci] || "", model.sanitize)}</td>`).join("")}</tr>`).join("")}</tbody>
+            </table></div>`;
+          }
+        }
+        html += `<div class="sc-turn-ai">
+          ${showAiHead ? `<div class="sc-ai-head">
+            <span class="sc-ai-who"><span class="sc-ai-avatar">${COLLIE_SVG}</span><span>${esc(model.assistantName)}</span></span>
+            <span class="sc-ai-badge">${esc(badgeText)}</span>
+          </div>` : ""}
+          ${blocksHtml}
+        </div>`;
+      }
+      prevRole = m.role;
+    }
+    html += `</div>`;
+
+    if (model.showStamp) {
+      html += `<footer class="sc-colophon">
+        <div class="sc-colophon-left">
+          <span class="sc-colophon-emblem">${COLLIE_SVG}</span>
+          <span class="sc-colophon-copy">
+            <span class="sc-colophon-title">${esc(tr("share.brandTitle", "Collie · 你的个人 Super Agent"))}</span>
+            <span class="sc-colophon-sub">${esc(tr("share.brandSub", "开源 · 本地优先"))}</span>
+          </span>
+        </div>
+        <div class="sc-colophon-right">
+          <span class="sc-colophon-url-wrap">
+            <span class="sc-colophon-url">${esc(REPO_DISPLAY)}</span>
+            <span class="sc-colophon-hint">${esc(tr("share.brandUrlHint", "扫码查看开源项目"))}</span>
+          </span>
+          <span class="sc-qr-box">${qrToSvg(REPO_URL)}</span>
+        </div>
+      </footer>`;
+    }
+    return html;
+  }
+
+  /* ──────────────────────────────────────────────────────────────────────────
+     6. Pure Frontend Canvas 2D Engine (2× Retina, True Pixel Redaction)
+     ────────────────────────────────────────────────────────────────────────── */
+  function roundRectPath(ctx, x, y, w, h, r) {
+    const rr = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+
+  function drawCollieMarkCanvas(ctx, x, y, size, color) {
+    ctx.save();
+    ctx.translate(x, y);
+    const s = size / 64;
+    ctx.scale(s, s);
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = 2.5;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    if (typeof Path2D === "function") {
+      for (const d of COLLIE_MARK_PATHS) ctx.stroke(new Path2D(d));
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(10, 32);
+      ctx.lineTo(28, 24);
+      ctx.lineTo(38, 10);
+      ctx.lineTo(46, 22);
+      ctx.lineTo(52, 42);
+      ctx.stroke();
+    }
+    ctx.beginPath(); ctx.arc(30.6, 26.2, 1.55, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(10, 31.6, 1.9, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+
+  function drawQrCanvas(ctx, x, y, size, url, pal) {
+    ctx.save();
+    const qrBg = pal.isDark ? "#ededeb" : "#ffffff";
+    const qrFg = pal.isDark ? "#141417" : "#111111";
+    roundRectPath(ctx, x, y, size, size, 6);
+    ctx.fillStyle = qrBg;
+    ctx.fill();
+    ctx.strokeStyle = pal.line2;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    const m = buildQrMatrix(url);
+    const N = m.length;
+    const pad = 5;
+    const cell = (size - pad * 2) / N;
+    ctx.fillStyle = qrFg;
+    for (let r = 0; r < N; r++) {
+      for (let c = 0; c < N; c++) {
+        if (m[r][c]) {
+          const px = x + pad + c * cell;
+          const py = y + pad + r * cell;
+          ctx.fillRect(px, py, cell + 0.25, cell + 0.25);
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawRedactedBlockCanvas(ctx, x, y, w, h, pal) {
+    ctx.save();
+    roundRectPath(ctx, x, y, w, h, 6);
+    ctx.fillStyle = pal.redactBg;
+    ctx.fill();
+    ctx.clip();
+    ctx.strokeStyle = pal.fg3;
+    ctx.globalAlpha = 0.16;
+    ctx.lineWidth = 1.5;
+    for (let dx = -h; dx < w + h; dx += 10) {
+      ctx.beginPath();
+      ctx.moveTo(x + dx, y);
+      ctx.lineTo(x + dx + h, y + h);
+      ctx.stroke();
+    }
+    ctx.restore();
+    if (w >= 72 && h >= 16) {
+      ctx.save();
+      ctx.fillStyle = pal.redactFg;
+      ctx.font = `500 10.5px ${pal.monoFont}`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      const lbl = w >= 170 ? tr("share.redactCanvas", "REDACTED · 已隐私打码") : "REDACTED";
+      ctx.fillText(lbl, x + w / 2, y + h / 2);
+      ctx.restore();
+    }
+  }
+
+  function measureTextWidth(ctx, str) {
+    const m = ctx.measureText(str);
+    return m && typeof m.width === "number" ? m.width : str.length * 7;
+  }
+
+  function wrapPlainLines(ctx, text, maxW, font) {
+    ctx.font = font;
+    const out = [];
+    for (const para of String(text ?? "").split("\n")) {
+      if (!para) { out.push(""); continue; }
+      let cur = "";
+      for (const ch of para) {
+        const next = cur + ch;
+        if (measureTextWidth(ctx, next) > maxW && cur.length > 0) {
+          out.push(cur);
+          cur = ch === " " ? "" : ch;
+        } else {
+          cur = next;
+        }
+      }
+      if (cur || !para.length) out.push(cur);
+    }
+    return out.length ? out : [""];
+  }
+
+  function layoutInlineLines(ctx, rawText, maxW, fontSize, pal, sanitize, baseWeight = 400) {
+    const tokens = tokenizeInline(rawText, sanitize);
+    const lines = [[]];
+    let curW = 0;
+
+    const fontFor = (kind) => {
+      if (kind === "bold") return `600 ${fontSize}px ${pal.bodyFont}`;
+      if (kind === "italic") return `italic ${baseWeight} ${fontSize}px ${pal.bodyFont}`;
+      if (kind === "code") return `400 ${Math.max(11, fontSize - 1.5)}px ${pal.monoFont}`;
+      if (kind === "masked") return `500 ${Math.max(10, fontSize - 2.5)}px ${pal.monoFont}`;
+      return `${baseWeight} ${fontSize}px ${pal.bodyFont}`;
+    };
+
+    const pushNewLine = () => {
+      lines.push([]);
+      curW = 0;
+    };
+
+    for (const tok of tokens) {
+      if (tok.kind === "masked") {
+        ctx.font = fontFor("masked");
+        const pillW = Math.max(30, measureTextWidth(ctx, "•••") + 12);
+        if (curW > 0 && curW + pillW > maxW) pushNewLine();
+        lines[lines.length - 1].push({ kind: "masked", text: "•••", w: pillW });
+        curW += pillW;
+        continue;
+      }
+      if (tok.kind === "code") {
+        ctx.font = fontFor("code");
+        const padX = 10;
+        const fullW = measureTextWidth(ctx, tok.text) + padX;
+        if (fullW <= maxW) {
+          if (curW > 0 && curW + fullW > maxW) pushNewLine();
+          lines[lines.length - 1].push({ kind: "code", text: tok.text, w: fullW });
+          curW += fullW;
+        } else {
+          // Break ultra-long inline code token cleanly across lines
+          let chunk = "";
+          for (const ch of tok.text) {
+            const nxt = chunk + ch;
+            const w = measureTextWidth(ctx, nxt) + padX;
+            if (curW + w > maxW && (chunk.length > 0 || curW > 0)) {
+              if (chunk.length > 0) {
+                const cw = measureTextWidth(ctx, chunk) + padX;
+                lines[lines.length - 1].push({ kind: "code", text: chunk, w: cw });
+              }
+              pushNewLine();
+              chunk = ch;
+            } else {
+              chunk = nxt;
+            }
+          }
+          if (chunk) {
+            const cw = measureTextWidth(ctx, chunk) + padX;
+            lines[lines.length - 1].push({ kind: "code", text: chunk, w: cw });
+            curW += cw;
+          }
+        }
+        continue;
+      }
+
+      // Text / bold / italic token: char-aware wrapping supporting both CJK and Latin
+      const f = fontFor(tok.kind);
+      ctx.font = f;
+      const parts = tok.text.split("\n");
+      for (let pi = 0; pi < parts.length; pi++) {
+        if (pi > 0) pushNewLine();
+        let seg = "";
+        for (const ch of parts[pi]) {
+          const next = seg + ch;
+          const nextW = measureTextWidth(ctx, next);
+          if (curW + nextW > maxW && (seg.length > 0 || curW > 0)) {
+            if (seg.length > 0 && /[A-Za-z0-9]/.test(ch)) {
+              const lastSp = seg.lastIndexOf(" ");
+              if (lastSp > 0 && seg.length - lastSp <= 18) {
+                const head = seg.slice(0, lastSp);
+                const tail = seg.slice(lastSp + 1) + ch;
+                const hw = measureTextWidth(ctx, head);
+                lines[lines.length - 1].push({ kind: tok.kind, text: head, w: hw });
+                pushNewLine();
+                seg = tail;
+                continue;
+              }
+            }
+            if (seg.length > 0) {
+              const sw = measureTextWidth(ctx, seg);
+              lines[lines.length - 1].push({ kind: tok.kind, text: seg, w: sw });
+            }
+            pushNewLine();
+            seg = ch === " " ? "" : ch;
+          } else {
+            seg = next;
+          }
+        }
+        if (seg.length > 0) {
+          const sw = measureTextWidth(ctx, seg);
+          lines[lines.length - 1].push({ kind: tok.kind, text: seg, w: sw });
+          curW += sw;
+        }
+      }
+    }
+    return lines;
+  }
+
+  function paintInlineLines(ctx, lines, x, y, lineH, fontSize, color, pal, onDarkBubble = false, baseWeight = 400) {
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+    for (let li = 0; li < lines.length; li++) {
+      let cx = x;
+      const ly = y + li * lineH;
+      for (const seg of lines[li]) {
+        if (seg.kind === "masked") {
+          const pillH = Math.round(fontSize * 1.2);
+          const py = ly - Math.round(fontSize * 0.92);
+          ctx.save();
+          roundRectPath(ctx, cx + 1, py, seg.w - 2, pillH, 4);
+          ctx.fillStyle = onDarkBubble ? "rgba(255,255,255,0.18)" : pal.redactBg;
+          ctx.fill();
+          ctx.fillStyle = onDarkBubble ? "rgba(255,255,255,0.85)" : pal.redactFg;
+          ctx.font = `500 ${Math.max(10, fontSize - 2.5)}px ${pal.monoFont}`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText("•••", cx + seg.w / 2, py + pillH / 2);
+          ctx.restore();
+          cx += seg.w;
+        } else if (seg.kind === "code") {
+          const pillH = Math.round(fontSize * 1.24);
+          const py = ly - Math.round(fontSize * 0.94);
+          ctx.save();
+          roundRectPath(ctx, cx + 1, py, seg.w - 2, pillH, 4);
+          ctx.fillStyle = onDarkBubble ? "rgba(255,255,255,0.15)" : pal.bg2;
+          ctx.fill();
+          ctx.strokeStyle = onDarkBubble ? "rgba(255,255,255,0.20)" : pal.line;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.fillStyle = color;
+          ctx.font = `400 ${Math.max(11, fontSize - 1.5)}px ${pal.monoFont}`;
+          ctx.textAlign = "left";
+          ctx.textBaseline = "alphabetic";
+          ctx.fillText(seg.text, cx + 5, ly - 0.5);
+          ctx.restore();
+          cx += seg.w;
+        } else {
+          ctx.fillStyle = color;
+          ctx.font = seg.kind === "bold"
+            ? `600 ${fontSize}px ${pal.bodyFont}`
+            : (seg.kind === "italic"
+              ? `italic ${baseWeight} ${fontSize}px ${pal.bodyFont}`
+              : `${baseWeight} ${fontSize}px ${pal.bodyFont}`);
+          ctx.fillText(seg.text, cx, ly);
+          cx += seg.w;
+        }
+      }
+    }
+  }
+
+  function layoutCardCanvas(mCtx, model, pal) {
+    const cardW = 600;
+    const padX = 32;
+    const innerW = cardW - padX * 2;
+    const outerPad = 24;
+    const ops = [];
+    let y = 30;
+
+    if (model.showEyebrow) {
+      ops.push({ kind: "eyebrow", y });
+      y += 38;
+    }
+
+    let prevRole = "";
+    for (let mi = 0; mi < model.messages.length; mi++) {
+      const m = model.messages[mi];
+      if (mi > 0 && prevRole === "collie" && m.role === "user") {
+        ops.push({ kind: "turn-sep", y: y + 2 });
+        y += 20;
+      }
+
+      if (m.role === "user") {
+        const maxBubInnerW = Math.floor(innerW * 0.82) - 30;
+        const laidBlocks = [];
+        let maxLineW = 140;
+        let totalTextH = 0;
+        for (let bi = 0; bi < m.blocks.length; bi++) {
+          const b = m.blocks[bi];
+          const txt = b.type === "attach" ? tr("share.attachChip", "附件 · {n} 个文件", { n: b.count }) : b.text;
+          const lines = layoutInlineLines(mCtx, txt, maxBubInnerW, 13.5, pal, model.sanitize, 400);
+          for (const ln of lines) {
+            const lw = ln.reduce((acc, seg) => acc + seg.w, 0);
+            if (lw > maxLineW) maxLineW = lw;
+          }
+          const h = Math.max(21, lines.length * 21);
+          laidBlocks.push({ rid: b.rid, lines, h, offsetY: totalTextH });
+          totalTextH += h + (bi < m.blocks.length - 1 ? 8 : 0);
+        }
+        const bubW = Math.min(Math.floor(innerW * 0.86), Math.max(168, Math.ceil(maxLineW) + 30));
+        const bubH = totalTextH + 20;
+        ops.push({
+          kind: "user-turn",
+          y,
+          time: m.time,
+          bubW,
+          bubH,
+          blocks: laidBlocks,
+        });
+        y += 18 + bubH + 18;
+      } else {
+        if (prevRole !== "collie") {
+          ops.push({ kind: "ai-head", y, time: m.time });
+          y += 32;
+        }
+        for (const b of m.blocks) {
+          if (b.type === "hr") {
+            ops.push({ kind: "hr", y: y + 4 });
+            y += 16;
+          } else if (b.type === "heading") {
+            const fs = b.level === 1 ? 16 : (b.level === 2 ? 15 : 14);
+            const lh = Math.round(fs * 1.45);
+            const lines = layoutInlineLines(mCtx, b.text, innerW, fs, pal, model.sanitize, 650);
+            const h = lines.length * lh;
+            ops.push({ kind: "heading", rid: b.rid, y, fs, lh, h, lines });
+            y += h + 10;
+          } else if (b.type === "paragraph") {
+            const lh = 22;
+            const lines = layoutInlineLines(mCtx, b.text, innerW, 13.5, pal, model.sanitize, 400);
+            const h = lines.length * lh;
+            ops.push({ kind: "paragraph", rid: b.rid, y, lh, h, lines });
+            y += h + 11;
+          } else if (b.type === "quote") {
+            const lh = 21;
+            const lines = layoutInlineLines(mCtx, b.text, innerW - 16, 13, pal, model.sanitize, 400);
+            const h = lines.length * lh + 4;
+            ops.push({ kind: "quote", rid: b.rid, y, lh, h, lines });
+            y += h + 12;
+          } else if (b.type === "image" || b.type === "attach") {
+            const label = b.type === "image"
+              ? b.names.map((nm) => tr("share.imageChip", "图片 · {name}", { name: model.sanitize ? "•••" : nm })).join(" · ")
+              : tr("share.attachChip", "附件 · {n} 个文件", { n: b.count });
+            ops.push({ kind: "chip", rid: b.rid, y, label, h: 28 });
+            y += 38;
+          } else if (b.type === "metrics") {
+            const cols = Math.min(3, Math.max(1, b.items.length));
+            const rows = Math.ceil(b.items.length / cols);
+            const rowH = 74;
+            const h = rows * rowH + 14;
+            ops.push({ kind: "metrics", rid: b.rid, y, cols, rowH, h, items: b.items });
+            y += h + 14;
+          } else if (b.type === "steps") {
+            const stepLayouts = b.items.map((st) => {
+              const combined = st.note ? `**${st.title}** ：${st.note}` : `**${st.title}**`;
+              const lines = layoutInlineLines(mCtx, combined, innerW - 28, 13, pal, model.sanitize, 400);
+              const bh = Math.max(22, lines.length * 20);
+              return { rid: st.rid, status: st.status, lines, h: bh };
+            });
+            let totalH = 0;
+            for (const sl of stepLayouts) totalH += sl.h + 10;
+            ops.push({ kind: "steps", y, steps: stepLayouts, h: totalH });
+            y += totalH + 6;
+          } else if (b.type === "list") {
+            const listItems = b.items.map((it) => {
+              const lines = layoutInlineLines(mCtx, it.text, innerW - 24, 13.5, pal, model.sanitize, 400);
+              const ih = Math.max(21, lines.length * 21);
+              return { rid: it.rid, marker: it.marker, lines, h: ih };
+            });
+            let totalH = 0;
+            for (const li of listItems) totalH += li.h + 6;
+            ops.push({ kind: "list", y, items: listItems, h: totalH });
+            y += totalH + 8;
+          } else if (b.type === "code") {
+            const codeFont = `400 11.5px ${pal.monoFont}`;
+            const codeMaxW = innerW - 44;
+            const wrappedLines = b.lines.map((ln, idx) => {
+              const segs = splitSensitiveSegments(ln.text, model.sanitize);
+              const safeRaw = segs.map((sg) => (sg.kind === "masked" ? "[•••]" : sg.text)).join("");
+              const sub = wrapPlainLines(mCtx, safeRaw, codeMaxW, codeFont);
+              return { rid: ln.rid, lnNum: idx + 1, subLines: sub, h: Math.max(19, sub.length * 18) };
+            });
+            let bodyH = 12;
+            for (const wl of wrappedLines) bodyH += wl.h + 2;
+            if (b.omittedLines > 0) bodyH += 20;
+            const boxH = 28 + bodyH + 6;
+            ops.push({
+              kind: "code",
+              rid: b.rid,
+              y,
+              lang: model.sanitize && isSensitiveInlineCode(b.lang) ? "code · •••" : b.lang,
+              lines: wrappedLines,
+              omittedLines: b.omittedLines,
+              h: boxH,
+            });
+            y += boxH + 14;
+          } else if (b.type === "table") {
+            const colCount = Math.max(1, b.headers.length);
+            const colW = innerW / colCount;
+            const headH = 30;
+            const bodyRows = b.rows.map((row) => {
+              const cellWrapped = b.headers.map((_, ci) => {
+                const segs = tokenizeInline(row.cells[ci] || "", model.sanitize);
+                const plain = segs.map((s) => (s.kind === "masked" ? "[•••]" : s.text)).join("");
+                return wrapPlainLines(mCtx, plain, Math.max(40, colW - 16), `400 11.5px ${pal.bodyFont}`);
+              });
+              const maxLines = Math.max(1, ...cellWrapped.map((c) => c.length));
+              return { rid: row.rid, cells: cellWrapped, h: Math.max(26, maxLines * 17 + 10) };
+            });
+            let totalH = headH;
+            for (const r of bodyRows) totalH += r.h;
+            ops.push({ kind: "table", rid: b.rid, y, headers: b.headers, colW, headH, rows: bodyRows, h: totalH });
+            y += totalH + 14;
+          }
+        }
+        y += 6;
+      }
+      prevRole = m.role;
+    }
+
+    if (model.showStamp) {
+      ops.push({ kind: "colophon", y: y + 6 });
+      y += 94;
+    }
+
+    const cardH = y + 24;
+    const totalW = cardW + outerPad * 2;
+    const totalH = cardH + outerPad * 2;
+    let scale = 2;
+    if (totalW * totalH * scale * scale > SAFARI_MAX_CANVAS_AREA) {
+      scale = Math.max(1, Math.floor(Math.sqrt(SAFARI_MAX_CANVAS_AREA / (totalW * totalH)) * 4) / 4);
+    }
+    return { cardW, cardH, padX, innerW, outerPad, totalW, totalH, scale, ops };
+  }
+
+  function renderShareCanvas(model, palOverride = null) {
+    if (!model) return null;
+    const pal = palOverride || resolvePalette();
+    const scratch = document.createElement("canvas");
+    const mCtx = scratch.getContext("2d");
+    const layout = layoutCardCanvas(mCtx, model, pal);
+
+    const cv = document.createElement("canvas");
+    cv.width = Math.round(layout.totalW * layout.scale);
+    cv.height = Math.round(layout.totalH * layout.scale);
+    const ctx = cv.getContext("2d");
+    ctx.scale(layout.scale, layout.scale);
+
+    const { cardW, cardH, padX, innerW, outerPad, totalW, totalH, ops } = layout;
+    const x0 = outerPad + padX;
+
+    // Gallery backdrop
+    ctx.fillStyle = pal.stageBg;
+    ctx.fillRect(0, 0, totalW, totalH);
+
+    // Paper card shadow & surface
+    ctx.save();
+    ctx.shadowColor = pal.isDark ? "rgba(0,0,0,0.52)" : "rgba(17,17,17,0.10)";
+    ctx.shadowBlur = 28;
+    ctx.shadowOffsetY = 10;
+    roundRectPath(ctx, outerPad, outerPad, cardW, cardH, 16);
+    ctx.fillStyle = pal.cardBg;
+    ctx.fill();
+    ctx.restore();
+
+    roundRectPath(ctx, outerPad, outerPad, cardW, cardH, 16);
+    ctx.strokeStyle = pal.line;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    const redacted = model.redactedIds;
+
+    for (const op of ops) {
+      const oy = outerPad + op.y;
+      if (op.kind === "eyebrow") {
+        ctx.textAlign = "left";
+        ctx.textBaseline = "alphabetic";
+        ctx.font = `600 12.5px ${pal.monoFont}`;
+        ctx.fillStyle = pal.accent;
+        ctx.fillText("#", x0, oy);
+        if (redacted.has("topic")) {
+          drawRedactedBlockCanvas(ctx, x0 + 16, oy - 13, 210, 19, pal);
+        } else {
+          ctx.font = `500 12.5px ${pal.bodyFont}`;
+          ctx.fillStyle = pal.fg2;
+          const topicTokens = tokenizeInline(model.topic, model.sanitize);
+          const safeTopic = topicTokens.map((t) => (t.kind === "masked" ? "[•••]" : t.text)).join("");
+          const clipped = safeTopic.length > 36 ? safeTopic.slice(0, 36) + "…" : safeTopic;
+          ctx.fillText(clipped, x0 + 16, oy);
+        }
+        ctx.font = `400 11px ${pal.monoFont}`;
+        ctx.fillStyle = pal.fg3;
+        ctx.textAlign = "right";
+        ctx.fillText(model.eyebrowMeta, x0 + innerW, oy);
+        ctx.textAlign = "left";
+
+        ctx.strokeStyle = pal.line;
+        ctx.beginPath();
+        ctx.moveTo(x0, oy + 14);
+        ctx.lineTo(x0 + innerW, oy + 14);
+        ctx.stroke();
+      } else if (op.kind === "turn-sep") {
+        ctx.save();
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = pal.line2;
+        ctx.beginPath();
+        ctx.moveTo(x0, oy);
+        ctx.lineTo(x0 + innerW, oy);
+        ctx.stroke();
+        ctx.restore();
+      } else if (op.kind === "user-turn") {
+        const metaTxt = !model.hideUser && op.time ? `${model.userLabel}  ·  ${op.time}` : model.userLabel;
+        ctx.font = `400 11px ${pal.bodyFont}`;
+        ctx.fillStyle = pal.fg3;
+        ctx.textAlign = "right";
+        ctx.textBaseline = "alphabetic";
+        ctx.fillText(metaTxt, x0 + innerW, oy);
+        ctx.textAlign = "left";
+
+        const bubX = x0 + innerW - op.bubW;
+        const bubY = oy + 8;
+        const single = op.blocks.length === 1;
+        if (single && redacted.has(op.blocks[0].rid)) {
+          drawRedactedBlockCanvas(ctx, bubX, bubY, op.bubW, op.bubH, pal);
+        } else {
+          roundRectPath(ctx, bubX, bubY, op.bubW, op.bubH, 16);
+          ctx.fillStyle = pal.humanBg;
+          ctx.fill();
+          if (pal.isDark) {
+            ctx.strokeStyle = "rgba(255,255,255,0.08)";
+            ctx.lineWidth = 1;
+            ctx.stroke();
+          }
+          for (const blk of op.blocks) {
+            const by = bubY + 10 + blk.offsetY;
+            if (redacted.has(blk.rid)) {
+              drawRedactedBlockCanvas(ctx, bubX + 12, by, op.bubW - 24, blk.h, pal);
+            } else {
+              paintInlineLines(ctx, blk.lines, bubX + 15, by + 14, 21, 13.5, pal.humanFg, pal, true, 400);
+            }
+          }
+        }
+      } else if (op.kind === "ai-head") {
+        roundRectPath(ctx, x0, oy - 14, 24, 24, 6);
+        ctx.fillStyle = pal.bg2;
+        ctx.fill();
+        ctx.strokeStyle = pal.line2;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        drawCollieMarkCanvas(ctx, x0 + 3, oy - 11, 18, pal.fg);
+
+        ctx.textAlign = "left";
+        ctx.textBaseline = "alphabetic";
+        ctx.font = `600 13px ${pal.bodyFont}`;
+        ctx.fillStyle = pal.fg;
+        ctx.fillText(model.assistantName, x0 + 32, oy + 2);
+
+        const badge = !model.hideUser && op.time
+          ? op.time
+          : (model.messages.length > 1 ? tr("share.badgeMulti", "对话摘录") : tr("share.badgeSingle", "单条摘录"));
+        ctx.font = `400 11px ${pal.monoFont}`;
+        ctx.fillStyle = pal.fg3;
+        ctx.textAlign = "right";
+        ctx.fillText(badge, x0 + innerW, oy + 2);
+        ctx.textAlign = "left";
+      } else if (op.kind === "hr") {
+        ctx.strokeStyle = pal.line;
+        ctx.beginPath();
+        ctx.moveTo(x0, oy);
+        ctx.lineTo(x0 + innerW, oy);
+        ctx.stroke();
+      } else if (op.kind === "heading") {
+        if (redacted.has(op.rid)) {
+          drawRedactedBlockCanvas(ctx, x0, oy - 13, innerW, op.h + 2, pal);
+        } else {
+          paintInlineLines(ctx, op.lines, x0, oy + 2, op.lh, op.fs, pal.fg, pal, false, 650);
+        }
+      } else if (op.kind === "paragraph") {
+        if (redacted.has(op.rid)) {
+          drawRedactedBlockCanvas(ctx, x0, oy - 13, innerW, op.h + 2, pal);
+        } else {
+          paintInlineLines(ctx, op.lines, x0, oy + 2, op.lh, 13.5, pal.fg, pal, false, 400);
+        }
+      } else if (op.kind === "quote") {
+        if (redacted.has(op.rid)) {
+          drawRedactedBlockCanvas(ctx, x0, oy - 12, innerW, op.h + 2, pal);
+        } else {
+          ctx.fillStyle = pal.line2;
+          ctx.fillRect(x0, oy - 11, 2.5, op.h);
+          paintInlineLines(ctx, op.lines, x0 + 13, oy + 2, op.lh, 13, pal.fg2, pal, false, 400);
+        }
+      } else if (op.kind === "chip") {
+        if (redacted.has(op.rid)) {
+          drawRedactedBlockCanvas(ctx, x0, oy - 12, 200, op.h, pal);
+        } else {
+          ctx.font = `400 12px ${pal.bodyFont}`;
+          const cw = Math.min(innerW, measureTextWidth(ctx, op.label) + 22);
+          roundRectPath(ctx, x0, oy - 12, cw, op.h, 7);
+          ctx.fillStyle = pal.bg2;
+          ctx.fill();
+          ctx.strokeStyle = pal.line;
+          ctx.stroke();
+          ctx.fillStyle = pal.fg2;
+          ctx.fillText(op.label, x0 + 11, oy + 6);
+        }
+      } else if (op.kind === "metrics") {
+        ctx.strokeStyle = pal.line;
+        ctx.beginPath(); ctx.moveTo(x0, oy - 6); ctx.lineTo(x0 + innerW, oy - 6); ctx.stroke();
+        if (redacted.has(op.rid)) {
+          drawRedactedBlockCanvas(ctx, x0, oy + 4, innerW, op.h - 14, pal);
+        } else {
+          const colW = innerW / op.cols;
+          op.items.forEach((it, idx) => {
+            const col = idx % op.cols;
+            const row = Math.floor(idx / op.cols);
+            const cx = x0 + col * colW + (col > 0 ? 14 : 0);
+            const ry = oy + row * op.rowH;
+            if (col > 0) {
+              ctx.strokeStyle = pal.line;
+              ctx.beginPath(); ctx.moveTo(x0 + col * colW, ry + 6); ctx.lineTo(x0 + col * colW, ry + op.rowH - 12); ctx.stroke();
+            }
+            ctx.font = `500 11px ${pal.bodyFont}`;
+            ctx.fillStyle = pal.fg3;
+            ctx.fillText(it.label, cx, ry + 18);
+            ctx.font = `650 20px ${pal.bodyFont}`;
+            ctx.fillStyle = pal.fg;
+            ctx.fillText(it.value, cx, ry + 43);
+            if (it.delta) {
+              ctx.font = `500 11px ${pal.bodyFont}`;
+              ctx.fillStyle = it.tone === "pos" ? pal.ok : (it.tone === "neg" ? pal.danger : pal.fg3);
+              ctx.fillText(it.delta, cx, ry + 60);
+            }
+          });
+        }
+        ctx.strokeStyle = pal.line;
+        ctx.beginPath(); ctx.moveTo(x0, oy + op.h - 4); ctx.lineTo(x0 + innerW, oy + op.h - 4); ctx.stroke();
+      } else if (op.kind === "steps") {
+        let sy = oy;
+        op.steps.forEach((sl, idx) => {
+          if (idx < op.steps.length - 1) {
+            ctx.strokeStyle = pal.line2;
+            ctx.beginPath();
+            ctx.moveTo(x0 + 8, sy + 6);
+            ctx.lineTo(x0 + 8, sy + sl.h + 8);
+            ctx.stroke();
+          }
+          ctx.beginPath();
+          ctx.arc(x0 + 8, sy - 4, 8, 0, Math.PI * 2);
+          if (sl.status === "done") {
+            ctx.fillStyle = pal.fg;
+            ctx.fill();
+            ctx.strokeStyle = pal.cardBg;
+            ctx.lineWidth = 1.8;
+            ctx.beginPath();
+            ctx.moveTo(x0 + 4.5, sy - 4);
+            ctx.lineTo(x0 + 7.1, sy - 1.4);
+            ctx.lineTo(x0 + 11.4, sy - 6.6);
+            ctx.stroke();
+            ctx.lineWidth = 1;
+          } else if (sl.status === "error") {
+            ctx.fillStyle = pal.danger;
+            ctx.fill();
+            ctx.fillStyle = "#ffffff";
+            ctx.font = `700 10px ${pal.bodyFont}`;
+            ctx.textAlign = "center";
+            ctx.fillText("!", x0 + 8, sy - 0.5);
+            ctx.textAlign = "left";
+          } else if (sl.status === "active") {
+            ctx.fillStyle = pal.cardBg;
+            ctx.fill();
+            ctx.strokeStyle = pal.accent;
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.arc(x0 + 8, sy - 4, 3, 0, Math.PI * 2);
+            ctx.fillStyle = pal.accent;
+            ctx.fill();
+          } else {
+            ctx.fillStyle = pal.cardBg;
+            ctx.fill();
+            ctx.strokeStyle = pal.line2;
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+            ctx.lineWidth = 1;
+          }
+          if (redacted.has(sl.rid)) {
+            drawRedactedBlockCanvas(ctx, x0 + 26, sy - 13, innerW - 26, sl.h, pal);
+          } else {
+            paintInlineLines(ctx, sl.lines, x0 + 26, sy + 1, 20, 13, pal.fg2, pal, false, 400);
+          }
+          sy += sl.h + 10;
+        });
+      } else if (op.kind === "list") {
+        let ly = oy;
+        for (const it of op.items) {
+          ctx.font = `500 12px ${pal.monoFont}`;
+          ctx.fillStyle = pal.fg3;
+          ctx.textAlign = "right";
+          ctx.fillText(it.marker, x0 + 16, ly + 1);
+          ctx.textAlign = "left";
+          if (redacted.has(it.rid)) {
+            drawRedactedBlockCanvas(ctx, x0 + 24, ly - 13, innerW - 24, it.h, pal);
+          } else {
+            paintInlineLines(ctx, it.lines, x0 + 24, ly + 1, 21, 13.5, pal.fg, pal, false, 400);
+          }
+          ly += it.h + 6;
+        }
+      } else if (op.kind === "code") {
+        roundRectPath(ctx, x0, oy - 8, innerW, op.h, 10);
+        ctx.fillStyle = pal.codeBg;
+        ctx.fill();
+        ctx.strokeStyle = pal.line;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        ctx.save();
+        roundRectPath(ctx, x0, oy - 8, innerW, 28, 10);
+        ctx.fillStyle = pal.codeHead;
+        ctx.fill();
+        ctx.fillRect(x0, oy + 10, innerW, 10);
+        ctx.restore();
+        ctx.strokeStyle = pal.line;
+        ctx.beginPath(); ctx.moveTo(x0, oy + 20); ctx.lineTo(x0 + innerW, oy + 20); ctx.stroke();
+
+        ctx.font = `500 10.5px ${pal.monoFont}`;
+        ctx.fillStyle = pal.fg3;
+        ctx.fillText(op.lang, x0 + 12, oy + 10);
+
+        let cy = oy + 36;
+        for (const wl of op.lines) {
+          if (redacted.has(wl.rid)) {
+            drawRedactedBlockCanvas(ctx, x0 + 10, cy - 12, innerW - 20, wl.h, pal);
+          } else {
+            ctx.font = `400 11.5px ${pal.monoFont}`;
+            ctx.fillStyle = pal.codeLn;
+            ctx.textAlign = "right";
+            ctx.fillText(String(wl.lnNum), x0 + 28, cy);
+            ctx.textAlign = "left";
+            ctx.fillStyle = pal.codeFg;
+            wl.subLines.forEach((sub, si) => {
+              ctx.fillText(sub, x0 + 36, cy + si * 18);
+            });
+          }
+          cy += wl.h + 2;
+        }
+        if (op.omittedLines > 0) {
+          ctx.font = `400 11px ${pal.monoFont}`;
+          ctx.fillStyle = pal.fg3;
+          ctx.fillText(tr("share.moreLines", "… 其余 {n} 行已省略", { n: op.omittedLines }), x0 + 12, cy + 2);
+        }
+      } else if (op.kind === "table") {
+        roundRectPath(ctx, x0, oy - 8, innerW, op.h, 9);
+        ctx.fillStyle = pal.cardBg;
+        ctx.fill();
+        ctx.strokeStyle = pal.line;
+        ctx.stroke();
+
+        ctx.save();
+        roundRectPath(ctx, x0, oy - 8, innerW, op.headH, 9);
+        ctx.fillStyle = pal.bg2;
+        ctx.fill();
+        ctx.fillRect(x0, oy + op.headH - 16, innerW, 8);
+        ctx.restore();
+
+        ctx.font = `600 11.5px ${pal.bodyFont}`;
+        ctx.fillStyle = pal.fg2;
+        op.headers.forEach((h, ci) => {
+          const t = h.length > 22 ? h.slice(0, 22) + "…" : h;
+          ctx.fillText(t, x0 + ci * op.colW + 10, oy + 11);
+        });
+        let ry = oy - 8 + op.headH;
+        for (const row of op.rows) {
+          ctx.strokeStyle = pal.line;
+          ctx.beginPath(); ctx.moveTo(x0, ry); ctx.lineTo(x0 + innerW, ry); ctx.stroke();
+          if (redacted.has(row.rid)) {
+            drawRedactedBlockCanvas(ctx, x0 + 6, ry + 4, innerW - 12, row.h - 8, pal);
+          } else {
+            ctx.font = `400 11.5px ${pal.bodyFont}`;
+            ctx.fillStyle = pal.fg;
+            row.cells.forEach((lines, ci) => {
+              lines.forEach((ln, li) => {
+                ctx.fillText(ln, x0 + ci * op.colW + 10, ry + 17 + li * 17);
+              });
+            });
+          }
+          ry += row.h;
+        }
+      } else if (op.kind === "colophon") {
+        ctx.strokeStyle = pal.line;
+        ctx.beginPath(); ctx.moveTo(x0, oy); ctx.lineTo(x0 + innerW, oy); ctx.stroke();
+        const cy = oy + 16;
+
+        roundRectPath(ctx, x0, cy, 34, 34, 8);
+        ctx.fillStyle = pal.bg2;
+        ctx.fill();
+        ctx.strokeStyle = pal.line2;
+        ctx.stroke();
+        drawCollieMarkCanvas(ctx, x0 + 5, cy + 5, 24, pal.fg);
+
+        ctx.textAlign = "left";
+        ctx.textBaseline = "alphabetic";
+        ctx.font = `600 12.5px ${pal.bodyFont}`;
+        ctx.fillStyle = pal.fg;
+        ctx.fillText(tr("share.brandTitle", "Collie · 你的个人 Super Agent"), x0 + 44, cy + 16);
+        ctx.font = `400 11px ${pal.bodyFont}`;
+        ctx.fillStyle = pal.fg3;
+        ctx.fillText(tr("share.brandSub", "开源 · 本地优先"), x0 + 44, cy + 33);
+
+        drawQrCanvas(ctx, x0 + innerW - 56, cy - 6, 56, REPO_URL, pal);
+        ctx.textAlign = "right";
+        ctx.font = `500 11px ${pal.monoFont}`;
+        ctx.fillStyle = pal.fg2;
+        ctx.fillText(REPO_DISPLAY, x0 + innerW - 66, cy + 16);
+        ctx.font = `400 10.5px ${pal.bodyFont}`;
+        ctx.fillStyle = pal.fg3;
+        ctx.fillText(tr("share.brandUrlHint", "扫码查看开源项目"), x0 + innerW - 66, cy + 33);
+        ctx.textAlign = "left";
+      }
+    }
+
+    return { canvas: cv, width: cv.width, height: cv.height, scale: layout.scale };
+  }
+
+  function dataUrlToBlob(dataUrl) {
+    const parts = String(dataUrl || "").split(",");
+    if (parts.length < 2) return null;
+    const bin = atob(parts[1]);
+    const buf = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+    return new Blob([buf], { type: "image/png" });
+  }
+
+  function canvasToPngBlob(cv) {
+    return new Promise((resolve, reject) => {
+      if (!cv) { reject(new Error("no canvas")); return; }
+      if (typeof cv.toBlob === "function") {
+        cv.toBlob((blob) => {
+          if (blob) { resolve(blob); return; }
+          try {
+            const fb = typeof cv.toDataURL === "function" ? dataUrlToBlob(cv.toDataURL("image/png")) : null;
+            if (fb) resolve(fb);
+            else reject(new Error("empty png blob"));
+          } catch (err) { reject(err); }
+        }, "image/png");
+      } else if (typeof cv.toDataURL === "function") {
+        try {
+          const fb = dataUrlToBlob(cv.toDataURL("image/png"));
+          if (fb) resolve(fb);
+          else reject(new Error("empty png data url"));
+        } catch (err) { reject(err); }
+      } else {
+        reject(new Error("canvas export unsupported"));
+      }
+    });
+  }
+
+  /* ──────────────────────────────────────────────────────────────────────────
+     7. Dialog Controller & Safari/Mobile Export Orchestration
+     ────────────────────────────────────────────────────────────────────────── */
+  const bridge = {
+    getContext: null,
+    toast: null,
+  };
+
+  const state = {
+    bundle: null,
+    contextMode: "with-q", // with-q | reply-only | multi
+    multiSelectedIds: new Set(),
+    showEyebrow: true,
+    hideUser: false,
+    sanitize: false,
+    showStamp: true,
+    redactedIds: new Set(),
+    pngMode: true,
+    pngNotice: "",
+    pngNoticeKind: "", // "" | "http" | "copy" | "ios"
+    pngRenderSeq: 0,
+    copyFeedbackActive: false,
+    lastUrl: "",
+    lastCanvasMeta: null,
+    wired: false,
+  };
+
+  let copyFeedbackTimer = 0;
+
+  function notify(msg, tone = "") {
+    if (typeof bridge.toast === "function") bridge.toast(msg, tone);
+  }
+
+  function releaseLastUrl() {
+    if (state.lastUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      try { URL.revokeObjectURL(state.lastUrl); } catch {}
+    }
+    state.lastUrl = "";
+  }
+
+  function isNonSecureContext() {
+    if (typeof window !== "undefined" && window.isSecureContext === false) return true;
+    if (typeof window !== "undefined" && window.isSecureContext === true) return false;
+    if (typeof location !== "undefined" && location.protocol === "http:") {
+      const host = String(location.hostname || "").toLowerCase();
+      if (host && host !== "localhost" && host !== "127.0.0.1" && host !== "[::1]") return true;
+    }
+    return false;
+  }
+
+  function resolvePngNotice(kind, explicitText = "") {
+    if (kind === "http") {
+      return tr("share.copyHttpFallback", "当前为 HTTP 链接，浏览器限制写入剪贴板，可右键预览图复制或点下载 PNG");
+    }
+    if (kind === "copy") {
+      return tr("share.copyFallbackToast", "当前环境限制写入剪贴板，可右键预览图复制或点下载 PNG");
+    }
+    if (kind === "ios") {
+      return tr("share.iosSaveHint", "已生成 2× 高清 PNG，可长按图片存储到相册或点击下载");
+    }
+    return explicitText || "";
+  }
+
+  function syncCopyBtnLabel(modal) {
+    const btn = modal ? $("#sc-copy-btn", modal) : null;
+    if (!btn) return;
+    const lbl = $("#sc-copy-btn-label", btn) || btn.querySelector?.("span");
+    const text = state.copyFeedbackActive
+      ? tr("share.copiedBtn", "已复制")
+      : tr("share.copyBtn", "复制图片");
+    if (lbl) lbl.textContent = text;
+  }
+
+  function clearCopyFeedback(modal = getModal()) {
+    if (copyFeedbackTimer) {
+      clearTimeout(copyFeedbackTimer);
+      copyFeedbackTimer = 0;
+    }
+    state.copyFeedbackActive = false;
+    const btn = modal ? $("#sc-copy-btn", modal) : null;
+    if (btn) btn.removeAttribute("data-copied");
+    syncCopyBtnLabel(modal);
+  }
+
+  function flashCopySuccess(modal = getModal()) {
+    clearCopyFeedback(modal);
+    state.copyFeedbackActive = true;
+    const btn = modal ? $("#sc-copy-btn", modal) : null;
+    if (btn) btn.setAttribute("data-copied", "");
+    syncCopyBtnLabel(modal);
+    copyFeedbackTimer = setTimeout(() => {
+      copyFeedbackTimer = 0;
+      clearCopyFeedback();
+    }, 1800);
+  }
+
+  function makeFilename() {
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+    const app = getActiveAppearance();
+    return `collie-share-${stamp}-${app.coat}-${app.theme}.png`;
+  }
+
+  function isIOSStandalone() {
+    if (typeof navigator === "undefined") return false;
+    const ua = String(navigator.userAgent || "");
+    const ios = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === "MacIntel" && Number(navigator.maxTouchPoints || 0) > 1);
+    const standalone = !!navigator.standalone || (typeof matchMedia === "function" && !!matchMedia("(display-mode: standalone)")?.matches);
+    return ios && standalone;
+  }
+
+  function getModal() {
+    return $("#share-card-modal");
+  }
+
+  function renderMultiChecklist(modal) {
+    const box = $("#sc-multi-box", modal);
+    const list = $("#sc-multi-list", modal);
+    const hint = $("#sc-multi-hint", modal);
+    if (!box || !list || !state.bundle) return;
+    const show = state.contextMode === "multi";
+    box.hidden = !show;
+    if (!show) return;
+    if (hint) hint.textContent = tr("share.multiHint", "勾选要收入分享图的相邻消息（最多 {max} 条）", { max: MAX_MULTI_SELECT });
+    list.innerHTML = state.bundle.candidates.map((e) => {
+      const id = entryIdOf(e);
+      const checked = state.multiSelectedIds.has(id);
+      const isUser = e.role === "user";
+      const roleLbl = isUser ? tr("share.userSelf", "我") : state.bundle.assistantName;
+      return `<label class="sc-multi-item${checked ? " is-selected" : ""}${isUser ? " is-user" : ""}">
+        <input type="checkbox" data-sc-pick="${esc(id)}"${checked ? " checked" : ""}>
+        <span class="sc-multi-role">${esc(roleLbl)}</span>
+        <span class="sc-multi-snip">${esc(snippetOf(e))}</span>
+      </label>`;
+    }).join("");
+  }
+
+  function syncModalTexts(modal) {
+    if (!modal) return;
+    const app = getActiveAppearance();
+    const themePill = $("#sc-theme-pill", modal);
+    if (themePill) themePill.textContent = formatAppearanceBadge(app);
+
+    const singleBtn = $('[data-sc-ctx="reply-only"]', modal);
+    if (singleBtn && state.bundle) {
+      singleBtn.textContent = state.bundle.target?.role === "user"
+        ? tr("share.ctxMsgOnly", "仅此条")
+        : tr("share.ctxReplyOnly", "仅回复");
+    }
+
+    const previewToggle = $("#sc-preview-toggle", modal);
+    if (previewToggle) {
+      previewToggle.textContent = state.pngMode
+        ? tr("share.redactModeBtn", "局部打码")
+        : tr("share.previewPng", "返回成图");
+    }
+
+    const n = state.redactedIds.size;
+    const counter = $("#sc-redact-counter", modal);
+    if (counter) {
+      counter.textContent = n > 0
+        ? tr("share.redactCount", "已手动局部打码 {n} 处（点击可恢复）", { n })
+        : (state.pngMode
+          ? tr("share.redactIdlePng", "点左下角「局部打码」可点选遮挡段落")
+          : tr("share.redactIdle", "点击卡片任意段落可局部打码"));
+    }
+    const resetBtn = $("#sc-redact-reset", modal);
+    if (resetBtn) resetBtn.disabled = n === 0;
+
+    syncCopyBtnLabel(modal);
+
+    const notice = $("#sc-png-notice", modal);
+    if (notice) {
+      const txt = resolvePngNotice(state.pngNoticeKind, state.pngNotice);
+      state.pngNotice = txt;
+      notice.textContent = txt;
+      notice.hidden = !txt;
+    }
+  }
+
+  function refreshPngPreview(renderedOpt = null, blobPromiseOpt = null) {
+    const modal = getModal();
+    if (!modal || !state.bundle) return null;
+    const out = (renderedOpt && blobPromiseOpt)
+      ? { rendered: renderedOpt, blobPromise: blobPromiseOpt }
+      : renderCurrentPng();
+    if (!out) return null;
+    const { rendered, blobPromise } = out;
+    const seq = ++state.pngRenderSeq;
+    state.lastCanvasMeta = { width: rendered.width, height: rendered.height, scale: rendered.scale };
+
+    const img = $("#sc-png-img", modal);
+    const meta = $("#sc-png-meta", modal);
+    const notice = $("#sc-png-notice", modal);
+    if (notice) {
+      notice.textContent = state.pngNotice;
+      notice.hidden = !state.pngNotice;
+    }
+    if (img) {
+      img.alt = tr("share.pngAlt", "Collie 对话分享图预览");
+    }
+
+    blobPromise.then((blob) => {
+      if (!blob || seq !== state.pngRenderSeq) return;
+      let url = "";
+      if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+        url = URL.createObjectURL(blob);
+      } else if (typeof rendered.canvas?.toDataURL === "function") {
+        try { url = rendered.canvas.toDataURL("image/png"); } catch {}
+      }
+      const prevUrl = state.lastUrl;
+      state.lastUrl = url && url.startsWith("blob:") ? url : "";
+      if (img && url) img.src = url;
+      if (prevUrl && prevUrl !== url && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+        try { URL.revokeObjectURL(prevUrl); } catch {}
+      }
+      if (meta) {
+        const kb = Math.max(1, Math.round(blob.size / 1024));
+        const scaleTag = rendered.scale === 2 ? "2× Retina" : `${rendered.scale}×`;
+        meta.textContent = `${rendered.width} × ${rendered.height} px (${scaleTag}) · ${kb} KB · PNG`;
+      }
+    }).catch(() => {
+      if (seq !== state.pngRenderSeq) return;
+      notify(tr("share.renderFailed", "生成分享图失败，请重试"), "attn");
+    });
+    return out;
+  }
+
+  function renderPreview(opts = {}) {
+    const modal = getModal();
+    if (!modal || !state.bundle) return;
+
+    $$("[data-sc-ctx]", modal).forEach((b) => {
+      const mode = b.dataset.scCtx;
+      const disabled = (mode === "with-q" && state.bundle.withQIds.length < 2)
+        || (mode === "multi" && state.bundle.candidates.length < 2);
+      b.disabled = disabled;
+      const active = mode === state.contextMode;
+      b.classList.toggle("is-active", active);
+      b.setAttribute("aria-pressed", String(active));
+    });
+
+    renderMultiChecklist(modal);
+    syncModalTexts(modal);
+
+    const liveCard = $("#sc-live-card", modal);
+    const pngView = $("#sc-png-view", modal);
+    const stageTip = $("#sc-stage-tip-text", modal);
+    if (stageTip) {
+      stageTip.textContent = state.pngMode
+        ? tr("share.pngPreviewHint", "右键可拷贝图片、长按可保存 · 纯前端本地绘制 2× PNG")
+        : tr("share.stageHint", "点击卡片正文任意段可局部打码");
+    }
+
+    if (liveCard) {
+      liveCard.hidden = state.pngMode;
+      if (!state.pngMode) {
+        const model = buildRenderModel(state.bundle, state);
+        liveCard.innerHTML = model ? buildDomCardHtml(model) : "";
+      }
+    }
+    if (pngView) pngView.hidden = !state.pngMode;
+    if (state.pngMode && !opts.skipPngRefresh) {
+      refreshPngPreview();
+    }
+  }
+
+  function showPngPreviewView(rendered, blobPromise, noticeText = "", noticeKind = "") {
+    const modal = getModal();
+    if (!modal || !rendered) return;
+    state.pngMode = true;
+    state.pngNoticeKind = noticeKind || "";
+    state.pngNotice = resolvePngNotice(state.pngNoticeKind, noticeText);
+    renderPreview({ skipPngRefresh: true });
+    refreshPngPreview(rendered, blobPromise);
+  }
+
+  function renderCurrentPng() {
+    const model = buildRenderModel(state.bundle, state);
+    if (!model) return null;
+    try {
+      const rendered = renderShareCanvas(model);
+      if (!rendered) return null;
+      const blobPromise = canvasToPngBlob(rendered.canvas);
+      return { rendered, blobPromise };
+    } catch {
+      notify(tr("share.renderFailed", "生成分享图失败，请重试"), "attn");
+      return null;
+    }
+  }
+
+  /* Safari-compatible clipboard copy: MUST invoke ClipboardItem SYNCHRONOUSLY
+     in the click gesture call stack with an unresolved Promise<Blob>. */
+  function copyShareImage() {
+    const out = renderCurrentPng();
+    if (!out) return false;
+    const { rendered, blobPromise } = out;
+    const insecure = isNonSecureContext();
+    const canWrite = !insecure
+      && typeof navigator !== "undefined"
+      && !!navigator.clipboard
+      && typeof navigator.clipboard.write === "function"
+      && typeof ClipboardItem !== "undefined";
+
+    const onSuccess = () => {
+      state.pngNoticeKind = "";
+      state.pngNotice = "";
+      const modal = getModal();
+      const notice = modal ? $("#sc-png-notice", modal) : null;
+      if (notice) {
+        notice.textContent = "";
+        notice.hidden = true;
+      }
+      flashCopySuccess(modal);
+      notify(tr("share.copiedToast", "已复制 2× 高清 PNG 到剪贴板"));
+    };
+
+    const onFallback = () => {
+      const kind = isNonSecureContext() ? "http" : "copy";
+      const fallbackMsg = resolvePngNotice(kind);
+      showPngPreviewView(rendered, blobPromise, fallbackMsg, kind);
+      notify(fallbackMsg, "attn");
+    };
+
+    if (canWrite) {
+      try {
+        const item = new ClipboardItem({ "image/png": blobPromise });
+        const res = navigator.clipboard.write([item]);
+        if (res && typeof res.then === "function") {
+          res.then(onSuccess, onFallback);
+        } else {
+          onSuccess();
+        }
+        return true;
+      } catch {
+        // Fall through to PNG preview degradation below
+      }
+    }
+    onFallback();
+    return false;
+  }
+
+  function downloadShareImage() {
+    const out = renderCurrentPng();
+    if (!out) return false;
+    const { rendered, blobPromise } = out;
+
+    if (isIOSStandalone()) {
+      const hint = resolvePngNotice("ios");
+      showPngPreviewView(rendered, blobPromise, hint, "ios");
+      notify(hint);
+      return true;
+    }
+
+    blobPromise.then((blob) => {
+      if (!blob) return;
+      const url = typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
+        ? URL.createObjectURL(blob)
+        : "";
+      if (!url) {
+        showPngPreviewView(rendered, Promise.resolve(blob), tr("share.pngPreviewHint", "右键可拷贝图片、长按可保存 · 纯前端本地绘制 2× PNG"));
+        return;
+      }
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = makeFilename();
+      a.rel = "noopener";
+      a.style.display = "none";
+      document.body?.appendChild?.(a);
+      a.click();
+      a.remove?.();
+      setTimeout(() => {
+        try { URL.revokeObjectURL(url); } catch {}
+      }, 15000);
+      notify(tr("share.downloadedToast", "已开始下载 2× 高清 PNG"));
+    }).catch(() => {
+      notify(tr("share.renderFailed", "生成分享图失败，请重试"), "attn");
+    });
+    return true;
+  }
+
+  function closeModal() {
+    const modal = getModal();
+    if (!modal || !modal.open) return;
+    modal.close();
+  }
+
+  function wireModalEvents(modal) {
+    if (!modal || state.wired) return;
+    state.wired = true;
+
+    // Backdrop light-dismiss fallback when <dialog closedby="any"> is not supported
+    if (typeof HTMLDialogElement === "undefined" || !("closedBy" in HTMLDialogElement.prototype)) {
+      modal.addEventListener("click", (ev) => {
+        if (ev.target !== modal) return;
+        const r = modal.getBoundingClientRect();
+        const inside = r.top <= ev.clientY && ev.clientY <= r.top + r.height
+          && r.left <= ev.clientX && ev.clientX <= r.left + r.width;
+        if (!inside) closeModal();
+      });
+    }
+
+    modal.addEventListener("close", () => {
+      state.pngRenderSeq++;
+      state.pngMode = true;
+      state.pngNotice = "";
+      state.pngNoticeKind = "";
+      clearCopyFeedback(modal);
+      releaseLastUrl();
+      const img = $("#sc-png-img", modal);
+      if (img) img.removeAttribute("src");
+    });
+
+    $("#sc-modal-close", modal)?.addEventListener("click", () => closeModal());
+
+    // Context mode segmented buttons
+    modal.addEventListener("click", (ev) => {
+      const ctxBtn = ev.target?.closest?.("[data-sc-ctx]");
+      if (ctxBtn) {
+        if (ctxBtn.disabled) return;
+        state.contextMode = ctxBtn.dataset.scCtx || "with-q";
+        renderPreview();
+        return;
+      }
+      const redactTarget = ev.target?.closest?.("#sc-live-card [data-rid]");
+      if (redactTarget) {
+        const rid = redactTarget.dataset.rid;
+        if (!rid) return;
+        if (state.redactedIds.has(rid)) state.redactedIds.delete(rid);
+        else state.redactedIds.add(rid);
+        renderPreview();
+        return;
+      }
+    });
+
+    // Multi-select checkboxes & option toggles
+    modal.addEventListener("change", (ev) => {
+      const pick = ev.target?.closest?.("[data-sc-pick]");
+      if (pick) {
+        const id = pick.dataset.scPick;
+        if (pick.checked) {
+          if (state.multiSelectedIds.size >= MAX_MULTI_SELECT) {
+            pick.checked = false;
+            return;
+          }
+          state.multiSelectedIds.add(id);
+        } else {
+          if (state.multiSelectedIds.size <= 1) {
+            pick.checked = true;
+            return;
+          }
+          state.multiSelectedIds.delete(id);
+        }
+        renderPreview();
+        return;
+      }
+      const id = ev.target?.id || "";
+      if (id === "sc-opt-eyebrow") { state.showEyebrow = !!ev.target.checked; renderPreview(); }
+      else if (id === "sc-opt-hide-user") { state.hideUser = !!ev.target.checked; renderPreview(); }
+      else if (id === "sc-opt-sanitize") { state.sanitize = !!ev.target.checked; renderPreview(); }
+      else if (id === "sc-opt-stamp") { state.showStamp = !!ev.target.checked; renderPreview(); }
+    });
+
+    $("#sc-redact-reset", modal)?.addEventListener("click", () => {
+      if (!state.redactedIds.size) return;
+      state.redactedIds.clear();
+      renderPreview();
+      notify(tr("share.redactResetToast", "已恢复全部手动打码段落"));
+    });
+
+    $("#sc-preview-toggle", modal)?.addEventListener("click", () => {
+      state.pngMode = !state.pngMode;
+      if (!state.pngMode) {
+        state.pngNotice = "";
+        state.pngNoticeKind = "";
+      }
+      renderPreview();
+    });
+
+    $("#sc-copy-btn", modal)?.addEventListener("click", () => copyShareImage());
+    $("#sc-download-btn", modal)?.addEventListener("click", () => downloadShareImage());
+
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("collie:theme", () => {
+        if (modal.open) renderPreview();
+      });
+    }
+  }
+
+  function openShareCard(entryId) {
+    if (!entryId || typeof bridge.getContext !== "function") return false;
+    const rawCtx = bridge.getContext(entryId);
+    const bundle = resolveContextBundle(rawCtx);
+    if (!bundle) return false;
+
+    const modal = getModal();
+    if (!modal) return false;
+    wireModalEvents(modal);
+
+    state.bundle = bundle;
+    state.contextMode = bundle.withQIds.length >= 2 ? "with-q" : "reply-only";
+    state.multiSelectedIds = new Set(bundle.defaultMultiIds);
+    state.redactedIds = new Set();
+    state.pngMode = true;
+    state.pngNotice = "";
+    state.pngNoticeKind = "";
+    clearCopyFeedback(modal);
+
+    const setChk = (sel, val) => { const el = $(sel, modal); if (el) el.checked = !!val; };
+    setChk("#sc-opt-eyebrow", state.showEyebrow);
+    setChk("#sc-opt-hide-user", state.hideUser);
+    setChk("#sc-opt-sanitize", state.sanitize);
+    setChk("#sc-opt-stamp", state.showStamp);
+
+    renderPreview();
+    if (!modal.open && typeof modal.showModal === "function") {
+      modal.showModal();
+    }
+    return true;
+  }
+
+  function init(opts = {}) {
+    if (typeof opts.getContext === "function") bridge.getContext = opts.getContext;
+    if (typeof opts.toast === "function") bridge.toast = opts.toast;
+    const modal = getModal();
+    if (modal) wireModalEvents(modal);
+  }
+
+  function onLangChange() {
+    const modal = getModal();
+    if (!modal || !modal.open) return;
+    renderPreview();
+  }
+
+  const api = {
+    init,
+    open: openShareCard,
+    close: closeModal,
+    onLangChange,
+    copyImage: copyShareImage,
+    downloadImage: downloadShareImage,
+    _test: {
+      REPO_URL,
+      REPO_DISPLAY,
+      buildQrMatrix,
+      qrToSvg,
+      PALETTE_PRESETS,
+      resolvePalette,
+      getActiveAppearance,
+      tokenizeInline,
+      splitSensitiveSegments,
+      parseMessageBlocks,
+      resolveContextBundle,
+      buildRenderModel,
+      buildDomCardHtml,
+      renderShareCanvas,
+      layoutCardCanvas,
+      canvasToPngBlob,
+      state,
+    },
+  };
+
+  if (typeof window !== "undefined") window.__collieShareCard = api;
+  if (typeof globalThis !== "undefined") globalThis.__collieShareCard = api;
+})();

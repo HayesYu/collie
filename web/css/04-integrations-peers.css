@@ -420,7 +420,7 @@ dialog.int-sheet .seg button {
   min-height: 20px; min-width: 0; overflow-wrap: anywhere;
 }
 .int-test-status.ok { color: var(--ok); font-weight: 500; }
-.int-test-status.err { color: var(--attn); font-weight: 500; }
+.int-test-status.err { color: var(--danger-fg); font-weight: 500; }
 .int-spinner {
   width: 13px; height: 13px; border-radius: 50%; flex: none;
   border: 1.8px solid color-mix(in srgb, var(--fg) 20%, transparent);
@@ -551,8 +551,8 @@ a.int-forge-title:hover { text-decoration: underline; text-underline-offset: 2px
   display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0;
 }
 .int-char-cnt { font-size: 11px; color: var(--fg-3); white-space: nowrap; }
-.int-char-cnt.is-over { color: var(--attn); font-weight: 600; }
-.int-field-err { margin: 2px 0 0; font-size: 11.5px; color: var(--attn); line-height: 1.4; }
+.int-char-cnt.is-over { color: var(--danger-fg); font-weight: 600; }
+.int-field-err { margin: 2px 0 0; font-size: 11.5px; color: var(--danger-fg); line-height: 1.4; }
 .int-persona-edit-foot {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   flex-wrap: wrap; min-width: 0;
@@ -617,6 +617,8 @@ a.int-forge-title:hover { text-decoration: underline; text-underline-offset: 2px
 .int-ob-open { text-decoration: none; }
 .int-copy-wrap { position: relative; display: inline-flex; align-items: center; }
 .int-copy-btn { min-inline-size: 24px; min-block-size: 24px; }
+.int-copy-btn[data-copied] { color: var(--ok-fg); background: var(--ok-tint); border-color: transparent; }
+.int-copy-btn[data-copied]:hover { color: var(--ok-fg); background: var(--ok-tint); border-color: transparent; }
 .int-copy-tip {
   position: absolute; top: calc(100% + 5px); left: 50%; transform: translateX(-50%); z-index: 6;
   padding: 3px 8px; border-radius: 6px; background: var(--fg); color: var(--bg);
@@ -640,8 +642,8 @@ a.int-forge-title:hover { text-decoration: underline; text-underline-offset: 2px
 .int-onboard-status-txt { flex: 1; min-width: 0; line-height: 1.45; overflow-wrap: anywhere; }
 .int-onboard-err {
   display: flex; align-items: center; gap: 8px; padding: 8px 10px;
-  border-radius: 9px; border: 1px solid color-mix(in srgb, var(--attn) 35%, var(--line));
-  background: var(--attn-soft); font-size: 12px; color: var(--fg); min-width: 0;
+  border-radius: 9px; border: 1px solid color-mix(in oklab, var(--danger-fg) 35%, var(--line));
+  background: var(--danger-tint); font-size: 12px; color: var(--fg); min-width: 0;
 }
 .int-onboard-err-txt { flex: 1; min-width: 0; line-height: 1.45; overflow-wrap: anywhere; }
 .int-onboard-done {
@@ -782,9 +784,11 @@ a.int-forge-title:hover { text-decoration: underline; text-underline-offset: 2px
 .plg-meta-row dt, .plg-cmd-row span:first-child { color: var(--fg-3); }
 .plg-meta-row dd { margin: 0; color: var(--fg); min-width: 0; }
 .btn.plg-xs { height: 27px; padding: 0 9px; font-size: 12px; border-radius: 7px; }
-.btn.plg-xs.is-on { background: var(--bg-3); color: var(--fg); border-color: var(--line-2); }
-.btn.plg-danger-ghost { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 30%, var(--line-2)); background: transparent; }
-.btn.plg-danger-ghost:hover { background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 50%, var(--line-2)); }
+.btn.plg-xs.is-on { background: var(--st-tint-strong); color: var(--fg); border-color: transparent; font-weight: 550; }
+.btn.plg-danger-ghost { color: var(--fg-2); border-color: var(--line-2); background: transparent; }
+.btn.plg-danger-ghost:hover, .btn.plg-danger-ghost:focus-visible { color: var(--danger-fg); background: var(--danger-tint); border-color: transparent; }
+.plg-inline-confirm .btn.plg-danger-ghost { color: var(--danger-solid-fg); background: var(--danger-solid-bg); border-color: var(--danger-solid-bg); font-weight: 550; }
+.plg-inline-confirm .btn.plg-danger-ghost:hover { color: var(--danger-solid-fg); background: var(--danger-solid-bg-hover); border-color: var(--danger-solid-bg-hover); }
 .plg-inline-confirm { padding: 11px 12px; border-radius: 10px; border-color: color-mix(in srgb, var(--danger) 35%, var(--line)); background: var(--danger-soft); gap: 9px; font-size: 12.5px; }
 .plg-inline-confirm p { margin: 0; color: var(--fg); line-height: 1.5; }
 .plg-inline-confirm label { display: inline-flex; align-items: center; gap: 7px; color: var(--fg-2); cursor: pointer; }
@@ -1066,9 +1070,9 @@ dialog.int-sheet[data-modal-kind="peers"] {
   --pm-attn: #b45309;
   --pm-attn-soft: var(--attn-soft);
   --pm-attn-line: color-mix(in srgb, var(--attn) 26%, transparent);
-  --pm-danger: #b42318;
-  --pm-danger-soft: rgba(180, 35, 24, .065);
-  --pm-danger-line: rgba(180, 35, 24, .26);
+  --pm-danger: var(--danger-fg);
+  --pm-danger-soft: var(--danger-tint);
+  --pm-danger-line: color-mix(in srgb, var(--danger-fg) 28%, transparent);
   --pm-qr-plate: #ffffff;
   --pm-qr-plate-line: var(--pm-line);
   --pm-qr-plate-shadow: none;
@@ -1117,9 +1121,9 @@ dialog.int-sheet[data-modal-kind="peers"]::backdrop {
     --pm-attn: #dfa057;
     --pm-attn-soft: rgba(223, 160, 87, .09);
     --pm-attn-line: color-mix(in srgb, var(--attn) 28%, transparent);
-    --pm-danger: #f87171;
-    --pm-danger-soft: rgba(248, 113, 113, .10);
-    --pm-danger-line: rgba(248, 113, 113, .28);
+    --pm-danger: var(--danger-fg);
+    --pm-danger-soft: var(--danger-tint);
+    --pm-danger-line: color-mix(in srgb, var(--danger-fg) 28%, transparent);
     --pm-qr-plate: #e5e5e1;
     --pm-qr-plate-line: rgba(255, 255, 255, .12);
     --pm-qr-plate-shadow: none;
@@ -1155,9 +1159,9 @@ dialog.int-sheet[data-modal-kind="peers"]::backdrop {
   --pm-attn: #dfa057;
   --pm-attn-soft: rgba(223, 160, 87, .09);
   --pm-attn-line: color-mix(in srgb, var(--attn) 28%, transparent);
-  --pm-danger: #f87171;
-  --pm-danger-soft: rgba(248, 113, 113, .10);
-  --pm-danger-line: rgba(248, 113, 113, .28);
+  --pm-danger: var(--danger-fg);
+  --pm-danger-soft: var(--danger-tint);
+  --pm-danger-line: color-mix(in srgb, var(--danger-fg) 28%, transparent);
   --pm-qr-plate: #e5e5e1;
   --pm-qr-plate-line: rgba(255, 255, 255, .12);
   --pm-qr-plate-shadow: none;
@@ -1241,13 +1245,14 @@ dialog.int-sheet[data-modal-kind="peers"] .btn.xs { height: 25px; padding: 0 8px
 dialog.int-sheet[data-modal-kind="peers"] .btn.ghost { border-color: transparent; color: var(--pm-fg-2); }
 dialog.int-sheet[data-modal-kind="peers"] .btn.ghost:hover:not(:disabled) { border-color: transparent; background: transparent; color: var(--pm-fg); }
 dialog.int-sheet[data-modal-kind="peers"] .btn.pm-danger {
-  color: var(--pm-danger); border-color: var(--pm-danger-line); background: transparent;
+  color: var(--pm-fg-2); border-color: var(--pm-line-2); background: transparent;
 }
-dialog.int-sheet[data-modal-kind="peers"] .btn.pm-danger:hover:not(:disabled) {
-  background: var(--pm-danger-soft); border-color: var(--pm-danger);
+dialog.int-sheet[data-modal-kind="peers"] .btn.pm-danger:hover:not(:disabled),
+dialog.int-sheet[data-modal-kind="peers"] .btn.pm-danger:focus-visible:not(:disabled) {
+  color: var(--pm-danger); background: var(--pm-danger-soft); border-color: transparent;
 }
 dialog.int-sheet[data-modal-kind="peers"] .btn.ghost.pm-danger { border-color: transparent; }
-dialog.int-sheet[data-modal-kind="peers"] .btn.ghost.pm-danger:hover:not(:disabled) { background: transparent; color: var(--pm-danger); opacity: .78; }
+dialog.int-sheet[data-modal-kind="peers"] .btn.ghost.pm-danger:hover:not(:disabled) { background: var(--pm-danger-soft); color: var(--pm-danger); opacity: 1; }
 dialog.int-sheet[data-modal-kind="peers"] .btn svg { width: 13px; height: 13px; flex: none; }
 dialog.int-sheet[data-modal-kind="peers"] .icon-btn {
   width: 26px; height: 28px; border: 0; border-radius: 5px;
@@ -1360,7 +1365,7 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-inline-name-input {
 .pm-link-quiet:focus-visible { outline: 1.5px solid var(--pm-focus-ring); outline-offset: 2px; border-radius: 3px; }
 .pm-link-quiet svg { width: 12px; height: 12px; flex: none; }
 .pm-card-err {
-  margin: 0; font-size: 12px; color: var(--attn); line-height: 1.45;
+  margin: 0; font-size: 12px; color: var(--danger-fg); line-height: 1.45;
 }
 .pm-card-err.is-hint {
   color: var(--pm-fg-2);
@@ -1399,8 +1404,8 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-inline-name-input {
 }
 .pm-name-hint.is-nudge { animation: pm-name-hint-nudge .55s ease; }
 @keyframes pm-name-hint-in {
-  from { opacity: 0; transform: translateY(-3px); }
-  to { opacity: 1; transform: translateY(0); }
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 @keyframes pm-name-hint-nudge {
   0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--attn) 38%, transparent); }
@@ -1586,9 +1591,10 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-inline-name-input {
 }
 .pm-pop-act:hover, .pm-pop-act:focus-visible { background: var(--pm-pop-hover); outline: none; }
 .pm-pop-act svg { width: 13.5px; height: 13.5px; color: var(--pm-fg-3); flex: none; }
-.pm-pop-act.is-danger { color: var(--pm-danger); }
-.pm-pop-act.is-danger svg { color: var(--pm-danger); }
-.pm-pop-act.is-danger:hover, .pm-pop-act.is-danger:focus-visible { background: var(--pm-danger-soft); }
+.pm-pop-act.is-danger { color: var(--pm-fg-2); }
+.pm-pop-act.is-danger svg { color: var(--pm-fg-3); }
+.pm-pop-act.is-danger:hover, .pm-pop-act.is-danger:focus-visible { color: var(--pm-danger); background: var(--pm-danger-soft); }
+.pm-pop-act.is-danger:hover svg, .pm-pop-act.is-danger:focus-visible svg { color: var(--pm-danger); }
 .pm-pop-div { border: 0; height: 1px; background: var(--pm-line); margin: 3px 4px; }
 
 /* Native <details> Progressive Disclosure for Advanced Details & Blocklist (Zero Grey Box) */

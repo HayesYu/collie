@@ -532,7 +532,9 @@ func TestRoutineRunHistorySkippedLifecycleAndTimersAPI(t *testing.T) {
 	sp.st.Settings.ProactiveCheckin = &RoutineConfig{Enabled: true, StartAt: "09:00", EndAt: "22:00", IntervalHours: 1}
 	sp.mu.Unlock()
 
-	// 1) Pure-Go gate skip on Tuesday 09:00 (no signals) records skipped on morning_brief & proactive_checkin.
+	// 1) Pure-Go gate on Tuesday 09:00 (no signals): morning_brief records skipped,
+	//    while proactive_checkin anchors its first-observation baseline (0 runs)
+	//    and records skipped on the next interval tick (+1h).
 	tue0900 := time.Date(2026, 11, 24, 9, 0, 0, 0, time.Local)
 	sp.nowFn = func() time.Time { return tue0900 }
 	sp.checkRoutinesAt(ctx, tue0900, nil, false)
@@ -542,12 +544,19 @@ func TestRoutineRunHistorySkippedLifecycleAndTimersAPI(t *testing.T) {
 		t.Fatalf("morning_brief skip run mismatch: %+v", mbRS.Runs)
 	}
 	pcRS := sp.loadRoutineState(routineProactiveCheckin)
+	if pcRS.Outcome != "baseline" || len(pcRS.Runs) != 0 {
+		t.Fatalf("proactive_checkin first observation should anchor baseline with 0 runs: %+v", pcRS)
+	}
+	tue1000 := tue0900.Add(time.Hour)
+	sp.nowFn = func() time.Time { return tue1000 }
+	sp.checkRoutinesAt(ctx, tue1000, nil, false)
+	pcRS = sp.loadRoutineState(routineProactiveCheckin)
 	if len(pcRS.Runs) != 1 || pcRS.Runs[0].Status != timerRunStatusSkipped {
 		t.Fatalf("proactive_checkin skip run mismatch: %+v", pcRS.Runs)
 	}
 
 	// Cap routine runs at 10 via 11 more proactive skips.
-	for i := 1; i <= 11; i++ {
+	for i := 2; i <= 12; i++ {
 		ts := tue0900.Add(time.Duration(i) * time.Hour)
 		sp.checkRoutinesAt(ctx, ts, nil, false)
 	}

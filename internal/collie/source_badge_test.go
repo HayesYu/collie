@@ -517,10 +517,10 @@ func TestEmitHumanSourceLabelInTriggerAndRouterDoc(t *testing.T) {
 	if err := sp.writeRouterFiles(); err != nil {
 		t.Fatalf("writeRouterFiles: %v", err)
 	}
-	if !strings.Contains(routerDoc, "When a message arrives from an external chat (`via …`) asking for text to send back there, reply directly with the ready-to-paste text itself.") {
+	if !strings.Contains(routerDoc, "`via …`") || !strings.Contains(routerDoc, "ready-to-paste text") {
 		t.Fatalf("routerDoc missing concise positive external-chat drafting convention")
 	}
-	if !strings.Contains(routerDoc, "Add `--check` for standalone paste-back drafts") {
+	if !strings.Contains(routerDoc, "`--check` if standalone") {
 		t.Fatalf("routerDoc missing standalone ready-to-paste --check convention")
 	}
 
@@ -1422,7 +1422,7 @@ assert.strictEqual(H.formatCopyOpenPlainText("确实是好事儿啊—Collie"), 
 assert.strictEqual(H.formatCopyOpenPlainText("— Collie"), "— Collie");
 assert.strictEqual(H.formatCopyOpenPlainText("  —Collie  "), "— Collie");
 assert.ok(appSrc.includes("const plain = entry ? formatCopyOpenPlainText(entry.text) : \"\";"), "copy-open must format plain text with Collie signature via formatCopyOpenPlainText");
-assert.ok(appSrc.includes("if (e) toast(await copyText(e.text) ? tx(\"common.copied\""), "regular copy button must keep raw e.text untouched");
+assert.ok(appSrc.includes("const ok = await copyText(e.text);") && appSrc.includes("flashCopyButtonOk(b, 1500)"), "regular copy button must keep raw e.text untouched and flash in-place confirmation");
 
 // 4c) Persistent .has-copy-open visibility & CSS contract (desktop + touch + coexists with .has-claps).
 assert.ok(appSrc.includes('${copyOpenTarget ? " has-copy-open" : ""}'), "initial Collie render must attach has-copy-open class");

@@ -124,22 +124,25 @@
       const ob = oBtns[i], nb = nBtns[i];
       if ((ob.dataset?.focusMsg || "") !== (nb.dataset?.focusMsg || "")) return false;
       if ((ob.querySelector?.(".ir-val")?.textContent || "") !== (nb.querySelector?.(".ir-val")?.textContent || "")) return false;
-    }
-    for (let i = 0; i < oBtns.length; i++) {
-      const ob = oBtns[i], nb = nBtns[i];
+      const ol = ob.querySelector?.(".ir-lbl"), nl = nb.querySelector?.(".ir-lbl");
+      if (!!ol !== !!nl) return false;
       const ot = ob.querySelector?.(".ir-time"), nt = nb.querySelector?.(".ir-time");
       if (!!ot !== !!nt) return false;
+      const oc = ob.querySelector?.(".ir-chev"), nc = nb.querySelector?.(".ir-chev");
+      if (!!oc !== !!nc) return false;
     }
     for (let i = 0; i < oBtns.length; i++) {
       const ob = oBtns[i], nb = nBtns[i];
       for (const cls of ["is-sending", "is-processing", "is-retrying", "is-queued"]) {
         ob.classList?.toggle?.(cls, !!nb.classList?.contains?.(cls));
       }
-      for (const attr of ["data-msg-state", "data-msg-reason", "title"]) {
+      for (const attr of ["data-open-thread", "data-msg-state", "data-msg-reason", "title"]) {
         const nv = nb.getAttribute?.(attr);
         if (nv != null && nv !== "") ob.setAttribute?.(attr, nv);
         else ob.removeAttribute?.(attr);
       }
+      const ol = ob.querySelector?.(".ir-lbl"), nl = nb.querySelector?.(".ir-lbl");
+      if (ol && nl && ol.textContent !== nl.textContent) ol.textContent = nl.textContent;
       const ot = ob.querySelector?.(".ir-time"), nt = nb.querySelector?.(".ir-time");
       if (ot && nt && ot.textContent !== nt.textContent) ot.textContent = nt.textContent;
     }
@@ -294,6 +297,14 @@
     if (oBtn.hidden !== wantHidden) {
       oBtn.hidden = wantHidden;
       wantHidden ? oBtn.setAttribute?.("hidden", "") : oBtn.removeAttribute?.("hidden");
+    }
+    const oDel = oldOpts.querySelector?.("[data-delegate-opt]"), nDel = newOpts.querySelector?.("[data-delegate-opt]");
+    if (oDel && nDel) {
+      const wantDelHidden = !!nDel.hidden;
+      if (oDel.hidden !== wantDelHidden) {
+        oDel.hidden = wantDelHidden;
+        wantDelHidden ? oDel.setAttribute?.("hidden", "") : oDel.removeAttribute?.("hidden");
+      }
     }
     const wantExp = nBtn.getAttribute?.("aria-expanded") || "true";
     if (oBtn.getAttribute?.("aria-expanded") !== wantExp) oBtn.setAttribute?.("aria-expanded", wantExp);
@@ -516,6 +527,7 @@
   }
   function userQueuedStateLabel(reason) {
     if (reason === "paused") return tx("collie.msgState.paused", "已暂停");
+    if (reason === "updating") return tx("collie.msgState.updating", "更新重启后处理");
     if (reason === "rotating") return tx("collie.msgState.rotating", "交接后处理");
     if (reason === "auth") return tx("collie.msgState.auth", "待登录");
     return tx("collie.msgState.queued", "排队中");
@@ -1028,7 +1040,7 @@
     zh: "就决定交给你了",
     en: "Your call",
   });
-  const DELEGATE_OPT_DUP_RE = /(?:就决定交给你了|决定交给你|全权交给你|交给你(?:了|吧|办|来定|决定|来决定|判断|来判断|处理|安排|拿主意|看着办|定)|^(?:那|好|行|直接|还是)?交给你$|你来定|由你(?:来定|定|决定|来决定|判断|拿主意|做主|来做主)|你看着办|你看着定|看着办|你来判断|你判断|你来决定|你决定|你拿主意|你拍板|你来做主|你做主|都?听你的|听你安排|随你(?:定|决定|便)?|\b(?:you\s+(?:decide|choose|pick|handle\s+it|make\s+the\s+call)|your\s+(?:call|choice|judgment|discretion)|up\s+to\s+you|leave\s+it\s+to\s+you|dealer'?s\s+choice|whatever\s+you\s+(?:think|prefer|recommend))\b)/i;
+  const DELEGATE_OPT_DUP_RE = /^(?:(?:(?:(?:都可以|都行|无所谓|随便|好的|好|行|可以)[，,\s]+)?(?:那|好|行|直接|还是|干脆|就){0,2}(?:就决定交给你了|决定交给你|全权交给你|交给你(?:了|吧|办|来定|决定|来决定|判断|来判断|处理|安排|拿主意|看着办|定)?|你来定|由你(?:来定|定|决定|来决定|判断|拿主意|做主|来做主)|你看着办|你看着定|看着办|你来判断|你判断|你来决定|你决定|你拿主意|你拍板|你来做主|你做主|都?听你的|听你安排|随你(?:定|决定|便)?)(?:吧|了|就行|就好|即可)?)|(?:(?:(?:ok|okay|sure|fine|either way|any is fine|all good)[,.\s]+)?(?:just\s+)?(?:you\s+(?:decide|choose|pick|handle\s+it|make\s+the\s+call)|your\s+(?:call|choice|judgment|discretion)|(?:it'?s\s+)?up\s+to\s+you|leave\s+it\s+to\s+you|dealer'?s\s+choice|whatever\s+you\s+(?:think|prefer|recommend))(?:\s*(?:is\s+fine|works))?))(?:\s*[（(\[【]?(?:推荐|recommended)[）)\]】]?)?$/i;
   function delegateDecisionLabel() {
     const fallback = curLang() === "en" ? DELEGATE_DECISION_COPY.en : DELEGATE_DECISION_COPY.zh;
     return tx(DELEGATE_DECISION_COPY.key, fallback);
@@ -1052,15 +1064,21 @@
     }
     return DELEGATE_OPT_DUP_RE.test(norm);
   }
+  function hasExplicitExternalApproval(entry) {
+    if (!entry || typeof entry !== "object") return false;
+    if (String(entry.approval_action || "").trim()) return true;
+    if (String(entry.approval_target || "").trim()) return true;
+    if (Array.isArray(entry.approval_options) && entry.approval_options.some((o) => String(o || "").trim())) return true;
+    return false;
+  }
   function hasExternalApprovalContext(e, allEntries = null) {
     if (!e || typeof e !== "object") return false;
-    if (String(e.approval_action || "").trim()) return true;
-    if (String(e.ref || "").startsWith("peer:")) return true;
-    if (e.source_label || e.source_url || e.re?.source_label || e.re?.source_url) return true;
+    if (hasExplicitExternalApproval(e)) return true;
+    if (hasExplicitExternalApproval(e.re)) return true;
     const reId = String(e.re?.entry || "").trim();
     if (reId && Array.isArray(allEntries)) {
       const refEntry = allEntries.find((x) => x && x.id === reId);
-      if (refEntry && (refEntry.source_label || refEntry.source_url || String(refEntry.approval_action || "").trim() || String(refEntry.ref || "").startsWith("peer:"))) {
+      if (hasExplicitExternalApproval(refEntry)) {
         return true;
       }
     }
@@ -1150,10 +1168,10 @@
         const showDelegate = shouldShowDelegateDecisionBtn(e, optList, allEntries);
         const delegateLbl = showDelegate ? delegateDecisionLabel() : "";
         const delegateHtml = showDelegate
-          ? `<button type="button" class="reply-opt reply-opt-delegate" data-opt="${esc(delegateLbl)}" data-delegate-opt="1">${ICON_DELEGATE_PAW}<span class="reply-opt-txt">${esc(delegateLbl)}</span></button>`
+          ? `<button type="button" class="reply-opt reply-opt-delegate" data-opt="${esc(delegateLbl)}" data-delegate-opt="1"${inlineOpen ? " hidden" : ""}>${ICON_DELEGATE_PAW}<span class="reply-opt-txt">${esc(delegateLbl)}</span></button>`
           : "";
         return `<div class="decision-wrap${recCls}${inlineOpen ? " is-inline-open" : ""}" data-decision="${esc(e.id)}"><div class="reply-opts${recCls}" data-entry="${esc(e.id)}">${optList.map((o) =>
-          `<button type="button" class="reply-opt" data-opt="${esc(o)}"><span class="reply-opt-txt">${esc(o)}</span></button>`).join("")}<button type="button" class="reply-more-btn${isMobileTarget ? " is-active-target" : ""}" data-toggle-inline="${esc(e.id)}" aria-expanded="${inlineOpen || isMobileTarget ? "true" : "false"}"${inlineOpen ? " hidden" : ""}>${ICON_EDIT_MINI}<span>${esc(tx("collie.addNote", "补充一句"))}</span>${hasDraft ? `<span class="draft-dot" aria-label="${esc(tx("collie.hasDraft", "有草稿"))}"></span>` : ""}</button>${delegateHtml}<form class="reply-inline${pill.multi ? " is-multiline" : ""}${savedFiles.length ? " has-files" : ""}" data-inline-box="${esc(e.id)}"${inlineOpen ? "" : " hidden"}><label for="${esc(taId)}" class="visually-hidden">${esc(tx("collie.addNote", "补充一句"))}</label><div class="ri-files"${savedFiles.length ? "" : " hidden"}>${filesHtml}</div><div class="ri-row"><div class="ri-ta-wrap" data-replicated-value="${esc(savedDraft)}"><textarea id="${esc(taId)}" class="ri-ta" data-inline-input="${esc(e.id)}" rows="1" placeholder="${esc(tx("collie.addNotePlaceholder", "补充一句…"))}" enterkeyhint="send">${esc(savedDraft)}</textarea></div><div class="ri-acts"><button type="button" class="reply-inline-attach" data-inline-attach="${esc(e.id)}" title="${esc(tx("common.attach", "添加图片或文件"))}" aria-label="${esc(tx("common.attach", "添加图片或文件"))}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button><button type="button" class="reply-inline-cancel" data-inline-cancel="${esc(e.id)}" title="${esc(tx("common.cancelEsc", "取消 (Esc)"))}" aria-label="${esc(tx("common.cancel", "取消"))}">${ICON_CLOSE_MINI}</button><button type="submit" class="reply-inline-send" data-inline-send="${esc(e.id)}" title="${esc(tx("common.sendEnter", "发送 (Enter)"))}" aria-label="${esc(tx("common.send", "发送"))}"${canSend ? "" : " disabled"}>${ICON_SEND_UP}</button></div></div></form></div></div>`;
+          `<button type="button" class="reply-opt" data-opt="${esc(o)}"><span class="reply-opt-txt">${esc(o)}</span></button>`).join("")}<div class="reply-opts-aux"><button type="button" class="reply-more-btn${isMobileTarget ? " is-active-target" : ""}" data-toggle-inline="${esc(e.id)}" aria-expanded="${inlineOpen || isMobileTarget ? "true" : "false"}"${inlineOpen ? " hidden" : ""}>${ICON_EDIT_MINI}<span>${esc(tx("collie.addNote", "补充一句"))}</span>${hasDraft ? `<span class="draft-dot" aria-label="${esc(tx("collie.hasDraft", "有草稿"))}"></span>` : ""}</button><form class="reply-inline${pill.multi ? " is-multiline" : ""}${savedFiles.length ? " has-files" : ""}" data-inline-box="${esc(e.id)}"${inlineOpen ? "" : " hidden"}><label for="${esc(taId)}" class="visually-hidden">${esc(tx("collie.addNote", "补充一句"))}</label><div class="ri-files"${savedFiles.length ? "" : " hidden"}>${filesHtml}</div><div class="ri-row"><div class="ri-ta-wrap" data-replicated-value="${esc(savedDraft)}"><textarea id="${esc(taId)}" class="ri-ta" data-inline-input="${esc(e.id)}" rows="1" placeholder="${esc(tx("collie.addNotePlaceholder", "补充一句…"))}" enterkeyhint="send">${esc(savedDraft)}</textarea></div><div class="ri-acts"><button type="button" class="reply-inline-attach" data-inline-attach="${esc(e.id)}" title="${esc(tx("common.attach", "添加图片或文件"))}" aria-label="${esc(tx("common.attach", "添加图片或文件"))}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button><button type="button" class="reply-inline-cancel" data-inline-cancel="${esc(e.id)}" title="${esc(tx("common.cancelEsc", "取消 (Esc)"))}" aria-label="${esc(tx("common.cancel", "取消"))}">${ICON_CLOSE_MINI}</button><button type="submit" class="reply-inline-send" data-inline-send="${esc(e.id)}" title="${esc(tx("common.sendEnter", "发送 (Enter)"))}" aria-label="${esc(tx("common.send", "发送"))}"${canSend ? "" : " disabled"}>${ICON_SEND_UP}</button></div></div></form>${delegateHtml}</div></div></div>`;
       }
       const res = resolveDecisionInfo(e, idx, allEntries);
       if (res) {

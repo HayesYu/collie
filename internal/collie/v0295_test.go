@@ -230,7 +230,7 @@ const readmeZh = fs.readFileSync("README.zh-CN.md", "utf8");
 // 1a) P2-2 idle power-saving & residual scroll/recalc perf fixes
 assert.ok(!/\.thread\s*>\s*\*\s*\+\s*\*\s*\{/.test(cssSrc), "universal adjacent-sibling .thread > * + * rule must be replaced by flex gap to prevent full-subtree recalc");
 assert.ok(cssSrc.includes("--thread-gap: 28px") && cssSrc.includes("gap: var(--thread-gap)"), ".thread must use flex gap via --thread-gap");
-assert.ok(cssSrc.includes(".viewer.chatbg") && cssSrc.includes("will-change: scroll-position"), "chat scroller must be promoted with will-change: scroll-position");
+assert.ok(cssSrc.includes(".viewer.chatbg") && !/\.viewer\.chatbg[^{]*\{[^}]*will-change:\s*scroll-position/m.test(cssSrc), "chat scroller must avoid permanent will-change: scroll-position");
 // Desktop .msg-acts transition gate: pure opacity/visibility only, strictly scoped inside
 // @media (hover: hover) and (prefers-reduced-motion: no-preference), zero resting will-change/translate3d,
 // and frozen by .viewer.chatbg.is-scrolling { transition: none !important; }.

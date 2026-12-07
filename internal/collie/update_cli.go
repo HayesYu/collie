@@ -489,18 +489,36 @@ type versionAPIResp struct {
 }
 
 type updateAPIResp struct {
-	OK      bool   `json:"ok"`
-	From    string `json:"from"`
-	Version string `json:"version"`
-	Latest  bool   `json:"latest"`
-	Relayed bool   `json:"relayed"`
-	Error   string `json:"error"`
+	OK            bool   `json:"ok"`
+	Queued        bool   `json:"queued"`
+	From          string `json:"from"`
+	Version       string `json:"version"`
+	Reason        string `json:"reason"`
+	DownloadState string `json:"download_state"`
+	RouterBlocked bool   `json:"router_blocked"`
+	Latest        bool   `json:"latest"`
+	Relayed       bool   `json:"relayed"`
+	Error         string `json:"error"`
+}
+
+func cliQueuedReasonLabel(reason string, blocked bool) string {
+	if blocked || reason == "router_blocked" {
+		return "waiting for your confirmation"
+	}
+	switch reason {
+	case "dream":
+		return "waiting for dream to finish"
+	case "handover":
+		return "waiting for handover to finish"
+	default:
+		return "waiting for current turn to finish"
+	}
 }
 
 type fleetUpdateResult struct {
 	name   string
 	role   string
-	status string // "updated" | "up-to-date" | "skipped" | "offline" | "failed"
+	status string // "updated" | "queued" | "up-to-date" | "skipped" | "offline" | "failed"
 	detail string
 }
 
@@ -729,7 +747,7 @@ func runUpdateAllCLI(checkOnly bool, out, errOut io.Writer) error {
 		if !m.Local && m.ID != "" {
 			apiPath += "?machine=" + url.QueryEscape(m.ID)
 		}
-		raw, _, uerr := cliHubRequest(ctx, base, tok, http.MethodPost, apiPath, cliUpdateAllTimeout)
+		raw, statusCode, uerr := cliHubRequest(ctx, base, tok, http.MethodPost, apiPath, cliUpdateAllTimeout)
 		if uerr != nil {
 			res := fleetUpdateResult{
 				name:   m.Name,
@@ -743,6 +761,26 @@ func runUpdateAllCLI(checkOnly bool, out, errOut io.Writer) error {
 
 		var ur updateAPIResp
 		_ = json.Unmarshal(raw, &ur)
+		if statusCode == http.StatusAccepted || ur.Queued {
+			from := ur.From
+			if from == "" {
+				from = fromLabel
+			}
+			to := ur.Version
+			if to == "" {
+				to = vr.Latest
+			}
+			reason := cliQueuedReasonLabel(ur.Reason, ur.RouterBlocked)
+			detail := fmt.Sprintf("%s → %s (queued: %s; pre-downloading, will restart when idle)", from, to, reason)
+			res := fleetUpdateResult{
+				name:   m.Name,
+				role:   role,
+				status: "queued",
+				detail: detail,
+			}
+			fmt.Fprintf(out, "  • %s (%s): %s\n", m.Name, role, res.detail)
+			return res
+		}
 		if ur.Latest {
 			ver := ur.Version
 			if ver == "" {
@@ -818,11 +856,13 @@ func runUpdateAllCLI(checkOnly bool, out, errOut io.Writer) error {
 		results = append(results, runOne(*localHub))
 	}
 
-	var updated, upToDate, skipped, offline, failed int
+	var updated, queued, upToDate, skipped, offline, failed int
 	for _, r := range results {
 		switch r.status {
 		case "updated":
 			updated++
+		case "queued":
+			queued++
 		case "up-to-date":
 			upToDate++
 		case "skipped":
@@ -835,8 +875,13 @@ func runUpdateAllCLI(checkOnly bool, out, errOut io.Writer) error {
 	}
 
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "\nSummary (%d updated, %d up to date, %d skipped, %d offline, %d failed):\n",
-		updated, upToDate, skipped, offline, failed)
+	if queued > 0 {
+		fmt.Fprintf(&buf, "\nSummary (%d updated, %d queued, %d up to date, %d skipped, %d offline, %d failed):\n",
+			updated, queued, upToDate, skipped, offline, failed)
+	} else {
+		fmt.Fprintf(&buf, "\nSummary (%d updated, %d up to date, %d skipped, %d offline, %d failed):\n",
+			updated, upToDate, skipped, offline, failed)
+	}
 	for _, r := range results {
 		icon := "•"
 		switch r.status {

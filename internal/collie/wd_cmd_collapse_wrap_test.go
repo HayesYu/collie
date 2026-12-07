@@ -25,7 +25,7 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
   assert.ok(src.includes(".tl-step-det[open]:not(.is-closing) > .tl-step-sum .tl-chev"), name + " must rotate chevron back immediately on .is-closing");
   assert.ok(src.includes(".tl-step-det[open]:not(.is-closing):not(.is-opening-prep) > .tl-det-shell"), name + " must drive tl-step-det shell height/opacity via open + :not(.is-closing):not(.is-opening-prep)");
   assert.ok(src.includes(".tl-step-det.is-closing > .tl-det-shell"), name + " must disable pointer-events on collapsing shell");
-  assert.ok(src.includes(".tl-det-clip {\n    transition: transform 200ms var(--ease-out-expo);"), name + " must animate .tl-det-clip transform symmetrically under no-preference");
+  assert.ok(src.includes(".tl-det-shell {\n    transition: grid-template-rows 220ms var(--ease-out-expo), opacity 180ms ease;") && !/\.tl-det-clip\s*\{[^}]*translate(?:3d|Y)/i.test(src), name + " must animate .tl-det-shell symmetrically without vertical translate on .tl-det-clip");
   assert.ok(src.includes("@starting-style") && src.includes(".tl-step-det[open]:not(.is-restored-open):not(.is-closing) > .tl-det-shell"), name + " must include @starting-style progressive enhancement for non-click opens");
 
   // Grid containment: prevent implicit auto track min-content blowup

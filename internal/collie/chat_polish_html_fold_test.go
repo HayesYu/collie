@@ -101,8 +101,8 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
     name + ": .rv-html-card skips nested parent cm-fade-in opacity compositing",
   );
   assert.ok(
-    src.includes("#super-thread > :is(.say, .mine):nth-last-child(n+25):not(.is-layout-parked):not(:has(.rv-html-card))"),
-    name + ": CV:auto excludes rows containing .rv-html-card to prevent OOPIF surface teardown",
+    !/#super-thread[^{]*\{[^}]*content-visibility:\s*auto/s.test(src),
+    name + ": #super-thread rows must not use content-visibility: auto (prevents OOPIF .rv-html-card teardown and jump collapse)",
   );
 
   // Long user message fold CSS contracts

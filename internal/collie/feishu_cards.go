@@ -7,6 +7,23 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
+)
+
+const (
+	// feishuCardMaxBodyRunes caps a single card body markdown element while
+	// staying comfortably below Feishu Card JSON 2.0's 30 KB payload limit
+	// even when a full numbered option list is appended below.
+	feishuCardMaxBodyRunes = 6000
+	// feishuCardBodyTailRunes preserves trailing approval context/questions
+	// when an extra-long body exceeds feishuCardMaxBodyRunes.
+	feishuCardBodyTailRunes = 1200
+	// feishuOptionLongDisplayWidth (~14 CJK chars / 28 ASCII chars) is the
+	// threshold where Feishu mobile single-line buttons start ellipsizing.
+	feishuOptionLongDisplayWidth = 28
+	// feishuOptionCompactBtnWidth caps numbered button labels so full-width
+	// mobile buttons keep the index and leading context readable on one line.
+	feishuOptionCompactBtnWidth = 30
 )
 
 // ---------------------------------------------------------------- card builders (JSON 2.0)
@@ -194,7 +211,7 @@ func buildFeishuEntryCardWithMention(e *Entry, link, resolvedSummary, mentionOpe
 	}
 
 	var els []any
-	bodyText := clipFeishuCardMarkdown(sanitizeFeishuCardText(e.Text), 3500)
+	bodyText := clipFeishuCardBody(sanitizeFeishuCardText(e.Text), feishuCardMaxBodyRunes, link != "")
 	if mentionTag != "" {
 		bodyText = prependFeishuMention(bodyText, mentionTag)
 	}
@@ -209,6 +226,13 @@ func buildFeishuEntryCardWithMention(e *Entry, link, resolvedSummary, mentionOpe
 			"content": "<font color='grey'>✓ " + larkEscape(resolvedSummary) + "</font>",
 		})
 	} else if len(opts) > 0 {
+		longOpts := hasLongFeishuOptions(opts)
+		if longOpts {
+			els = append(els, map[string]any{
+				"tag":     "markdown",
+				"content": formatFeishuOptionsMarkdown(opts),
+			})
+		}
 		for i, opt := range opts {
 			btnType := "default"
 			if i == 0 {
@@ -217,8 +241,8 @@ func buildFeishuEntryCardWithMention(e *Entry, link, resolvedSummary, mentionOpe
 			els = append(els, map[string]any{
 				"tag":   "button",
 				"type":  btnType,
-				"width": "default",
-				"text":  map[string]string{"tag": "plain_text", "content": clip(opt, 80)},
+				"width": "fill",
+				"text":  map[string]string{"tag": "plain_text", "content": formatFeishuOptionButtonLabel(i, opt, longOpts)},
 				"behaviors": []any{
 					map[string]any{
 						"type": "callback",
@@ -333,7 +357,7 @@ func buildFeishuTestCard(link string) map[string]any {
 func buildFeishuNoticeCard(title, template, markdownBody, link string) map[string]any {
 	link = larkJumpURL(link)
 	els := []any{
-		map[string]any{"tag": "markdown", "content": clipFeishuCardMarkdown(sanitizeFeishuCardText(markdownBody), 3500)},
+		map[string]any{"tag": "markdown", "content": clipFeishuCardBody(sanitizeFeishuCardText(markdownBody), feishuCardMaxBodyRunes, link != "")},
 	}
 	if link != "" {
 		els = append(els, map[string]any{
@@ -359,4 +383,325 @@ func buildFeishuNoticeCard(title, template, markdownBody, link string) map[strin
 		},
 		"body": map[string]any{"elements": els},
 	}
+}
+
+func feishuRuneDisplayWidth(r rune) int {
+	if r < 0x80 {
+		return 1
+	}
+	switch {
+	case r >= 0x1100 && r <= 0x115f,
+		r >= 0x2e80 && r <= 0xa4cf,
+		r >= 0xac00 && r <= 0xd7a3,
+		r >= 0xf900 && r <= 0xfaff,
+		r >= 0xfe10 && r <= 0xfe19,
+		r >= 0xfe30 && r <= 0xfe6f,
+		r >= 0xff01 && r <= 0xff60,
+		r >= 0xffe0 && r <= 0xffe6,
+		r >= 0x1f300 && r <= 0x1faff,
+		r >= 0x20000 && r <= 0x3fffd:
+		return 2
+	default:
+		return 1
+	}
+}
+
+func feishuDisplayWidth(s string) int {
+	w := 0
+	for _, r := range s {
+		w += feishuRuneDisplayWidth(r)
+	}
+	return w
+}
+
+func clipFeishuDisplayWidth(s string, maxWidth int) string {
+	s = strings.TrimSpace(s)
+	if maxWidth <= 0 || feishuDisplayWidth(s) <= maxWidth {
+		return s
+	}
+	if maxWidth <= 1 {
+		return "…"
+	}
+	var b strings.Builder
+	w := 0
+	for _, r := range s {
+		rw := feishuRuneDisplayWidth(r)
+		if w+rw > maxWidth-1 {
+			break
+		}
+		b.WriteRune(r)
+		w += rw
+	}
+	return strings.TrimRight(b.String(), " \t") + "…"
+}
+
+func hasLongFeishuOptions(opts []string) bool {
+	for _, opt := range opts {
+		if feishuDisplayWidth(opt) > feishuOptionLongDisplayWidth {
+			return true
+		}
+	}
+	return false
+}
+
+func stripMatchingFeishuOptionIndex(idx int, opt string) string {
+	num := strconv.Itoa(idx + 1)
+	if !strings.HasPrefix(opt, num) {
+		return opt
+	}
+	rest := opt[len(num):]
+	if rest == "" {
+		return opt
+	}
+	r, size := utf8.DecodeRuneInString(rest)
+	switch r {
+	case '.', '、', ')', '）', ':', '：':
+		after := rest[size:]
+		if r == '.' && len(after) > 0 && after[0] >= '0' && after[0] <= '9' {
+			// Preserve decimals/versions such as "1.5x rollout".
+			return opt
+		}
+		if trimmed := strings.TrimSpace(after); trimmed != "" {
+			return trimmed
+		}
+	}
+	return opt
+}
+
+func formatFeishuOptionButtonLabel(idx int, opt string, numbered bool) string {
+	if !numbered {
+		return opt
+	}
+	prefix := fmt.Sprintf("%d. ", idx+1)
+	body := stripMatchingFeishuOptionIndex(idx, opt)
+	avail := feishuOptionCompactBtnWidth - feishuDisplayWidth(prefix)
+	if avail < 6 {
+		avail = 6
+	}
+	return prefix + clipFeishuDisplayWidth(body, avail)
+}
+
+func formatFeishuOptionsMarkdown(opts []string) string {
+	var b strings.Builder
+	b.WriteString("**选项说明**")
+	for i, opt := range opts {
+		clean := bareIPv6URLRe.ReplaceAllString(opt, "")
+		clean = bareIPv6HostRe.ReplaceAllString(clean, "")
+		clean = strings.TrimSpace(clean)
+		if clean == "" {
+			clean = opt
+		}
+		fmt.Fprintf(&b, "\n**%d.** %s", i+1, larkEscape(clean))
+	}
+	return b.String()
+}
+
+// clipFeishuCardBody keeps short/medium card bodies verbatim up to maxRunes,
+// and for extra-long bodies preserves both the leading context and trailing
+// summary/approval question with a clear omission marker in between.
+func clipFeishuCardBody(s string, maxRunes int, hasLink bool) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	notice := "<font color='grey'>…… 已省略中间部分内容 ……</font>"
+	if hasLink {
+		notice = "<font color='grey'>…… 已省略中间部分内容，点下方「打开 Collie」查看完整全文 ……</font>"
+	}
+	noticeRunes := utf8.RuneCountInString(notice) + 4
+	tailBudget := min(feishuCardBodyTailRunes, maxRunes/4)
+	headBudget := maxRunes - tailBudget - noticeRunes
+	if tailBudget < 80 || headBudget < 160 {
+		return clipFeishuCardMarkdown(s, maxRunes)
+	}
+
+	head := trimTrailingFeishuClipEllipsis(clipFeishuCardMarkdown(s, headBudget))
+	tail := extractFeishuCardMarkdownTail(s, tailBudget)
+	if tail == "" {
+		return clipFeishuCardMarkdown(s, maxRunes)
+	}
+	return head + "\n\n" + notice + "\n\n" + tail
+}
+
+func trimTrailingFeishuClipEllipsis(s string) string {
+	if strings.HasSuffix(s, "\n…") {
+		return strings.TrimSuffix(s, "\n…")
+	}
+	return strings.TrimSuffix(s, "…")
+}
+
+func extractFeishuCardMarkdownTail(s string, maxRunes int) string {
+	totalRunes := utf8.RuneCountInString(s)
+	if maxRunes <= 0 || totalRunes <= maxRunes {
+		return strings.TrimSpace(s)
+	}
+	startRune := totalRunes - maxRunes
+	byteStart := 0
+	for i := 0; i < startRune && byteStart < len(s); i++ {
+		_, size := utf8.DecodeRuneInString(s[byteStart:])
+		byteStart += size
+	}
+
+	tailStart := byteStart
+	alignedToLine := false
+	if nl := strings.IndexByte(s[byteStart:], '\n'); nl >= 0 {
+		cand := byteStart + nl + 1
+		for cand < len(s) && s[cand] == '\n' {
+			cand++
+		}
+		if cand < len(s) && utf8.RuneCountInString(s[cand:]) >= maxRunes/3 {
+			tailStart = cand
+			alignedToLine = true
+		}
+	}
+	if !alignedToLine {
+		lookbackStart := max(0, tailStart-80)
+		before := s[lookbackStart:tailStart]
+		if lt := strings.LastIndexByte(before, '<'); lt >= 0 && lt > strings.LastIndexByte(before, '>') {
+			seg := s[tailStart:]
+			limit := min(len(seg), 80)
+			if gt := strings.IndexByte(seg[:limit], '>'); gt >= 0 {
+				tailStart += gt + 1
+			}
+		}
+	}
+
+	inFence := false
+	var fenceCh byte
+	fenceLen := 0
+	openFenceLine := ""
+	for _, ln := range strings.Split(s[:tailStart], "\n") {
+		if !inFence {
+			if fm := feishuFenceOpenRe.FindStringSubmatch(ln); fm != nil {
+				ch := fm[2][0]
+				if !(ch == '`' && strings.ContainsRune(fm[3], '`')) {
+					inFence = true
+					fenceCh = ch
+					fenceLen = len(fm[2])
+					openFenceLine = strings.TrimSpace(ln)
+					continue
+				}
+			}
+		} else if isFeishuFenceClose(ln, fenceCh, fenceLen) {
+			inFence = false
+			openFenceLine = ""
+		}
+	}
+
+	tail := strings.TrimLeft(s[tailStart:], "\n")
+	if inFence && tail != "" {
+		firstLine, rest, hasNL := strings.Cut(tail, "\n")
+		if isFeishuFenceClose(firstLine, fenceCh, fenceLen) {
+			if hasNL {
+				tail = strings.TrimLeft(rest, "\n")
+			} else {
+				tail = ""
+			}
+		} else {
+			tail = openFenceLine + "\n" + tail
+		}
+	}
+	if strings.TrimSpace(tail) == "" {
+		return ""
+	}
+	return balanceFeishuTailMarkdown(tail)
+}
+
+func balanceFeishuTailMarkdown(s string) string {
+	lines := strings.Split(s, "\n")
+	out := make([]string, 0, len(lines))
+	inFence := false
+	var fenceCh byte
+	fenceLen := 0
+	var stack []string
+
+	for _, ln := range lines {
+		if !inFence {
+			if fm := feishuFenceOpenRe.FindStringSubmatch(ln); fm != nil {
+				ch := fm[2][0]
+				if !(ch == '`' && strings.ContainsRune(fm[3], '`')) {
+					inFence = true
+					fenceCh = ch
+					fenceLen = len(fm[2])
+					out = append(out, ln)
+					continue
+				}
+			}
+			var cleaned string
+			cleaned, stack = balanceFeishuTagsInLine(ln, stack)
+			out = append(out, cleaned)
+		} else {
+			if isFeishuFenceClose(ln, fenceCh, fenceLen) {
+				inFence = false
+			}
+			out = append(out, ln)
+		}
+	}
+
+	res := strings.TrimSpace(strings.Join(out, "\n"))
+	if res == "" {
+		return ""
+	}
+	if inFence {
+		res += "\n" + strings.Repeat(string(fenceCh), fenceLen)
+		return res
+	}
+	var suffix strings.Builder
+	for i := len(stack) - 1; i >= 0; i-- {
+		suffix.WriteString("</")
+		suffix.WriteString(stack[i])
+		suffix.WriteByte('>')
+	}
+	return res + suffix.String()
+}
+
+func balanceFeishuTagsInLine(ln string, stack []string) (string, []string) {
+	type tagEv struct {
+		start int
+		end   int
+		name  string
+		close bool
+	}
+	var evs []tagEv
+	for _, loc := range feishuFeishuOpenTagRe.FindAllStringSubmatchIndex(ln, -1) {
+		evs = append(evs, tagEv{start: loc[0], end: loc[1], name: strings.ToLower(ln[loc[2]:loc[3]]), close: false})
+	}
+	for _, loc := range feishuFeishuCloseTagRe.FindAllStringSubmatchIndex(ln, -1) {
+		evs = append(evs, tagEv{start: loc[0], end: loc[1], name: strings.ToLower(ln[loc[2]:loc[3]]), close: true})
+	}
+	if len(evs) == 0 {
+		return ln, stack
+	}
+	for i := 1; i < len(evs); i++ {
+		for j := i; j > 0 && evs[j].start < evs[j-1].start; j-- {
+			evs[j], evs[j-1] = evs[j-1], evs[j]
+		}
+	}
+	var b strings.Builder
+	b.Grow(len(ln))
+	pos := 0
+	for _, ev := range evs {
+		if ev.start < pos {
+			continue
+		}
+		b.WriteString(ln[pos:ev.start])
+		if !ev.close {
+			stack = append(stack, ev.name)
+			b.WriteString(ln[ev.start:ev.end])
+		} else {
+			matched := -1
+			for i := len(stack) - 1; i >= 0; i-- {
+				if stack[i] == ev.name {
+					matched = i
+					break
+				}
+			}
+			if matched >= 0 {
+				stack = append(stack[:matched], stack[matched+1:]...)
+				b.WriteString(ln[ev.start:ev.end])
+			}
+		}
+		pos = ev.end
+	}
+	b.WriteString(ln[pos:])
+	return b.String(), stack
 }

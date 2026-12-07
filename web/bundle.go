@@ -865,9 +865,11 @@ var versionedIndexAssets = []string{
 	"manifest.webmanifest",
 	"app.css",
 	"quota.css",
+	"share-card.css",
 	"i18n.js",
 	"cache.js",
 	"quota.js",
+	"share-card.js",
 	"app.js",
 }
 

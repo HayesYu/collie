@@ -1014,7 +1014,7 @@
     const bar = document.createElement("button");
     bar.id = "update-bar"; bar.type = "button";
     bar.textContent = tx("common.updateReload", "Collie 有新版本，点这里刷新");
-    bar.onclick = () => location.reload();
+    bar.onclick = () => reloadForUpdate();
     document.body.append(bar);
   }
   let hubs = [];              // [{ key, name, url, token }], kept on this hub

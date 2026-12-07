@@ -200,18 +200,19 @@ type LocalPluginManifest struct {
 
 // LocalPluginMeta is written by Hub to ~/.collie/plugins/<id>/.meta.json.
 type LocalPluginMeta struct {
-	Managed        bool   `json:"managed"`
-	Source         string `json:"source,omitempty"`
-	SourceType     string `json:"source_type,omitempty"`
-	RepoURL        string `json:"repo_url,omitempty"`
-	Ref            string `json:"ref,omitempty"`
-	Commit         string `json:"commit,omitempty"`
-	Subpath        string `json:"subpath,omitempty"`
-	ManifestSHA256 string `json:"manifest_sha256,omitempty"`
-	InstalledAt    string `json:"installed_at,omitempty"`
-	UpdatedAt      string `json:"updated_at,omitempty"`
-	Disabled       bool   `json:"disabled,omitempty"`
-	AutoStart      bool   `json:"auto_start,omitempty"`
+	Managed         bool   `json:"managed"`
+	Source          string `json:"source,omitempty"`
+	SourceType      string `json:"source_type,omitempty"`
+	RepoURL         string `json:"repo_url,omitempty"`
+	Ref             string `json:"ref,omitempty"`
+	Commit          string `json:"commit,omitempty"`
+	Subpath         string `json:"subpath,omitempty"`
+	SubpathTreeHash string `json:"subpath_tree_hash,omitempty"`
+	ManifestSHA256  string `json:"manifest_sha256,omitempty"`
+	InstalledAt     string `json:"installed_at,omitempty"`
+	UpdatedAt       string `json:"updated_at,omitempty"`
+	Disabled        bool   `json:"disabled,omitempty"`
+	AutoStart       bool   `json:"auto_start,omitempty"`
 }
 
 type localPluginPackManifest struct {
@@ -553,12 +554,14 @@ type pluginSelfHeal struct {
 }
 
 type stagedPreviewItem struct {
-	id             string
-	srcDir         string
-	subpath        string
-	manifestPath   string
-	manifestSHA256 string
-	manifest       LocalPluginManifest
+	id              string
+	srcDir          string
+	subpath         string
+	subpathTreeHash string
+	subpathDirty    bool
+	manifestPath    string
+	manifestSHA256  string
+	manifest        LocalPluginManifest
 }
 
 type pendingPluginPreview struct {
@@ -583,6 +586,7 @@ type stagedSourceResult struct {
 	tempDir     string
 	resolvedRef string
 	commit      string
+	isGitRepo   bool
 }
 
 type pendingBatchUpdatePreview struct {

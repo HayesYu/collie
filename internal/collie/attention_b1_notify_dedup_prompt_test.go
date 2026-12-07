@@ -18,18 +18,16 @@ func TestAttentionB1RouterPromptContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ROUTER.md: %v", err)
 	}
-	if len(b) > 12700 {
-		t.Fatalf("ROUTER.md exceeded 12700 byte budget: %d", len(b))
+	if len(b) > 8200 {
+		t.Fatalf("ROUTER.md exceeded 8200 byte budget: %d", len(b))
 	}
 	doc := string(b)
 	for _, want := range []string{
-		"Ending with a question/confirmation",
-		"(one tap, no typing)",
+		"Questions, `Ask first`, or worthwhile one-tap next step",
 		"gather facts via a read-only worker for a clear pick",
-		"include key facts/evidence",
-		"put your recommended pick first",
+		"recommended pick first",
 		"Handle reversible, high-confidence calls yourself and brief the outcome.",
-		"once you have a recommended pick and key facts.",
+		"recommended pick + key facts",
 	} {
 		if !strings.Contains(doc, want) {
 			t.Fatalf("ROUTER.md missing A6 guidance %q:\n%s", want, doc)

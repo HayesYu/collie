@@ -175,7 +175,7 @@ var (
 )
 
 var (
-	cliAuthCodeLineRe   = regexp.MustCompile(`^(?://|/\*|\*\s|\+|- |\d+\s*[:│|-]\s|["'\x60])`)
+	cliAuthCodeLineRe   = regexp.MustCompile(`^(?://|/\*|\*\s|\+|-\s|\d+\s*[:│|-]\s|["'\x60])`)
 	cliAuthMenuChoiceRe = regexp.MustCompile(`^[❯›>]\s*\d+[.)]\s`)
 	// Matches detector/test source code lines, regex literals with metacharacters,
 	// grep/ripgrep file:line: output, and multi-alternation search patterns.

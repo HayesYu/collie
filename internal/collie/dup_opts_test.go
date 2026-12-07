@@ -545,3 +545,63 @@ func TestCustomCardReplyCleansExactPeers(t *testing.T) {
 		t.Fatalf("pending = %v, want empty", ids)
 	}
 }
+
+// A softly receded --opt card (buttons dimmed but still clickable) must be
+// eligible for upgrade to superseded via optionCardOpenLocked on both write-time
+// duplicate supersession and answer-time exact-peer cleanup, including chain
+// compression.
+func TestDupOptionsRecededCardUpgradesToSuperseded(t *testing.T) {
+	t.Parallel()
+	sp, mux, _ := newDupOptHarness(t)
+	opts := []string{"立即发布", "延后发布"}
+
+	// 1) Write-time upgrade: a -> superseded by b -> b gets receded -> c supersedes b
+	//    and chain-compresses a.Pick.By directly to c.ID.
+	a, _ := sp.Reply(mainThread, "第一版", "", opts)
+	b, _ := sp.Reply(mainThread, "第二版", "", opts)
+	sp.mu.Lock()
+	bE := sp.findEntryLocked(b.ID)
+	bE.Pick = &DecisionPick{State: PickStateReceded, At: time.Now()}
+	sp.untrackPendingLocked(b.ID)
+	sp.mu.Unlock()
+
+	c, _ := sp.Reply(mainThread, "第三版", "", opts)
+	aAfter := dupEntry(sp, a.ID)
+	bAfter := dupEntry(sp, b.ID)
+	if aAfter.Pick == nil || aAfter.Pick.State != PickStateSuperseded || aAfter.Pick.By != c.ID {
+		t.Fatalf("a.Pick = %+v, want chain-compressed superseded by %s", aAfter.Pick, c.ID)
+	}
+	if bAfter.Pick == nil || bAfter.Pick.State != PickStateSuperseded || bAfter.Pick.By != c.ID {
+		t.Fatalf("receded b.Pick = %+v, want upgraded to superseded by %s", bAfter.Pick, c.ID)
+	}
+	sp.mu.Lock()
+	bDismissed := sp.st.Dismissed[b.ID]
+	sp.mu.Unlock()
+	if !bDismissed {
+		t.Fatal("upgraded b missing Dismissed=true")
+	}
+
+	// 2) Answer-time cleanup also upgrades a receded exact-duplicate peer.
+	sp.mu.Lock()
+	recTwin := sp.addEntryReplyLocked("collie", mainThread, "退居二线的重复卡片", "", "", nil, []string{"是", "否"}, false)
+	recTwin.Pick = &DecisionPick{State: PickStateReceded, At: time.Now()}
+	sp.untrackPendingLocked(recTwin.ID)
+	liveTwin := sp.addEntryReplyLocked("collie", mainThread, "活跃重复卡片", "", "", nil, []string{"是", "否"}, false)
+	sp.mu.Unlock()
+
+	body, _ := json.Marshal(map[string]any{
+		"text": "是", "re": liveTwin.ID, "pick": true, "client_msg_id": "pick-live-twin-1",
+	})
+	req := httptest.NewRequest("POST", "/api/super/say", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer test-tok")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("pick liveTwin status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	recAfter := dupEntry(sp, recTwin.ID)
+	if recAfter.Pick == nil || recAfter.Pick.State != PickStateSuperseded || recAfter.Pick.By != liveTwin.ID {
+		t.Fatalf("receded twin Pick = %+v, want superseded by %s", recAfter.Pick, liveTwin.ID)
+	}
+}

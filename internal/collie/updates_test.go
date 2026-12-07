@@ -37,6 +37,12 @@ func saveUpdateHooks(t *testing.T) {
 	origHubIdleWait := hubUpdateIdleWait
 	origHubDreamWait := hubUpdateDreamWait
 	origHubIdlePoll := hubUpdateIdlePoll
+	origPendingPoll := pendingUpdatePollInterval
+	origManualErrTTL := manualUpdateErrTTL
+	origAutoInterval := autoUpdateCheckInterval
+	origAutoRetryBase := autoUpdateRetryBase
+	origAutoRetryMax := autoUpdateRetryMax
+	origAutoMaxFail := autoUpdateMaxFailures
 	origMaxRelaySize := maxRelayBinarySize
 	origRelayTTL := relayCacheTTL
 	origRelayMax := relayCacheMaxEntries
@@ -49,11 +55,16 @@ func saveUpdateHooks(t *testing.T) {
 	origTagTimeout := updateTagAttemptTimeout
 	origFileTimeout := updateFileAttemptTimeout
 	origBinTimeout := updateBinAttemptTimeout
+	origBgCooldown := latestBackgroundCooldown
+	origRefreshCooldown := latestRefreshCooldown
+	origForceCooldown := latestForceCooldown
+	origRefreshWaitTimeout := latestRefreshWaitTimeout
+	origCheckTimeout := latestCheckTimeout
 	origProxy := updateProxyFunc
 	origDial := updateDialContext
 
 	latestRel.Lock()
-	origLatestTag, origLatestChecked := latestRel.tag, latestRel.checked
+	origLatestTag, origLatestChecked, origLatestErr, origLatestBusy, origLatestDone := latestRel.tag, latestRel.checked, latestRel.lastErr, latestRel.busy, latestRel.done
 	latestRel.Unlock()
 	resetRelayCache()
 
@@ -72,6 +83,12 @@ func saveUpdateHooks(t *testing.T) {
 		hubUpdateIdleWait = origHubIdleWait
 		hubUpdateDreamWait = origHubDreamWait
 		hubUpdateIdlePoll = origHubIdlePoll
+		pendingUpdatePollInterval = origPendingPoll
+		manualUpdateErrTTL = origManualErrTTL
+		autoUpdateCheckInterval = origAutoInterval
+		autoUpdateRetryBase = origAutoRetryBase
+		autoUpdateRetryMax = origAutoRetryMax
+		autoUpdateMaxFailures = origAutoMaxFail
 		maxRelayBinarySize = origMaxRelaySize
 		relayCacheTTL = origRelayTTL
 		relayCacheMaxEntries = origRelayMax
@@ -84,10 +101,15 @@ func saveUpdateHooks(t *testing.T) {
 		updateTagAttemptTimeout = origTagTimeout
 		updateFileAttemptTimeout = origFileTimeout
 		updateBinAttemptTimeout = origBinTimeout
+		latestBackgroundCooldown = origBgCooldown
+		latestRefreshCooldown = origRefreshCooldown
+		latestForceCooldown = origForceCooldown
+		latestRefreshWaitTimeout = origRefreshWaitTimeout
+		latestCheckTimeout = origCheckTimeout
 		updateProxyFunc = origProxy
 		updateDialContext = origDial
 		latestRel.Lock()
-		latestRel.tag, latestRel.checked = origLatestTag, origLatestChecked
+		latestRel.tag, latestRel.checked, latestRel.lastErr, latestRel.busy, latestRel.done = origLatestTag, origLatestChecked, origLatestErr, origLatestBusy, origLatestDone
 		latestRel.Unlock()
 		resetRelayCache()
 		if !selfUpdateMu.TryLock() {
@@ -1208,6 +1230,7 @@ func TestSelfUpdateHubIdleGuard(t *testing.T) {
 	hubUpdateIdleWait = 80 * time.Millisecond
 	hubUpdateDreamWait = 80 * time.Millisecond
 	hubUpdateIdlePoll = 10 * time.Millisecond
+	pendingUpdatePollInterval = 15 * time.Millisecond
 
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "collie")
@@ -1255,44 +1278,52 @@ func TestSelfUpdateHubIdleGuard(t *testing.T) {
 	}
 	srv := &Server{sup: sp}
 	sp.s = srv
+	t.Cleanup(func() {
+		sp.cancelPendingUpdate(false, false)
+		sp.pendingUpdWG.Wait()
+	})
 
-	// 1) Active Dream blocks Hub restart with HTTP 409.
+	// 1) Active Dream queues Hub update with HTTP 202 (reason=dream) without interrupting Dream.
 	sp.mu.Lock()
 	sp.dream = &dreamRun{at: time.Now(), started: true, reason: "nightly"}
 	sp.mu.Unlock()
 	recDream := httptest.NewRecorder()
 	srv.selfUpdate(recDream, httptest.NewRequest("POST", "/api/update", nil))
-	if recDream.Code != 409 || !strings.Contains(recDream.Body.String(), "做梦") {
-		t.Fatalf("dream guard status=%d body=%s, want 409 with 做梦", recDream.Code, recDream.Body.String())
+	if recDream.Code != http.StatusAccepted || !strings.Contains(recDream.Body.String(), `"reason":"dream"`) {
+		t.Fatalf("dream queue status=%d body=%s, want 202 with reason=dream", recDream.Code, recDream.Body.String())
 	}
+	sp.cancelPendingUpdate(false, false)
 	sp.mu.Lock()
 	sp.dream = nil
 	sp.mu.Unlock()
 
-	// 2) Active Handover blocks Hub restart with HTTP 409.
+	// 2) Active Handover queues Hub update with HTTP 202 (reason=handover).
 	sp.mu.Lock()
 	sp.handover = &handover{at: time.Now()}
 	sp.mu.Unlock()
 	recHandover := httptest.NewRecorder()
 	srv.selfUpdate(recHandover, httptest.NewRequest("POST", "/api/update", nil))
-	if recHandover.Code != 409 || !strings.Contains(recHandover.Body.String(), "交接") {
-		t.Fatalf("handover guard status=%d body=%s, want 409 with 交接", recHandover.Code, recHandover.Body.String())
+	if recHandover.Code != http.StatusAccepted || !strings.Contains(recHandover.Body.String(), `"reason":"handover"`) {
+		t.Fatalf("handover queue status=%d body=%s, want 202 with reason=handover", recHandover.Code, recHandover.Body.String())
 	}
+	sp.cancelPendingUpdate(false, false)
 	sp.mu.Lock()
 	sp.handover = nil
 	sp.mu.Unlock()
 
-	// 3) Active Router turn that stays busy past hubUpdateIdleWait returns 409.
+	// 3) Active Router turn (routerAskedAt / routerPendingAck / routerDelivering) queues with HTTP 202 (reason=router_turn).
 	sp.mu.Lock()
 	sp.routerAskedAt = time.Now()
 	sp.mu.Unlock()
 	recBusy := httptest.NewRecorder()
 	srv.selfUpdate(recBusy, httptest.NewRequest("POST", "/api/update", nil))
-	if recBusy.Code != 409 || !strings.Contains(recBusy.Body.String(), "当前轮次") {
-		t.Fatalf("router busy guard status=%d body=%s, want 409", recBusy.Code, recBusy.Body.String())
+	if recBusy.Code != http.StatusAccepted || !strings.Contains(recBusy.Body.String(), `"reason":"router_turn"`) {
+		t.Fatalf("router busy queue status=%d body=%s, want 202 with reason=router_turn", recBusy.Code, recBusy.Body.String())
 	}
+	sp.cancelPendingUpdate(false, false)
+	sp.pendingUpdWG.Wait()
 
-	// 4) Failed download after acquiring hubUpdating must cleanly release hubUpdating.
+	// 4) Failed immediate download when idle must cleanly release hubUpdating.
 	sp.mu.Lock()
 	sp.routerAskedAt = time.Time{}
 	sp.mu.Unlock()
@@ -1307,21 +1338,12 @@ func TestSelfUpdateHubIdleGuard(t *testing.T) {
 		t.Fatal("hubUpdating should be released after failed download")
 	}
 
-	// 5) Active Router turn finishing within hubUpdateIdleWait succeeds and keeps hubUpdating locked during restart.
+	// 5) Idle Hub takes the immediate 200 fast path and keeps hubUpdating locked during restart.
 	failDownload.Store(false)
-	sp.mu.Lock()
-	sp.routerAskedAt = time.Now()
-	sp.mu.Unlock()
-	go func() {
-		time.Sleep(25 * time.Millisecond)
-		sp.mu.Lock()
-		sp.routerAskedAt = time.Time{}
-		sp.mu.Unlock()
-	}()
 	recOK := httptest.NewRecorder()
 	srv.selfUpdate(recOK, httptest.NewRequest("POST", "/api/update", nil))
 	if recOK.Code != 200 {
-		t.Fatalf("expected 200 after router became idle within short wait, got %d: %s", recOK.Code, recOK.Body.String())
+		t.Fatalf("expected 200 fast path when idle, got %d: %s", recOK.Code, recOK.Body.String())
 	}
 	select {
 	case <-restarted:
@@ -1340,11 +1362,12 @@ func TestSelfUpdateHubIdleGuard(t *testing.T) {
 }
 
 func TestSelfUpdateDeferWhileDreaming(t *testing.T) {
-	t.Run("selfUpdate waits for active dream finishDream and proceeds after dreams journal finalizes", func(t *testing.T) {
+	t.Run("selfUpdate queues during active dream, ignores queued messages, and cuts over after finishDream", func(t *testing.T) {
 		saveUpdateHooks(t)
 		hubUpdateIdleWait = 80 * time.Millisecond
 		hubUpdateDreamWait = 2 * time.Second
 		hubUpdateIdlePoll = 10 * time.Millisecond
+		pendingUpdatePollInterval = 15 * time.Millisecond
 
 		dir := t.TempDir()
 		exe := filepath.Join(dir, "collie")
@@ -1397,6 +1420,10 @@ func TestSelfUpdateDeferWhileDreaming(t *testing.T) {
 			subs: map[chan struct{}]bool{},
 		}
 		srv.sup = sp
+		t.Cleanup(func() {
+			sp.cancelPendingUpdate(false, false)
+			sp.pendingUpdWG.Wait()
+		})
 
 		at := time.Date(2026, 12, 5, 4, 2, 0, 0, time.Local)
 		dreamsDir := filepath.Join(sp.routerDir(), "dreams")
@@ -1415,64 +1442,86 @@ func TestSelfUpdateDeferWhileDreaming(t *testing.T) {
 		sp.dream = d
 		sp.mu.Unlock()
 
-		var finishedDream atomic.Bool
+		// POST /api/update immediately returns 202 Accepted and pre-downloads in background.
 		rec := httptest.NewRecorder()
-		updateDone := make(chan struct{})
-		go func() {
-			defer close(updateDone)
-			srv.selfUpdate(rec, httptest.NewRequest("POST", "/api/update", nil))
-		}()
-
-		// Confirm selfUpdate actually entered dream-wait and did NOT restart early.
-		waitUntil(t, time.Second, "selfUpdate waiting for dream", func() bool {
-			sp.mu.Lock()
-			defer sp.mu.Unlock()
-			return sp.hubRestartWaiters > 0
+		srv.selfUpdate(rec, httptest.NewRequest("POST", "/api/update", nil))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("selfUpdate during dream = %d, want 202: %s", rec.Code, rec.Body.String())
+		}
+		waitUntil(t, 2*time.Second, "staged binary pre-downloaded during dream", func() bool {
+			pu := sp.pendingUpdateView()
+			return pu != nil && pu.DownloadState == "ready" && pu.Reason == "dream"
 		})
+		// A new user chat message arrives during Dream wait: must stay queued (updating) and NEVER cause 409 or block restart.
+		sp.mu.Lock()
+		e := sp.addEntryLocked("user", mainThread, "醒来后帮我看下线上日志", "", "")
+		sp.st.Triggers = append(sp.st.Triggers, &Trigger{
+			ID:     "t-dream-queued",
+			At:     time.Now(),
+			Source: "chat",
+			Thread: mainThread,
+			Text:   "醒来后帮我看下线上日志",
+			Entry:  e.ID,
+			Status: "queued",
+		})
+		sp.changedLocked()
+		ms, _ := sp.computeMsgStatesLocked(routerView{Alive: false, Status: "dreaming", Dreaming: true}, false, time.Now())
+		sp.mu.Unlock()
+		if got := ms[e.ID]; got.State != "queued" || got.Reason != "updating" {
+			t.Fatalf("new message state during queued dream update = %+v, want queued/updating", got)
+		}
 		select {
 		case p := <-restarted:
 			t.Fatalf("execUpdated fired prematurely while dream still active: %s", p)
 		default:
 		}
+		// Original exe must still be untouched while Dream is running.
+		if curExe, _ := os.ReadFile(exe); !strings.Contains(string(curExe), "v0.4.0") {
+			t.Fatalf("exe overwritten prematurely during dream: %q", string(curExe))
+		}
 
-		// Finish the dream cleanly (writes dreams/ volume stats, clears active_dream & sp.dream).
+		// Finish the dream cleanly (writes dreams/ volume stats, clears active_dream & sp.dream, wakes cutover).
 		sp.finishDream(context.Background(), d, true)
-		finishedDream.Store(true)
 
-		select {
-		case <-updateDone:
-		case <-time.After(3 * time.Second):
-			t.Fatal("selfUpdate did not complete after dream finished")
-		}
-		if rec.Code != 200 {
-			t.Fatalf("selfUpdate after dream finished = %d: %s", rec.Code, rec.Body.String())
-		}
 		select {
 		case gotExe := <-restarted:
 			if gotExe != exe {
 				t.Fatalf("execUpdated path = %q, want %q", gotExe, exe)
 			}
-		case <-time.After(time.Second):
-			t.Fatal("expected execUpdated after dream completed")
-		}
-		if !finishedDream.Load() {
-			t.Fatal("execUpdated ran before finishDream completed")
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected automatic execUpdated immediately after dream completed")
 		}
 		if _, active := sp.loadActiveDream(); active {
 			t.Fatal("active_dream marker must be cleared after finishDream")
 		}
-		// Ensure dreams/ journal received volume stats and state was flushed cleanly.
+		// Ensure exe was atomically swapped to v0.4.1, 0 temp files left, and queued message persisted in SQLite.
+		if gotNew, _ := os.ReadFile(exe); string(gotNew) != newScript {
+			t.Fatalf("exe after cutover = %q, want newScript", string(gotNew))
+		}
+		if leftovers, _ := filepath.Glob(filepath.Join(dir, ".collie.new.*")); len(leftovers) != 0 {
+			t.Fatalf("temp files left after cutover: %v", leftovers)
+		}
+		reloaded, err := loadState(db, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundQueued := false
+		for _, tr := range reloaded.Triggers {
+			if tr.ID == "t-dream-queued" && tr.Status == "queued" {
+				foundQueued = true
+			}
+		}
+		if !foundQueued {
+			t.Fatal("queued chat trigger must be durably flushed to SQLite before execUpdated")
+		}
 		jb, err := os.ReadFile(journalPath)
 		if err != nil || !strings.Contains(string(jb), "整理了记忆") {
 			t.Fatalf("dream journal missing or damaged: err=%v body=%q", err, string(jb))
 		}
 		sp.mu.Lock()
-		waiters := sp.hubRestartWaiters
 		sp.hubUpdating = false
+		sp.pendingUpdate = nil
 		sp.mu.Unlock()
-		if waiters != 0 {
-			t.Fatalf("hubRestartWaiters leaked: %d", waiters)
-		}
 	})
 
 	t.Run("execUpdatedAfterDream waits for active dream (in-memory and DB marker) before exec", func(t *testing.T) {
@@ -1568,6 +1617,10 @@ func TestSelfUpdateDeferWhileDreaming(t *testing.T) {
 		srv := &Server{}
 		sp := &Super{s: srv, st: &State{}, subs: map[chan struct{}]bool{}}
 		srv.sup = sp
+		t.Cleanup(func() {
+			sp.cancelPendingUpdate(false, false)
+			sp.pendingUpdWG.Wait()
+		})
 
 		sp.mu.Lock()
 		sp.dream = &dreamRun{at: time.Now(), started: true, reason: "nightly"}
@@ -1625,56 +1678,867 @@ func TestSelfUpdateDeferWhileDreaming(t *testing.T) {
 		default:
 		}
 
-		// 4) Context cancellation on selfUpdate request while waiting for dream exits immediately and releases locks.
+		// 4) Canceling a queued selfUpdate while dreaming exits cleanly and releases locks/temp files.
 		dir := t.TempDir()
 		exe := filepath.Join(dir, "collie")
 		_ = os.WriteFile(exe, []byte("#!/bin/sh\necho collie v0.4.0\n"), 0o755)
+		newTag := "v0.4.1"
+		newScript := "#!/bin/sh\necho collie " + newTag + "\n"
+		sum := sha256.Sum256([]byte(newScript))
+		goodSum := hex.EncodeToString(sum[:])
+		asset := "collie-" + runtime.GOOS + "-" + runtime.GOARCH
 		var ts *httptest.Server
 		ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/releases/latest" {
-				w.Header().Set("Location", ts.URL+"/releases/tag/v0.4.1")
+			switch r.URL.Path {
+			case "/releases/latest":
+				w.Header().Set("Location", ts.URL+"/releases/tag/"+newTag)
 				w.WriteHeader(http.StatusFound)
-				return
+			case "/releases/download/" + newTag + "/checksums.txt":
+				fmt.Fprintf(w, "%s  %s\n", goodSum, asset)
+			case "/releases/download/" + newTag + "/" + asset:
+				_, _ = w.Write([]byte(newScript))
+			default:
+				http.NotFound(w, r)
 			}
-			http.NotFound(w, r)
 		}))
 		defer ts.Close()
 		version = "v0.4.0"
 		releaseRepoURL = ts.URL
 		executablePath = func() (string, error) { return exe, nil }
+		sp.routerWakeCh = make(chan struct{}, 1)
 
-		reqCtx, cancelReq := context.WithCancel(context.Background())
-		req := httptest.NewRequest("POST", "/api/update", nil).WithContext(reqCtx)
 		rec := httptest.NewRecorder()
-		doneHTTP := make(chan struct{})
-		go func() {
-			defer close(doneHTTP)
-			srv.selfUpdate(rec, req)
-		}()
-		waitUntil(t, time.Second, "selfUpdate waiting on dream before cancel", func() bool {
-			sp.mu.Lock()
-			defer sp.mu.Unlock()
-			return sp.hubRestartWaiters > 0
-		})
-		cancelReq()
-		select {
-		case <-doneHTTP:
-		case <-time.After(time.Second):
-			t.Fatal("selfUpdate deadlocked after request context cancellation during dream wait")
+		srv.selfUpdate(rec, httptest.NewRequest("POST", "/api/update", nil))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("queued selfUpdate during dream status = %d, want 202: %s", rec.Code, rec.Body.String())
 		}
-		if rec.Code != 409 {
-			t.Fatalf("canceled selfUpdate status = %d, want 409: %s", rec.Code, rec.Body.String())
+		waitUntil(t, 2*time.Second, "staged binary ready before cancel", func() bool {
+			pu := sp.pendingUpdateView()
+			return pu != nil && pu.DownloadState == "ready"
+		})
+		recCancel := httptest.NewRecorder()
+		srv.cancelUpdate(recCancel, httptest.NewRequest("POST", "/api/update/cancel", nil))
+		if recCancel.Code != 200 || !strings.Contains(recCancel.Body.String(), `"canceled":true`) {
+			t.Fatalf("cancelUpdate = %d %s", recCancel.Code, recCancel.Body.String())
+		}
+		if leftovers, _ := filepath.Glob(filepath.Join(dir, ".collie.new.*")); len(leftovers) != 0 {
+			t.Fatalf("staged temp files leaked after cancel: %v", leftovers)
 		}
 		sp.mu.Lock()
 		waiters := sp.hubRestartWaiters
 		updating := sp.hubUpdating
+		pu := sp.pendingUpdate
 		sp.mu.Unlock()
-		if waiters != 0 || updating {
-			t.Fatalf("leaked hub restart state after cancel: waiters=%d updating=%v", waiters, updating)
+		if waiters != 0 || updating || pu != nil {
+			t.Fatalf("leaked hub restart state after cancel: waiters=%d updating=%v pu=%v", waiters, updating, pu)
 		}
 		if !selfUpdateMu.TryLock() {
 			t.Fatal("selfUpdateMu remained locked after canceled selfUpdate")
 		}
 		selfUpdateMu.Unlock()
+	})
+}
+
+func TestGetVersionSyncRefreshDebounceSingleflightAndFallbacks(t *testing.T) {
+	saveUpdateHooks(t)
+	latestRel.once.Do(func() {}) // keep periodic loop out of test
+
+	type verResp struct {
+		Version     string           `json:"version"`
+		Latest      string           `json:"latest"`
+		Outdated    []string         `json:"outdated"`
+		Machines    []versionMachine `json:"machines"`
+		CheckStatus string           `json:"check_status"`
+	}
+
+	callVersion := func(srv *Server, target string) (verResp, string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		srv.getVersion(rec, httptest.NewRequest(http.MethodGet, target, nil))
+		if rec.Code != 200 {
+			t.Fatalf("GET %s = %d: %s", target, rec.Code, rec.Body.String())
+		}
+		var vr verResp
+		if err := json.Unmarshal(rec.Body.Bytes(), &vr); err != nil {
+			t.Fatalf("decode GET %s: %v (%s)", target, err, rec.Body.String())
+		}
+		return vr, rec.Body.String()
+	}
+
+	h := newHerdr("/nonexistent.sock", "hubbox", t.TempDir())
+	h.attach(&Machine{ID: "mac", Name: "mac", Version: "v0.4.3", Online: true})
+	srv := &Server{herdr: h}
+	version = "v0.4.3"
+
+	var hits atomic.Int32
+	var curTagMu sync.Mutex
+	curTag := "v0.4.4"
+	failUpstream := false
+	blockCh := make(chan struct{})
+	close(blockCh) // initially unblocked
+	enteredCh := make(chan struct{}, 8)
+
+	var ts *httptest.Server
+	ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/releases/latest" {
+			http.NotFound(w, r)
+			return
+		}
+		hits.Add(1)
+		select {
+		case enteredCh <- struct{}{}:
+		default:
+		}
+		curTagMu.Lock()
+		ch := blockCh
+		tag := curTag
+		fail := failUpstream
+		curTagMu.Unlock()
+		select {
+		case <-ch:
+		case <-r.Context().Done():
+			return
+		}
+		if fail {
+			http.Error(w, "upstream down", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Location", ts.URL+"/releases/tag/"+tag)
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer ts.Close()
+	releaseRepoURL = ts.URL
+	updateMaxAttempts = 1
+	latestRefreshCooldown = 30 * time.Second
+	latestForceCooldown = 5 * time.Second
+	latestRefreshWaitTimeout = 2 * time.Second
+	latestCheckTimeout = 5 * time.Second
+
+	// 1) Stale cache (45s old, past 30s auto-refresh debounce):
+	//    GET /api/version (no refresh) stays non-blocking, returns old cache, and omits check_status.
+	latestRel.Lock()
+	latestRel.tag = "v0.4.3"
+	latestRel.checked = time.Now().Add(-45 * time.Second)
+	latestRel.lastErr = false
+	latestRel.busy = false
+	latestRel.done = nil
+	latestRel.Unlock()
+
+	vrPlain, rawPlain := callVersion(srv, "/api/version")
+	if vrPlain.Latest != "v0.4.3" || vrPlain.CheckStatus != "" || strings.Contains(rawPlain, "check_status") {
+		t.Fatalf("plain /api/version = %+v (raw=%s), want cached v0.4.3 without check_status", vrPlain, rawPlain)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("plain /api/version hit upstream %d times, want 0", hits.Load())
+	}
+
+	// 2) Concurrent GET /api/version?refresh=1 coalesces via singleflight into 1 upstream hit
+	//    and returns the brand-new tag v0.4.4 synchronously to EVERY caller.
+	curTagMu.Lock()
+	blockCh = make(chan struct{})
+	curTag = "v0.4.4"
+	curTagMu.Unlock()
+
+	const workers = 6
+	results := make([]verResp, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			vr, _ := callVersion(srv, "/api/version?refresh=1")
+			results[idx] = vr
+		}(i)
+	}
+	select {
+	case <-enteredCh:
+	case <-time.After(time.Second):
+		t.Fatal("singleflight refresh did not reach upstream")
+	}
+	// Brief wait so other concurrent callers pile onto the in-flight singleflight channel.
+	time.Sleep(40 * time.Millisecond)
+	close(blockCh)
+	wg.Wait()
+
+	if gotHits := hits.Load(); gotHits != 1 {
+		t.Fatalf("concurrent refresh=1 upstream hits = %d, want 1 (singleflight)", gotHits)
+	}
+	for i, vr := range results {
+		if vr.Latest != "v0.4.4" || vr.CheckStatus != "ok" {
+			t.Fatalf("worker[%d] = %+v, want latest=v0.4.4 check_status=ok", i, vr)
+		}
+		if len(vr.Outdated) != 2 {
+			t.Fatalf("worker[%d] outdated = %v, want 2 outdated machines for v0.4.4", i, vr.Outdated)
+		}
+	}
+
+	// 3) Immediately repeating refresh=1 within 30s debounce returns cached v0.4.4 without hitting upstream.
+	curTagMu.Lock()
+	curTag = "v0.4.5"
+	curTagMu.Unlock()
+	vrDebounced, _ := callVersion(srv, "/api/version?refresh=1")
+	if vrDebounced.Latest != "v0.4.4" || vrDebounced.CheckStatus != "cached" {
+		t.Fatalf("debounced refresh=1 = %+v, want cached v0.4.4", vrDebounced)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("debounced refresh=1 should not hit upstream, hits=%d", hits.Load())
+	}
+
+	// 4) Manual force=1 within 5s force cooldown is also debounced; once past 5s (still < 30s),
+	//    force=1 bypasses the 30s auto-debounce and fetches v0.4.5 live!
+	vrForceEarly, _ := callVersion(srv, "/api/version?refresh=1&force=1")
+	if vrForceEarly.Latest != "v0.4.4" || vrForceEarly.CheckStatus != "cached" || hits.Load() != 1 {
+		t.Fatalf("early force=1 = %+v (hits=%d), want cached v0.4.4", vrForceEarly, hits.Load())
+	}
+
+	latestRel.Lock()
+	latestRel.checked = time.Now().Add(-7 * time.Second) // >5s force cooldown, <30s auto cooldown
+	latestRel.Unlock()
+
+	vrAutoStillCached, _ := callVersion(srv, "/api/version?refresh=1")
+	if vrAutoStillCached.Latest != "v0.4.4" || vrAutoStillCached.CheckStatus != "cached" || hits.Load() != 1 {
+		t.Fatalf("7s auto refresh=1 = %+v (hits=%d), want cached v0.4.4", vrAutoStillCached, hits.Load())
+	}
+
+	vrForceLive, _ := callVersion(srv, "/api/version?refresh=1&force=1")
+	if vrForceLive.Latest != "v0.4.5" || vrForceLive.CheckStatus != "ok" || hits.Load() != 2 {
+		t.Fatalf("7s force=1 = %+v (hits=%d), want live v0.4.5 (hits=2)", vrForceLive, hits.Load())
+	}
+
+	// 5) Network/upstream error gracefully preserves cached v0.4.5 and reports check_status="error".
+	curTagMu.Lock()
+	failUpstream = true
+	curTagMu.Unlock()
+	latestRel.Lock()
+	latestRel.checked = time.Now().Add(-40 * time.Second)
+	latestRel.Unlock()
+
+	vrErr, _ := callVersion(srv, "/api/version?refresh=1")
+	if vrErr.Latest != "v0.4.5" || vrErr.CheckStatus != "error" || hits.Load() != 3 {
+		t.Fatalf("error refresh=1 = %+v (hits=%d), want cached v0.4.5 + check_status=error", vrErr, hits.Load())
+	}
+
+	// 6) Timeout gracefully falls back to cached v0.4.5 with check_status="timeout" without blocking past waitTimeout,
+	//    and once the slow upstream finishes, cache updates to v0.4.6.
+	slowBlock := make(chan struct{})
+	curTagMu.Lock()
+	failUpstream = false
+	curTag = "v0.4.6"
+	blockCh = slowBlock
+	curTagMu.Unlock()
+	latestRel.Lock()
+	latestRel.checked = time.Now().Add(-40 * time.Second)
+	latestRel.lastErr = false
+	latestRel.Unlock()
+	latestRefreshWaitTimeout = 80 * time.Millisecond
+
+	start := time.Now()
+	vrTimeout, _ := callVersion(srv, "/api/version?refresh=1")
+	elapsed := time.Since(start)
+	if vrTimeout.Latest != "v0.4.5" || vrTimeout.CheckStatus != "timeout" {
+		t.Fatalf("timeout refresh=1 = %+v, want cached v0.4.5 + check_status=timeout", vrTimeout)
+	}
+	if elapsed > 800*time.Millisecond {
+		t.Fatalf("timeout refresh=1 took %v, expected prompt return near 80ms", elapsed)
+	}
+
+	// Release slow upstream and confirm singleflight completes cleanly in background.
+	close(slowBlock)
+	waitUntil(t, time.Second, "background singleflight refresh finishes after waiter timeout", func() bool {
+		latestRel.Lock()
+		defer latestRel.Unlock()
+		return !latestRel.busy && latestRel.tag == "v0.4.6"
+	})
+}
+
+// ---------------------------------------------------------------- queued update & auto-update regressions
+
+func newTestReleaseFixture(t *testing.T, curVer, targetTag string, failDownload *atomic.Bool, blockDownload <-chan struct{}) (dir, exe, newScript string, ts *httptest.Server) {
+	t.Helper()
+	dir = t.TempDir()
+	exe = filepath.Join(dir, "collie")
+	oldScript := "#!/bin/sh\necho collie " + curVer + "\n"
+	if err := os.WriteFile(exe, []byte(oldScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newScript = "#!/bin/sh\necho collie " + targetTag + "\n"
+	sum := sha256.Sum256([]byte(newScript))
+	goodSum := hex.EncodeToString(sum[:])
+	asset := "collie-" + runtime.GOOS + "-" + runtime.GOARCH
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			w.Header().Set("Location", srv.URL+"/releases/tag/"+targetTag)
+			w.WriteHeader(http.StatusFound)
+		case "/releases/download/" + targetTag + "/checksums.txt":
+			fmt.Fprintf(w, "%s  %s\n", goodSum, asset)
+		case "/releases/download/" + targetTag + "/" + asset:
+			if blockDownload != nil {
+				select {
+				case <-blockDownload:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			if failDownload != nil && failDownload.Load() {
+				http.Error(w, "upstream failure", http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte(newScript))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return dir, exe, newScript, srv
+}
+
+func TestQueuedUpdateTurnLifecycleDrainingAndCancel(t *testing.T) {
+	t.Run("active router turn queues 202, drains without starving or losing new messages, and cuts over on routerSettled", func(t *testing.T) {
+		saveUpdateHooks(t)
+		pendingUpdatePollInterval = 20 * time.Millisecond
+		updateMaxAttempts = 1
+
+		dir, exe, newScript, ts := newTestReleaseFixture(t, "v0.4.3", "v0.4.4", nil, nil)
+		db, err := openDB(filepath.Join(dir, "herd.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		st, err := loadState(db, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		restarted := make(chan string, 1)
+		version = "v0.4.3"
+		releaseRepoURL = ts.URL
+		executablePath = func() (string, error) { return exe, nil }
+		execUpdated = func(p string) { restarted <- p }
+
+		srv := &Server{home: dir}
+		sp := &Super{
+			s:    srv,
+			db:   db,
+			dir:  dir,
+			st:   st,
+			subs: map[chan struct{}]bool{},
+		}
+		sp.routerWakeCh = make(chan struct{}, 1)
+		srv.sup = sp
+		t.Cleanup(func() {
+			sp.cancelPendingUpdate(false, false)
+			sp.pendingUpdWG.Wait()
+			sp.mu.Lock()
+			sp.hubUpdating = false
+			sp.pendingUpdate = nil
+			sp.mu.Unlock()
+		})
+
+		// Simulate an active Router turn with pending ack AND mid-flight delivery.
+		sp.mu.Lock()
+		askedAt := time.Now().Add(-10 * time.Second)
+		sp.routerAskedAt = askedAt
+		sp.routerPendingAck = []pendingRouterDelivery{{seq: 1, triggerIDs: []string{"t-active"}}}
+		sp.routerDelivering = map[string]bool{"t-active": true}
+		// Collie already replied during the active turn so routerSettled settles cleanly.
+		sp.addEntryLocked("collie", mainThread, "已完成这一轮回复", "", "")
+		sp.mu.Unlock()
+
+		// 1) POST /api/update returns 202 Accepted immediately with queued metadata.
+		rec := httptest.NewRecorder()
+		srv.selfUpdate(rec, httptest.NewRequest(http.MethodPost, "/api/update", nil))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("POST /api/update during active turn = %d, want 202: %s", rec.Code, rec.Body.String())
+		}
+		var res map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		if res["ok"] != true || res["queued"] != true || res["from"] != "v0.4.3" || res["version"] != "v0.4.4" || res["reason"] != "router_turn" {
+			t.Fatalf("unexpected 202 payload: %+v", res)
+		}
+
+		// 2) Wait until background pre-download finishes staging; exe must remain v0.4.3.
+		waitUntil(t, 2*time.Second, "pre-download ready", func() bool {
+			pu := sp.pendingUpdateView()
+			return pu != nil && pu.DownloadState == "ready" && pu.State == "queued"
+		})
+		if curExe, _ := os.ReadFile(exe); !strings.Contains(string(curExe), "v0.4.3") {
+			t.Fatalf("exe must not be replaced before turn finishes: %q", string(curExe))
+		}
+
+		// 3) Verify /api/version and superStateWithLive expose pending_update.
+		vRec := httptest.NewRecorder()
+		srv.getVersion(vRec, httptest.NewRequest(http.MethodGet, "/api/version", nil))
+		if !strings.Contains(vRec.Body.String(), `"pending_update"`) || !strings.Contains(vRec.Body.String(), `"download_state":"ready"`) {
+			t.Fatalf("/api/version missing pending_update ready: %s", vRec.Body.String())
+		}
+		sv := srv.superStateWithLive(nil)
+		if sv.PendingUpdate == nil || sv.PendingUpdate.Version != "v0.4.4" || sv.PendingUpdate.DownloadState != "ready" {
+			t.Fatalf("superView missing pending_update: %+v", sv.PendingUpdate)
+		}
+
+		// 4) Draining gates: isHubUpdating() is true; Dream, Handover, EngineSwitch, Worker GC, Briefing are blocked.
+		if !sp.isHubUpdating() {
+			t.Fatal("isHubUpdating() must be true while manual pendingUpdate is draining")
+		}
+		if err := sp.StartDream(context.Background(), "manual"); err == nil {
+			t.Fatal("StartDream must be blocked while pendingUpdate is draining")
+		}
+		if _, err := sp.RequestHandover(context.Background()); !errors.Is(err, ErrHandoverHubUpdating) {
+			t.Fatalf("RequestHandover = %v, want ErrHandoverHubUpdating", err)
+		}
+		if err := sp.handoverPreflight(context.Background()); !errors.Is(err, ErrHandoverHubUpdating) {
+			t.Fatalf("handoverPreflight = %v, want ErrHandoverHubUpdating", err)
+		}
+		sp.mu.Lock()
+		_, gcOK := sp.gcReadyLocked(time.Now())
+		memOK := sp.memGuardWindowReadyLocked()
+		// Add a new human chat message while draining: must stay queued with reason="updating".
+		uEntry := sp.addEntryLocked("user", mainThread, "等重启后再处理我这条", "", "")
+		sp.st.Triggers = append(sp.st.Triggers, &Trigger{
+			ID:     "t-new-queued",
+			At:     time.Now(),
+			Source: "chat",
+			Thread: mainThread,
+			Text:   "等重启后再处理我这条",
+			Entry:  uEntry.ID,
+			Status: "queued",
+		})
+		sp.changedLocked()
+		ms, _ := sp.computeMsgStatesLocked(routerView{Alive: true, Status: "working"}, false, time.Now())
+		sp.mu.Unlock()
+		if gcOK || memOK {
+			t.Fatalf("worker GC / memGuard must be blocked while draining: gcOK=%v memOK=%v", gcOK, memOK)
+		}
+		if got := ms[uEntry.ID]; got.State != "queued" || got.Reason != "updating" {
+			t.Fatalf("new message state = %+v, want queued/updating", got)
+		}
+
+		// 5) Still blocked while routerPendingAck / routerDelivering remain non-empty.
+		select {
+		case p := <-restarted:
+			t.Fatalf("cutover fired prematurely while routerPendingAck/routerDelivering active: %s", p)
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		// Clear routerDelivering and routerPendingAck, then run routerSettled (current turn completes).
+		sp.mu.Lock()
+		delete(sp.routerDelivering, "t-active")
+		sp.routerPendingAck = nil
+		sp.mu.Unlock()
+		sp.routerSettled(context.Background(), "pane-1")
+
+		// 6) Cutover must fire promptly despite queued trigger t-new-queued (anti-starvation).
+		select {
+		case gotExe := <-restarted:
+			if gotExe != exe {
+				t.Fatalf("execUpdated path = %q, want %q", gotExe, exe)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("cutover did not trigger after routerSettled")
+		}
+		if gotBin, _ := os.ReadFile(exe); string(gotBin) != newScript {
+			t.Fatalf("exe not atomically swapped: %q", string(gotBin))
+		}
+		if leftovers, _ := filepath.Glob(filepath.Join(dir, ".collie.new.*")); len(leftovers) != 0 {
+			t.Fatalf("temp files leaked after cutover: %v", leftovers)
+		}
+		// Queued trigger must be durably flushed to SQLite so zero messages are lost across exec.
+		reloaded, err := loadState(db, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, tr := range reloaded.Triggers {
+			if tr.ID == "t-new-queued" && tr.Status == "queued" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("queued trigger lost across update cutover flush")
+		}
+		if pu := sp.pendingUpdateView(); pu == nil || pu.State != "restarting" {
+			t.Fatalf("pending_update after cutover = %+v, want state=restarting", pu)
+		}
+	})
+
+	t.Run("cancel queued update removes staged file, clears draining, and wakes router loop", func(t *testing.T) {
+		saveUpdateHooks(t)
+		pendingUpdatePollInterval = 20 * time.Millisecond
+		updateMaxAttempts = 1
+
+		dir, exe, _, ts := newTestReleaseFixture(t, "v0.4.3", "v0.4.4", nil, nil)
+		restarted := make(chan string, 1)
+		version = "v0.4.3"
+		releaseRepoURL = ts.URL
+		executablePath = func() (string, error) { return exe, nil }
+		execUpdated = func(p string) { restarted <- p }
+
+		sp := &Super{
+			st:   &State{Settings: Settings{}},
+			subs: map[chan struct{}]bool{},
+		}
+		sp.routerWakeCh = make(chan struct{}, 1)
+		srv := &Server{sup: sp}
+		sp.s = srv
+		t.Cleanup(func() {
+			sp.cancelPendingUpdate(false, false)
+			sp.pendingUpdWG.Wait()
+		})
+
+		// Router has an active turn with pendingAck only (covers len(routerPendingAck) > 0 check).
+		sp.mu.Lock()
+		sp.routerPendingAck = []pendingRouterDelivery{{seq: 1, triggerIDs: []string{"t1"}}}
+		sp.mu.Unlock()
+
+		rec := httptest.NewRecorder()
+		srv.selfUpdate(rec, httptest.NewRequest(http.MethodPost, "/api/update", nil))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("POST /api/update with routerPendingAck = %d, want 202: %s", rec.Code, rec.Body.String())
+		}
+		waitUntil(t, 2*time.Second, "staged file created", func() bool {
+			pu := sp.pendingUpdateView()
+			return pu != nil && pu.DownloadState == "ready"
+		})
+		stagedBefore, _ := filepath.Glob(filepath.Join(dir, ".collie.new.*"))
+		if len(stagedBefore) != 1 {
+			t.Fatalf("expected 1 staged temp file before cancel, got %v", stagedBefore)
+		}
+
+		// Drain any prior wake signal so we strictly verify cancel calls wakeRouterLoop().
+		select {
+		case <-sp.routerWakeCh:
+		default:
+		}
+
+		cRec := httptest.NewRecorder()
+		srv.cancelUpdate(cRec, httptest.NewRequest(http.MethodPost, "/api/update/cancel", nil))
+		if cRec.Code != 200 || !strings.Contains(cRec.Body.String(), `"canceled":true`) {
+			t.Fatalf("POST /api/update/cancel = %d %s", cRec.Code, cRec.Body.String())
+		}
+		if sp.isHubUpdating() || sp.pendingUpdateView() != nil {
+			t.Fatalf("state not cleared after cancel: updating=%v pu=%+v", sp.isHubUpdating(), sp.pendingUpdateView())
+		}
+		if leftovers, _ := filepath.Glob(filepath.Join(dir, ".collie.new.*")); len(leftovers) != 0 {
+			t.Fatalf("staged temp files not deleted on cancel: %v", leftovers)
+		}
+		select {
+		case <-sp.routerWakeCh:
+		default:
+			t.Fatal("cancelUpdate must wakeRouterLoop() to immediately resume queued deliveries")
+		}
+		// Release routerPendingAck; execUpdated must NEVER run after cancel.
+		sp.mu.Lock()
+		sp.routerPendingAck = nil
+		sp.mu.Unlock()
+		select {
+		case p := <-restarted:
+			t.Fatalf("execUpdated ran after cancel: %s", p)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		// Idempotent second cancel returns 200 canceled:false.
+		cRec2 := httptest.NewRecorder()
+		srv.cancelUpdate(cRec2, httptest.NewRequest(http.MethodPost, "/api/update/cancel", nil))
+		if cRec2.Code != 200 || !strings.Contains(cRec2.Body.String(), `"canceled":false`) {
+			t.Fatalf("second cancel = %d %s", cRec2.Code, cRec2.Body.String())
+		}
+
+		// Cancel during restarting state must return 409.
+		sp.mu.Lock()
+		sp.pendingUpdate = &pendingUpdate{version: "v0.4.4", state: "restarting"}
+		sp.mu.Unlock()
+		cRec3 := httptest.NewRecorder()
+		srv.cancelUpdate(cRec3, httptest.NewRequest(http.MethodPost, "/api/update/cancel", nil))
+		if cRec3.Code != http.StatusConflict {
+			t.Fatalf("cancel during restarting = %d, want 409: %s", cRec3.Code, cRec3.Body.String())
+		}
+		sp.mu.Lock()
+		sp.pendingUpdate = nil
+		sp.mu.Unlock()
+	})
+
+	t.Run("pre-download failure clears pending state, wakes router loop, and records manual update_error", func(t *testing.T) {
+		saveUpdateHooks(t)
+		pendingUpdatePollInterval = 20 * time.Millisecond
+		updateMaxAttempts = 1
+
+		var failDl atomic.Bool
+		failDl.Store(true)
+		dir, exe, _, ts := newTestReleaseFixture(t, "v0.4.3", "v0.4.4", &failDl, nil)
+		version = "v0.4.3"
+		releaseRepoURL = ts.URL
+		executablePath = func() (string, error) { return exe, nil }
+
+		sp := &Super{
+			st:   &State{Settings: Settings{}},
+			subs: map[chan struct{}]bool{},
+		}
+		sp.routerWakeCh = make(chan struct{}, 1)
+		srv := &Server{sup: sp}
+		sp.s = srv
+		t.Cleanup(func() {
+			sp.cancelPendingUpdate(false, false)
+			sp.pendingUpdWG.Wait()
+		})
+
+		sp.mu.Lock()
+		sp.routerDelivering = map[string]bool{"t-inflight": true}
+		sp.mu.Unlock()
+
+		rec := httptest.NewRecorder()
+		srv.selfUpdate(rec, httptest.NewRequest(http.MethodPost, "/api/update", nil))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("POST /api/update with routerDelivering = %d, want 202: %s", rec.Code, rec.Body.String())
+		}
+
+		waitUntil(t, 2*time.Second, "failed pre-download clears pendingUpdate and records error", func() bool {
+			return sp.pendingUpdateView() == nil && !sp.isHubUpdating() && sp.lastUpdateErrorView() != nil
+		})
+		if leftovers, _ := filepath.Glob(filepath.Join(dir, ".collie.new.*")); len(leftovers) != 0 {
+			t.Fatalf("temp files leaked after pre-download failure: %v", leftovers)
+		}
+		select {
+		case <-sp.routerWakeCh:
+		default:
+			t.Fatal("failed pre-download must wakeRouterLoop() so queued messages are not stuck")
+		}
+	})
+}
+
+func TestAutoUpdateGuardrailsBackoffAndToggle(t *testing.T) {
+	t.Run("guardrail 1: strictly allows only same-major newer stable semver releases", func(t *testing.T) {
+		cases := []struct {
+			have, latest string
+			want         bool
+		}{
+			{"dev", "v0.4.4", false},
+			{"dev-632e07b", "v0.4.4", false},
+			{"unknown", "v0.4.4", false},
+			{"", "v0.4.4", false},
+			{"v0.4.3-rc.1", "v0.4.4", false},
+			{"v0.4.3-beta.2", "v0.4.4", false},
+			{"v0.4.3", "v0.4.4-rc.1", false},
+			{"v0.4.3", "v0.4.4-beta.1", false},
+			{"v0.4.3", "v0.4.4+build.1", false},
+			{"v0.4.3", "v1.0.0", false}, // major bump 0 -> 1 blocked
+			{"v1.9.9", "v2.0.0", false}, // major bump 1 -> 2 blocked
+			{"v0.4.3", "v0.4.3", false}, // same version
+			{"v0.4.4", "v0.4.3", false}, // downgrade
+			{"v0.4.3", "v0.4.4", true},  // patch bump allowed
+			{"v0.4.3", "v0.5.0", true},  // minor bump allowed
+			{"v1.2.3", "v1.3.0", true},  // same-major minor bump allowed
+		}
+		for _, tc := range cases {
+			if got := autoUpdateEligible(tc.have, tc.latest); got != tc.want {
+				t.Errorf("autoUpdateEligible(%q, %q) = %v, want %v", tc.have, tc.latest, got, tc.want)
+			}
+		}
+
+		// End-to-end check: dev-* current version never queues auto-update.
+		saveUpdateHooks(t)
+		version = "dev-2b9fb71"
+		sp := &Super{st: &State{Settings: defaultSettings(t.TempDir())}, subs: map[chan struct{}]bool{}}
+		srv := &Server{sup: sp}
+		sp.s = srv
+		if srv.maybeAutoUpdate(context.Background(), "v0.4.4") {
+			t.Fatal("dev-* build must NEVER trigger auto-update")
+		}
+		version = "v0.4.3"
+		if srv.maybeAutoUpdate(context.Background(), "v1.0.0") {
+			t.Fatal("major bump v0.4.3 -> v1.0.0 must NEVER trigger auto-update")
+		}
+		if srv.maybeAutoUpdate(context.Background(), "v0.4.4-rc.1") {
+			t.Fatal("prerelease target must NEVER trigger auto-update")
+		}
+	})
+
+	t.Run("settings default auto_update=true (including legacy rows) and persist toggle", func(t *testing.T) {
+		dir := t.TempDir()
+		db, err := openDB(filepath.Join(dir, "herd.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+
+		// Legacy settings row without auto_update key must default to true.
+		if _, err := db.Exec(`INSERT INTO kv(k,v) VALUES('settings','{"router_kind":"claude","worker_kind":"claude"}')`); err != nil {
+			t.Fatal(err)
+		}
+		st, err := loadState(db, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.Settings.autoUpdateEnabled() {
+			t.Fatal("legacy settings without auto_update must default to enabled")
+		}
+		srv := &Server{home: dir}
+		sp := &Super{s: srv, db: db, dir: dir, st: st, subs: map[chan struct{}]bool{}}
+		srv.sup = sp
+
+		// GET /api/super/settings emits explicit auto_update:true.
+		getRec := httptest.NewRecorder()
+		srv.superSettings(getRec, httptest.NewRequest(http.MethodGet, "/api/super/settings", nil))
+		if !strings.Contains(getRec.Body.String(), `"auto_update":true`) {
+			t.Fatalf("GET /api/super/settings missing auto_update:true: %s", getRec.Body.String())
+		}
+
+		// Lightweight toggle POST /api/super/settings {auto_update:false} persists false.
+		offRec := httptest.NewRecorder()
+		srv.superSaveSettings(offRec, httptest.NewRequest(http.MethodPost, "/api/super/settings", strings.NewReader(`{"auto_update":false}`)))
+		if offRec.Code != 200 || sp.autoUpdateEnabled() {
+			t.Fatalf("disabling auto_update failed: code=%d enabled=%v body=%s", offRec.Code, sp.autoUpdateEnabled(), offRec.Body.String())
+		}
+
+		// Subsequent full settings save omitting auto_update must NOT clobber false back to true.
+		saveRec := httptest.NewRecorder()
+		srv.superSaveSettings(saveRec, httptest.NewRequest(http.MethodPost, "/api/super/settings", strings.NewReader(`{"settings":{"router_kind":"claude","worker_kind":"claude"}}`)))
+		if saveRec.Code != 200 || sp.autoUpdateEnabled() {
+			t.Fatalf("settings save without auto_update clobbered false: code=%d enabled=%v", saveRec.Code, sp.autoUpdateEnabled())
+		}
+	})
+
+	t.Run("guardrail 2 & 3: idle-only silent cutover, zero chat noise, exponential backoff & cap, disable cancels auto queue", func(t *testing.T) {
+		saveUpdateHooks(t)
+		pendingUpdatePollInterval = 15 * time.Millisecond
+		updateMaxAttempts = 1
+		autoUpdateRetryBase = 40 * time.Millisecond
+		autoUpdateRetryMax = 200 * time.Millisecond
+		autoUpdateMaxFailures = 2
+
+		var failDl atomic.Bool
+		dir, exe, newScript, ts := newTestReleaseFixture(t, "v0.4.3", "v0.4.4", &failDl, nil)
+		restarted := make(chan string, 2)
+		version = "v0.4.3"
+		releaseRepoURL = ts.URL
+		executablePath = func() (string, error) { return exe, nil }
+		execUpdated = func(p string) { restarted <- p }
+
+		sp := &Super{
+			st:   &State{Settings: defaultSettings(dir)},
+			subs: map[chan struct{}]bool{},
+		}
+		sp.routerWakeCh = make(chan struct{}, 1)
+		srv := &Server{sup: sp}
+		sp.s = srv
+		t.Cleanup(func() {
+			sp.cancelPendingUpdate(false, false)
+			sp.pendingUpdWG.Wait()
+			sp.mu.Lock()
+			sp.hubUpdating = false
+			sp.pendingUpdate = nil
+			sp.mu.Unlock()
+		})
+
+		// Part A: Exponential backoff & failure cap on repeated failures for v0.4.4 (zero chat entries, zero manual update_error).
+		failDl.Store(true)
+		if !srv.maybeAutoUpdate(context.Background(), "v0.4.4") {
+			t.Fatal("first auto-update attempt should start")
+		}
+		waitUntil(t, 2*time.Second, "first auto failure recorded", func() bool {
+			sp.mu.Lock()
+			defer sp.mu.Unlock()
+			return sp.pendingUpdate == nil && sp.autoUpdFailures == 1
+		})
+		// Immediately retrying inside backoff window must be skipped.
+		if srv.maybeAutoUpdate(context.Background(), "v0.4.4") {
+			t.Fatal("auto-update must respect exponential backoff window")
+		}
+		if len(sp.st.Entries) != 0 || sp.lastUpdateErrorView() != nil {
+			t.Fatalf("failed auto-update must remain silent: entries=%d err=%+v", len(sp.st.Entries), sp.lastUpdateErrorView())
+		}
+
+		// Wait past first backoff (40ms) and trigger second failure -> hits autoUpdateMaxFailures=2 cap.
+		time.Sleep(50 * time.Millisecond)
+		if !srv.maybeAutoUpdate(context.Background(), "v0.4.4") {
+			t.Fatal("second auto-update attempt after backoff should start")
+		}
+		waitUntil(t, 2*time.Second, "second auto failure hits cap", func() bool {
+			sp.mu.Lock()
+			defer sp.mu.Unlock()
+			return sp.pendingUpdate == nil && sp.autoUpdFailures == 2
+		})
+		time.Sleep(100 * time.Millisecond)
+		if srv.maybeAutoUpdate(context.Background(), "v0.4.4") {
+			t.Fatal("auto-update must stop retrying v0.4.4 after reaching failure cap")
+		}
+
+		// Part B: Turning auto_update off & back on resets backoff; disabling while auto-queued cancels staged binary immediately.
+		failDl.Store(false)
+		sp.mu.Lock()
+		sp.resetAutoUpdateBackoffLocked()
+		sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+		sp.mu.Unlock()
+
+		if !srv.maybeAutoUpdate(context.Background(), "v0.4.4") {
+			t.Fatal("auto-update should queue during active router turn")
+		}
+		waitUntil(t, 2*time.Second, "auto-update pre-downloaded while router active", func() bool {
+			pu := sp.pendingUpdateView()
+			return pu != nil && pu.Source == "auto" && pu.DownloadState == "ready"
+		})
+		// Auto-update waiting for idle must NOT interrupt active turn or block new turns.
+		if sp.isHubUpdating() {
+			t.Fatal("auto-update waiting for idle should stay silent/non-blocking until cutover")
+		}
+		select {
+		case p := <-restarted:
+			t.Fatalf("auto-update cut over while router turn still active: %s", p)
+		default:
+		}
+
+		// User turns off auto_update -> immediately cancels auto-queued update & removes staged file.
+		offRec := httptest.NewRecorder()
+		srv.superSaveSettings(offRec, httptest.NewRequest(http.MethodPost, "/api/super/settings", strings.NewReader(`{"auto_update":false}`)))
+		if offRec.Code != 200 {
+			t.Fatalf("disable auto_update = %d", offRec.Code)
+		}
+		if sp.pendingUpdateView() != nil {
+			t.Fatalf("disabling auto_update must cancel active auto pendingUpdate: %+v", sp.pendingUpdateView())
+		}
+		if leftovers, _ := filepath.Glob(filepath.Join(dir, ".collie.new.*")); len(leftovers) != 0 {
+			t.Fatalf("staged file leaked after disabling auto_update: %v", leftovers)
+		}
+		if srv.maybeAutoUpdate(context.Background(), "v0.4.4") {
+			t.Fatal("maybeAutoUpdate must not trigger while auto_update is disabled")
+		}
+
+		// Part C: Re-enable auto_update -> queues during turn -> routerSettled wakes & silently cuts over with 0 chat entries.
+		onRec := httptest.NewRecorder()
+		srv.superSaveSettings(onRec, httptest.NewRequest(http.MethodPost, "/api/super/settings", strings.NewReader(`{"auto_update":true}`)))
+		if onRec.Code != 200 {
+			t.Fatalf("re-enable auto_update = %d", onRec.Code)
+		}
+		if !srv.maybeAutoUpdate(context.Background(), "v0.4.4") {
+			t.Fatal("auto-update should re-queue after re-enabling")
+		}
+		waitUntil(t, 2*time.Second, "auto-update staged ready again", func() bool {
+			pu := sp.pendingUpdateView()
+			return pu != nil && pu.DownloadState == "ready"
+		})
+		// End the active turn -> auto cutover runs silently.
+		sp.mu.Lock()
+		sp.routerAskedAt = time.Time{}
+		sp.notifyPendingUpdateWakeLocked()
+		sp.mu.Unlock()
+
+		select {
+		case gotExe := <-restarted:
+			if gotExe != exe {
+				t.Fatalf("auto cutover exe = %q, want %q", gotExe, exe)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("auto-update did not cut over after router became idle")
+		}
+		if gotBin, _ := os.ReadFile(exe); string(gotBin) != newScript {
+			t.Fatalf("auto-update exe content mismatch: %q", string(gotBin))
+		}
+		if len(sp.st.Entries) != 0 {
+			t.Fatalf("auto-update must add zero chat entries (zero noise), got %d", len(sp.st.Entries))
+		}
 	})
 }

@@ -704,10 +704,10 @@ func TestCLIFeishuReplyAndForgeCommentParsers(t *testing.T) {
 func TestRouterDocIncludesRouteAConfirmationGuardrails(t *testing.T) {
 	t.Parallel()
 	for _, want := range []string{
-		"feishu reply --chat",
-		"forge comment --thread",
-		"--confirm",
-		"NEVER call without explicit human confirmation",
+		"`feishu reply`",
+		"`forge comment`",
+		"--confirm=TOKEN",
+		"only after explicit human confirmation",
 	} {
 		if !strings.Contains(routerDoc, want) {
 			t.Fatalf("routerDoc missing Route A guidance %q", want)

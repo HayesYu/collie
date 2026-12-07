@@ -197,10 +197,97 @@ func (sp *Super) clearBlockedTriggersLocked() {
 	sp.setRouterBlockedTriggersLocked(nil)
 }
 
+const routerHandledTriggersMax = 512
+
+// markRouterTriggersHandledLocked records trigger IDs that a router session has
+// already processed (replied to, settled cleanly, or carried into a handover)
+// and prunes them from routerBlockedTriggers so an engine switch or handover
+// race never re-queues them into the replacement session. Caller holds sp.mu.
+func (sp *Super) markRouterTriggersHandledLocked(ids []string, now time.Time) {
+	if sp == nil || len(ids) == 0 {
+		return
+	}
+	if now.IsZero() {
+		now = sp.now()
+	}
+	if sp.routerHandledTriggers == nil {
+		sp.routerHandledTriggers = map[string]time.Time{}
+	}
+	handledSet := map[string]bool{}
+	for _, id := range ids {
+		id = strings.TrimPrefix(strings.TrimSpace(id), "#")
+		if id == "" {
+			continue
+		}
+		sp.routerHandledTriggers[id] = now
+		handledSet[id] = true
+	}
+	if len(handledSet) == 0 {
+		return
+	}
+	if cur := sp.routerBlockedTriggersLocked(); len(cur) > 0 {
+		kept := make([]string, 0, len(cur))
+		for _, bid := range cur {
+			if !handledSet[bid] {
+				kept = append(kept, bid)
+			}
+		}
+		if len(kept) != len(cur) {
+			sp.setRouterBlockedTriggersLocked(kept)
+		}
+	}
+	if len(sp.routerHandledTriggers) > routerHandledTriggersMax {
+		type kv struct {
+			id string
+			at time.Time
+		}
+		all := make([]kv, 0, len(sp.routerHandledTriggers))
+		for id, at := range sp.routerHandledTriggers {
+			all = append(all, kv{id: id, at: at})
+		}
+		sort.Slice(all, func(i, j int) bool { return all[i].at.Before(all[j].at) })
+		drop := len(all) - routerHandledTriggersMax/2
+		for i := 0; i < drop; i++ {
+			delete(sp.routerHandledTriggers, all[i].id)
+		}
+	}
+}
+
+func (sp *Super) isRouterTriggerHandledLocked(tid string) bool {
+	if sp == nil {
+		return false
+	}
+	tid = strings.TrimPrefix(strings.TrimSpace(tid), "#")
+	if tid == "" {
+		return false
+	}
+	_, ok := sp.routerHandledTriggers[tid]
+	return ok
+}
+
+func (sp *Super) isRouterTriggerAlreadyRepliedLocked(t *Trigger) bool {
+	if sp == nil || sp.st == nil || t == nil || strings.TrimSpace(t.Entry) == "" {
+		return false
+	}
+	wantEntry := strings.TrimSpace(t.Entry)
+	for i := len(sp.st.Entries) - 1; i >= 0; i-- {
+		e := sp.st.Entries[i]
+		if e == nil || e.Role != "collie" || e.Re == nil {
+			continue
+		}
+		if strings.TrimSpace(e.Re.Entry) == wantEntry {
+			return true
+		}
+	}
+	return false
+}
+
 // requeueTriggersForRouterLocked restores delivered triggers from a blocked
 // router turn back to "queued" targeted at routerName so the freshly launched
 // replacement model automatically continues handling them without dropping a
-// single message or worker report.
+// single message or worker report. Already-handled, already-replied, or
+// currently delivering triggers are skipped to prevent duplicate delivery
+// across engine switches and handovers.
 func (sp *Super) requeueTriggersForRouterLocked(ids []string) int {
 	if len(ids) == 0 {
 		return 0
@@ -213,6 +300,9 @@ func (sp *Super) requeueTriggersForRouterLocked(ids []string) int {
 			continue
 		}
 		seen[tid] = true
+		if sp.isRouterTriggerHandledLocked(tid) || sp.routerDelivering[tid] {
+			continue
+		}
 		t := sp.st.trigger(tid)
 		if t == nil {
 			continue
@@ -225,6 +315,9 @@ func (sp *Super) requeueTriggersForRouterLocked(ids []string) int {
 			continue
 		}
 		if t.Status == "ignored" {
+			continue
+		}
+		if sp.isRouterTriggerAlreadyRepliedLocked(t) {
 			continue
 		}
 		t.Status = "queued"
@@ -327,6 +420,24 @@ func (sp *Super) archiveRouterSessionBeforeSwitch(ctx context.Context, title str
 	return "h:" + e.ID
 }
 
+// activeRouterTargetLocked returns the live running router (kind, model) when
+// available (via routerLaunchLocked or legacy routerRunLocked), falling back to
+// effectiveRouterSettingsLocked when no launch/run state has been recorded yet.
+// Preferring the live running target prevents pending settings edits from
+// mislabeling a healthy not-yet-launched model as quota-exhausted.
+func (sp *Super) activeRouterTargetLocked() (kind, model string) {
+	eff := sp.effectiveRouterSettingsLocked()
+	kind = normalizeRouterWebKind(eff.RouterKind)
+	model = strings.TrimSpace(eff.RouterModel)
+	if launch := sp.routerLaunchLocked(); launch != nil && strings.TrimSpace(launch.Kind) != "" {
+		kind = normalizeRouterWebKind(launch.Kind)
+		model = strings.TrimSpace(launch.Model)
+	} else if run := sp.routerRunLocked(); run != nil {
+		model = strings.TrimSpace(run[0])
+	}
+	return kind, model
+}
+
 // handleRouterQuotaExhausted runs immediately (skipping all 3 backoff retries)
 // when routerSettled detects deterministic quota/usage/credit exhaustion.
 //   - If a valid, installed, non-looping fallback engine/model is configured, it
@@ -338,11 +449,9 @@ func (sp *Super) archiveRouterSessionBeforeSwitch(ctx context.Context, title str
 //     actionable recovery card with 2–3 one-click switch options (synced across
 //     Web UI and Feishu).
 func (sp *Super) handleRouterQuotaExhausted(ctx context.Context, pane, rawErr string, reset quotaResetHint) {
-	now := time.Now()
+	now := sp.now()
 	sp.mu.Lock()
-	eff := sp.effectiveRouterSettingsLocked()
-	curKind := normalizeRouterWebKind(eff.RouterKind)
-	curModel := strings.TrimSpace(eff.RouterModel)
+	curKind, curModel := sp.activeRouterTargetLocked()
 	curKey := routerTargetKey(curKind, curModel)
 
 	primaryKind := normalizeRouterWebKind(sp.st.Settings.RouterKind)
@@ -362,18 +471,48 @@ func (sp *Super) handleRouterQuotaExhausted(ctx context.Context, pane, rawErr st
 	sp.cancelRouterRetryLocked()
 	sp.mu.Unlock()
 
+	var qSnap QuotaSnapshot
+	hasQuota := false
+	if sp != nil && sp.s != nil && sp.s.quota != nil {
+		qSnap, hasQuota = sp.s.quota.CachedSnapshot()
+	}
+
 	exhaustedSet := map[string]bool{curKey: true}
 	if prevFB != nil {
 		for _, k := range prevFB.ExhaustedKeys {
 			exhaustedSet[k] = true
 		}
 	}
+	defaultModelHint := func(canonKind string) string {
+		m, _ := sp.cachedDefaultModelForKind(ctx, canonKind)
+		if m == "" && canonKind == "agy" {
+			return defaultAgyRouterModel
+		}
+		return m
+	}
+	exhaustedPools, exhaustedBases := deriveExhaustedQuotaSets(exhaustedSet, qSnap, hasQuota, defaultModelHint, now)
 
 	canAutoSwitch := false
 	resolvedFBKind := ""
 	if fbKind != "" && !autoAlreadyUsed && !wasFallbackActive {
 		fbKey := routerTargetKey(fbKind, fbModel)
-		if !sameRouterTarget(curKind, curModel, fbKind, fbModel) && !exhaustedSet[fbKey] {
+		curCanon := canonicalQuotaPoolKind(curKind)
+		fbCanon := canonicalQuotaPoolKind(fbKind)
+		fbEffModel := fbModel
+		fbEffLabel := ""
+		if fbEffModel == "" {
+			fbEffModel, fbEffLabel = sp.cachedDefaultModelForKind(ctx, fbKind)
+			if fbEffModel == "" && fbCanon == "agy" {
+				fbEffModel = defaultAgyRouterModel
+			}
+		}
+		fbBase := normalizeModelBaseKey(firstNonEmpty(fbEffModel, fbEffLabel))
+		fbPoolKey, fbPct, _ := resolveModelQuotaPool(qSnap, hasQuota, fbCanon, fbEffModel, fbEffLabel, now)
+		samePoolBlocked := (fbBase != "" && exhaustedBases[fbCanon+"|"+fbBase]) ||
+			(fbPoolKey != "" && exhaustedPools[fbPoolKey]) ||
+			(fbCanon == curCanon && sameQuotaPool(qSnap, hasQuota, curCanon, curModel, "", fbEffModel, fbEffLabel, now)) ||
+			fbPct == 0
+		if !sameRouterTarget(curKind, curModel, fbKind, fbModel) && !exhaustedSet[fbKey] && !samePoolBlocked {
 			if sp.s == nil {
 				resolvedFBKind = fbKind
 				canAutoSwitch = true
@@ -817,6 +956,7 @@ func (sp *Super) RestorePrimaryRouter(ctx context.Context) (kind, model string, 
 type rankedSwitchCandidate struct {
 	opt          RouterSwitchOption
 	sameEngine   bool
+	baseKey      string
 	remainingPct int // -1 = unknown, 0..100 = cached quota remaining
 	score        int
 	order        int
@@ -824,16 +964,18 @@ type rankedSwitchCandidate struct {
 
 // buildQuotaSwitchOptions builds 2–3 ranked one-click switch choices from the
 // local machine's available models and installed router engines:
-//  1. Prefer same-engine models with known remaining quota / hint-matching
-//     family / default model (never the exhausted model itself).
+//  1. Prefer same-engine models from a healthy, distinct quota pool (excluding
+//     any exhausted model, same-base thinking variant, or shared exhausted pool).
 //  2. Follow with other installed router-capable engines (skipping any already
-//     exhausted target in exhaustedSet).
+//     exhausted target/pool, and evaluating multi-pool engines via their default
+//     model sub-pool or max valid sub-pool remaining quota).
 func (sp *Super) buildQuotaSwitchOptions(ctx context.Context, curKind, curModel string, exhaustedSet map[string]bool, rawErr string) []RouterSwitchOption {
 	curKind = normalizeRouterWebKind(curKind)
 	curModel = strings.TrimSpace(curModel)
-	curCanon := kinds[curKind]
-	if curCanon == "" {
-		curCanon = curKind
+	curCanon := canonicalQuotaPoolKind(curKind)
+	now := time.Now()
+	if sp != nil {
+		now = sp.now()
 	}
 
 	var qSnap QuotaSnapshot
@@ -842,8 +984,17 @@ func (sp *Super) buildQuotaSwitchOptions(ctx context.Context, curKind, curModel 
 		qSnap, hasQuota = sp.s.quota.CachedSnapshot()
 	}
 
+	defaultModelHint := func(canonKind string) string {
+		m, _ := sp.cachedDefaultModelForKind(ctx, canonKind)
+		if m == "" && canonKind == "agy" {
+			return defaultAgyRouterModel
+		}
+		return m
+	}
+	exhaustedPools, exhaustedBases := deriveExhaustedQuotaSets(exhaustedSet, qSnap, hasQuota, defaultModelHint, now)
+
 	// 1) Same-engine alternative models.
-	sameCands := sp.rankSameEngineCandidates(ctx, curKind, curCanon, curModel, exhaustedSet, rawErr, qSnap, hasQuota)
+	sameCands := sp.rankSameEngineCandidates(ctx, curKind, curCanon, curModel, exhaustedSet, exhaustedPools, exhaustedBases, rawErr, qSnap, hasQuota, now)
 
 	// 2) Other installed router engines.
 	var otherCands []rankedSwitchCandidate
@@ -853,17 +1004,27 @@ func (sp *Super) buildQuotaSwitchOptions(ctx context.Context, curKind, curModel 
 			if ek == "" || ek == curKind {
 				continue
 			}
-			eCanon := kinds[ek]
-			if eCanon == "" {
-				eCanon = ek
-			}
+			eCanon := canonicalQuotaPoolKind(ek)
 			// Skip if default target for this engine was already exhausted.
 			if exhaustedSet[routerTargetKey(ek, "")] {
 				continue
 			}
-			pct := -1
-			if hasQuota {
-				pct = cachedQuotaRemainingPct(qSnap, eCanon, "", "")
+			defModel, defLabel := sp.cachedDefaultModelForKind(ctx, ek)
+			if defModel != "" && exhaustedSet[routerTargetKey(ek, defModel)] {
+				continue
+			}
+			if defBase := normalizeModelBaseKey(firstNonEmpty(defModel, defLabel)); defBase != "" && exhaustedBases[eCanon+"|"+defBase] {
+				continue
+			}
+			poolKey, pct, _ := resolveModelQuotaPool(qSnap, hasQuota, eCanon, defModel, defLabel, now)
+			if poolKey != "" && exhaustedPools[poolKey] {
+				continue
+			}
+			if hasQuota && pct < 0 {
+				// Multi-pool engine without a matched default sub-pool: use the
+				// maximum valid remaining percentage across its sub-pools so an
+				// unrelated 0% sub-pool does not hide an otherwise healthy engine.
+				pct = maxActivePoolRemainingPct(qSnap, eCanon, now)
 			}
 			if pct == 0 {
 				continue
@@ -958,17 +1119,45 @@ func (sp *Super) buildQuotaSwitchOptions(ctx context.Context, curKind, curModel 
 func (sp *Super) rankSameEngineCandidates(
 	ctx context.Context,
 	curKind, curCanon, curModel string,
-	exhaustedSet map[string]bool,
+	exhaustedSet, exhaustedPools, exhaustedBases map[string]bool,
 	rawErr string,
 	qSnap QuotaSnapshot,
 	hasQuota bool,
+	now time.Time,
 ) []rankedSwitchCandidate {
 	info := sp.quickModelsForKind(ctx, curKind)
 	errLow := strings.ToLower(rawErr)
-	hintGemini := strings.Contains(errLow, "gemini") || (curCanon == "agy" && strings.Contains(errLow, "third-party"))
+	hintGemini := (strings.Contains(errLow, "gemini") && strings.Contains(errLow, "switch to")) || (curCanon == "agy" && strings.Contains(errLow, "third-party"))
 	hintClaude := strings.Contains(errLow, "claude") && strings.Contains(errLow, "switch to")
 
-	var out []rankedSwitchCandidate
+	localPools := map[string]bool{}
+	for k, v := range exhaustedPools {
+		if v {
+			localPools[k] = true
+		}
+	}
+	localBases := map[string]bool{}
+	for k, v := range exhaustedBases {
+		if v {
+			localBases[k] = true
+		}
+	}
+	if curBase := normalizeModelBaseKey(curModel); curBase != "" {
+		localBases[curCanon+"|"+curBase] = true
+	}
+	if curPool, _, _ := resolveModelQuotaPool(qSnap, hasQuota, curCanon, curModel, "", now); curPool != "" {
+		localPools[curPool] = true
+	}
+	if exhaustedSet[routerTargetKey(curKind, "")] && info != nil && strings.TrimSpace(info.Default) != "" {
+		if db := normalizeModelBaseKey(info.Default); db != "" {
+			localBases[curCanon+"|"+db] = true
+		}
+		if dp, _, _ := resolveModelQuotaPool(qSnap, hasQuota, curCanon, info.Default, "", now); dp != "" {
+			localPools[dp] = true
+		}
+	}
+
+	var rawOut []rankedSwitchCandidate
 	seen := map[string]bool{}
 	consider := func(m ModelOpt, idx int) {
 		id := strings.TrimSpace(m.ID)
@@ -981,9 +1170,13 @@ func (sp *Super) rankSameEngineCandidates(
 		}
 		seen[k] = true
 
-		pct := -1
-		if hasQuota {
-			pct = cachedQuotaRemainingPct(qSnap, curCanon, id, m.Label)
+		baseKey := normalizeModelBaseKey(firstNonEmpty(id, m.Label))
+		if baseKey != "" && localBases[curCanon+"|"+baseKey] {
+			return
+		}
+		poolKey, pct, _ := resolveModelQuotaPool(qSnap, hasQuota, curCanon, id, m.Label, now)
+		if poolKey != "" && localPools[poolKey] {
+			return
 		}
 		if pct == 0 {
 			return
@@ -1019,13 +1212,14 @@ func (sp *Super) rankSameEngineCandidates(
 		if disp == "" {
 			disp = id
 		}
-		out = append(out, rankedSwitchCandidate{
+		rawOut = append(rawOut, rankedSwitchCandidate{
 			opt: RouterSwitchOption{
 				Label: "切到 " + disp,
 				Kind:  curKind,
 				Model: id,
 			},
 			sameEngine:   true,
+			baseKey:      baseKey,
 			remainingPct: pct,
 			score:        score,
 			order:        idx,
@@ -1041,30 +1235,108 @@ func (sp *Super) rankSameEngineCandidates(
 		}
 	}
 
-	// If the router was pinned to a non-default model and the catalog yielded no
-	// alternative, still offer switching to the engine's own default model ("").
-	if len(out) == 0 && curModel != "" && !exhaustedSet[routerTargetKey(curKind, "")] {
-		eng := sp.routerEngineDisplayLabel(curKind)
-		out = append(out, rankedSwitchCandidate{
-			opt: RouterSwitchOption{
-				Label: "切到 " + eng + " 默认模型",
-				Kind:  curKind,
-				Model: "",
-			},
-			sameEngine:   true,
-			remainingPct: -1,
-			score:        50,
-			order:        0,
-		})
+	// Sort before deduplicating by baseModel so the highest-ranked representative
+	// (e.g. default/medium over high/xhigh) is always kept for each base model.
+	sort.SliceStable(rawOut, func(i, j int) bool {
+		if rawOut[i].score != rawOut[j].score {
+			return rawOut[i].score > rawOut[j].score
+		}
+		return rawOut[i].order < rawOut[j].order
+	})
+	out := make([]rankedSwitchCandidate, 0, len(rawOut))
+	seenBase := map[string]bool{}
+	for _, cand := range rawOut {
+		if cand.baseKey != "" {
+			if seenBase[cand.baseKey] {
+				continue
+			}
+			seenBase[cand.baseKey] = true
+		}
+		out = append(out, cand)
 	}
 
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].score != out[j].score {
-			return out[i].score > out[j].score
+	// If the router was pinned to a non-default model and the catalog yielded no
+	// alternative, only offer switching to the engine's default model ("") when
+	// that default model does not share an exhausted pool/base and is not 0%.
+	if len(out) == 0 && curModel != "" && !exhaustedSet[routerTargetKey(curKind, "")] {
+		defModel := ""
+		defLabel := ""
+		if info != nil && strings.TrimSpace(info.Default) != "" {
+			defModel = strings.TrimSpace(info.Default)
+			for _, m := range info.Models {
+				if strings.EqualFold(strings.TrimSpace(m.ID), defModel) {
+					defLabel = m.Label
+					break
+				}
+			}
+		} else if curCanon == "agy" {
+			defModel = defaultAgyRouterModel
 		}
-		return out[i].order < out[j].order
-	})
+		defBase := normalizeModelBaseKey(firstNonEmpty(defModel, defLabel))
+		defPool, defPct, _ := resolveModelQuotaPool(qSnap, hasQuota, curCanon, defModel, defLabel, now)
+		defExhausted := (defModel != "" && (strings.EqualFold(defModel, curModel) || exhaustedSet[routerTargetKey(curKind, defModel)])) ||
+			(defBase != "" && localBases[curCanon+"|"+defBase]) ||
+			(defPool != "" && localPools[defPool]) ||
+			defPct == 0
+		if !defExhausted {
+			eng := sp.routerEngineDisplayLabel(curKind)
+			out = append(out, rankedSwitchCandidate{
+				opt: RouterSwitchOption{
+					Label: "切到 " + eng + " 默认模型",
+					Kind:  curKind,
+					Model: "",
+				},
+				sameEngine:   true,
+				baseKey:      defBase,
+				remainingPct: defPct,
+				score:        50,
+				order:        0,
+			})
+		}
+	}
+
 	return out
+}
+
+func (sp *Super) cachedDefaultModelForKind(ctx context.Context, webKind string) (modelID, modelLabel string) {
+	wk := normalizeRouterWebKind(webKind)
+	canon := kinds[wk]
+	var plugin *AgentPluginSpec
+	if canon == "" {
+		if sp != nil && sp.s != nil {
+			plugin = sp.s.localStandalonePlugin(wk)
+		}
+		if plugin != nil {
+			canon = plugin.ID
+		} else {
+			canon = wk
+		}
+	}
+	var info *ModelInfo
+	if sp != nil && sp.quotaModelProbe != nil {
+		info = sp.quotaModelProbe(ctx, canon)
+	} else if canon != "" {
+		cacheKey := canon
+		if plugin != nil {
+			cacheKey = "plugin:" + plugin.fingerprint()
+		}
+		modelCache.Lock()
+		info = modelCache.m[cacheKey].info
+		modelCache.Unlock()
+	}
+	if info == nil {
+		return "", ""
+	}
+	def := strings.TrimSpace(info.Default)
+	if def == "" {
+		return "", ""
+	}
+	for _, m := range info.Models {
+		if strings.EqualFold(strings.TrimSpace(m.ID), def) {
+			return def, strings.TrimSpace(m.Label)
+		}
+	}
+	return def, ""
 }
 
 func (sp *Super) quickModelsForKind(ctx context.Context, webKind string) *ModelInfo {
@@ -1108,73 +1380,4 @@ func (sp *Super) quickModelsForKind(ctx context.Context, webKind string) *ModelI
 		modelCache.Unlock()
 	}
 	return info
-}
-
-// cachedQuotaRemainingPct inspects an already-cached QuotaSnapshot (zero I/O)
-// and returns the binding remaining percentage (0..100) for (canonKind, model),
-// or -1 when no matching quota data is cached.
-func cachedQuotaRemainingPct(snap QuotaSnapshot, canonKind, modelID, modelLabel string) int {
-	for _, ag := range snap.Agents {
-		if normalizeRouterLiveKind(ag.Kind) != canonKind || ag.Status != "ok" || len(ag.Pools) == 0 {
-			continue
-		}
-		mLow := strings.ToLower(strings.TrimSpace(modelID))
-		lLow := strings.ToLower(strings.TrimSpace(modelLabel))
-		minPoolPct := func(p QuotaPool) int {
-			best := -1
-			for _, w := range p.Windows {
-				if best < 0 || w.RemainingPct < best {
-					best = w.RemainingPct
-				}
-			}
-			return best
-		}
-		if mLow != "" || lLow != "" {
-			// Pass 1: exact or substring match against pool.Models.
-			for _, p := range ag.Pools {
-				for _, pm := range p.Models {
-					pmLow := strings.ToLower(strings.TrimSpace(pm))
-					if pmLow == "" {
-						continue
-					}
-					if (mLow != "" && (pmLow == mLow || strings.Contains(pmLow, mLow) || strings.Contains(mLow, pmLow))) ||
-						(lLow != "" && (pmLow == lLow || strings.Contains(pmLow, lLow) || strings.Contains(lLow, pmLow))) {
-						return minPoolPct(p)
-					}
-				}
-			}
-			// Pass 2: match model family against pool.Group (e.g. "Gemini", "Claude", "GPT").
-			family := modelFamilyHint(mLow + " " + lLow)
-			if family != "" {
-				for _, p := range ag.Pools {
-					gLow := strings.ToLower(p.Group)
-					if strings.Contains(gLow, family) || (family != "gemini" && strings.Contains(gLow, "third")) {
-						return minPoolPct(p)
-					}
-				}
-			}
-		}
-		// Pass 3: engine-wide binding window when no model-specific pool matched.
-		overall := -1
-		for _, p := range ag.Pools {
-			if pct := minPoolPct(p); pct >= 0 && (overall < 0 || pct < overall) {
-				overall = pct
-			}
-		}
-		return overall
-	}
-	return -1
-}
-
-func modelFamilyHint(s string) string {
-	switch {
-	case strings.Contains(s, "gemini"):
-		return "gemini"
-	case strings.Contains(s, "claude") || strings.Contains(s, "opus") || strings.Contains(s, "sonnet") || strings.Contains(s, "haiku"):
-		return "claude"
-	case strings.Contains(s, "gpt") || strings.Contains(s, "o1") || strings.Contains(s, "o3") || strings.Contains(s, "o4") || strings.Contains(s, "codex"):
-		return "gpt"
-	default:
-		return ""
-	}
 }

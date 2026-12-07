@@ -687,6 +687,352 @@
     return res;
   }
 
+  function parseSafePastedHttpUrl(rawHref) {
+    const cleaned = String(rawHref || "").replace(/[\u0000-\u001f\u007f]+/g, "").trim();
+    if (!/^https?:\/\/[^\/\s]/i.test(cleaned)) return null;
+    let parsed;
+    try {
+      parsed = new URL(cleaned);
+    } catch {
+      return null;
+    }
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) return null;
+    return { raw: cleaned, parsed };
+  }
+  function encodeMarkdownUrl(url) {
+    const s = String(url || "").replace(/[\s<>"]/g, (ch) => (ch === " " ? "%20" : encodeURIComponent(ch)));
+    const openStack = [];
+    const bad = new Set();
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (ch === "(") openStack.push(i);
+      else if (ch === ")") {
+        if (openStack.length) openStack.pop();
+        else bad.add(i);
+      }
+    }
+    for (let i = 0; i < openStack.length; i++) bad.add(openStack[i]);
+    if (!bad.size) return s;
+    let out = "";
+    for (let i = 0; i < s.length; i++) {
+      out += bad.has(i) ? (s[i] === "(" ? "%28" : "%29") : s[i];
+    }
+    return out;
+  }
+  function stripPastedZeroWidth(s) {
+    let out = String(s || "").replace(/[\u200B\u200C\u2060\uFEFF]/g, "");
+    if (!out.includes("\u200D")) return out;
+    const cps = [...out];
+    const kept = [];
+    const isEmojiCp = (cp) => {
+      const v = cp ? cp.codePointAt(0) : 0;
+      return v >= 0x2600 && (v <= 0x27BF || v >= 0x1F000 || v === 0xFE0F);
+    };
+    for (let i = 0; i < cps.length; i++) {
+      if (cps[i] === "\u200D" && !(isEmojiCp(cps[i - 1]) && isEmojiCp(cps[i + 1]))) continue;
+      kept.push(cps[i]);
+    }
+    return kept.join("");
+  }
+  function isLabelEquivalentToUrl(label, rawHref, parsedUrl) {
+    const l = String(label || "").trim();
+    const h = String(rawHref || "").trim();
+    if (!l || !h) return false;
+    if (l === h) return true;
+    const stripSlash = (x) => x.replace(/\/+$/, "");
+    if (stripSlash(l) === stripSlash(h)) return true;
+    if (parsedUrl) {
+      try {
+        const lu = new URL(l);
+        if (lu.href === parsedUrl.href || stripSlash(lu.href) === stripSlash(parsedUrl.href)) return true;
+      } catch {}
+    }
+    return false;
+  }
+  function extractPastedRichLinks(html, plain) {
+    const rawHtml = String(html || "");
+    if (!rawHtml || !/<a\b/i.test(rawHtml) || typeof DOMParser !== "function") return null;
+    let doc;
+    try {
+      doc = new DOMParser().parseFromString(rawHtml, "text/html");
+    } catch {
+      return null;
+    }
+    if (!doc || !doc.body) return null;
+
+    const skipTags = new Set(["IMG", "SVG", "SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "HEAD", "META", "LINK", "TITLE", "IFRAME", "OBJECT", "EMBED"]);
+    const blockTags = new Set(["BODY", "P", "DIV", "LI", "UL", "OL", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "TR", "TABLE", "THEAD", "TBODY", "TFOOT", "SECTION", "ARTICLE", "HEADER", "FOOTER", "MAIN", "NAV", "ASIDE", "PRE", "HR", "DT", "DD", "DL", "FIGURE", "FIGCAPTION"]);
+    const cellTags = new Set(["TD", "TH"]);
+
+    const nextNonCommentSibling = (node) => {
+      const parent = node?.parentNode;
+      const kids = parent?.childNodes;
+      if (!kids || !kids.length) return null;
+      let found = false;
+      for (let i = 0; i < kids.length; i++) {
+        if (!found) {
+          if (kids[i] === node) found = true;
+          continue;
+        }
+        if (kids[i]?.nodeType !== 8) return kids[i];
+      }
+      return null;
+    };
+
+    const extractAnchorRawText = (anchorEl) => {
+      let buf = "";
+      const walkInner = (node) => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          buf += node.nodeValue || "";
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        const tag = String(node.tagName || "").toUpperCase();
+        if (skipTags.has(tag)) return;
+        if (tag === "BR") {
+          buf += " ";
+          return;
+        }
+        const isBlk = blockTags.has(tag);
+        if (isBlk && buf && !/[\s\u00A0]$/.test(buf)) buf += " ";
+        const kids = node.childNodes || [];
+        for (let i = 0; i < kids.length; i++) walkInner(kids[i]);
+        if (isBlk && buf && !/[\s\u00A0]$/.test(buf)) buf += " ";
+      };
+      const kids = anchorEl.childNodes || [];
+      for (let i = 0; i < kids.length; i++) walkInner(kids[i]);
+      return buf;
+    };
+
+    let out = "";
+    let pendingBreak = false;
+    let pendingCellTab = false;
+    let afterLinkTrailSpace = false;
+    const validLinks = [];
+
+    const flushSeparators = () => {
+      if (pendingBreak && out) {
+        out += "\n";
+        pendingBreak = false;
+        pendingCellTab = false;
+        afterLinkTrailSpace = false;
+      } else if (pendingCellTab && out && !out.endsWith("\n")) {
+        out += "\t";
+        pendingCellTab = false;
+        afterLinkTrailSpace = false;
+      }
+    };
+
+    const walk = (node, inPre) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        let text = String(node.nodeValue || "").replace(/\r\n?/g, "\n");
+        if (!text) return;
+        if (inPre) {
+          flushSeparators();
+          out += text;
+          afterLinkTrailSpace = false;
+          return;
+        }
+        text = text.replace(/\u00A0/g, " ").replace(/[\u200B\uFEFF]/g, "");
+        if (!text) return;
+        const parentTag = String(node.parentNode?.tagName || "").toUpperCase();
+        const nextSib = nextNonCommentSibling(node);
+        const nextTag = nextSib?.nodeType === 1 ? String(nextSib.tagName || "").toUpperCase() : "";
+        const atBlockStart = !out || out.endsWith("\n") || pendingBreak;
+        const atBlockEnd = blockTags.has(nextTag) || (!nextSib && blockTags.has(parentTag));
+        if (/^[\t\n ]+$/.test(text) && text.includes("\n")) {
+          if (atBlockStart || atBlockEnd) return;
+          text = " ";
+        } else if (text.includes("\n")) {
+          if (atBlockStart) text = text.replace(/^\n[\t ]*/, "");
+          if (atBlockEnd) text = text.replace(/\n[\t ]*$/, "");
+          if (!text) return;
+        }
+        if (afterLinkTrailSpace && text.startsWith(" ")) {
+          text = text.slice(1);
+          afterLinkTrailSpace = false;
+          if (!text) return;
+        }
+        flushSeparators();
+        out += text;
+        afterLinkTrailSpace = false;
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const tag = String(node.tagName || "").toUpperCase();
+      if (skipTags.has(tag)) return;
+      if (tag === "BR") {
+        flushSeparators();
+        out += "\n";
+        pendingBreak = false;
+        afterLinkTrailSpace = false;
+        return;
+      }
+      if (tag === "A" && !inPre) {
+        const cleanedText = stripPastedZeroWidth(extractAnchorRawText(node)).replace(/[\u00A0\r\n\t ]+/g, " ");
+        const label = cleanedText.trim();
+        if (!label) return;
+        const lead = cleanedText.startsWith(" ") ? " " : "";
+        const trail = cleanedText.endsWith(" ") && cleanedText.length > 1 ? " " : "";
+        const urlInfo = parseSafePastedHttpUrl(node.getAttribute?.("href") || "");
+        flushSeparators();
+        if (lead && !out.endsWith(" ") && !out.endsWith("\n")) out += lead;
+        if (!urlInfo) {
+          out += label;
+        } else {
+          const encodedHref = encodeMarkdownUrl(urlInfo.raw);
+          validLinks.push({ raw: urlInfo.raw, encoded: encodedHref, parsedHref: urlInfo.parsed.href, parsed: urlInfo.parsed });
+          if (isLabelEquivalentToUrl(label, urlInfo.raw, urlInfo.parsed)) {
+            out += encodedHref;
+          } else {
+            const escapedLabel = label.replace(/([\[\]])/g, "\\$1");
+            out += `[${escapedLabel}](${encodedHref})`;
+          }
+        }
+        if (trail) {
+          out += trail;
+          afterLinkTrailSpace = true;
+        } else {
+          afterLinkTrailSpace = false;
+        }
+        return;
+      }
+      const isPre = inPre || tag === "PRE";
+      const isBlock = blockTags.has(tag) && node !== doc.body;
+      const isCell = cellTags.has(tag);
+      if (isBlock && out && !out.endsWith("\n")) pendingBreak = true;
+      const kids = node.childNodes || [];
+      for (let i = 0; i < kids.length; i++) walk(kids[i], isPre);
+      if (isBlock && out && !out.endsWith("\n")) pendingBreak = true;
+      else if (isCell && out && !out.endsWith("\n")) pendingCellTab = true;
+    };
+
+    const rootKids = doc.body.childNodes || [];
+    for (let i = 0; i < rootKids.length; i++) walk(rootKids[i], false);
+
+    if (!validLinks.length || !out) return null;
+    const plainStr = String(plain || "");
+    if (plainStr) {
+      const urlCharRe = /[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=-]/;
+      const isInPlain = (item) => {
+        if (plainStr.includes(item.raw) || plainStr.includes(item.encoded) || (item.parsedHref && plainStr.includes(item.parsedHref))) return true;
+        if (item.raw.endsWith("/") && item.parsed.pathname === "/" && !item.parsed.search && !item.parsed.hash) {
+          const noTrail = item.raw.slice(0, -1);
+          let idx = plainStr.indexOf(noTrail);
+          while (idx >= 0) {
+            const nextCh = plainStr[idx + noTrail.length] || "";
+            if (!nextCh || !urlCharRe.test(nextCh)) return true;
+            idx = plainStr.indexOf(noTrail, idx + 1);
+          }
+        }
+        return false;
+      };
+      if (validLinks.every(isInPlain)) return null;
+    }
+    return out;
+  }
+  function insertPastedText(ta, text) {
+    if (!ta || ta.readOnly || ta.disabled) return false;
+    const converted = String(text ?? "");
+    const before = String(ta.value ?? "");
+    const start = typeof ta.selectionStart === "number" ? ta.selectionStart : before.length;
+    const end = typeof ta.selectionEnd === "number" ? ta.selectionEnd : start;
+    const expected = before.slice(0, start) + converted + before.slice(end);
+    if (typeof document !== "undefined" && typeof document.execCommand === "function") {
+      try {
+        if (document.activeElement !== ta && typeof ta.focus === "function") {
+          ta.focus({ preventScroll: true });
+        }
+        if (!document.activeElement || document.activeElement === ta) {
+          const ok = document.execCommand("insertText", false, converted);
+          if (ok && String(ta.value ?? "") === expected) return true;
+        }
+      } catch {}
+    }
+    if (typeof ta.setRangeText === "function") {
+      ta.setRangeText(converted, start, end, "end");
+    } else {
+      ta.value = expected;
+      const caret = start + converted.length;
+      try { ta.setSelectionRange?.(caret, caret); } catch {}
+    }
+    try {
+      ta.dispatchEvent?.(new Event("input", { bubbles: true }));
+    } catch {}
+    return true;
+  }
+  function replaceUserMarkdownLinks(escaped, keep) {
+    if (!escaped || !escaped.includes("](")) return escaped;
+    let out = "";
+    const n = escaped.length;
+    for (let i = 0; i < n; ) {
+      if (escaped[i] === "[") {
+        let j = i + 1;
+        let closeBracket = -1;
+        while (j < n) {
+          const ch = escaped[j];
+          if (ch === "\n" || ch === "\r" || ch === "\u0001") break;
+          if (ch === "\\" && j + 1 < n && (escaped[j + 1] === "[" || escaped[j + 1] === "]")) {
+            j += 2;
+            continue;
+          }
+          if (ch === "[") break;
+          if (ch === "]") {
+            closeBracket = j;
+            break;
+          }
+          j++;
+        }
+        if (closeBracket > i + 1 && closeBracket + 1 < n && escaped[closeBracket + 1] === "(") {
+          let k = closeBracket + 2;
+          let depth = 1;
+          let closeParen = -1;
+          while (k < n) {
+            const ch = escaped[k];
+            if (ch === "\n" || ch === "\r" || ch === " " || ch === "\t" || ch === "\u0001") break;
+            if (ch === "(") depth++;
+            else if (ch === ")") {
+              depth--;
+              if (depth === 0) {
+                closeParen = k;
+                break;
+              }
+            }
+            k++;
+          }
+          if (closeParen > closeBracket + 2) {
+            const rawUrlEsc = escaped.slice(closeBracket + 2, closeParen);
+            const rawUrl = unesc(rawUrlEsc).replace(/[\u0000-\u001f\u007f]+/g, "").trim();
+            const urlInfo = (!/[\s<>"]/.test(rawUrl) ? parseSafePastedHttpUrl(rawUrl) : null);
+            if (urlInfo && !isNonUrlLocalHost(urlInfo.parsed.hostname)) {
+              const rawLabelEsc = escaped.slice(i + 1, closeBracket);
+              const labelRaw = unesc(rawLabelEsc).replace(/\\([\[\]])/g, "$1");
+              if (labelRaw.trim()) {
+                if (isLabelEquivalentToUrl(labelRaw, urlInfo.raw, urlInfo.parsed)) {
+                  const ent = parseGitEntityUrl(urlInfo.raw);
+                  if (ent) {
+                    out += keep(renderGitEntityPill(urlInfo.raw, ent));
+                    i = closeParen + 1;
+                    continue;
+                  }
+                }
+                const eu = esc(urlInfo.raw);
+                out += keep(`<a class="url" href="${eu}" target="_blank" rel="noopener noreferrer" title="${eu}">${esc(labelRaw)}</a>`);
+                i = closeParen + 1;
+                continue;
+              }
+            }
+          }
+        }
+      }
+      out += escaped[i];
+      i++;
+    }
+    return out;
+  }
+
   function bindFiles(form, machine, opts = {}) {
     const box = $(".files", form), picker = $('input[type="file"]', form);
     if (!box || !picker) return;
@@ -1055,6 +1401,7 @@
       }
       draw();
     });
+    const ta = opts.input || $("textarea", form);
     const handlePaste = (e) => {
       const dt = e.clipboardData;
       const rawFiles = collectTransferFiles(dt);
@@ -1077,10 +1424,14 @@
           if (rec?.ok) addEntries([{ candidates: [{ prebuilt: rec }] }], "paste");
           else toast(tx("up.pasteStaleToast", "剪贴板里的图片已失效或受限，请重新复制或直接拖入/选择文件"), "attn");
         });
+        return;
+      }
+      const richText = extractPastedRichLinks(html, plain);
+      if (richText !== null && insertPastedText(ta, richText)) {
+        e.preventDefault();
       }
     };
     form._handlePaste = handlePaste;
-    const ta = opts.input || $("textarea", form);
     ta?.addEventListener("paste", handlePaste);
     form.addEventListener("dragover", (e) => { if (hasDragFiles(e.dataTransfer)) { e.preventDefault(); form.classList.add("drop"); } });
     form.addEventListener("dragleave", (e) => { if (!e.relatedTarget || !form.contains?.(e.relatedTarget)) form.classList.remove("drop"); });
@@ -1177,7 +1528,7 @@
   const linkUserFiles = (escaped) => {
     const stash = [];
     const keep = (h) => `\u0001${stash.push(h) - 1}\u0001`;
-    let out = String(escaped || "").replace(/[\u0000\u0001]/g, "")
+    let out = replaceUserMarkdownLinks(String(escaped || "").replace(/[\u0000\u0001]/g, ""), keep)
       .replace(URL_RE, (m) => {
         const hit = linkifyUrlMatch(m);
         return hit ? keep(hit.anchor) + hit.suffix : m;
@@ -2106,8 +2457,9 @@
     const mt = 1 - t;
     return 3 * mt * mt * t * 0.72 + 3 * mt * t * t * 1 + t * t * t;
   }
-  let lastVH = "", lastVHNum = 0, lastVWNum = 0, lastVTop = "", setVHRAF = 0, setVHPinRAF = 0;
-  let lastNarrow = null, lastFH = 0, lastBaseH = 0, lastSideLockH = "";
+  let lastVH = "", lastVWNum = 0, lastVTop = "", setVHRAF = 0, setVHPinRAF = 0;
+  let lastNarrow = null, lastBaseH = 0, lastSideLockH = "";
+  var lastVHNum = 0, lastFH = 0, narrowBaseH = 0;
   var lastKI = -1, lastKT = -1, lastKbBottom = "", lastIsKbOpen = false;
   var lastBlurAt = 0, kbBlurCheckTimer = 0, kbBlurResetTimer = 0, kbBlurFollowupTimer = 0;
   var kbUnfocusedHealTimer = 0, mobileReturnHealTimer1 = 0, mobileReturnHealTimer2 = 0;
@@ -2440,6 +2792,7 @@
         lastVH = fhNow + "px";
         lastVHNum = fhNow;
         lastFH = fhNow;
+        narrowBaseH = fhNow;
         lastVTop = "0px";
         lastKbBottom = "0px";
         syncMobileOverlayInsets("0px", "0px");
@@ -2453,6 +2806,7 @@
         try { window.scrollTo?.(0, 0); } catch {}
       }
       scheduleJumpSync();
+      activeJump?.scheduleRecheck?.();
       return true;
     }
     const winH = (typeof innerHeight === "number" && innerHeight > 0) ? Math.round(innerHeight) : 0;
@@ -2475,6 +2829,7 @@
         try { window.scrollTo?.(0, 0); } catch {}
       }
       scheduleJumpSync();
+      activeJump?.scheduleRecheck?.();
       return true;
     }
     return false;
@@ -2675,6 +3030,7 @@
       }
     }
     let nextBaseH = 0;
+    let nextNarrowBaseH = 0;
     let nextSideLockH = "";
     if (!isN) {
       const maxCurH = Math.max(fh, appH, effVHNum);
@@ -2692,6 +3048,18 @@
       const kbActive = !zoomed && (Math.min(effVHNum, appH) < nextBaseH || effVTopNum > 0);
       const alwaysLockBase = coarsePrimary || (tabletTouch && typeof matchMedia === "function" && matchMedia("(hover: none)").matches);
       nextSideLockH = (alwaysLockBase || (tabletTouch && kbActive)) ? (nextBaseH + "px") : "";
+    } else {
+      const maxCurH = Math.max(fh, effVHNum);
+      const settlingOrient = orientSettleUntil > 0 && performance.now() < orientSettleUntil && !anyEditable;
+      if (!narrowBaseH || widthChanged || modeChg || settlingOrient) {
+        nextNarrowBaseH = maxCurH;
+      } else if (maxCurH >= narrowBaseH) {
+        nextNarrowBaseH = maxCurH;
+      } else {
+        const drop = narrowBaseH - maxCurH;
+        const keepBase = anyEditable || (lastIsKbOpen && drop >= 100);
+        nextNarrowBaseH = keepBase ? narrowBaseH : maxCurH;
+      }
     }
 
     let visH = (!isN && !zoomed) ? Math.min(effVHNum, appH) : effVHNum;
@@ -2721,7 +3089,10 @@
     }
     const kbBottomNum = (isN && !zoomed) ? Math.max(0, fh - visH - effVTopNum) : 0;
     const nextKbBottom = kbBottomNum + "px";
-    const nextIsKbOpen = !zoomed && (isN ? (fh - visH > 100) : (ki > 40 || (nextBaseH > 0 && appH < nextBaseH - 80)));
+    const nextIsKbOpen = !zoomed && (isN
+      ? (fh - visH > 100 || (nextNarrowBaseH > 0 && nextNarrowBaseH - visH > 100))
+      : (ki > 40 || (nextBaseH > 0 && appH < nextBaseH - 80)));
+    narrowBaseH = nextNarrowBaseH;
     const nextVH = visH + "px";
     let nextVTop = effVTopNum + "px";
     const vhChanged = nextVH !== lastVH, vtopChanged = nextVTop !== lastVTop;
@@ -2865,6 +3236,9 @@
       if (!kbBlurResetTimer) scheduleUnfocusedViewportHeal(600);
     } else {
       cancelUnfocusedViewportHeal();
+    }
+    if (!isInitial && (vhChanged || vtopChanged || kbChg || curNarrowScrollY > 0)) {
+      activeJump?.scheduleRecheck?.();
     }
 
     // 3) Post-layout pin phase (deferred to next clean frame; zero forced reflow).
@@ -3157,6 +3531,7 @@
         $("#login").hidden = true;
         $("#app").hidden = false;
         setMode(mode);
+        window.__collieShareCard?.init?.({ getContext: resolveShareCardContext, toast });
         booted = false;
         view = undefined;
         route();
@@ -3256,6 +3631,7 @@
       }
       connect();
       window.__collieQuota?.init?.({ api, toast, getContext: resolveActiveQuotaContext });
+      window.__collieShareCard?.init?.({ getContext: resolveShareCardContext, toast });
       loadHubs();
       checkUpdates();
       if (view === "collie") {
@@ -3288,6 +3664,7 @@
       setMode(mode);
       connect();
       window.__collieQuota?.init?.({ api, toast, getContext: resolveActiveQuotaContext });
+      window.__collieShareCard?.init?.({ getContext: resolveShareCardContext, toast });
       booted = false;
       view = undefined;
       route();
@@ -3309,6 +3686,28 @@
       pendingPeerInvite = "";
       openPeerModal("add", { sub: "scan", inviteRaw: rawInv, refresh: true });
     }
+  }
+
+  function resolveShareCardContext(entryId) {
+    const id = String(entryId || "").trim();
+    if (!id) return null;
+    const all = allKnownEntries();
+    const target = all.find((x) => x?.id === id) || findChatEntryById(id);
+    if (!target) return null;
+    const visible = all.filter((e) => e && (e.role === "user" || e.role === "collie") && !isHiddenSuperEntry(e));
+    const thInfo = computeReplyThreads(all);
+    const rootId = thInfo?.allMsgToRoot?.get(entryKey(target)) || "";
+    const thread = rootId ? (thInfo.allThreads.get(rootId) || null) : null;
+    const topic = String(thread?.title || target.topic || "").trim()
+      || (target.text ? threadTitleFromText(threadEntryPlainText(target), "") : "");
+    return {
+      target,
+      entries: visible,
+      thread,
+      topic,
+      assistantName: identityDisplayName(),
+      userLabel: tx("share.userSelf", "我"),
+    };
   }
 
   async function offerLocalApp() {
@@ -3371,6 +3770,7 @@
     try { syncDrawerBackButtons(); } catch {}
     if (activeWorkerKey) try { syncWorkerDrawerMeta({ skipThreadRedraw: true }); } catch {}
     try { window.__collieQuota?.onLangChange?.(); } catch {}
+    try { window.__collieShareCard?.onLangChange?.(); } catch {}
     try { $$("select").forEach((s) => syncPick(s)); } catch {}
     if (view === "prefs") {
       try { renderPrefs(); } catch {}
@@ -3423,8 +3823,37 @@
     const _markScrollIntent = () => {
       _userScrollIntentAt = typeof performance !== "undefined" ? performance.now() : Date.now();
     };
+    const _armScrolling = (el) => {
+      if (!el || el.nodeType !== 1 || !el.classList) return;
+      if (el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1) return;
+      if (!el.classList.contains("is-scrolling")) el.classList.add("is-scrolling");
+      const prev = _scrollRevealTimers.get(el);
+      if (prev) clearTimeout(prev);
+      _scrollRevealTimers.set(el, setTimeout(() => {
+        _scrollRevealTimers.delete(el);
+        el.classList.remove("is-scrolling");
+      }, 780));
+    };
+    const _resolveCollieViewer = (target) => {
+      const node = target && target.nodeType === 1 ? target : target?.parentElement;
+      if (!node) return null;
+      const matched = typeof node.closest === "function" ? node.closest("#v-collie .viewer.chatbg") : null;
+      if (matched) return matched;
+      for (let cur = node, depth = 0; cur && depth < 16; cur = cur.parentElement, depth++) {
+        if (cur.classList?.contains("viewer") && cur.classList?.contains("chatbg")) {
+          const parent = cur.parentElement;
+          if (!parent || !parent.id || parent.id === "v-collie") return cur;
+          return null;
+        }
+      }
+      return null;
+    };
     const _scrollKeys = new Set(["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "]);
-    document.addEventListener("wheel", _markScrollIntent, { capture: true, passive: true });
+    document.addEventListener("wheel", (ev) => {
+      _markScrollIntent();
+      const collieViewer = _resolveCollieViewer(ev && ev.target);
+      if (collieViewer) _armScrolling(collieViewer);
+    }, { capture: true, passive: true });
     document.addEventListener("touchstart", _markScrollIntent, { capture: true, passive: true });
     document.addEventListener("touchmove", _markScrollIntent, { capture: true, passive: true });
     document.addEventListener("pointerdown", () => { _scrollPointerDown = true; _markScrollIntent(); }, { capture: true, passive: true });
@@ -3435,20 +3864,16 @@
     }, { capture: true, passive: true });
     document.addEventListener("scroll", (ev) => {
       const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-      if (now < programmaticScrollUntil) return;
       if (typeof isLayoutGliding === "function" && isLayoutGliding()) return;
       const el = ev && ev.target;
       if (!el || el.nodeType !== 1 || !el.classList) return;
       if (el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1) return;
+      const isCollieViewer = _resolveCollieViewer(el) === el;
+      const isProg = now < programmaticScrollUntil;
+      if (isProg && !isCollieViewer) return;
       const active = el.classList.contains("is-scrolling");
-      if (!active && !_scrollPointerDown && (now - _userScrollIntentAt) > 1400) return;
-      if (!active) el.classList.add("is-scrolling");
-      const prev = _scrollRevealTimers.get(el);
-      if (prev) clearTimeout(prev);
-      _scrollRevealTimers.set(el, setTimeout(() => {
-        _scrollRevealTimers.delete(el);
-        el.classList.remove("is-scrolling");
-      }, 780));
+      if (!active && !isProg && !_scrollPointerDown && (now - _userScrollIntentAt) > 1400) return;
+      _armScrolling(el);
     }, { capture: true, passive: true });
   }
   window.CollieI18n?.onChange?.(() => refreshAllForLang());

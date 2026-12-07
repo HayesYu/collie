@@ -1880,7 +1880,8 @@
   }
   // Under each Collie message, on hover (and persistently when clapped): clap (monochrome fine-line thumbs-up SVG, zero emoji), copy, quote, focus-thread (when no inline capsule), pin, and when it was said.
   const ICON_CLAP = `<svg class="clap-ico" viewBox="0 0 24 24" aria-hidden="true"><path class="clap-body" d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/><path class="clap-seam" d="M7 10v12"/></svg>`;
-  const ICON_COPY = `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>`;
+  const ICON_COPY = `<svg class="ic-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>`;
+  const ICON_COPY_OK = `<svg class="ic-ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>`;
   const ICON_QUOTE = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/></svg>`;
   const ICON_DOWNVOTE = `<svg class="dv-ico" viewBox="0 0 24 24" aria-hidden="true"><path class="dv-body" d="M15 18.12 14 14h5.83a2 2 0 0 0 1.92-2.56l-2.33-8A2 2 0 0 0 17.5 2H4a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2.76a2 2 0 0 1 1.79 1.11L12 22a3.13 3.13 0 0 0 3-3.88Z"/><path class="dv-seam" d="M7 14V2"/></svg>`;
   const clapActBtn = (id, claps = 0, extraCls = "") => {
@@ -1896,6 +1897,7 @@
     return `<button type="button" class="dv-note-btn" data-dv-note="${esc(id)}" title="${esc(tx("downvote.addNoteTitle", "引用这条回复补充说明"))}"${show ? "" : " hidden"}>${esc(tx("downvote.addNote", "补一句"))}</button>`;
   }
   const pinActBtn = (id, on) => `<button type="button" class="pin-btn${on ? " on" : ""}" data-pin="${esc(id)}" aria-pressed="${!!on}" title="${esc(on ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住"))}" aria-label="${esc(on ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住"))}">${ICON_PIN}</button>`;
+  const shareActBtn = (id) => `<button type="button" class="share-btn" data-share="${esc(id)}" title="${esc(tx("share.btnTitle", "生成分享图"))}" aria-label="${esc(tx("share.btnTitle", "生成分享图"))}">${ICON_SHARE}</button>`;
   const focusActBtn = (id, rootId) => rootId ? `<button type="button" class="focus-btn" data-open-thread="${esc(rootId)}" data-focus-msg="${esc(id)}" aria-expanded="false" title="${esc(tx("collie.focusThread", "话题专注"))}" aria-label="${esc(tx("collie.focusThread", "话题专注"))}">${ICON_TOPIC}</button>` : "";
   const msgActs = (e, at, pinned = false, focusRoot = "", claps = 0, copyOpenTarget = null, downvoted = false, dvNote = false) => e.id ? `<div class="msg-acts">
       ${copyOpenTarget ? renderCopyOpenBtnHtml(e.id, copyOpenTarget, "main") : ""}
@@ -1903,15 +1905,16 @@
       ${downvoteActBtn(e.id, downvoted)}
       ${downvoteNoteBtn(e.id, downvoted && dvNote)}
       <span class="act-sep" aria-hidden="true"></span>
-      <button type="button" data-copy="${esc(e.id)}" title="${esc(tx("common.copy", "复制"))}" aria-label="${esc(tx("common.copy", "复制"))}">${ICON_COPY}</button>
+      <button type="button" class="copy-btn" data-copy="${esc(e.id)}" title="${esc(tx("common.copy", "复制"))}" aria-label="${esc(tx("common.copy", "复制"))}">${ICON_COPY}${ICON_COPY_OK}</button>
       <button type="button" class="re-btn" data-re="${esc(e.id)}" title="${esc(tx("collie.quoteReply", "引用回复"))}" aria-label="${esc(tx("collie.quoteReply", "引用回复"))}">${ICON_QUOTE}</button>
+      ${shareActBtn(e.id)}
       ${focusActBtn(e.id, focusRoot)}
       ${pinActBtn(e.id, pinned)}
       ${at ? `<span class="t">${esc(sepTime(at))}</span>` : ""}</div>` : "";
   // Under your own message, at its right edge: when you said it, focus-thread, copy, and pin.
   const mineActs = (e, at, pinned = false, focusRoot = "") => e.id ? `<div class="msg-acts">${at ? `<span class="t">${esc(sepTime(at))}</span>` : ""}
       ${focusActBtn(e.id, focusRoot)}
-      <button type="button" data-copy="${esc(e.id)}" title="${esc(tx("common.copy", "复制"))}" aria-label="${esc(tx("common.copy", "复制"))}">${ICON_COPY}</button>
+      <button type="button" class="copy-btn" data-copy="${esc(e.id)}" title="${esc(tx("common.copy", "复制"))}" aria-label="${esc(tx("common.copy", "复制"))}">${ICON_COPY}${ICON_COPY_OK}</button>
       ${pinActBtn(e.id, pinned)}</div>` : "";
   function copyTextSync(t) {
     // Sync textarea fallback (works on HTTP LAN & inside showModal dialogs).
@@ -1957,6 +1960,14 @@
   }
   const copyTimers = new WeakMap();
   let lastCopyMsg = "";
+  function flashCopyButtonOk(button, ms = 1500) {
+    if (!button || typeof button.setAttribute !== "function") return;
+    clearTimeout(button._copyOkTimer);
+    button.setAttribute("data-copied", "");
+    button._copyOkTimer = setTimeout(() => {
+      button.removeAttribute("data-copied");
+    }, ms);
+  }
   function reportCopy(button, ok) {
     const tip = button.nextElementSibling;
     clearTimeout(copyTimers.get(button));
@@ -2183,10 +2194,20 @@
       }
       return;
     }
+    const sb = ev.target.closest("[data-share]");
+    if (sb) {
+      ev.preventDefault();
+      window.__collieShareCard?.open?.(sb.dataset.share || "");
+      return;
+    }
     const b = ev.target.closest("[data-copy]");
     if (!b) return;
     const e = findChatEntryById(b.dataset.copy);
-    if (e) toast(await copyText(e.text) ? tx("common.copied", "已复制") : tx("common.copyFailed", "复制失败"), "");
+    if (e) {
+      const ok = await copyText(e.text);
+      if (ok) flashCopyButtonOk(b, 1500);
+      toast(ok ? tx("common.copied", "已复制") : tx("common.copyFailed", "复制失败"), ok ? "" : "attn");
+    }
   });
   // A reply's quote: open the reply-thread drawer when part of a chain (or locate in main chat when already open / standalone).
   document.addEventListener("click", (e) => {
@@ -2918,9 +2939,7 @@
       det._richHydrated = true;
       const k = getRichBlockKey(det, "details", "details.md-fold");
       if (k && richUiState.has(k)) {
-        det._programmaticToggle = true;
-        det.open = !!richUiState.get(k);
-        queueMicrotask(() => { det._programmaticToggle = false; });
+        setDetailsOpenProgrammatic(det, !!richUiState.get(k));
       }
     }
   }
@@ -3038,12 +3057,13 @@
   document.addEventListener("toggle", (ev) => {
     const det = ev.target;
     if (!det || det.tagName !== "DETAILS" || !det.classList?.contains("md-fold")) return;
+    const wasProgrammatic = consumeProgrammaticToggle(det);
     const k = getRichBlockKey(det, "details", "details.md-fold");
     if (k) setRichUiState(k, !!det.open);
     if (det.closest?.("#super-thread")) compensateCollieAsyncAnchor(det);
     if (det.open) {
       hydrateRichContent(det, { forceSync: true });
-      if (!det._programmaticToggle) {
+      if (!wasProgrammatic && !activeJump) {
         const threadEl = det.closest?.(".thread");
         if (threadEl) scrollExpandedFoldIntoView(threadEl, det, det.querySelector?.("summary") || det);
       }

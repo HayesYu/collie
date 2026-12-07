@@ -282,6 +282,9 @@ func (b *piRPCBridge) startPi(ctx context.Context) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start pi rpc: %w", err)
 	}
+	if !isHubSystemName(b.cfg.Name) && cmd.Process != nil {
+		bumpProcessOOMScoreAdj(cmd.Process.Pid, workerOOMScoreAdj)
+	}
 	b.cmd, b.rpcIn, b.rpcOut, b.rpcErr = cmd, in, out, errPipe
 	go b.copyStderr()
 	return nil

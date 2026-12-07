@@ -951,7 +951,7 @@
     ["--collie-line-2", "#dcdcd8", "#34343b"],
     ["--collie-accent", "#111111", "#dcdcd9"],
     ["--collie-ok", "#15803d", "#58c285"],
-    ["--collie-attn", "#b45309", "#dfa057"],
+    ["--collie-attn", "#9e4908", "#e0a258"],
     ["--collie-danger", "#b42318", "#e38c85"],
     ["--collie-font", COLLIE_FONT_SANS, COLLIE_FONT_SANS],
     ["--collie-mono", COLLIE_FONT_MONO, COLLIE_FONT_MONO],
@@ -2259,7 +2259,7 @@
     });
   }
   function collieThemeVarsCss() {
-    return `<style id="collie-theme-vars">:root,:root[data-theme="light"]{color-scheme:light;--collie-bg:#ffffff;--collie-surface:#f7f7f6;--collie-surface-2:#efefed;--collie-ink:#111111;--collie-fg:#111111;--collie-fg-2:#55554f;--collie-muted:#8e8e88;--collie-line:#e9e9e6;--collie-line-2:#dcdcd8;--collie-accent:#111111;--collie-ok:#15803d;--collie-attn:#b45309;--collie-danger:#b42318;--collie-font:${COLLIE_FONT_SANS};--collie-mono:${COLLIE_FONT_MONO}}:root[data-theme="dark"]{color-scheme:dark;--collie-bg:#111113;--collie-surface:#151518;--collie-surface-2:#1b1b1f;--collie-ink:#ededeb;--collie-fg:#ededeb;--collie-fg-2:#a8a8a3;--collie-muted:#858580;--collie-line:#26262b;--collie-line-2:#34343b;--collie-accent:#dcdcd9;--collie-ok:#58c285;--collie-attn:#dfa057;--collie-danger:#e38c85;--collie-font:${COLLIE_FONT_SANS};--collie-mono:${COLLIE_FONT_MONO}}:where(html){background:transparent}:where(body){background:transparent;color:var(--collie-ink);font-family:var(--collie-font);margin:0}</style>`;
+    return `<style id="collie-theme-vars">:root,:root[data-theme="light"]{color-scheme:light;--collie-bg:#ffffff;--collie-surface:#f7f7f6;--collie-surface-2:#efefed;--collie-ink:#111111;--collie-fg:#111111;--collie-fg-2:#55554f;--collie-muted:#8e8e88;--collie-line:#e9e9e6;--collie-line-2:#dcdcd8;--collie-accent:#111111;--collie-ok:#15803d;--collie-attn:#9e4908;--collie-danger:#b42318;--collie-font:${COLLIE_FONT_SANS};--collie-mono:${COLLIE_FONT_MONO}}:root[data-theme="dark"]{color-scheme:dark;--collie-bg:#111113;--collie-surface:#151518;--collie-surface-2:#1b1b1f;--collie-ink:#ededeb;--collie-fg:#ededeb;--collie-fg-2:#a8a8a3;--collie-muted:#858580;--collie-line:#26262b;--collie-line-2:#34343b;--collie-accent:#dcdcd9;--collie-ok:#58c285;--collie-attn:#e0a258;--collie-danger:#e38c85;--collie-font:${COLLIE_FONT_SANS};--collie-mono:${COLLIE_FONT_MONO}}:where(html){background:transparent}:where(body){background:transparent;color:var(--collie-ink);font-family:var(--collie-font);margin:0}</style>`;
   }
   function buildSandboxedCardSrcdoc(rawHtml, { frameId, token, isFragment, isDark, measure = true }) {
     const src = String(rawHtml || "");

@@ -145,7 +145,7 @@ func TestRecommendedTimersMoveContracts(t *testing.T) {
 	contains(css, ".tm-rec { margin-bottom: 16px; }", "recommended card spacing")
 	contains(css, ".tm-rec-head-row { display: flex;", "recommended header row layout")
 	contains(css, ".tm-rec-state.saved { color: var(--ok);", "saved state uses the success token")
-	contains(css, ".tm-rec-state.error { color: var(--attn);", "error state uses the attention token")
+	contains(css, ".tm-rec-state.error { color: var(--danger-fg);", "error state uses semantic brick-red danger token")
 	contains(css, ".tm-rec.is-collapsible {", "collapsible recommended strip container rule")
 	contains(css, ".tm-rec-fold::details-content { interpolate-size: allow-keywords; overflow: clip; contain: layout; }", "smooth GPU/intrinsic disclosure content animation rule")
 	contains(css, ".tm-rec-summary::before {", "rotated chevron marker for collapsible summary")

@@ -407,8 +407,7 @@ func (sp *Super) hiddenWorkerEventNameLocked(id string) string {
 			return ""
 		}
 		ref := strings.TrimSpace(e.Ref)
-		if ref == "" || ref == routerName || strings.HasPrefix(ref, "h:") ||
-			strings.HasPrefix(ref, "peer:") || strings.HasPrefix(ref, "peer-req:") {
+		if !isWorkerEntryRef(ref) {
 			return ""
 		}
 		return ref
@@ -492,8 +491,7 @@ func (sp *Super) humanOriginQuoteLocked(name string) *Quote {
 			return nil
 		case "event":
 			ref := strings.TrimSpace(e.Ref)
-			if ref != "" && ref != routerName && !strings.HasPrefix(ref, "h:") &&
-				!strings.HasPrefix(ref, "peer:") && !strings.HasPrefix(ref, "peer-req:") {
+			if isWorkerEntryRef(ref) {
 				if pw := sp.st.Workers[ref]; pw != nil && strings.TrimSpace(pw.OriginEntry) != "" {
 					id = strings.TrimSpace(pw.OriginEntry)
 					continue
@@ -562,11 +560,12 @@ func (sp *Super) quoteLocked(id string) *Quote {
 		}
 		if e.Role == "event" {
 			who, worker, text := "事件", "", strings.TrimSpace(e.Text)
-			if e.Ref != "" && !strings.HasPrefix(e.Ref, "h:") && !strings.HasPrefix(e.Ref, "peer:") && !strings.HasPrefix(e.Ref, "peer-req:") {
+			if isWorkerEntryRef(e.Ref) {
 				who = e.Ref
-				if e.Ref != routerName {
-					worker = e.Ref
-				}
+				worker = e.Ref
+				text = cleanWorkerEventText(e.Text, e.Ref)
+			} else if e.Ref == routerName {
+				who = e.Ref
 				text = cleanWorkerEventText(e.Text, e.Ref)
 			}
 			targetID := ""
@@ -776,7 +775,7 @@ func (sp *Super) autoExternalSourceQuoteLocked(now time.Time, replyTopic string)
 				return false
 			}
 		} else {
-			if w.CreatedBy != "" && w.CreatedBy != routerName {
+			if w.CreatedBy != "" && !isRouterCreatedBy(w.CreatedBy) {
 				return false
 			}
 			if wtp := cleanTopic(w.Topic); wtp != "" {

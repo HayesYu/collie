@@ -727,7 +727,9 @@ func (sp *Super) computeMsgStatesLocked(router routerView, retrying bool, now ti
 		queuedReason = "paused"
 	case authBlocked:
 		queuedReason = "auth"
-	case sp.handover != nil || sp.dream != nil || sp.hubUpdating || sp.hubRestartWaiters > 0:
+	case sp.isHubUpdatingLocked():
+		queuedReason = "updating"
+	case sp.handover != nil || sp.dream != nil:
 		queuedReason = "rotating"
 	}
 	for _, t := range sp.st.Triggers {

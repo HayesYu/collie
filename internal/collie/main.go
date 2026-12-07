@@ -58,6 +58,7 @@ func serve() {
 	sock := flag.String("socket", envOr("HERDR_SOCKET_PATH", filepath.Join(home, ".config/herdr/herdr.sock")), "herdr API socket")
 	token := flag.String("token", os.Getenv("COLLIE_TOKEN"), "access token (default: generated and stored in ~/.collie/token)")
 	publicURL := flag.String("url", os.Getenv("COLLIE_URL"), "address phones and computers should use, e.g. http://10.0.0.5:7788 (default: detected LAN addresses)")
+	name := flag.String("name", os.Getenv("COLLIE_NAME"), "how this hub computer is shown (default: hostname)")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: collie [serve] [flags]                 run the hub\n       collie node --hub <addr> --code <c>    join this computer to a hub\n       collie update [--check|--all|--force]  check or update collie (alias: upgrade)\n       collie service sync-env [--service auto|hub|node|all] [--dry-run] [--no-restart]  sync terminal proxy env into the background service\n       collie pair [--computer]               new pairing code\n       collie peer ls|config|enable|disable|invite|pair|approve|reject|ping|send|revoke …  peer hub inbox\n       collie plugin ls|info|add|start|stop|restart|enable|disable|logs|update|remove|doctor|validate …  local plugins\n       collie memory export|import …          export or import router memory (.zip)\n       collie reply|say|spawn|send|report|subscribe|stop|show|list|timer|hook|feishu|forge|peer|plugin …\n\n")
 		flag.PrintDefaults()
@@ -74,8 +75,8 @@ func serve() {
 	}
 
 	host, _ := os.Hostname()
-	host = strings.TrimSuffix(host, ".local")
-	srv := &Server{herdr: newHerdr(*sock, host, home), token: *token, home: home, web: web.FS}
+	localName := resolveHubLocalName(*name, host)
+	srv := &Server{herdr: newHerdr(*sock, localName, home), token: *token, home: home, web: web.FS}
 	if *publicURL != "" {
 		srv.publicURLs = strings.Split(*publicURL, ",")
 	}
@@ -127,6 +128,15 @@ func envOr(k, def string) string {
 		return v
 	}
 	return def
+}
+
+// resolveHubLocalName picks the hub's default display name: an explicit -name
+// flag or COLLIE_NAME environment value takes precedence over os.Hostname().
+func resolveHubLocalName(customName, hostname string) string {
+	if n := strings.TrimSpace(customName); n != "" {
+		return n
+	}
+	return strings.TrimSuffix(strings.TrimSpace(hostname), ".local")
 }
 
 func loadOrCreateToken(path, legacy string) string {

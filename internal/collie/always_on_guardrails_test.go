@@ -194,10 +194,11 @@ func TestPromptsRulesAndMemoryVolumeGuardrails(t *testing.T) {
 	for _, want := range []string{
 		"tasks/index.md",
 		"skip `tasks/` for one-off single-worker jobs",
-		"`collie list` is the truth",
-		"≤1 KB pointer `tasks/<slug>.md`",
-		"umbrella plans/queues in `notes/<topic>.md` or `okr.md`",
-		"quote backtick text like `` `code` `` in single quotes or pipe via `-`",
+		"`collie list`",
+		"≤1 KB",
+		"`tasks/<slug>.md`",
+		"`notes/<topic>.md` or `okr.md`",
+		"`` `code` ``",
 		"--confirm=TOKEN",
 	} {
 		if !strings.Contains(routerText, want) {

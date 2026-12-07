@@ -9,40 +9,46 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	localPluginUpdateCheckInterval  = 30 * time.Minute
-	localPluginUpdateInitialDelay   = 10 * time.Second
-	localPluginUpdateCacheTTL       = 30 * time.Minute
-	localPluginUpdateCheckTimeout   = 10 * time.Second
-	localPluginUpdateBackoffBase    = 2 * time.Minute
-	localPluginUpdateBackoffMax     = 30 * time.Minute
-	localPluginUpdateMaxConcurrency = 4
-	localPluginCatalogMaxBytes      = 512 * 1024
+	localPluginUpdateCheckInterval   = 30 * time.Minute
+	localPluginUpdateInitialDelay    = 10 * time.Second
+	localPluginUpdateCacheTTL        = 30 * time.Minute
+	localPluginUpdateCheckTimeout    = 10 * time.Second
+	localPluginSubpathInspectTimeout = 30 * time.Second
+	localPluginUpdateBackoffBase     = 2 * time.Minute
+	localPluginUpdateBackoffMax      = 30 * time.Minute
+	localPluginUpdateMaxConcurrency  = 4
+	localPluginCatalogMaxBytes       = 512 * 1024
 )
 
 type cachedPluginUpdate struct {
-	checkedAt       time.Time
-	nextAllowedAt   time.Time
-	consecutiveFail int
-	installedVer    string
-	installedCommit string
-	installedSHA    string
-	latestVersion   string
-	latestCommit    string
-	updateAvailable bool
-	errMsg          string
+	checkedAt        time.Time
+	nextAllowedAt    time.Time
+	consecutiveFail  int
+	installedVer     string
+	installedCommit  string
+	installedTree    string
+	installedSHA     string
+	latestVersion    string
+	latestCommit     string
+	updateAvailable  bool
+	subpathInspected bool
+	errMsg           string
 }
 
 type pluginCatalogEntry struct {
-	ID            string `json:"id"`
-	Version       string `json:"version,omitempty"`
-	LatestVersion string `json:"latest_version,omitempty"`
-	Commit        string `json:"commit,omitempty"`
+	ID              string `json:"id"`
+	Version         string `json:"version,omitempty"`
+	LatestVersion   string `json:"latest_version,omitempty"`
+	Commit          string `json:"commit,omitempty"`
+	SubpathTreeHash string `json:"subpath_tree_hash,omitempty"`
 }
 
 func (e pluginCatalogEntry) effectiveVersion() string {
@@ -118,6 +124,16 @@ func (m *LocalPluginManager) effectiveUpdateCheckTimeout() time.Duration {
 		return d
 	}
 	return localPluginUpdateCheckTimeout
+}
+
+func (m *LocalPluginManager) effectiveSubpathInspectTimeout() time.Duration {
+	m.mu.Lock()
+	d := m.updateCheckTimeout
+	m.mu.Unlock()
+	if d > 0 {
+		return d
+	}
+	return localPluginSubpathInspectTimeout
 }
 
 func (m *LocalPluginManager) effectiveUpdateBackoffBase() time.Duration {
@@ -196,6 +212,7 @@ func cachedUpdateMatchesInstalled(c cachedPluginUpdate, it *discoveredLocalPlugi
 	}
 	return c.installedVer == it.manifest.Version &&
 		c.installedCommit == it.meta.Commit &&
+		c.installedTree == it.meta.SubpathTreeHash &&
 		c.installedSHA == it.meta.ManifestSHA256
 }
 
@@ -213,6 +230,10 @@ func (m *LocalPluginManager) cachedUpdateFor(it *discoveredLocalPlugin) (cachedP
 }
 
 func (m *LocalPluginManager) recordPluginUpdateCheckSuccess(it *discoveredLocalPlugin, latestVer, latestCommit string, updateAvailable bool) {
+	m.recordPluginUpdateCheckResult(it, latestVer, latestCommit, updateAvailable, false)
+}
+
+func (m *LocalPluginManager) recordPluginUpdateCheckResult(it *discoveredLocalPlugin, latestVer, latestCommit string, updateAvailable, subpathInspected bool) {
 	if m == nil || it == nil {
 		return
 	}
@@ -220,18 +241,37 @@ func (m *LocalPluginManager) recordPluginUpdateCheckSuccess(it *discoveredLocalP
 	m.mu.Lock()
 	m.ensureUpdateStateLocked()
 	m.updateCache[it.id] = cachedPluginUpdate{
-		checkedAt:       now,
-		nextAllowedAt:   time.Time{},
-		consecutiveFail: 0,
-		installedVer:    it.manifest.Version,
-		installedCommit: it.meta.Commit,
-		installedSHA:    it.meta.ManifestSHA256,
-		latestVersion:   strings.TrimSpace(latestVer),
-		latestCommit:    strings.TrimSpace(latestCommit),
-		updateAvailable: updateAvailable,
-		errMsg:          "",
+		checkedAt:        now,
+		nextAllowedAt:    time.Time{},
+		consecutiveFail:  0,
+		installedVer:     it.manifest.Version,
+		installedCommit:  it.meta.Commit,
+		installedTree:    it.meta.SubpathTreeHash,
+		installedSHA:     it.meta.ManifestSHA256,
+		latestVersion:    strings.TrimSpace(latestVer),
+		latestCommit:     strings.TrimSpace(latestCommit),
+		updateAvailable:  updateAvailable,
+		subpathInspected: subpathInspected,
+		errMsg:           "",
 	}
 	m.mu.Unlock()
+}
+
+func (m *LocalPluginManager) reuseInspectedSubpathCache(it *discoveredLocalPlugin, remoteSHA string) bool {
+	if m == nil || it == nil || strings.TrimSpace(remoteSHA) == "" {
+		return false
+	}
+	m.mu.Lock()
+	prev, ok := m.updateCache[it.id]
+	m.mu.Unlock()
+	if !ok || !cachedUpdateMatchesInstalled(prev, it) || !prev.subpathInspected || prev.errMsg != "" {
+		return false
+	}
+	if !gitCommitMatches(prev.latestCommit, remoteSHA) {
+		return false
+	}
+	m.recordPluginUpdateCheckResult(it, prev.latestVersion, shortCommitHash(remoteSHA), prev.updateAvailable, true)
+	return true
 }
 
 func (m *LocalPluginManager) recordPluginUpdateCheckError(it *discoveredLocalPlugin, rawErr string) {
@@ -257,6 +297,7 @@ func (m *LocalPluginManager) recordPluginUpdateCheckError(it *discoveredLocalPlu
 		consecutiveFail: fails,
 		installedVer:    it.manifest.Version,
 		installedCommit: it.meta.Commit,
+		installedTree:   it.meta.SubpathTreeHash,
 		installedSHA:    it.meta.ManifestSHA256,
 		errMsg:          msg,
 	}
@@ -328,6 +369,7 @@ func parsePluginCatalogJSON(raw []byte) (map[string]pluginCatalogEntry, error) {
 		e.Version = strings.TrimSpace(e.Version)
 		e.LatestVersion = strings.TrimSpace(e.LatestVersion)
 		e.Commit = strings.TrimSpace(e.Commit)
+		e.SubpathTreeHash = normalizeGitTreeHash(e.SubpathTreeHash)
 		out[normID] = e
 	}
 
@@ -687,10 +729,11 @@ func pickLatestTagForPlugin(tags map[string]string, it *discoveredLocalPlugin, r
 	return bestRootVer, bestRootSHA
 }
 
-func (m *LocalPluginManager) evaluateLsRemoteForPlugin(it *discoveredLocalPlugin, ref string, refs, tags map[string]string) (latestVer, latestCommit string, updateAvailable bool) {
+func (m *LocalPluginManager) evaluateLsRemoteForPlugin(it *discoveredLocalPlugin, ref string, refs, tags map[string]string) (latestVer, latestCommit string, updateAvailable, needsSubpathInspect bool) {
 	curVer := stripLeadingV(it.manifest.Version)
 	remoteSHA := resolveRemoteRefSHA(refs, tags, ref)
 	tagVer, _ := pickLatestTagForPlugin(tags, it, remoteSHA)
+	isSubpath := normalizePluginSubpath(it.meta.Subpath) != ""
 
 	if tagVer != "" {
 		latestVer = tagVer
@@ -701,38 +744,69 @@ func (m *LocalPluginManager) evaluateLsRemoteForPlugin(it *discoveredLocalPlugin
 
 	if remoteSHA != "" {
 		latestCommit = shortCommitHash(remoteSHA)
-		if isHexCommitHash(it.meta.Commit) {
-			if !gitCommitMatches(it.meta.Commit, remoteSHA) {
-				updateAvailable = true
+		if !isSubpath {
+			if isHexCommitHash(it.meta.Commit) {
+				if !gitCommitMatches(it.meta.Commit, remoteSHA) {
+					updateAvailable = true
+				} else if !updateAvailable && latestVer == "" {
+					latestVer = curVer
+				}
 			} else if !updateAvailable && latestVer == "" {
 				latestVer = curVer
 			}
-		} else if !updateAvailable && latestVer == "" {
-			latestVer = curVer
+		} else {
+			if updateAvailable {
+				// Newer plugin-scoped tag already proves this subpath plugin has an update.
+			} else if isHexCommitHash(it.meta.Commit) && gitCommitMatches(it.meta.Commit, remoteSHA) {
+				if latestVer == "" {
+					latestVer = curVer
+				}
+			} else {
+				// Repo HEAD moved (or installed commit unavailable) with no newer scoped tag:
+				// inspect the subpath tree/manifest instead of flagging every sibling plugin.
+				needsSubpathInspect = true
+			}
 		}
 	} else if !updateAvailable && latestVer == "" {
 		latestVer = curVer
 	}
-	return latestVer, latestCommit, updateAvailable
+	return latestVer, latestCommit, updateAvailable, needsSubpathInspect
 }
 
 func (m *LocalPluginManager) checkLocalSourceReadOnly(ctx context.Context, normSrc string, items []*discoveredLocalPlugin) {
 	scanned, scanErr := m.scanStagedManifests(normSrc)
-	runGit := m.runGitFn
-	if runGit == nil {
-		runGit = pluginRunGitReadOnlyFn
+	runGit := m.gitRunner()
+	stagedSrc := stagedSourceResult{
+		source:      normSrc,
+		sourceType:  "local",
+		resolvedDir: normSrc,
+		commit:      "local directory",
 	}
-	localCommit := ""
 	tctx, cancel := context.WithTimeout(ctx, m.effectiveUpdateCheckTimeout())
 	defer cancel()
 	if inside, gerr := runGit(tctx, normSrc, "rev-parse", "--is-inside-work-tree"); gerr == nil && strings.TrimSpace(inside) == "true" {
+		stagedSrc.isGitRepo = true
 		if out, cerr := runGit(tctx, normSrc, "rev-parse", "--short", "HEAD"); cerr == nil && strings.TrimSpace(out) != "" {
-			localCommit = strings.TrimSpace(out)
+			stagedSrc.commit = strings.TrimSpace(out)
+		}
+		if out, cerr := runGit(tctx, normSrc, "rev-parse", "--show-prefix"); cerr == nil {
+			pref := strings.Trim(strings.TrimSpace(out), "/")
+			if pref != "" && pref != "." && !filepath.IsAbs(pref) && !hasPathTraversalSegment(pref) {
+				stagedSrc.repoSubpath = filepath.ToSlash(filepath.Clean(pref))
+			}
+		}
+	}
+	if stagedSrc.repoSubpath != "" {
+		for _, st := range scanned {
+			st.subpath = joinRepoSubpath(stagedSrc.repoSubpath, st.subpath)
 		}
 	}
 
 	for _, it := range items {
 		st := m.findStagedItemForPlugin(normSrc, it.id, it.meta.Subpath, scanned)
+		if st != nil && stagedSrc.repoSubpath != "" && !slices.Contains(scanned, st) {
+			st.subpath = joinRepoSubpath(stagedSrc.repoSubpath, st.subpath)
+		}
 		if st == nil {
 			if scanErr != nil {
 				m.recordPluginUpdateCheckError(it, scanErr.Error())
@@ -741,9 +815,64 @@ func (m *LocalPluginManager) checkLocalSourceReadOnly(ctx context.Context, normS
 			}
 			continue
 		}
+		m.populateStagedSubpathState(tctx, stagedSrc, st)
 		mf := m.buildPreviewManifest(st, it)
-		hasUpd := pluginHasUpdate(it, &mf, localCommit, mf.Diff)
-		m.recordPluginUpdateCheckSuccess(it, mf.Version, localCommit, hasUpd)
+		subCmp := m.buildPluginSubpathCompare(tctx, it, st, stagedSrc)
+		hasUpd := pluginHasUpdate(it, &mf, stagedSrc.commit, mf.Diff, subCmp)
+		m.recordPluginUpdateCheckResult(it, mf.Version, stagedSrc.commit, hasUpd, subCmp.subpath != "")
+	}
+}
+
+func (m *LocalPluginManager) checkRemoteSubpathPluginsReadOnly(ctx context.Context, normSrc, ref, remoteSHA string, items []*discoveredLocalPlugin) {
+	if len(items) == 0 || ctx.Err() != nil {
+		return
+	}
+	inspectCtx, cancel := context.WithTimeout(ctx, m.effectiveSubpathInspectTimeout())
+	defer cancel()
+
+	stagedSrc, err := m.stageSourceReadOnly(inspectCtx, normSrc, ref)
+	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		for _, it := range items {
+			m.recordPluginUpdateCheckError(it, err.Error())
+		}
+		return
+	}
+	if stagedSrc.tempDir != "" {
+		defer os.RemoveAll(stagedSrc.tempDir)
+	}
+
+	scanned, scanErr := m.scanStagedManifests(stagedSrc.resolvedDir)
+	if stagedSrc.repoSubpath != "" {
+		for _, st := range scanned {
+			st.subpath = joinRepoSubpath(stagedSrc.repoSubpath, st.subpath)
+		}
+	}
+
+	latestCommit := strings.TrimSpace(stagedSrc.commit)
+	if latestCommit == "" {
+		latestCommit = shortCommitHash(remoteSHA)
+	}
+	for _, it := range items {
+		st := m.findStagedItemForPlugin(stagedSrc.resolvedDir, it.id, it.meta.Subpath, scanned)
+		if st != nil && stagedSrc.repoSubpath != "" && !slices.Contains(scanned, st) {
+			st.subpath = joinRepoSubpath(stagedSrc.repoSubpath, st.subpath)
+		}
+		if st == nil {
+			if scanErr != nil {
+				m.recordPluginUpdateCheckError(it, scanErr.Error())
+			} else {
+				m.recordPluginUpdateCheckError(it, fmt.Sprintf("plugin %q not found in source", it.id))
+			}
+			continue
+		}
+		m.populateStagedSubpathState(inspectCtx, stagedSrc, st)
+		mf := m.buildPreviewManifest(st, it)
+		subCmp := m.buildPluginSubpathCompare(inspectCtx, it, st, stagedSrc)
+		hasUpd := pluginHasUpdate(it, &mf, latestCommit, mf.Diff, subCmp)
+		m.recordPluginUpdateCheckResult(it, mf.Version, latestCommit, hasUpd, true)
 	}
 }
 
@@ -868,6 +997,10 @@ func (m *LocalPluginManager) CheckUpdatesReadOnly(ctx context.Context, force boo
 				hasUpd := false
 				if candVer != "" && isNewerPluginVersion(candVer, it.manifest.Version) {
 					hasUpd = true
+				} else if normalizePluginSubpath(it.meta.Subpath) != "" {
+					if entry.SubpathTreeHash != "" && normalizeGitTreeHash(it.meta.SubpathTreeHash) != "" && entry.SubpathTreeHash != normalizeGitTreeHash(it.meta.SubpathTreeHash) {
+						hasUpd = true
+					}
 				} else if entry.Commit != "" && isHexCommitHash(it.meta.Commit) && isHexCommitHash(entry.Commit) && !gitCommitMatches(it.meta.Commit, entry.Commit) {
 					hasUpd = true
 				}
@@ -953,10 +1086,31 @@ func (m *LocalPluginManager) CheckUpdatesReadOnly(ctx context.Context, force boo
 					return
 				}
 				refs, tags := parseGitLsRemoteOutput(out)
+				inspectByRef := map[string][]*discoveredLocalPlugin{}
+				inspectRemoteSHA := map[string]string{}
+				var inspectRefOrder []string
 				for _, it := range g.items {
 					_, itemRef, _, _ := m.resolvePluginUpdateSource(it)
-					latestVer, latestCommit, hasUpd := m.evaluateLsRemoteForPlugin(it, itemRef, refs, tags)
-					m.recordPluginUpdateCheckSuccess(it, latestVer, latestCommit, hasUpd)
+					latestVer, latestCommit, hasUpd, needsInspect := m.evaluateLsRemoteForPlugin(it, itemRef, refs, tags)
+					if !needsInspect {
+						m.recordPluginUpdateCheckSuccess(it, latestVer, latestCommit, hasUpd)
+						continue
+					}
+					remoteSHA := resolveRemoteRefSHA(refs, tags, itemRef)
+					if !force && m.reuseInspectedSubpathCache(it, remoteSHA) {
+						continue
+					}
+					if _, seen := inspectByRef[itemRef]; !seen {
+						inspectRefOrder = append(inspectRefOrder, itemRef)
+						inspectRemoteSHA[itemRef] = remoteSHA
+					}
+					inspectByRef[itemRef] = append(inspectByRef[itemRef], it)
+				}
+				for _, refKey := range inspectRefOrder {
+					if ctx.Err() != nil {
+						return
+					}
+					m.checkRemoteSubpathPluginsReadOnly(ctx, g.normSrc, refKey, inspectRemoteSHA[refKey], inspectByRef[refKey])
 				}
 			}(grp)
 		}

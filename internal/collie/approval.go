@@ -388,7 +388,7 @@ func (sp *Super) SetApprovalScope(entryID, action, target string, approveOpts []
 	}
 	sp.persistApprovalTokenLocked(rec)
 	scopeLabel := normAction
-	if scopeLabel == "" && (rec.Target != "" || len(rec.ApproveOpts) > 0) {
+	if scopeLabel == "" && (strings.TrimSpace(action) != "" || rec.Target != "" || len(rec.ApproveOpts) > 0) {
 		scopeLabel = "external"
 	}
 	entryMutated := false
@@ -510,11 +510,13 @@ func (sp *Super) activateApprovalOnPickLocked(entryID, pickedLabel, triggerID st
 		return "", false
 	}
 	approved := false
-	if len(rec.ApproveOpts) > 0 {
-		approved = optionMatchesApprovalList(pickedLabel, rec.Options, rec.ApproveOpts)
-	} else {
-		inDeclaredOpts := len(rec.Options) == 0 || optionMatchesApprovalList(pickedLabel, rec.Options, rec.Options)
-		approved = inDeclaredOpts && !isDeclineApprovalOption(pickedLabel) && !isDelegateDecisionOption(pickedLabel)
+	if !isDelegateDecisionOption(pickedLabel) {
+		if len(rec.ApproveOpts) > 0 {
+			approved = optionMatchesApprovalList(pickedLabel, rec.Options, rec.ApproveOpts)
+		} else {
+			inDeclaredOpts := len(rec.Options) == 0 || optionMatchesApprovalList(pickedLabel, rec.Options, rec.Options)
+			approved = inDeclaredOpts && !isDeclineApprovalOption(pickedLabel)
+		}
 	}
 	rec.PickedOption = strings.TrimSpace(pickedLabel)
 	rec.TriggerID = strings.TrimSpace(triggerID)

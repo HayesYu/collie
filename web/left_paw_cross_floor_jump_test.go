@@ -143,6 +143,10 @@ const cacheSrc = fs.readFileSync(path.join(process.cwd(), "cache.js"), "utf8");
     rrActBlk.includes("border: 0;") && rrActBlk.includes("border-radius: 999px;") && rrActBlk.includes("background: color-mix(in oklab, var(--fg) var(--rr-wash), transparent);") && !rrActBlk.includes("var(--ok)"),
     "active settled decision receipt must use borderless neutral light gray capsule (no green wash)",
   );
+  assert.ok(
+    cssSrc.includes("@media (pointer: coarse) {\n  .reply-receipt > summary,\n  .reply-receipt:not(.is-dismissed):not(.is-superseded) > summary,\n  .inplace-receipt {\n    min-block-size: 32px;\n    padding-block: 5px;\n  }"),
+    "coarse pointer receipt rule must match active .reply-receipt:not(.is-dismissed):not(.is-superseded) > summary specificity so picked and replied capsules share 32px height on touch",
+  );
   const irActIdx = cssSrc.indexOf(".inplace-receipts > .inplace-receipt {");
   assert.ok(irActIdx >= 0, "CSS must style .inplace-receipts > .inplace-receipt");
   const irActBlk = cssSrc.slice(irActIdx, cssSrc.indexOf("}", irActIdx) + 1);
@@ -150,10 +154,33 @@ const cacheSrc = fs.readFileSync(path.join(process.cwd(), "cache.js"), "utf8");
     irActBlk.includes("background: color-mix(in oklab, var(--fg) var(--ir-wash), transparent);") && !irActBlk.includes("var(--ok)"),
     "inplace-receipt must use neutral light gray capsule (no green wash)",
   );
+  const irWrapIdx = cssSrc.indexOf(".inplace-receipts {");
+  assert.ok(irWrapIdx >= 0, "CSS must define .inplace-receipts");
+  const irWrapBlk = cssSrc.slice(irWrapIdx, cssSrc.indexOf("}", irWrapIdx) + 1);
+  assert.ok(irWrapBlk.includes("min-width: 0;"), ".inplace-receipts must declare min-width: 0 for Safari flex truncation");
+  const irBaseIdx = cssSrc.indexOf(".inplace-receipt {");
+  assert.ok(irBaseIdx >= 0, "CSS must define .inplace-receipt");
+  const irBaseBlk = cssSrc.slice(irBaseIdx, cssSrc.indexOf("}", irBaseIdx) + 1);
+  assert.ok(
+    irBaseBlk.includes("flex-wrap: nowrap;")
+      && irBaseBlk.includes("-webkit-appearance: none;")
+      && irBaseBlk.includes("touch-action: manipulation;"),
+    ".inplace-receipt must enforce single-line nowrap and crisp Safari button styling",
+  );
   const rrLblIdx = cssSrc.indexOf(".reply-receipt .rr-lbl {");
   assert.ok(rrLblIdx >= 0, "CSS must define .reply-receipt .rr-lbl");
   const rrLblBlk = cssSrc.slice(rrLblIdx, cssSrc.indexOf("}", rrLblIdx) + 1);
   assert.ok(!rrLblBlk.includes("var(--ok)") && rrLblBlk.includes("var(--fg-2)"), "settled decision receipt label must be muted neutral gray (not green)");
+  const irLblIdx = cssSrc.indexOf(".inplace-receipt .ir-lbl {");
+  assert.ok(irLblIdx >= 0, "CSS must define .inplace-receipt .ir-lbl");
+  const irLblBlk = cssSrc.slice(irLblIdx, cssSrc.indexOf("}", irLblIdx) + 1);
+  assert.ok(
+    !irLblBlk.includes("var(--ok)")
+      && irLblBlk.includes("var(--fg-2)")
+      && irLblBlk.includes("flex: none;")
+      && irLblBlk.includes("white-space: nowrap;"),
+    "inplace receipt prefix label must match muted neutral .rr-lbl style and never wrap or shrink",
+  );
   const rrValIdx = cssSrc.indexOf(".reply-receipt .rr-val {");
   assert.ok(rrValIdx >= 0, "CSS must define .reply-receipt .rr-val");
   const rrValBlk = cssSrc.slice(rrValIdx, cssSrc.indexOf("}", rrValIdx) + 1);
@@ -161,7 +188,56 @@ const cacheSrc = fs.readFileSync(path.join(process.cwd(), "cache.js"), "utf8");
   const irValIdx = cssSrc.indexOf(".inplace-receipt .ir-val {");
   assert.ok(irValIdx >= 0, "CSS must define .inplace-receipt .ir-val");
   const irValBlk = cssSrc.slice(irValIdx, cssSrc.indexOf("}", irValIdx) + 1);
-  assert.ok(irValBlk.includes("color-mix(in oklab, var(--fg) 76%, var(--fg-2))") && irValBlk.includes("font-weight: 500;"), "inplace receipt value must match restrained sub-primary gray and medium weight");
+  assert.ok(
+    irValBlk.includes("color-mix(in oklab, var(--fg) 76%, var(--fg-2))")
+      && irValBlk.includes("font-weight: 500;")
+      && irValBlk.includes("flex: 0 1 auto;")
+      && irValBlk.includes("min-width: 0;")
+      && irValBlk.includes("text-overflow: ellipsis;")
+      && irValBlk.includes("white-space: nowrap;"),
+    "inplace receipt value must match restrained sub-primary gray and truncate cleanly with ellipsis",
+  );
+  const irTimeIdx = cssSrc.indexOf(".inplace-receipt .ir-time {");
+  assert.ok(irTimeIdx >= 0, "CSS must define .inplace-receipt .ir-time");
+  const irTimeBlk = cssSrc.slice(irTimeIdx, cssSrc.indexOf("}", irTimeIdx) + 1);
+  assert.ok(irTimeBlk.includes("flex: none;") && irTimeBlk.includes("white-space: nowrap;"), "inplace receipt time must never shrink or wrap");
+  const irChevIdx = cssSrc.indexOf(".inplace-receipt .ir-chev {");
+  assert.ok(irChevIdx >= 0, "CSS must define .inplace-receipt .ir-chev");
+  const irChevBlk = cssSrc.slice(irChevIdx, cssSrc.indexOf("}", irChevIdx) + 1);
+  assert.ok(
+    irChevBlk.includes("width: 11px;")
+      && irChevBlk.includes("height: 11px;")
+      && irChevBlk.includes("flex: none;")
+      && irChevBlk.includes("pointer-events: none;"),
+    "inplace receipt trailing chevron must be non-shrinking 11px decorative indicator",
+  );
+  const irChevSvgIdx = cssSrc.indexOf(".inplace-receipt .ir-chev svg {");
+  assert.ok(irChevSvgIdx >= 0, "CSS must define .inplace-receipt .ir-chev svg");
+  const irChevSvgBlk = cssSrc.slice(irChevSvgIdx, cssSrc.indexOf("}", irChevSvgIdx) + 1);
+  assert.ok(
+    irChevSvgBlk.includes("fill: none;")
+      && irChevSvgBlk.includes("stroke: currentColor;")
+      && irChevSvgBlk.includes("stroke-width: 1.9;"),
+    "inplace receipt chevron SVG must match topic-bar thin-stroke arrow style",
+  );
+  assert.ok(
+    cssSrc.includes(".inplace-receipt > .ir-lbl:lang(zh) + .ir-val {\n  margin-inline-start: -4px;\n}"),
+    "Chinese inplace receipt must tighten full-width colon gap by 4px via :lang(zh)",
+  );
+  assert.ok(
+    cssSrc.includes(".inplace-receipt:hover .ir-chev,\n.inplace-receipt:focus-visible .ir-chev {")
+      && cssSrc.includes(".inplace-receipt:active .ir-chev {")
+      && cssSrc.includes(".inplace-receipt:hover .ir-chev { transform: translateX(1.5px); }"),
+    "inplace receipt chevron must have restrained hover/focus/active feedback",
+  );
+  assert.ok(
+    cssSrc.includes("@media (max-width: 760px) {\n  .inplace-receipt {\n    gap: 5px;\n    padding-inline: 9px 8px;\n  }"),
+    "narrow <=760px viewport must gently tighten inplace receipt gap & inline padding",
+  );
+  assert.ok(
+    cssSrc.includes(".inplace-receipt .ir-chev { color: CanvasText; opacity: 1; }"),
+    "forced-colors mode must keep inplace receipt chevron crisp in CanvasText",
+  );
   for (const icoSel of [".reply-receipt .rr-ico {", ".inplace-receipt .rr-ico {"]) {
     const icoIdx = cssSrc.indexOf(icoSel);
     assert.ok(icoIdx >= 0, "CSS must define " + icoSel);
@@ -1053,6 +1129,111 @@ function createEnv(opts = {}) {
   assert.equal(tdNodes[2].querySelector(".td-content > .silent-ack-slot") === null, true, "drawer processing adds zero below-body .silent-ack-slot");
   const missedBar = tdNodes[3].querySelector(".td-content > .mine-state-bar");
   assert.equal(Boolean(missedBar && missedBar.querySelector("button[data-msg-resend='d4']")), true, "drawer missed renders clickable 未处理 · 重送 below body");
+}
+
+// ─── 7. Stacked .reply-receipt + .inplace-receipt differentiation, trailing chevron, breathing paw preservation, & ZH/EN in-place patching ───
+{
+  const E = createEnv();
+  E.T.setView("collie");
+  const box = E.superThread;
+  const t0 = E.isoNow();
+
+  const decMsg = {
+    id: "dec1",
+    role: "collie",
+    text: "要同步落地暗色与窄屏回归吗？",
+    options: ["直接落地", "先记下"],
+    pick: { state: "picked", text: "直接落地", at: t0 },
+    at: t0,
+  };
+  const followUpInPlace = {
+    id: "ip1",
+    role: "user",
+    text: "顺手核对一下长文本截断和移动端单行不换行",
+    in_place: true,
+    re: { entry: "dec1", who: "Collie", text: decMsg.text },
+    at: t0,
+  };
+  const userAnchor = { id: "uA", role: "user", text: "这是一条被原地回复的用户消息", at: t0 };
+  const userInPlaceNoTime = {
+    id: "ip2",
+    role: "user",
+    text: "补充一条不带时间戳的原地回复",
+    in_place: true,
+    re: { entry: "uA", who: "你", text: userAnchor.text },
+  };
+
+  // Step 7.1: Stacked .reply-receipt ("已选：") + processing .inplace-receipt ("已回复：") on same decision card
+  E.T.applyLiveSuper({
+    router: { alive: true, status: "working", turn_kind: "chat" },
+    entries: [decMsg, followUpInPlace, userAnchor, userInPlaceNoTime],
+    msg_states: { ip1: { state: "processing", since: t0 } },
+    workers: [], pending: [], pinned: [],
+  });
+  E.flushRAF();
+
+  const decEl = box.querySelector('.msg.assistant[data-id="dec1"]');
+  const rrEl = decEl?.querySelector("details.reply-receipt");
+  const irEl = decEl?.querySelector('button.inplace-receipt[data-focus-msg="ip1"]');
+  assert.equal(Boolean(rrEl), true, "decision card renders details.reply-receipt");
+  assert.equal(Boolean(irEl), true, "follow-up in-place reply renders stacked button.inplace-receipt below decision receipt");
+  assert.equal(rrEl.querySelector(".rr-lbl")?.textContent, "已选：", "ZH decision receipt prefix is 已选：");
+  assert.equal(rrEl.querySelector(".rr-val")?.textContent, "直接落地", "decision receipt keeps chosen option value");
+  assert.equal(rrEl.querySelector(".ir-chev") === null, true, "details.reply-receipt does not render jump chevron");
+
+  // Verify .inplace-receipt internal structure & order: paw -> .ir-lbl -> .ir-val -> .ir-time -> .ir-chev
+  const irChildTags = irEl.children.map((c) => c.tagName + "." + (c.className || "").split(/\s+/).filter(Boolean).join("."));
+  assert.deepEqual(
+    irChildTags,
+    ["SVG.rr-ico", "SPAN.ir-lbl", "SPAN.ir-val", "SPAN.ir-time", "SPAN.ir-chev"],
+    "inplace-receipt must render [paw, .ir-lbl, .ir-val, .ir-time, .ir-chev] in exact order",
+  );
+  assert.equal(irEl.querySelector(".ir-lbl")?.textContent, "已回复：", "ZH inplace-receipt prefix is 已回复：");
+  assert.equal(irEl.querySelector(".ir-val")?.textContent, "顺手核对一下长文本截断和移动端单行不换行", "inplace-receipt preserves full value text in DOM");
+  assert.equal(irEl.classList.contains("is-processing"), true, "processing inplace-receipt preserves is-processing for breathing paw");
+  assert.equal(irEl.querySelectorAll(".rr-ico ellipse").length, 4, "inplace-receipt keeps 4-toe green paw");
+  assert.equal(irEl.querySelectorAll(".rr-ico path").length, 1, "inplace-receipt keeps palm path");
+  const chevEl = irEl.querySelector(".ir-chev");
+  assert.equal(chevEl?.getAttribute("aria-hidden"), "true", "decorative trailing jump chevron is aria-hidden");
+  assert.equal(chevEl?.querySelector("svg path")?.getAttribute("d"), "M9 6l6 6-6 6", "trailing jump chevron reuses ICON_RE_CHEV path");
+
+  // Step 7.2: Settling processing -> idle patches exact DOM node in-place without replay
+  E.T.applyLiveSuper({
+    router: { alive: true, status: "idle" },
+    entries: [decMsg, followUpInPlace, userAnchor, userInPlaceNoTime],
+    msg_states: {},
+    workers: [], pending: [], pinned: [],
+  });
+  E.flushRAF();
+  const irAfterSettle = decEl.querySelector('button.inplace-receipt[data-focus-msg="ip1"]');
+  assert.equal(irAfterSettle === irEl, true, "settling inplace-receipt preserves exact button DOM node in-place");
+  assert.equal(irAfterSettle.classList.contains("is-processing"), false, "settled inplace-receipt clears is-processing");
+  assert.equal(irAfterSettle.querySelector(".ir-lbl")?.textContent, "已回复：", "settled inplace-receipt retains prefix label");
+  assert.equal(Boolean(irAfterSettle.querySelector(".ir-chev svg")), true, "settled inplace-receipt retains trailing chevron");
+
+  // Step 7.3: Language toggle ZH -> EN -> ZH updates both receipts cleanly (preserving .inplace-receipt node in-place)
+  E.ctx.CollieI18n.setLang("en");
+  E.T.renderSuper({ force: true });
+  const decElEn = box.querySelector('.msg.assistant[data-id="dec1"]');
+  const rrEn = decElEn?.querySelector("details.reply-receipt");
+  const irEn = decElEn?.querySelector('button.inplace-receipt[data-focus-msg="ip1"]');
+  assert.equal(rrEn?.querySelector(".rr-lbl")?.textContent, "Picked: ", "EN decision receipt prefix is Picked: ");
+  assert.equal(irEn?.querySelector(".ir-lbl")?.textContent, "Replied: ", "EN inplace-receipt prefix is Replied: ");
+  assert.equal(Boolean(irEn?.querySelector(".ir-chev svg")), true, "EN inplace-receipt preserves trailing chevron");
+  E.ctx.CollieI18n.setLang("zh");
+  E.T.renderSuper({ force: true });
+  assert.equal(box.querySelector('.msg.assistant[data-id="dec1"] button.inplace-receipt[data-focus-msg="ip1"] .ir-lbl')?.textContent, "已回复：", "switching back to ZH restores 已回复：");
+
+  // Step 7.4: User message (.mine) in-place receipt without timestamp still renders [paw, .ir-lbl, .ir-val, .ir-chev]
+  const uMine = box.querySelector('.msg.user[data-id="uA"]')?.closest(".mine");
+  const uIr = uMine?.querySelector('button.inplace-receipt[data-focus-msg="ip2"]');
+  assert.equal(Boolean(uIr), true, "user bubble also mounts .inplace-receipt");
+  const uIrTags = uIr.children.map((c) => c.tagName + "." + (c.className || "").split(/\s+/).filter(Boolean).join("."));
+  assert.deepEqual(
+    uIrTags,
+    ["SVG.rr-ico", "SPAN.ir-lbl", "SPAN.ir-val", "SPAN.ir-chev"],
+    "timestamp-free inplace-receipt cleanly places trailing .ir-chev right after .ir-val",
+  );
 }
 
 console.log("ALL_LEFT_PAW_AND_CROSS_FLOOR_JUMP_TESTS_OK");

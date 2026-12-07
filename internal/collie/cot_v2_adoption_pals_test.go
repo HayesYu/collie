@@ -152,7 +152,7 @@ func TestActivePalsStartContextAndRouterRule(t *testing.T) {
 
 	// 4) ROUTER.md Pals rule guides proactive confirmation-gated draft proposals without breaking confirmation guard.
 	doc := routerDoc
-	if !strings.Contains(doc, "proactively propose") || !strings.Contains(doc, "never `peer send --confirm` unconfirmed") {
+	if !strings.Contains(doc, "proactively propose") || !strings.Contains(doc, "--confirm=TOKEN") {
 		t.Fatalf("routerDoc must include proactive Pals proposal guidance and strict --confirm guard")
 	}
 }
@@ -349,22 +349,31 @@ const T = ctx.__T;
 assert.equal(T.extractCleanIntent("### 目标\n实现卡片减法", ""), "实现卡片减法");
 assert.equal(T.extractCleanIntent("目标：修复列表过滤", ""), "修复列表过滤");
 
-// B) Main-chat dispatch strip: no ↗, no 已派出, no engine name or timestamp, coaxial ring/dot
+// B) Main-chat dispatch strip: paired spawn mounts inline inside Collie reply (.msg-workers / .msg-worker-row),
+//    while silent spawns without a paired reply keep compact standalone .event.is-dispatch; no ↗, no 已派出, coaxial ring/dot
 T.setView("collie");
-T.setState({ agents: [{ pane_id: "w1:p1", name: "wk-check", kind: "codex", is_agent: true, status: "working" }] });
+T.setState({ agents: [
+  { pane_id: "w1:p1", name: "wk-check", kind: "codex", is_agent: true, status: "working" },
+  { pane_id: "w1:p2", name: "wk-silent", kind: "codex", is_agent: true, status: "working" },
+] });
 T.setSup({
   router: { status: "idle", alive: true },
   entries: [
+    { id: "e0", role: "event", tone: "spawn", ref: "wk-silent", topic: "定时例检", text: "派出 wk-silent（codex）：例检", at: "2026-12-02T08:50:00Z" },
     { id: "e1", role: "user", text: "帮我检查一下单测", at: "2026-12-02T09:00:00Z" },
     { id: "e2", role: "event", tone: "spawn", ref: "wk-check", text: "派出 wk-check（codex）：检查单测", at: "2026-12-02T09:00:02Z" },
     { id: "e3", role: "collie", text: "已安排查单测。", at: "2026-12-02T09:00:03Z" },
   ],
-  workers: [{ name: "wk-check", label: "查单测回归", kind: "codex", status: "working", pane_id: "w1:p1" }],
+  workers: [
+    { name: "wk-silent", label: "定时例检", kind: "codex", status: "working", pane_id: "w1:p2", topic: "定时例检" },
+    { name: "wk-check", label: "查单测回归", kind: "codex", status: "working", pane_id: "w1:p1" },
+  ],
   pending: [], pinned: [],
 });
 T.renderSuper({ force: true });
 const superHtml = getEl("#super-thread").innerHTML;
-assert.ok(superHtml.includes('class="event is-dispatch state-running"'), "spawn event uses compact .event.is-dispatch");
+assert.ok(superHtml.includes('class="event is-dispatch state-running"') && superHtml.includes('<span class="dl-label">定时例检</span>'), "silent spawn keeps compact standalone .event.is-dispatch");
+assert.ok(superHtml.includes('class="msg-worker-row state-running"') && !superHtml.includes('class="event is-dispatch state-running" data-id="e2"'), "paired spawn mounts inline inside Collie reply without duplicate standalone row");
 assert.ok(superHtml.includes('class="dl-spin"'), "running dispatch uses coaxial micro-ring .dl-spin");
 assert.ok(superHtml.includes('<span class="dl-label">查单测回归</span>') && superHtml.includes("进行中"), "dispatch line shows label + state");
 assert.ok(!superHtml.includes("↗") && !superHtml.includes("已派出"), "dispatch line drops ↗ arrow and 已派出 prefix");

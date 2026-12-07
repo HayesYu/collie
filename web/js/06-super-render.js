@@ -204,10 +204,12 @@
       const curN = entryIdNum(readCursorId), markN = entryIdNum(sessionUnreadMarkerId);
       const markerStale = !sessionUnreadMarkerId || (curN > 0 && markN <= curN);
       if (shouldApplyUnreadAnchor) {
-        sessionUnreadMarkerId = unreadNow.firstUnreadId;
+        sessionUnreadMarkerId = resolveInitialUnreadMarker(unreadNow.firstUnreadId, liveChatEntries());
+      } else if (!sessionUnreadMarkerId && preservedUpdateUnreadMarkerId && liveChatEntries().some((e) => e?.id === preservedUpdateUnreadMarkerId)) {
+        sessionUnreadMarkerId = resolveInitialUnreadMarker(unreadNow.firstUnreadId, liveChatEntries());
       } else if (unreadNow.firstUnreadId && markN > 0 && entryIdNum(unreadNow.firstUnreadId) < markN) {
         sessionUnreadMarkerId = unreadNow.firstUnreadId;
-      } else if (markerStale && (!atBottom || isMainOverlayBlocked() || !!skippedUnreadReturn) && unreadNow.firstUnreadId) {
+      } else if (markerStale && (!atBottom || isMainOverlayBlocked() || isWindowUnfocused() || updateReloadPassiveReadPaused || !!skippedUnreadReturn) && unreadNow.firstUnreadId) {
         sessionUnreadMarkerId = unreadNow.firstUnreadId;
       }
       curThreadInfo = computeReplyThreads(allEntries);
@@ -254,20 +256,35 @@
     ].join("|");
   }
 
-  function indexSuperInPlaceReceipts(allEntries) {
+  function indexSuperInPlaceReceipts(allEntries, ...extraLists) {
     const map = new Map();
-    for (let ii = 0; ii < allEntries.length; ii++) {
-      const x = allEntries[ii];
-      if (x && x.role === "user" && x.in_place && x.re?.entry) {
+    const seen = new Set();
+    const scan = (list) => {
+      if (!Array.isArray(list)) return;
+      for (let ii = 0; ii < list.length; ii++) {
+        const x = list[ii];
+        if (!x || x.role !== "user" || !x.in_place || !x.re?.entry) continue;
+        const dedupKey = x.id || x._localId || "";
+        if (dedupKey) {
+          if (seen.has(dedupKey)) continue;
+          seen.add(dedupKey);
+        }
         let arr = map.get(x.re.entry);
         if (!arr) { arr = []; map.set(x.re.entry, arr); }
         arr.push(x);
+      }
+    };
+    scan(allEntries);
+    for (let i = 0; i < extraLists.length; i++) scan(extraLists[i]);
+    for (const arr of map.values()) {
+      if (arr.length > 1) {
+        arr.sort((a, b) => (entryIdNum(a?.id) || Number.MAX_SAFE_INTEGER) - (entryIdNum(b?.id) || Number.MAX_SAFE_INTEGER));
       }
     }
     return map;
   }
 
-  function renderSuperInPlaceReceipts(e, eKey, inPlaceByTarget, threadInfo) {
+  function renderSuperInPlaceReceipts(e, eKey, inPlaceByTarget, threadInfo, knownThreadInfo = threadInfo) {
     const list = e?.id ? inPlaceByTarget.get(e.id) : null;
     if (!list || !list.length) return "";
     let shown = list;
@@ -285,9 +302,14 @@
       });
     }
     if (!shown.length) return "";
-    const rootId = threadInfo.allMsgToRoot.get(eKey) || e.id;
+    const lbl = tx("collie.receiptInPlace", "已回复：");
     return `<div class="inplace-receipts">${shown.map((r) => {
       const rk = entryKey(r);
+      const replyRoot = (rk && (knownThreadInfo?.allMsgToRoot?.get(rk) || threadInfo.allMsgToRoot.get(rk)))
+        || knownThreadInfo?.allMsgToRoot?.get(eKey)
+        || threadInfo.allMsgToRoot.get(eKey)
+        || r.id
+        || e.id;
       const full = threadEntryPlainText(r).trim() || plainLine(r.text || "");
       const sum = plainLine(full);
       const atStr = r.at ? hhmm(r.at) : "";
@@ -300,7 +322,7 @@
       const rStateAttr = (rState === "processing" || rState === "queued")
         ? ` data-msg-state="${esc(rState)}"${rReason ? ` data-msg-reason="${esc(rReason)}"` : ""}`
         : "";
-      return `<button type="button" class="inplace-receipt${r.pending ? " is-sending" : ""}${rProcCls}"${rStateAttr} data-open-thread="${esc(rootId)}" data-focus-msg="${esc(rk)}" title="${esc(full)}">${ICON_RECEIPT_PAW}<span class="ir-val">${esc(sum)}</span>${atStr ? `<span class="ir-time">· ${esc(atStr)}</span>` : ""}</button>`;
+      return `<button type="button" class="inplace-receipt${r.pending ? " is-sending" : ""}${rProcCls}"${rStateAttr} data-open-thread="${esc(replyRoot)}" data-focus-msg="${esc(rk)}" title="${esc(full)}">${ICON_RECEIPT_PAW}<span class="ir-lbl">${esc(lbl)}</span><span class="ir-val">${esc(sum)}</span>${atStr ? `<span class="ir-time">· ${esc(atStr)}</span>` : ""}<span class="ir-chev" aria-hidden="true">${ICON_RE_CHEV}</span></button>`;
     }).join("")}</div>`;
   }
 
@@ -446,7 +468,7 @@
   function buildSuperUserItem(e, eKey, at, eRoot, qi, st) {
     const qSig = qi ? qi.sig : "";
     const srcSig = `${e.source_label || ""}\x1f${e.source_url || ""}\x1f${e.source_handoff ? 1 : 0}`;
-    const inPlaceHtml = renderSuperInPlaceReceipts(e, eKey, st.inPlaceByTarget, st.threadInfo);
+    const inPlaceHtml = renderSuperInPlaceReceipts(e, eKey, st.inPlaceByTarget, st.threadInfo, st.knownThreadInfo);
     const vidVerSig = VIDEO_EXT.test(e.text || "") ? `|vf:${failedMediaVideosVer}` : "";
     const isPinned = !!(e.id && st.pinIds.has(e.id));
     const ms = resolveEntryMicroState(e, st.msgCtx);
@@ -477,7 +499,7 @@
       at,
       renderFoot,
       render: () => {
-        const pinBadge = isPinned ? `<div class="pin-ind">${ICON_PIN}<span>${esc(tx("collie.pinned", "已钉住"))}</span></div>` : "";
+        const pinBadge = isPinned ? renderPinEyebrowHtml(true) : "";
         const srcBadgeHtml = renderSourceBadgeHtml(e);
         const rootAttr = eRoot ? ` data-thread-root="${esc(eRoot)}"` : "";
         const parts = parseUserParts(e.text);
@@ -499,8 +521,272 @@
     };
   }
 
+  function resolveSuperSpawnDispatchInfo(e, at, workerByNameMap) {
+    const isWorkerCandidate = !!e?.ref && e.ref !== ROUTER && !String(e.ref).startsWith("h:") && !isPeerRef(e.ref) && !String(e.ref).includes(":") && !String(e.ref).includes("/");
+    const past = isWorkerCandidate ? workerHist(e.ref, e.at) : null;
+    const pane = isWorkerCandidate && !past ? paneOf(e.ref) : null;
+    const fallbackPast = isWorkerCandidate && !past && !pane ? (getHistIndex().byName.get(e.ref)?.[0]?.h || null) : null;
+    const resolvedPast = past || fallbackPast;
+    const knownWorker = isWorkerCandidate ? (workerByNameMap?.get(e.ref) || null) : null;
+    const canOpenWorker = !!isWorkerCandidate;
+    const evHref = resolvedPast ? `#/h/${encodeURIComponent(resolvedPast.id)}`
+      : pane ? `#/p/${encodeURIComponent(pane)}`
+      : canOpenWorker ? `#/w/${encodeURIComponent(e.ref)}` : "";
+    const evTitle = (resolvedPast || canOpenWorker) ? tx("collie.evFullRecord", "看它的完整记录") : "";
+    const evTagName = evHref ? "a" : "div";
+    const whenStr = hhmm(at || e.at);
+    const w = knownWorker;
+    const wSt = w ? workerStatus(w) : "";
+    const busyW = w && workerBusy(w);
+    const stuck = w && !w.ended && wSt === "blocked";
+    const erroredW = w && !w.ended && wSt === "error";
+    const retryingW = w && !w.ended && wSt === "retrying";
+    const endedErr = !!(w && w.ended && (w.status === "error" || w.status === "failed"));
+    const spawnAgeMs = e.at ? (Date.now() - (+new Date(e.at) || 0)) : Infinity;
+    const justSpawned = Number.isFinite(spawnAgeMs) && spawnAgeMs >= -5000 && spawnAgeMs < 15000;
+    const liveStarting = !!(
+      (!w && justSpawned && !past) ||
+      (w && !w.ended && (wSt === "unknown" || wSt === "shell" || wSt === "" || (justSpawned && wSt !== "done" && wSt !== "gone")))
+    );
+    const dState = retryingW ? "retrying" : busyW ? "running" : stuck ? "blocked" : (erroredW || endedErr) ? "error" : liveStarting ? "running" : "done";
+    const dlIndHtml = (dState === "running" || dState === "retrying")
+      ? `<span class="dl-spin${dState === "retrying" ? " is-attn" : ""}" aria-hidden="true"></span>`
+      : `<span class="dl-dot${dState === "blocked" ? " is-attn" : dState === "error" ? " is-danger" : " is-done"}" aria-hidden="true"></span>`;
+    const dlStateText = dState === "running" ? tx("dispatch.running", "进行中")
+      : dState === "retrying" ? tx("dispatch.retrying", "重试中")
+      : dState === "blocked" ? tx("dispatch.blocked", "等你确认")
+      : dState === "error" ? tx("dispatch.error", "出错")
+      : tx("dispatch.done", "已完成");
+    const dlStateCls = dState === "running" ? " is-running"
+      : (dState === "blocked" || dState === "retrying") ? " is-attn"
+      : dState === "error" ? " is-danger"
+      : "";
+    const liveA = pane ? find(pane) : null;
+    const rawLbl = (w?.label || "").trim()
+      || (past?.label || "").trim()
+      || (liveA ? agentLabelOf(liveA) : "")
+      || (e.ref || "").trim();
+    let dlLabel = rawLbl;
+    if (!dlLabel) {
+      const mSp = /^(?:派出|续上)\s+([^\s（(：:]+)/.exec(String(e.text || "").trim());
+      dlLabel = mSp ? mSp[1] : locEv(e.text);
+    }
+    const intentTip = w?.task ? extractCleanIntent(w.task, dlLabel) : "";
+    const dispBadge = renderEngineModelBadge({
+      kind: w?.kind || liveA?.kind || past?.kind || "",
+      run: resolveWorkerRunTuple(liveA, w, past),
+      machine: liveA?.machine ?? w?.machine ?? past?.machine ?? "",
+    });
+    const tipParts = [
+      e.ref && dlLabel !== e.ref ? `${dlLabel} (${e.ref})` : dlLabel,
+      dispBadge.tip || (w?.kind ? engineDisplayName(w.kind) : ""),
+      intentTip,
+      whenStr,
+    ].filter(Boolean);
+    const dlTitle = tipParts.join(" · ") || evTitle;
+    const msgSig = `sp|${curLang()}|${e.id || ""}|${e.ref || ""}|${evTagName}|${dlLabel}`;
+    const sig = `${msgSig}|${evHref}|${dlTitle}|${dState}|${dlStateText}`;
+    return {
+      id: e.id || "",
+      ref: e.ref || "",
+      evHref,
+      evTagName,
+      dState,
+      dlIndHtml,
+      dlLabel,
+      dlStateText,
+      dlStateCls,
+      dlTitle,
+      msgSig,
+      sig,
+    };
+  }
+
+  function resolveAttachedWorkerInfos(spawnEntries, workerByNameMap) {
+    if (!Array.isArray(spawnEntries) || !spawnEntries.length) return [];
+    const out = [];
+    for (let i = 0; i < spawnEntries.length; i++) {
+      const sp = spawnEntries[i];
+      if (!sp) continue;
+      out.push(resolveSuperSpawnDispatchInfo(sp, +new Date(sp.at) || 0, workerByNameMap));
+    }
+    return out;
+  }
+
+  function renderAttachedWorkersHtml(workers) {
+    if (!Array.isArray(workers) || !workers.length) return "";
+    const groupLbl = tx("dispatch.attachedGroup", "关联任务");
+    const rows = workers.map((w) => {
+      const cls = `msg-worker-row state-${w.dState}`;
+      const idAttr = w.id ? ` data-id="${esc(w.id)}"` : "";
+      const refAttr = w.ref ? ` data-ref="${esc(w.ref)}"` : "";
+      const openAttr = w.ref && w.evTagName === "a" ? ` data-open-worker="${esc(w.ref)}"` : "";
+      const titleAttr = w.dlTitle ? ` title="${esc(w.dlTitle)}"` : "";
+      const openTag = w.evTagName === "a"
+        ? `a href="${w.evHref}"${titleAttr}`
+        : `div${titleAttr}`;
+      const chev = w.evHref
+        ? `<svg class="dl-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.75L10.25 8 6 12.25"/></svg>`
+        : "";
+      return `<${openTag} class="${cls}"${idAttr}${refAttr}${openAttr}><span class="wk-ind" aria-hidden="true">${w.dlIndHtml}</span><span class="dl-label">${esc(w.dlLabel)}</span><span class="dl-sep" aria-hidden="true">·</span><span class="dl-state${w.dlStateCls}">${esc(w.dlStateText)}</span>${chev}</${w.evTagName}>`;
+    }).join("");
+    return `<div class="msg-workers" role="group" aria-label="${esc(groupLbl)}">${rows}</div>`;
+  }
+
+  function computeSuperAttachedSpawns(allEntries, threadInfo, workerByNameMap) {
+    const byCollieKey = new Map();
+    const attachedSpawnKeys = new Set();
+    if (!Array.isArray(allEntries) || !allEntries.length) {
+      return { byCollieKey, attachedSpawnKeys };
+    }
+    const ATTACH_MAX_GAP_MS = 60 * 1000;
+    const entryById = new Map();
+    if (threadInfo?.byId) {
+      for (const [k, v] of threadInfo.byId.entries()) entryById.set(k, v);
+    }
+    for (let i = 0; i < allEntries.length; i++) {
+      const x = allEntries[i];
+      if (x?.id && !entryById.has(x.id)) entryById.set(x.id, x);
+    }
+    const spawnTopicKey = (sp, wRec) => {
+      const direct = normalizeTopicKey(sp?.topic);
+      if (direct) return direct;
+      const wt = normalizeTopicKey(wRec?.topic);
+      if (wt) return wt;
+      const origId = typeof wRec?.origin_entry === "string" ? wRec.origin_entry.trim() : "";
+      if (origId) {
+        const origEnt = entryById.get(origId);
+        if (origEnt) {
+          const ot = effectiveEntryTopic(origEnt, allEntries, entryById);
+          if (ot) return ot;
+        }
+      }
+      return "";
+    };
+    const collieTopicKey = (c, cKey) => {
+      const direct = effectiveEntryTopic(c, allEntries, entryById);
+      if (direct) return direct;
+      if (cKey && threadInfo?.allMsgToRoot && threadInfo?.allThreads) {
+        const root = threadInfo.allMsgToRoot.get(cKey);
+        const th = root ? threadInfo.allThreads.get(root) : null;
+        if (th?.topicKey) return th.topicKey;
+      }
+      return "";
+    };
+    const isEligibleCollieHost = (c) => !!(
+      c && c.role === "collie" && !isHiddenSuperEntry(c)
+      && c.tone !== "quota-switch" && c.tone !== "peer-note"
+    );
+    const isWorkerReportOrDoneFor = (ej, wName) => !!(
+      ej && ej.role === "event" && wName && ej.ref === wName && ej.tone !== "spawn"
+      && (workerReportEvent(ej) || ej.tone === "done")
+    );
+    const isCollieQuotingWorkerReport = (c, cKey, wName) => {
+      if (!c || !wName) return false;
+      if (c.re?.worker === wName) return true;
+      if (cKey && threadInfo?.workerReportOf?.get(cKey) === wName) return true;
+      if (c.re?.entry) {
+        const qEnt = entryById.get(c.re.entry);
+        if (qEnt && isWorkerReportOrDoneFor(qEnt, wName)) return true;
+      }
+      return false;
+    };
+
+    for (let i = 0; i < allEntries.length; i++) {
+      const sp = allEntries[i];
+      if (!sp || sp.role !== "event" || sp.tone !== "spawn" || isHiddenSuperEntry(sp)) continue;
+      const spKey = entryKey(sp) || ("__idx:" + i);
+      const spAt = +new Date(sp.at) || 0;
+      const spRef = String(sp.ref || "").trim();
+      const wRec = spRef ? (workerByNameMap?.get(spRef) || null) : null;
+      const wOrigin = typeof wRec?.origin_entry === "string" ? wRec.origin_entry.trim() : "";
+      const wOriginRoot = wOrigin && threadInfo?.allMsgToRoot ? (threadInfo.allMsgToRoot.get(wOrigin) || "") : "";
+      const spTopic = spawnTopicKey(sp, wRec);
+      const spThread = String(sp.thread || "").trim();
+
+      const checkCandidate = (c, dir) => {
+        if (!isEligibleCollieHost(c)) return null;
+        const cThread = String(c.thread || "").trim();
+        if (spThread && cThread && spThread !== cThread) return null;
+        const cAt = +new Date(c.at) || 0;
+        if (spAt && cAt && Math.abs(cAt - spAt) > ATTACH_MAX_GAP_MS) return null;
+        const cKey = entryKey(c);
+        if (!cKey) return null;
+        const cRoot = threadInfo?.allMsgToRoot ? (threadInfo.allMsgToRoot.get(cKey) || "") : "";
+        const sameOriginDirect = !!(wOrigin && (c.id === wOrigin || c.re?.entry === wOrigin));
+        const sameOriginRoot = !!(wOriginRoot && cRoot && wOriginRoot === cRoot);
+        const conflictOriginRoot = !!(wOriginRoot && cRoot && wOriginRoot !== cRoot);
+        if (conflictOriginRoot) return null;
+        const cTopic = collieTopicKey(c, cKey);
+        if (spTopic && cTopic) {
+          if (spTopic !== cTopic) return null;
+        } else if (spTopic || cTopic) {
+          if (!sameOriginDirect && !sameOriginRoot) return null;
+        }
+        if (dir < 0) {
+          if (c.pick) {
+            const pkAt = +new Date(c.pick.at) || 0;
+            if ((pkAt && spAt && pkAt <= spAt) || (wOrigin && c.id && c.id === wOrigin)) return null;
+          }
+        } else {
+          if (spRef && isCollieQuotingWorkerReport(c, cKey, spRef)) return null;
+        }
+        return {
+          key: cKey,
+          dt: (spAt && cAt) ? Math.abs(cAt - spAt) : 0,
+          hasTime: !!(spAt && cAt),
+          origHit: sameOriginDirect || sameOriginRoot,
+        };
+      };
+
+      const scan = (dir) => {
+        for (let j = i + dir; j >= 0 && j < allEntries.length; j += dir) {
+          const ej = allEntries[j];
+          if (!ej) continue;
+          const ejAt = +new Date(ej.at) || 0;
+          if (spAt && ejAt && Math.abs(ejAt - spAt) > ATTACH_MAX_GAP_MS) break;
+          if (ej.role === "user") break;
+          if (ej.role === "event") {
+            if (dir > 0 && spRef && isWorkerReportOrDoneFor(ej, spRef)) break;
+            if (isHiddenSuperEntry(ej)) continue;
+            if (ej.tone === "spawn") continue;
+            break;
+          }
+          if (ej.role === "collie") {
+            if (isHiddenSuperEntry(ej)) continue;
+            return checkCandidate(ej, dir);
+          }
+        }
+        return null;
+      };
+
+      const prevCand = scan(-1);
+      const nextCand = scan(1);
+      let chosen = null;
+      if (prevCand && nextCand) {
+        if (prevCand.origHit !== nextCand.origHit) {
+          chosen = prevCand.origHit ? prevCand : nextCand;
+        } else if (prevCand.hasTime && nextCand.hasTime) {
+          chosen = nextCand.dt <= prevCand.dt ? nextCand : prevCand;
+        } else {
+          chosen = nextCand;
+        }
+      } else {
+        chosen = nextCand || prevCand;
+      }
+      if (chosen && chosen.key) {
+        let list = byCollieKey.get(chosen.key);
+        if (!list) { list = []; byCollieKey.set(chosen.key, list); }
+        list.push(sp);
+        attachedSpawnKeys.add(spKey);
+        if (sp.id) attachedSpawnKeys.add(sp.id);
+      }
+    }
+    return { byCollieKey, attachedSpawnKeys };
+  }
+
   function buildSuperCollieItem(e, ei, eKey, at, eRoot, cont, hasDecisionCard, qi, st) {
-    const { entryById, allEntries, actionPendIds, pinIds, inPlaceByTarget, threadInfo, knownThreadInfo, curDayStamp, msgCtx } = st;
+    const { entryById, allEntries, actionPendIds, pinIds, inPlaceByTarget, threadInfo, knownThreadInfo, curDayStamp, msgCtx, attachedSpawnsByCollie, workerByNameMap } = st;
     const qSig = qi ? qi.sig : "";
     const srcSig = `${e.source_label || ""}\x1f${e.source_url || ""}\x1f${e.source_handoff ? 1 : 0}`;
     const copyOpenTarget = resolveCopyOpenTarget(e, entryById);
@@ -512,14 +798,16 @@
     const optsArg = hasCoCheck ? { copyOpenTarget, msgCtx } : { msgCtx };
     const optsSig = hasDecisionCard ? replyOptsSig(e, ei, allEntries, actionPendIds, optsArg) : "";
     const renderOpts = () => (hasDecisionCard ? replyOptsMarkup(e, ei, allEntries, actionPendIds, optsArg) : "");
-    const inPlaceHtml = renderSuperInPlaceReceipts(e, eKey, inPlaceByTarget, threadInfo);
+    const attachedWorkers = resolveAttachedWorkerInfos(attachedSpawnsByCollie?.get(eKey), workerByNameMap);
+    const workersSig = attachedWorkers.length ? attachedWorkers.map((w) => w.sig).join("\x1f") : "";
+    const inPlaceHtml = renderSuperInPlaceReceipts(e, eKey, inPlaceByTarget, threadInfo, knownThreadInfo);
     const artifactsSig = entryArtifactsSig(e);
     const claps = effectiveClaps(e.id, e);
     const downvoted = effectiveDownvoted(e.id, e);
     const dvNote = downvoted && isDownvoteNoteActive(e.id);
     const isPinned = !!(e.id && pinIds.has(e.id));
     const msgSig = `c|${curLang()}|${e.id || ""}|${at}|${srcSig}|${artifactsSig}|${e.text || ""}`;
-    const sig = `${msgSig}|q:${qSig}|${curDayStamp}|${cont ? 1 : 0}|${optsSig}|${inPlaceHtml}|p:${isPinned ? 1 : 0}|${eRoot}|cl:${claps}|dv:${downvoted ? 1 : 0}:${dvNote ? 1 : 0}|co:${copyOpenUrl}:${copyOpenHandoff ? 1 : 0}:${copyOpenUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}|av:${identityProfile.rev}:${peerAvatarVersion}`;
+    const sig = `${msgSig}|q:${qSig}|${curDayStamp}|${cont ? 1 : 0}|wk:${workersSig}|${optsSig}|${inPlaceHtml}|p:${isPinned ? 1 : 0}|${eRoot}|cl:${claps}|dv:${downvoted ? 1 : 0}:${dvNote ? 1 : 0}|co:${copyOpenUrl}:${copyOpenHandoff ? 1 : 0}:${copyOpenUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}|av:${identityProfile.rev}:${peerAvatarVersion}`;
     const renderQuote = () => renderSuperQuoteHtml(qi, e, entryById, threadInfo, knownThreadInfo);
     const renderFoot = () => msgActs(e, at, isPinned, eRoot, claps, actsCopyOpenTarget, downvoted, dvNote);
     return {
@@ -529,6 +817,8 @@
       msgSig,
       quoteSig: qSig,
       renderQuote,
+      attachedWorkers,
+      workersSig,
       optsSig,
       renderOpts,
       inPlaceHtml,
@@ -549,19 +839,48 @@
       rootId: eRoot,
       renderFoot,
       render: () => {
-        const pinBadge = isPinned ? `<div class="pin-ind">${ICON_PIN}<span>${esc(tx("collie.pinned", "已钉住"))}</span></div>` : "";
+        const pinBadge = isPinned ? renderPinEyebrowHtml(true) : "";
         const srcBadgeHtml = renderSourceBadgeHtml(e);
         const rootAttr = eRoot ? ` data-thread-root="${esc(eRoot)}"` : "";
         const quoteHtml = renderQuote();
         const artifactsHtml = renderEntryArtifacts(e, "");
+        const attachedWorkersHtml = renderAttachedWorkersHtml(attachedWorkers);
         const optsHtml = renderOpts();
         const bodyText = e.tone === "quota-switch" && curLang() === "en" ? locEv(e.text) : e.text;
-        return `<div class="say${cont ? " cont" : ""}${quoteHtml ? " has-quote" : ""}${isPinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}${downvoted ? " has-downvote" : ""}${copyOpenTarget ? " has-copy-open" : ""}${hasCoCheck ? " has-co-check" : ""}"${rootAttr}><span class="avatar">${cont ? "" : collieRowAvatarHTML(e)}</span><div class="msg assistant${e.tone === "quota-switch" ? " is-quota-switch" : ""}" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${pinBadge}${srcBadgeHtml}${quoteHtml}${renderCollieBody(bodyText, e.files, e.tone === "peer-note")}${artifactsHtml}${optsHtml}${inPlaceHtml}${renderFoot()}</div></div>`;
+        return `<div class="say${cont ? " cont" : ""}${quoteHtml ? " has-quote" : ""}${isPinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}${downvoted ? " has-downvote" : ""}${copyOpenTarget ? " has-copy-open" : ""}${hasCoCheck ? " has-co-check" : ""}"${rootAttr}>${pinBadge}<span class="avatar">${cont ? "" : collieRowAvatarHTML(e)}</span><div class="msg assistant${e.tone === "quota-switch" ? " is-quota-switch" : ""}" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${srcBadgeHtml}${quoteHtml}${renderCollieBody(bodyText, e.files, e.tone === "peer-note")}${artifactsHtml}${attachedWorkersHtml}${optsHtml}${inPlaceHtml}${renderFoot()}</div></div>`;
       },
     };
   }
 
   function buildSuperEventItem(e, eKey, at, workerByNameMap) {
+    if (e.tone === "spawn") {
+      const info = resolveSuperSpawnDispatchInfo(e, at, workerByNameMap);
+      const cls = `event is-dispatch state-${info.dState}`;
+      const dlTag = info.evTagName === "a" ? `a href="${info.evHref}"${info.dlTitle ? ` title="${esc(info.dlTitle)}"` : ""}`
+        : `div${info.dlTitle ? ` title="${esc(info.dlTitle)}"` : ""}`;
+      return {
+        key: eKey,
+        sig: info.sig,
+        msgSig: info.msgSig,
+        canPromoteEventInPlace: true,
+        isDispatch: true,
+        tagName: info.evTagName,
+        href: info.evHref,
+        title: info.dlTitle,
+        cls,
+        dlIndHtml: info.dlIndHtml,
+        dlLabel: info.dlLabel,
+        dlStateText: info.dlStateText,
+        dlStateCls: info.dlStateCls,
+        render: () => {
+          const idAttr = e.id ? ` data-id="${esc(e.id)}"` : "";
+          const refAttr = e.ref ? ` data-ref="${esc(e.ref)}"` : "";
+          const chev = info.evHref ? `<svg class="dl-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.75L10.25 8 6 12.25"/></svg>` : "";
+          return `<${dlTag} class="${cls}"${idAttr}${refAttr}><span class="dl-spine" aria-hidden="true">${info.dlIndHtml}</span><span class="dl-inline"><span class="dl-label">${esc(info.dlLabel)}</span><span class="dl-sep" aria-hidden="true">·</span><span class="dl-state${info.dlStateCls}">${esc(info.dlStateText)}</span>${chev}</span></${info.evTagName}>`;
+        },
+      };
+    }
+
     const hid = e.ref?.startsWith("h:") ? e.ref.slice(2)
       : (!e.ref && (e.text?.includes("换了一个新会话") || (e.text?.includes("睡一会儿") && e.text?.includes("做梦"))) ? routerHist(e.at)?.id : "");
     const isPeerReq = typeof e.ref === "string" && e.ref.startsWith("peer-req:");
@@ -575,7 +894,7 @@
     const fallbackPast = isWorkerCandidate && !past && !pane ? (getHistIndex().byName.get(e.ref)?.[0]?.h || null) : null;
     const resolvedPast = past || fallbackPast;
     const knownWorker = isWorkerCandidate ? (workerByNameMap.get(e.ref) || null) : null;
-    const canOpenWorker = !!(isWorkerCandidate && (pane || resolvedPast || knownWorker || isWorkerReportEv || e.tone === "spawn"));
+    const canOpenWorker = !!(isWorkerCandidate && (pane || resolvedPast || knownWorker || isWorkerReportEv));
     const hTitle = e.text?.includes("做梦") ? tx("collie.evDreamHist", "翻看做梦前的对话") : tx("collie.evHandoverHist", "翻看交接前的对话");
     const evHref = hid ? `#/h/${encodeURIComponent(hid)}`
       : resolvedPast ? `#/h/${encodeURIComponent(resolvedPast.id)}`
@@ -589,85 +908,6 @@
     const tag = evTagName === "a" ? `a href="${evHref}"${evTitle ? ` title="${esc(evTitle)}"` : ""}`
       : evTagName === "button" ? `button type="button"${evTitle ? ` title="${esc(evTitle)}"` : ""}` : "div";
     const whenStr = hhmm(at || e.at);
-
-    if (e.tone === "spawn") {
-      const w = knownWorker;
-      const wSt = w ? workerStatus(w) : "";
-      const busyW = w && workerBusy(w);
-      const stuck = w && !w.ended && wSt === "blocked";
-      const erroredW = w && !w.ended && wSt === "error";
-      const retryingW = w && !w.ended && wSt === "retrying";
-      const endedErr = !!(w && w.ended && (w.status === "error" || w.status === "failed"));
-      const spawnAgeMs = e.at ? (Date.now() - (+new Date(e.at) || 0)) : Infinity;
-      const justSpawned = Number.isFinite(spawnAgeMs) && spawnAgeMs >= -5000 && spawnAgeMs < 15000;
-      const liveStarting = !!(
-        (!w && justSpawned && !past) ||
-        (w && !w.ended && (wSt === "unknown" || wSt === "shell" || wSt === "" || (justSpawned && wSt !== "done" && wSt !== "gone")))
-      );
-      const dState = retryingW ? "retrying" : busyW ? "running" : stuck ? "blocked" : (erroredW || endedErr) ? "error" : liveStarting ? "running" : "done";
-      const dlIndHtml = (dState === "running" || dState === "retrying")
-        ? `<span class="dl-spin${dState === "retrying" ? " is-attn" : ""}" aria-hidden="true"></span>`
-        : `<span class="dl-dot${dState === "blocked" ? " is-attn" : dState === "error" ? " is-danger" : " is-done"}" aria-hidden="true"></span>`;
-      const dlStateText = dState === "running" ? tx("dispatch.running", "进行中")
-        : dState === "retrying" ? tx("dispatch.retrying", "重试中")
-        : dState === "blocked" ? tx("dispatch.blocked", "等你确认")
-        : dState === "error" ? tx("dispatch.error", "出错")
-        : tx("dispatch.done", "已完成");
-      const dlStateCls = dState === "running" ? " is-running"
-        : (dState === "blocked" || dState === "retrying") ? " is-attn"
-        : dState === "error" ? " is-danger"
-        : "";
-      const liveA = pane ? find(pane) : null;
-      const rawLbl = (w?.label || "").trim()
-        || (past?.label || "").trim()
-        || (liveA ? agentLabelOf(liveA) : "")
-        || (e.ref || "").trim();
-      let dlLabel = rawLbl;
-      if (!dlLabel) {
-        const mSp = /^(?:派出|续上)\s+([^\s（(：:]+)/.exec(String(e.text || "").trim());
-        dlLabel = mSp ? mSp[1] : locEv(e.text);
-      }
-      const intentTip = w?.task ? extractCleanIntent(w.task, dlLabel) : "";
-      const dispBadge = renderEngineModelBadge({
-        kind: w?.kind || liveA?.kind || past?.kind || "",
-        run: resolveWorkerRunTuple(liveA, w, past),
-        machine: liveA?.machine ?? w?.machine ?? past?.machine ?? "",
-      });
-      const tipParts = [
-        e.ref && dlLabel !== e.ref ? `${dlLabel} (${e.ref})` : dlLabel,
-        dispBadge.tip || (w?.kind ? engineDisplayName(w.kind) : ""),
-        intentTip,
-        whenStr,
-      ].filter(Boolean);
-      const dlTitle = tipParts.join(" · ") || evTitle;
-      const cls = `event is-dispatch state-${dState}`;
-      const msgSig = `sp|${curLang()}|${e.id || ""}|${e.ref || ""}|${evTagName}|${dlLabel}`;
-      const sig = `${msgSig}|${evHref}|${dlTitle}|${dState}|${dlStateText}`;
-      const dlTag = evTagName === "a" ? `a href="${evHref}"${dlTitle ? ` title="${esc(dlTitle)}"` : ""}`
-        : evTagName === "button" ? `button type="button"${dlTitle ? ` title="${esc(dlTitle)}"` : ""}`
-        : `div${dlTitle ? ` title="${esc(dlTitle)}"` : ""}`;
-      return {
-        key: eKey,
-        sig,
-        msgSig,
-        canPromoteEventInPlace: true,
-        isDispatch: true,
-        tagName: evTagName,
-        href: evHref,
-        title: dlTitle,
-        cls,
-        dlIndHtml,
-        dlLabel,
-        dlStateText,
-        dlStateCls,
-        render: () => {
-          const idAttr = e.id ? ` data-id="${esc(e.id)}"` : "";
-          const refAttr = e.ref ? ` data-ref="${esc(e.ref)}"` : "";
-          const chev = evHref ? `<svg class="dl-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.75L10.25 8 6 12.25"/></svg>` : "";
-          return `<${dlTag} class="${cls}"${idAttr}${refAttr}><span class="dl-spine" aria-hidden="true">${dlIndHtml}</span><span class="dl-inline"><span class="dl-label">${esc(dlLabel)}</span><span class="dl-sep" aria-hidden="true">·</span><span class="dl-state${dlStateCls}">${esc(dlStateText)}</span>${chev}</span></${evTagName}>`;
-        },
-      };
-    }
 
     const tone = e.tone === "blocked" ? "blocked" : e.tone === "done" ? "done" : e.tone === "error" ? "error" : "unknown";
     const wstate = "";
@@ -762,7 +1002,7 @@
         threadInfo: curThreadInfo,
         knownThreadInfo,
         entryById,
-        inPlaceByTarget: indexSuperInPlaceReceipts(allEntries),
+        inPlaceByTarget: indexSuperInPlaceReceipts(allEntries, knownEntries, anchorWin?.inPlaceEntries),
         crossFloorReplies: computeCrossFloorReplyMap(allEntries, knownEntries || allEntries),
         actionPendIds: new Set(pendList.map((p) => p.id)),
         pinIds: new Set(pinList.map((p) => p.id)),
@@ -780,6 +1020,9 @@
         lastTalkRoot: "",
       };
       const workerByNameMap = getWorkerLookup().byName;
+      const attachedSpawns = computeSuperAttachedSpawns(allEntries, curThreadInfo, workerByNameMap);
+      st.workerByNameMap = workerByNameMap;
+      st.attachedSpawnsByCollie = attachedSpawns.byCollieKey;
       const seenDayKeys = new Set();
       let lastAt = 0;
       let unreadSepBefore = false;
@@ -789,6 +1032,7 @@
         const e = allEntries[ei];
         if (isHiddenSuperEntry(e)) continue;
         const eKey = entryKey(e) || ("__idx:" + ei);
+        if (e.role === "event" && e.tone === "spawn" && attachedSpawns.attachedSpawnKeys.has(eKey)) continue;
         if (sessionUnreadMarkerId && e.id === sessionUnreadMarkerId) {
           const uId = e.id;
           items.push({
@@ -938,10 +1182,10 @@
       syncActiveThreadMarks(ctx.knownThreadInfo, { skipMenu: true });
       if (flashEntry.until > Date.now() && flashEntry.id) {
         const fid = CSS.escape(flashEntry.id);
-        const fEl = box.querySelector(`.msg[data-id="${fid}"], .event[data-id="${fid}"]`);
+        const fEl = box.querySelector(`.msg[data-id="${fid}"], .event[data-id="${fid}"], .msg-worker-row[data-id="${fid}"]`);
         if (fEl && !fEl.classList.contains("flash")) fEl.classList.add("flash");
         if (fEl && flashEntry.sourceId && flashEntry.sourceId !== flashEntry.id && typeof fEl.querySelector === "function") {
-          const sub = fEl.querySelector(`.inplace-receipt[data-focus-msg="${CSS.escape(flashEntry.sourceId)}"]`)
+          const sub = findJumpSubReceipt(fEl, flashEntry.sourceId, flashEntry.id)
             || fEl.querySelector(".reply-receipt");
           if (sub && !sub.classList.contains("flash")) sub.classList.add("flash");
         }
@@ -1306,6 +1550,7 @@
         sup.entries[sup.entries.length - 1]?.id || "",
         workerStateFingerprint(),
         pendList.map((p) => p.id).join(","),
+        sup.tasks_sig || "",
       ].join("|");
       scheduleNotebookRefresh(nbSig);
     }

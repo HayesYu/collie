@@ -319,7 +319,7 @@
     return visTop >= -48;
   }
   function maybeScheduleReadAtBottom(opts = {}) {
-    if (anchorWin || isMainChatObscuredForRead(true) || skippedUnreadReturn) return;
+    if (anchorWin || isMainChatObscuredForRead(true) || updateReloadPassiveReadPaused || skippedUnreadReturn) return;
     if ((!unreadAnchorApplied && computeUnreadInfo().count > 0) || collieInitialAnchor?.mode === "unread") return;
     const latestId = latestPersistedEntryId();
     if (!latestId) return;
@@ -333,7 +333,7 @@
   }
   let olderGuardUntil = 0, collieScrollDir = 0, collieLastST = 0;
   function maybeAdvanceReadByScroll(sc = viewScroller("collie")) {
-    if (anchorWin || isMainChatObscuredForRead(true) || collieInitialAnchor) return;
+    if (anchorWin || isMainChatObscuredForRead(true) || updateReloadPassiveReadPaused || collieInitialAnchor) return;
     if (!sc || sc.clientHeight <= 0 || performance.now() < programmaticScrollUntil || performance.now() < olderGuardUntil) return;
     if (_hasAnyTopicCursorUnread) syncTopicReadFromMainViewport({ fromUserScroll: true });
     if (activeThreadRoot) return;
@@ -1078,11 +1078,12 @@
       const r = await api(`/api/super/earlier?anchor=${encodeURIComponent(targetId)}&win=${ANCHOR_WIN_HALF}`);
       if (isCanceled?.()) return false;
       const batch = r.entries || [];
+      const inPlaceEntries = Array.isArray(r.inplace_entries) ? r.inplace_entries : [];
       if (batch.length && batch.some((x) => x?.id === targetId)) {
         const hasOlder = !!(r.has_older ?? r.more);
         const hasNewer = !!r.has_newer;
         if (!tryReattachAnchorEntries(batch, hasOlder, hasNewer, targetId)) {
-          anchorWin = { entries: batch, hasOlder, hasNewer, anchorId: targetId };
+          anchorWin = { entries: batch, inPlaceEntries, hasOlder, hasNewer, anchorId: targetId };
           older = [];
           olderMore = hasOlder;
           invalidateEntryCaches();
@@ -1102,15 +1103,23 @@
   }
   const entrySelector = (id) => {
     const eid = CSS.escape(id);
-    return `#v-collie .msg[data-id="${eid}"], #v-collie .event[data-id="${eid}"]`;
+    return `#v-collie .msg[data-id="${eid}"], #v-collie .event[data-id="${eid}"], #v-collie .msg-worker-row[data-id="${eid}"]`;
   };
   let flashClearTimer = 0;
   function clearJumpFlashes() {
     if (flashClearTimer) { clearTimeout(flashClearTimer); flashClearTimer = 0; }
     if (typeof document?.querySelectorAll !== "function") return;
-    for (const el of document.querySelectorAll("#v-collie .msg.flash, #v-collie .event.flash, #v-collie .inplace-receipt.flash, #v-collie .reply-receipt.flash, #v-collie .rf-row.flash")) {
+    for (const el of document.querySelectorAll("#v-collie .msg.flash, #v-collie .event.flash, #v-collie .msg-worker-row.flash, #v-collie .inplace-receipt.flash, #v-collie .reply-receipt.flash, #v-collie .rf-row.flash")) {
       el.classList.remove("flash");
     }
+  }
+  function findJumpSubReceipt(hit, sourceId, targetId) {
+    if (!hit || !sourceId || sourceId === targetId) return null;
+    const subSel = `.inplace-receipt[data-focus-msg="${CSS.escape(sourceId)}"]`;
+    const inHit = typeof hit.querySelector === "function" ? hit.querySelector(subSel) : null;
+    if (inHit) return inHit;
+    const row = typeof hit.closest === "function" ? hit.closest(".mine") : null;
+    return row && typeof row.querySelector === "function" ? row.querySelector(subSel) : null;
   }
   function triggerJumpFlash(targetId, sourceId = "", opts = {}) {
     if (!targetId) return;
@@ -1123,7 +1132,7 @@
     if (sameAlready) void hit.offsetWidth;
     hit.classList.add("flash");
     if (sourceId && sourceId !== targetId && typeof hit.querySelector === "function") {
-      const sub = hit.querySelector(`.inplace-receipt[data-focus-msg="${CSS.escape(sourceId)}"]`)
+      const sub = findJumpSubReceipt(hit, sourceId, targetId)
         || hit.querySelector(".reply-receipt");
       if (sub) sub.classList.add("flash");
     }
@@ -1181,31 +1190,77 @@
       if (wasHiding || wasReturning) updateSuperJump();
     }
   }
-  function measureJumpTargetTop(sc, el) {
-    const sr = sc.getBoundingClientRect();
-    const mr = el.getBoundingClientRect();
-    const ch = sc.clientHeight || sr.height || 0;
-    const maxTop = Math.max(0, sc.scrollHeight - ch);
-    const rawTop = sc.scrollTop + (mr.top - sr.top);
+  function computeCenteredJumpTop(sc, rect, sr, ch, maxTop) {
+    const rawTop = sc.scrollTop + (rect.top - sr.top);
     const topPad = 24;
     const bottomReserve = ch >= 260 ? 48 : 16;
     const availH = Math.max(40, ch - topPad - bottomReserve);
     let topOffset;
-    if (mr.height >= availH) {
+    if (rect.height >= availH) {
       topOffset = topPad;
     } else {
-      const centerOffset = (ch - mr.height) / 2;
-      const maxUnobstructedTop = ch - bottomReserve - mr.height;
+      const centerOffset = (ch - rect.height) / 2;
+      const maxUnobstructedTop = ch - bottomReserve - rect.height;
       topOffset = Math.max(topPad, Math.min(centerOffset, maxUnobstructedTop));
     }
     return Math.max(0, Math.min(maxTop, rawTop - topOffset));
   }
+  function measureJumpTargetTop(sc, el, sourceId = "", targetId = "") {
+    const sr = sc.getBoundingClientRect();
+    const mr = el.getBoundingClientRect();
+    const ch = sc.clientHeight || sr.height || 0;
+    const maxTop = Math.max(0, sc.scrollHeight - ch);
+    const topPad = 24;
+    const bottomReserve = ch >= 260 ? 48 : 16;
+    const availH = Math.max(40, ch - topPad - bottomReserve);
+    const parentWant = computeCenteredJumpTop(sc, mr, sr, ch, maxTop);
+    const sub = findJumpSubReceipt(el, sourceId, targetId);
+    if (sub && typeof sub.getBoundingClientRect === "function") {
+      const subR = sub.getBoundingClientRect();
+      const inHit = typeof el.contains === "function" ? el.contains(sub) : true;
+      const host = inHit ? el : (typeof el.closest === "function" ? el.closest(".mine") : null) || el;
+      const hostR = host === el ? mr : host.getBoundingClientRect();
+      const hostBottom = Math.max(mr.bottom, hostR?.bottom ?? mr.bottom);
+      const validSubRect = !!(subR && subR.height > 0 && subR.top >= mr.top - 1 && subR.bottom <= hostBottom + 4);
+      if (validSubRect) {
+        const subRawTop = sc.scrollTop + (subR.top - sr.top);
+        const subScreenTop = subRawTop - parentWant;
+        const subScreenBottom = subScreenTop + subR.height;
+        if (mr.height >= availH || subScreenBottom > ch - bottomReserve || subScreenTop < topPad) {
+          return computeCenteredJumpTop(sc, subR, sr, ch, maxTop);
+        }
+      }
+    }
+    return parentWant;
+  }
   function hasPendingJumpRichNear(el) {
     if (!el || typeof el.closest !== "function") return false;
     let row = el.closest(".say, .mine") || el;
-    const pendingSel = ".rv-mermaid.is-pending, .rv-svg.is-pending, .md-math-pending, img.is-img-loading, .thumb:not(.broken) img:not([src])";
-    for (let steps = 0; steps < 9 && row; steps++) {
-      if (typeof row.querySelector === "function" && row.querySelector(pendingSel)) return true;
+    const pendingSel = ".rv-mermaid.is-pending, .rv-svg.is-pending, .md-math-pending, .rv-html-card.is-pending, .att-video-card:not(.is-ready), img.is-img-loading, .thumb:not(.broken) img:not([src])";
+    const MIN_STEPS = 24;
+    const MIN_ABOVE_PX = 1200;
+    const MAX_STEPS = 120;
+    let coveredAbove = 0;
+    let measuredAnyAbove = false;
+    for (let steps = 0; row && steps < MAX_STEPS; steps++) {
+      if (steps > MIN_STEPS && (!measuredAnyAbove || coveredAbove >= MIN_ABOVE_PX)) break;
+      if (typeof row.querySelector === "function") {
+        if (row.querySelector(pendingSel)) return true;
+        if (typeof row.querySelectorAll === "function") {
+          const imgs = row.querySelectorAll("img[src]");
+          for (let i = 0; i < imgs.length; i++) {
+            if (imgs[i]?.complete === false) return true;
+          }
+        }
+      }
+      if (steps > 0) {
+        const rectH = typeof row.getBoundingClientRect === "function" ? row.getBoundingClientRect().height : 0;
+        const h = rectH > 0 ? rectH : (typeof row.offsetHeight === "number" ? row.offsetHeight : 0);
+        if (h > 0) {
+          coveredAbove += h;
+          measuredAnyAbove = true;
+        }
+      }
       row = row.previousElementSibling;
     }
     return false;
@@ -1223,24 +1278,44 @@
     j.box = box;
     j.lastSH = sc.scrollHeight;
     j.lastCH = sc.clientHeight;
+    j.lastSRTop = typeof sc.getBoundingClientRect === "function" ? sc.getBoundingClientRect().top : 0;
     j.rearmedFlash = false;
+    j.corrCount = 0;
+    j.consecCorrSign = 0;
+    j.lastCorrSign = 0;
+    j.reversals = 0;
+    const MAX_SETTLE_CORRECTIONS = 6;
+    const maxCapMs = Math.max(baseMaxMs, expectKbDismiss ? 2600 : 2200);
     const startAt = performance.now();
-    const hardCapAt = startAt + Math.max(baseMaxMs, 2200);
+    const hardCapAt = startAt + maxCapMs;
 
-    const finish = () => {
+    const isKbStillDismissing = () => {
+      if (!expectKbDismiss) return false;
+      const curVV = window.visualViewport;
+      const winH = typeof innerHeight === "number" ? innerHeight : 0;
+      const vvH = (curVV && typeof curVV.height === "number" && curVV.height > 0) ? curVV.height : winH;
+      const vvShrunk = !staleVVUntilNextFocus && winH > 0 && (winH - vvH > 80);
+      const vhShrunk = lastFH > 0 && lastVHNum > 0 && (lastFH - lastVHNum > 80);
+      return !!(vvTransitioning || kbBlurResetTimer || kbBlurFollowupTimer || vvShrunk || vhShrunk || lastKI > 0);
+    };
+
+    const finish = (skipAdjust = false) => {
       if (activeJump !== j) return;
       if (seq === jumpSeq && view === "collie" && sc.isConnected) {
         if (isKbFlipActive()) clearKbFlip();
-        const hit = document.querySelector(sel);
-        if (hit) {
-          const want = measureJumpTargetTop(sc, hit);
-          const drift = Math.abs(want - sc.scrollTop);
-          if (drift > 2) {
-            markProgrammaticScroll(180);
-            sc.scrollTop = want;
-            if (drift > 32 && !j.rearmedFlash) {
-              j.rearmedFlash = true;
-              triggerJumpFlash(targetId, sourceId, { focus: false });
+        if (!skipAdjust) {
+          const hit = document.querySelector(sel);
+          if (hit) {
+            const want = measureJumpTargetTop(sc, hit, sourceId, targetId);
+            const drift = Math.abs(want - sc.scrollTop);
+            if (drift > 2) {
+              markProgrammaticScroll(180);
+              sc.scrollTop = want;
+              noteCollieProgScrollPos(sc, false);
+              if (drift > 32 && !j.rearmedFlash) {
+                j.rearmedFlash = true;
+                triggerJumpFlash(targetId, sourceId, { focus: false });
+              }
             }
           }
         }
@@ -1259,7 +1334,7 @@
         if (activeJump !== j) return;
         const now = performance.now();
         const hit = document.querySelector(sel);
-        const stillBusy = vvTransitioning || (hit && hasPendingJumpRichNear(hit));
+        const stillBusy = vvTransitioning || isKbStillDismissing() || (hit && hasPendingJumpRichNear(hit));
         if (stillBusy && now < hardCapAt - 80) {
           armQuiet(240);
           return;
@@ -1279,15 +1354,38 @@
       if (!hit) return;
       const sh = sc.scrollHeight;
       const ch = sc.clientHeight;
+      const srTop = typeof sc.getBoundingClientRect === "function" ? sc.getBoundingClientRect().top : 0;
       const st = sc.scrollTop;
-      const want = measureJumpTargetTop(sc, hit);
-      const drift = Math.abs(want - st);
-      const geomChanged = sh !== j.lastSH || ch !== j.lastCH;
+      const want = measureJumpTargetTop(sc, hit, sourceId, targetId);
+      const delta = want - st;
+      const drift = Math.abs(delta);
+      const viewportChanged = ch !== j.lastCH || Math.abs(srTop - j.lastSRTop) > 1;
+      const geomChanged = sh !== j.lastSH || viewportChanged;
       j.lastSH = sh;
       j.lastCH = ch;
+      j.lastSRTop = srTop;
+      if (viewportChanged) {
+        j.consecCorrSign = 0;
+        j.lastCorrSign = 0;
+        j.reversals = 0;
+      }
       if (drift > 2) {
+        const sign = delta > 0 ? 1 : -1;
+        const kbDismissing = isKbStillDismissing();
+        const consecReversed = !viewportChanged && !kbDismissing && j.consecCorrSign !== 0 && sign !== j.consecCorrSign;
+        if (!viewportChanged && !kbDismissing && j.lastCorrSign !== 0 && sign !== j.lastCorrSign) j.reversals++;
+        if (consecReversed || (!kbDismissing && j.reversals >= 2) || (!viewportChanged && j.corrCount >= MAX_SETTLE_CORRECTIONS)) {
+          finish(true);
+          return;
+        }
+        if (!viewportChanged) {
+          j.corrCount++;
+          j.consecCorrSign = sign;
+          j.lastCorrSign = sign;
+        }
         markProgrammaticScroll(200);
         sc.scrollTop = want;
+        noteCollieProgScrollPos(sc, false);
         captureViewScroll("collie", null, navCur);
         updateSuperJump();
         if (drift > 32 && !j.rearmedFlash) {
@@ -1298,10 +1396,13 @@
         if (typeof requestAnimationFrame === "function" && performance.now() < hardCapAt) {
           j.raf = requestAnimationFrame(runCheck);
         }
-      } else if (geomChanged) {
-        captureViewScroll("collie", null, navCur);
-        updateSuperJump();
-        armQuiet(minQuietMs);
+      } else {
+        j.consecCorrSign = 0;
+        if (geomChanged) {
+          captureViewScroll("collie", null, navCur);
+          updateSuperJump();
+          armQuiet(minQuietMs);
+        }
       }
     };
 
@@ -1338,7 +1439,10 @@
     box.addEventListener?.("load", j.onMedia, true);
     box.addEventListener?.("error", j.onMedia, true);
 
-    j.timer = setTimeout(finish, baseMaxMs + (hasPendingJumpRichNear(document.querySelector(sel)) ? 600 : 0));
+    const initTimerMs = expectKbDismiss
+      ? maxCapMs
+      : (baseMaxMs + (hasPendingJumpRichNear(document.querySelector(sel)) ? 600 : 0));
+    j.timer = setTimeout(finish, initTimerMs);
     armQuiet(minQuietMs);
     if (typeof requestAnimationFrame === "function") {
       j.raf = requestAnimationFrame(() => {
@@ -1456,38 +1560,47 @@
     if (!sc) { cancelActiveJump(); return; }
     if (isKbFlipActive()) clearKbFlip();
     if (activeJump?.seq === seq) activeJump.phase = "scrolling";
-    if (switchedWindow) {
-      const want0 = measureJumpTargetTop(sc, m);
-      const reduced = prefersReducedMotion();
-      const glide0 = reduced ? 0 : Math.min(SMART_SCROLL_GLIDE_PX, 120);
-      const pre0 = Math.max(0, want0 - glide0);
+    if (switchedWindow || opts?.expectKbDismiss) {
+      const want0 = measureJumpTargetTop(sc, m, sourceId, targetId);
       markProgrammaticScroll(240);
-      if (typeof sc.scrollTo === "function") sc.scrollTo({ top: pre0, behavior: "auto" });
-      else sc.scrollTop = pre0;
-      if (!reduced && typeof requestAnimationFrame === "function") {
+      if (typeof sc.scrollTo === "function") sc.scrollTo({ top: want0, behavior: "auto" });
+      else sc.scrollTop = want0;
+      noteCollieProgScrollPos(sc, false);
+      if (!prefersReducedMotion() && typeof requestAnimationFrame === "function") {
         await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+        if (seq !== jumpSeq) return;
+        if (isKbFlipActive()) clearKbFlip();
+        const landed = document.querySelector(sel) || m;
+        if (landed) {
+          const want1 = measureJumpTargetTop(sc, landed, sourceId, targetId);
+          if (Math.abs(want1 - sc.scrollTop) > 2) {
+            markProgrammaticScroll(200);
+            if (typeof sc.scrollTo === "function") sc.scrollTo({ top: want1, behavior: "auto" });
+            else sc.scrollTop = want1;
+            noteCollieProgScrollPos(sc, false);
+          }
+        }
       }
+    } else {
+      const want = measureJumpTargetTop(sc, m, sourceId, targetId);
+      await smartScrollCollie(sc, want, {
+        isCanceled: () => seq !== jumpSeq,
+        remeasureTarget: () => {
+          if (isKbFlipActive()) clearKbFlip();
+          const cur = document.querySelector(sel);
+          return cur ? measureJumpTargetTop(sc, cur, sourceId, targetId) : null;
+        },
+      });
       if (seq !== jumpSeq) return;
       if (isKbFlipActive()) clearKbFlip();
-      m = document.querySelector(sel) || m;
-    }
-    const want = measureJumpTargetTop(sc, m);
-    await smartScrollCollie(sc, want, {
-      isCanceled: () => seq !== jumpSeq,
-      remeasureTarget: () => {
-        if (isKbFlipActive()) clearKbFlip();
-        const cur = document.querySelector(sel);
-        return cur ? measureJumpTargetTop(sc, cur) : null;
-      },
-    });
-    if (seq !== jumpSeq) return;
-    if (isKbFlipActive()) clearKbFlip();
-    const settledHit = document.querySelector(sel);
-    if (settledHit) {
-      const want2 = measureJumpTargetTop(sc, settledHit);
-      if (Math.abs(want2 - sc.scrollTop) > 2) {
-        markProgrammaticScroll(200);
-        sc.scrollTop = want2;
+      const settledHit = document.querySelector(sel);
+      if (settledHit) {
+        const want2 = measureJumpTargetTop(sc, settledHit, sourceId, targetId);
+        if (Math.abs(want2 - sc.scrollTop) > 2) {
+          markProgrammaticScroll(200);
+          sc.scrollTop = want2;
+          noteCollieProgScrollPos(sc, false);
+        }
       }
     }
     captureViewScroll("collie", null, navCur);
@@ -1546,8 +1659,73 @@
   const USER_FOLD_COLS = 72;
   const USER_FOLD_EXPANDED_MAX = 200;
   const expandedUserFoldKeys = new Set();
-  function estimateUserMsgLines(raw) {
-    const s = String(raw || "").replace(/\r\n?/g, "\n");
+  function userMsgDisplayText(raw) {
+    const s = String(raw || "");
+    if (!s.includes("](")) return s;
+    let out = "";
+    const n = s.length;
+    for (let i = 0; i < n; ) {
+      if (s[i] === "[") {
+        let j = i + 1;
+        let closeBracket = -1;
+        while (j < n) {
+          const ch = s[j];
+          if (ch === "\n" || ch === "\r") break;
+          if (ch === "\\" && j + 1 < n && (s[j + 1] === "[" || s[j + 1] === "]")) {
+            j += 2;
+            continue;
+          }
+          if (ch === "[") break;
+          if (ch === "]") {
+            closeBracket = j;
+            break;
+          }
+          j++;
+        }
+        if (closeBracket > i + 1 && closeBracket + 1 < n && s[closeBracket + 1] === "(") {
+          let k = closeBracket + 2;
+          let depth = 1;
+          let closeParen = -1;
+          while (k < n) {
+            const ch = s[k];
+            if (ch === "\n" || ch === "\r" || ch === " " || ch === "\t") break;
+            if (ch === "(") depth++;
+            else if (ch === ")") {
+              depth--;
+              if (depth === 0) {
+                closeParen = k;
+                break;
+              }
+            }
+            k++;
+          }
+          if (closeParen > closeBracket + 2) {
+            const rawUrl = s.slice(closeBracket + 2, closeParen).replace(/[\u0000-\u001f\u007f]+/g, "").trim();
+            if (/^https?:\/\/[^\/\s]/i.test(rawUrl) && !/[\s<>"]/.test(rawUrl)) {
+              let valid = false;
+              try {
+                const u = new URL(rawUrl);
+                valid = (u.protocol === "http:" || u.protocol === "https:") && !!u.hostname;
+              } catch {}
+              if (valid) {
+                const label = s.slice(i + 1, closeBracket).replace(/\\([\[\]])/g, "$1");
+                if (label.trim()) {
+                  out += label;
+                  i = closeParen + 1;
+                  continue;
+                }
+              }
+            }
+          }
+        }
+      }
+      out += s[i];
+      i++;
+    }
+    return out;
+  }
+  function estimateUserMsgLinesFromDisplay(display) {
+    const s = String(display || "").replace(/\r\n?/g, "\n");
     if (!s) return 0;
     const lines = s.split("\n");
     let total = 0;
@@ -1561,10 +1739,13 @@
     }
     return total;
   }
+  function estimateUserMsgLines(raw) {
+    return estimateUserMsgLinesFromDisplay(userMsgDisplayText(raw));
+  }
   function shouldFoldUserMessage(raw) {
-    const s = String(raw || "");
+    const s = userMsgDisplayText(raw);
     if (!s) return false;
-    return s.length >= USER_FOLD_MIN_CHARS || estimateUserMsgLines(s) >= USER_FOLD_MIN_LINES;
+    return s.length >= USER_FOLD_MIN_CHARS || estimateUserMsgLinesFromDisplay(s) >= USER_FOLD_MIN_LINES;
   }
   function renderUserMsgBubbleHtml(parts, idTitleAttrs, foldKey) {
     if (!shouldFoldUserMessage(parts?.bodyRaw)) {

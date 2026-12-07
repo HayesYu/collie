@@ -91,9 +91,16 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, label, by, machine, model,
 }
 
 func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machine, model, effort string, subscribe bool, resume, explicitOrigin, explicitTopic string) (*Worker, <-chan error, error) {
+	by = normalizeWorkerCreatedBy(by)
+	if by == "" {
+		by = routerName
+	}
 	m, err := sp.s.herdr.machine(machine)
 	if err != nil {
 		return nil, nil, fmt.Errorf("machine %q is not connected", machine)
+	}
+	if memErr := sp.checkMachineMemoryForSpawn(m); memErr != nil {
+		return nil, nil, memErr
 	}
 	sp.mu.Lock()
 	if kind == "" {
@@ -243,18 +250,11 @@ func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machin
 	if topic != "" && originEntry != "" {
 		sp.bindEntryTopicLocked(originEntry, topic)
 	}
-	sp.cancelWorkerRetryLocked(name)
-	sp.cancelWorkerSpawnLocked(name)
+	sp.clearWorkerEndedRuntimeLocked(name)
 	delete(sp.workerTurnAt, name)
-	delete(sp.workerPromptAt, name)
-	delete(sp.workerBgCheckAt, name)
-	delete(sp.workerReportState, name)
-	delete(sp.workerReadyAt, name)
-	delete(sp.workerSeenLive, name)
-	delete(sp.workerMissed, name)
-	delete(sp.workerStartupWarned, name)
+	delete(sp.workerLastPrompts, name)
 	sp.st.Workers[name] = w
-	if explicitOrigin == "" && (by == "" || by == routerName) {
+	if explicitOrigin == "" && (by == "" || isRouterCreatedBy(by)) {
 		if trig := sp.uniqueRunningTimerTurnTriggerLocked(); trig != nil {
 			sp.markTimerRunDispatchedLocked(trig, name, cleanIntentSummary(task), sp.now())
 		}
@@ -592,7 +592,8 @@ func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machin
 			if isCLIAuthErr {
 				errText = formatWorkerCLIAuthError(canon)
 			}
-			w.Status, w.Note = "failed", errText
+			sp.clearWorkerEndedRuntimeLocked(w.Name)
+			w.Note = errText
 			w.LastError = clip(strings.TrimSpace(errText), 200)
 			if w.Session == "" {
 				w.StartupFailed = true
@@ -600,6 +601,7 @@ func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machin
 			now := time.Now()
 			w.markEnded(now)
 			w.IdleSince = &now
+			sp.transitionWorkerStatusLocked(w, workerStatusFailed, workerTransitionSpawnFailed)
 			sp.changedLocked()
 			sp.mu.Unlock()
 			if !tell(err) {
@@ -658,19 +660,26 @@ func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machin
 		} else {
 			delete(sp.workerBaseline, w.Name)
 		}
-		w.Status = "idle"
+		sp.clearWorkerSpawnLocked(w)
 		if blocked {
-			w.Status = "blocked"
+			w.IdleSince = nil
+			sp.transitionWorkerStatusLocked(w, workerStatusBlocked, workerTransitionSpawnBlocked)
 		} else {
+			sp.clearWorkerBlockedLocked(w.Name)
 			w.IdleSince = &now
+			sp.transitionWorkerStatusLocked(w, workerStatusIdle, workerTransitionSpawnReady)
 		}
+		// Queue the task brief under sp.mu before signalling started so a fast
+		// stopWorker or respawn cannot race ahead and leave an orphan queued
+		// brief (or inject this generation's brief into a successor). The brief
+		// is delivered like any other trigger, so it waits politely if the
+		// worker is stuck on a startup dialog.
+		sp.ingestLocked("system", thread, routerName, workerBrief(bin, w), "", name, name)
 		sp.changedLocked()
 		sp.mu.Unlock()
 		tell(nil)
-		// The task brief is delivered like any other trigger, so it waits
-		// politely if the worker is stuck on a startup dialog.
-		sp.Ingest("system", thread, routerName, workerBrief(bin, w), "", name, name)
 		if sp.s != nil {
+			sp.s.notifyQuotaWorkerUsage()
 			// Stale same-topic error workers are cleaned up only after the spawn
 			// has been acknowledged and its brief delivered, and off the spawn
 			// path entirely, so stopping stale panes never delays `collie spawn`
@@ -809,20 +818,25 @@ func (sp *Super) Report(name, text string) error {
 	delete(sp.workerWatchdog, name)
 	delete(sp.lastScreen, name)
 	w.LastReport, w.ReportAt = text, now
-	w.LastError = ""
-	w.RetryCount = 0
-	if w.Status == "error" || w.Status == "retrying" || w.Status == "waiting" {
-		w.Status = "done"
-		t := now
-		w.IdleSince = &t
-	}
-	if sp.workerReportState == nil {
-		sp.workerReportState = map[string]workerReportTrack{}
-	}
-	sp.workerReportState[name] = workerReportTrack{
-		reportAt: now,
-		turnAt:   sp.workerTurnAt[name],
-		paneID:   w.PaneID,
+	if !w.Ended && !w.Stopped {
+		w.LastError = ""
+		w.RetryCount = 0
+		if w.Status == workerStatusError || w.Status == workerStatusRetrying || w.Status == workerStatusWaiting {
+			delete(sp.workerStaleWorking, name)
+			sp.clearWorkerBlockedLocked(name)
+			delete(sp.workerStartupWarned, name)
+			t := now
+			w.IdleSince = &t
+			sp.transitionWorkerStatusLocked(w, workerStatusDone, workerTransitionWorkerReport)
+		}
+		if sp.workerReportState == nil {
+			sp.workerReportState = map[string]workerReportTrack{}
+		}
+		sp.workerReportState[name] = workerReportTrack{
+			reportAt: now,
+			turnAt:   sp.workerTurnAt[name],
+			paneID:   w.PaneID,
+		}
 	}
 	sp.touchWorkerActivityLocked(name, now, false)
 	t := sp.ingestLocked("worker", w.Thread, name, fmt.Sprintf("report from %s:\n%s", name, text), "", "", name)

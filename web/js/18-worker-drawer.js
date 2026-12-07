@@ -613,7 +613,7 @@
       step();
     }).catch(() => {});
   }
-  const WD_PREFETCH_SEL = 'a[data-open-worker], a.item[data-side-worker], a.item[data-archive-only], a.sr-agent[data-rail-worker], a.chip[data-worker], a.td-worker[data-td-worker], button.np-item[data-np-worker], a.event[href], a.need[href], .ask-head a[href], a[href^="#/w/"], a[href^="#/p/"], a[href^="#/h/"]';
+  const WD_PREFETCH_SEL = 'a[data-open-worker], a.item[data-side-worker], a.item[data-archive-only], a.sr-agent[data-rail-worker], a.chip[data-worker], a.td-worker[data-td-worker], button.np-item[data-np-worker], button.np-task-foot-btn[data-np-worker], button.np-adhoc-link[data-np-worker], a.event[href], a.need[href], .ask-head a[href], a[href^="#/w/"], a[href^="#/p/"], a[href^="#/h/"]';
   function prefetchWdFromTarget(targetEl) {
     if (!targetEl?.closest) return;
     const link = targetEl.closest(WD_PREFETCH_SEL);
@@ -2612,6 +2612,7 @@
         wdPatchDrawRAF = rafId;
       };
       let wdMetaAgent = false;
+      let wdMetaStatus = "";
       let receivedPatch = false;
       const showStartup = (logText = null, logMeta = null) => {
         if (!alive() || wdThreadEl._msgs?.length) return;
@@ -2634,8 +2635,11 @@
           isAlive: alive,
           liveAgent: ctx.liveAgent || { status: ctx.supW?.status || "starting", created_at: ctx.supW?.created_at },
           supW: ctx.supW,
+          status: wdMetaStatus,
           alert: logMeta?.alert,
           bootOnly: logMeta?.boot_only,
+          ready: logMeta?.ready,
+          detail: logMeta?.detail,
         };
         const paint = () => {
           if (!alive() || wdThreadEl._msgs?.length) return;
@@ -2650,8 +2654,9 @@
         const hasCachedFrame = !!(wdThreadEl._renderedCacheKey === cacheKey && wdThreadEl._sig);
         if (isMatureLiveWorker(ctx) || hasCachedFrame) {
           const alertHit = logText !== null ? resolveStartupLogAlert(cleanLog(logText), stOpts) : "";
-          if (wdThreadEl._matureStartupGraceTimer && !alertHit) return;
-          if (!alertHit && !wdThreadEl._startup && (hasCachedFrame || wdThreadEl._awaitingLoad || wdThreadEl._hadRealProgress || wdThreadEl.querySelector?.(".thread-skel"))) {
+          const readyHit = !!logMeta?.ready;
+          if (wdThreadEl._matureStartupGraceTimer && !alertHit && !readyHit) return;
+          if (!alertHit && !readyHit && !wdThreadEl._startup && (hasCachedFrame || wdThreadEl._awaitingLoad || wdThreadEl._hadRealProgress || wdThreadEl.querySelector?.(".thread-skel"))) {
             scheduleStartupFallback(wdThreadEl, stOpts);
             wdThreadEl._matureStartupGraceTimer = setTimeout(() => {
               wdThreadEl._matureStartupGraceTimer = 0;
@@ -2669,7 +2674,7 @@
             }, 950);
             return;
           }
-          if (alertHit && wdThreadEl._matureStartupGraceTimer) {
+          if ((alertHit || readyHit) && wdThreadEl._matureStartupGraceTimer) {
             clearTimeout(wdThreadEl._matureStartupGraceTimer);
             wdThreadEl._matureStartupGraceTimer = 0;
           }
@@ -2702,12 +2707,16 @@
         if (!alive()) return;
         const meta = JSON.parse(e.data);
         wdMetaAgent = !!(meta && meta.kind && meta.status !== "shell");
+        wdMetaStatus = meta?.status || "";
         if (meta && meta.structured === true) {
           if (wdThreadEl._startup?.timer) {
             clearTimeout(wdThreadEl._startup.timer);
             wdThreadEl._startup.timer = 0;
           }
           return;
+        }
+        if (meta && meta.status && !wdThreadEl._msgs?.length) {
+          syncStartupStatus(wdThreadEl, meta.status);
         }
         if (meta && meta.structured === false) showStartup();
       });
@@ -2731,6 +2740,10 @@
         if (!alive()) return;
         const lv = JSON.parse(e.data);
         if (lv && lv.status !== "working" && wdPatchDrawPending) flushWdPatchDraw();
+        if (lv && lv.status) {
+          wdMetaStatus = lv.status;
+          if (!wdThreadEl._msgs?.length) syncStartupStatus(wdThreadEl, lv.status);
+        }
         drawWdLive(lv);
         if (lv && lv.status && lv.status !== "shell" && /\b(starting|shell)\b/.test(wdStatusEl?.className || "")) {
           syncWorkerDrawerMeta();

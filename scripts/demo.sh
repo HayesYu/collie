@@ -63,7 +63,7 @@ esac
 
 out="${DEMO_OUT_DIR:-docs/demo}"
 rm -rf "$out" && mkdir -p "$out"
-cp -R web/vendor web/avatars web/quota.css web/i18n.js web/cache.js web/quota.js web/icon.svg web/icon-512.png web/apple-touch-icon.png "$out/"
+cp -R web/vendor web/avatars web/quota.css web/share-card.css web/i18n.js web/cache.js web/quota.js web/share-card.js web/icon.svg web/icon-512.png web/apple-touch-icon.png "$out/"
 cat_bundle_files AppCSSFiles > "$out/app.css"
 cp scripts/demo/demo.js scripts/demo/demo-qr.png scripts/demo/bench-pagination.html "$out/"
 # Absolute paths assume the hub serves the app at /; Pages serves it at /collie/demo/.

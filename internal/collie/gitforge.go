@@ -884,7 +884,7 @@ func (g *GitForgeAdapter) emitItem(ctx context.Context, fc ForgeConfig, it Forge
 			})
 		}
 		// No active subscribed worker: degrade cleanly to advise mode.
-		guardrail := fmt.Sprintf("[模式：无在线订阅 Agent，降级为只读调研建议 · 线程 %s · 严禁未经人类确认擅自评论/审批/关闭/合并；确认获得审批令牌后调用 `%s forge comment --thread %s --confirm=<approval_token> \"…\"` 原地发表]", thread, bin, thread)
+		guardrail := fmt.Sprintf("[模式：无在线订阅 Agent，降级为只读调研建议 · 线程 %s · 严禁未经人类确认擅自评论/审批/关闭/合并；草稿 --opt 须附 `--approval-action forge_comment --approval-target %s`（可选 `--approve-opt 1`），确认获得审批令牌后调用 `%s forge comment --thread %s --confirm=<approval_token> \"…\"` 原地发表]", thread, thread, bin, thread)
 		return sink.EmitEvent(ctx, ExternalEvent{
 			Source:   g.Kind(),
 			DedupKey: dedup,
@@ -897,7 +897,7 @@ func (g *GitForgeAdapter) emitItem(ctx context.Context, fc ForgeConfig, it Forge
 		})
 
 	default: // advise
-		guardrail := fmt.Sprintf("[模式：只读调研建议 · 线程 %s · 严禁未经人类确认擅自评论/审批/关闭/合并；确认获得审批令牌后调用 `%s forge comment --thread %s --confirm=<approval_token> \"…\"` 原地发表]", thread, bin, thread)
+		guardrail := fmt.Sprintf("[模式：只读调研建议 · 线程 %s · 严禁未经人类确认擅自评论/审批/关闭/合并；草稿 --opt 须附 `--approval-action forge_comment --approval-target %s`（可选 `--approve-opt 1`），确认获得审批令牌后调用 `%s forge comment --thread %s --confirm=<approval_token> \"…\"` 原地发表]", thread, thread, bin, thread)
 		return sink.EmitEvent(ctx, ExternalEvent{
 			Source:   g.Kind(),
 			DedupKey: dedup,

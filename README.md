@@ -265,11 +265,11 @@ collie reply [--re ID] [--opt "choice"]... [--check] "…"     # Router → you
 collie spawn [-kind claude] [-machine mac] [-cwd ~/x] \
              [-model ID] [-effort E] [-name n] [-thread t] [-subscribe] "task"
 collie send <worker> "follow-up"                             # message a running worker
-collie report "summary or BLOCKED: question"                 # worker → Router (via HERDR_PANE_ID)
+collie report [--worker <name>] "summary or BLOCKED: question" # worker → Router (via HERDR_PANE_ID)
 collie answer <worker> <number | label | esc>                # answer a worker's prompt
 collie subscribe [--off] <worker> <thread>                   # route thread directly to worker
 collie stop <worker>                                         # stop a worker
-collie show <trigger-id | thread | worker>                   # fetch spilled content
+collie show [--screen [--lines N] [--source S]] <id|worker>  # fetch spilled content or live worker screen
 collie list                                                  # list workers, threads, timers
 collie timer add [--thread T] [--to worker] "<spec>" "text"  # daily/weekdays/weekly/every/in/at
 collie timer ls | rm <id>
@@ -295,6 +295,7 @@ Running `collie` (or `collie serve`) starts the hub, listening dual-stack on IPv
 | `-socket` | `HERDR_SOCKET_PATH` | `~/.config/herdr/herdr.sock` |
 | `-token` | `COLLIE_TOKEN` | Auto-generated master token |
 | `-url` | `COLLIE_URL` | Auto-detected LAN IPv4/IPv6 URL for QR &amp; pairing |
+| `-name` | `COLLIE_NAME` | Machine hostname (hub display name) |
 | — | `COLLIE_HOME` | `~/.collie` |
 
 > Anyone with a token can control your terminals. Keep the master token private; pair every other device so it gets its own revocable token (computer tokens can only open tunnels and call the CLI, never the web console).

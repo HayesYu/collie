@@ -85,7 +85,7 @@ func TestWebPairCodeStaleContracts(t *testing.T) {
     ".pair-status:empty { display: none; }",
     ".pair-status.is-flash { animation: pair-status-in .25s ease; }",
     ".pair-regen svg { flex: none; }",
-    "@keyframes pair-status-in { from { opacity: 0; transform: translateY(-2px); } to { opacity: 1; transform: none; } }",
+    "@keyframes pair-status-in { from { opacity: 0; } to { opacity: 1; } }",
   ]) {
     assert.ok(cssSrc.includes(s), "app.css missing pair-status contract: " + s);
   }

@@ -698,7 +698,7 @@ assert.ok(!/id="routine-proactive-enabled"[^>]*\bchecked/.test(tmHtml), "cold de
 assert.ok(tmHtml.includes('name="morning_brief_at" value="09:00"'), "morning default time 09:00");
 assert.ok(tmHtml.includes('name="weekly_review_day"') && tmHtml.includes('<option value="mon" selected>'), "weekly default weekday mon");
 assert.ok(tmHtml.includes('name="stale_follow_at" value="17:30"'), "stale default time 17:30");
-assert.ok(tmHtml.includes('name="proactive_checkin_interval"') && tmHtml.includes('<option value="3" selected>'), "proactive default interval 3h");
+assert.ok(tmHtml.includes('name="proactive_checkin_interval"') && tmHtml.includes('<option value="4" selected>'), "proactive default interval 4h");
 assert.ok(tmHtml.includes('name="proactive_checkin_start" value="09:00"') && tmHtml.includes('name="proactive_checkin_end" value="22:00"'), "proactive default window 09:00-22:00");
 
 // Populated routines must reflect persisted enabled/time/day/window/interval/prompt state.

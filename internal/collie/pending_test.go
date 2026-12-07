@@ -370,13 +370,12 @@ func TestReplyCheckPersistencePendingAndFourResolutions(t *testing.T) {
 	// offline actions (login re-test, approval continuation) to a one-tap --opt button
 	// that clears the todo and wakes the router.
 	for _, want := range []string{
-		"Plain updates, finished deliverables, reports, or FYIs: pass neither `--opt` nor `--check`",
-		"`--check` (never with `--opt`) only for a pure offline finish needing no",
-		"follow-up from you (replying to someone else, closing an external matter alone)",
-		"still needs you to verify or push the next step",
-		`button labeled "Done — check/continue"`,
+		"neither `--opt` nor `--check`",
+		"`--check` (exclusive with `--opt`)",
+		"pure offline wrap-ups",
+		"verify/continue",
+		`"Done — check/continue"`,
 		"(「已办好，继续」)",
-		"one tap clears the todo and wakes you to take over",
 	} {
 		if !strings.Contains(routerDoc, want) {
 			t.Fatalf("routerDoc missing --check/--opt follow-up guidance %q", want)

@@ -464,7 +464,7 @@ func (sp *Super) checkHandoverAt(ctx context.Context, live map[string]liveAgent,
 	}
 	at := sp.rotateAtLocked()
 	paused := sp.st.Settings.Paused
-	hubUpdating := sp.hubUpdating || sp.hubRestartWaiters > 0
+	hubUpdating := sp.isHubUpdatingLocked()
 	launched, asked := sp.routerLaunchAt, sp.routerAskedAt
 	eff := sp.effectiveRouterSettingsLocked()
 	pending := sp.routerPendingLocked(a.Kind, eff)
@@ -601,7 +601,7 @@ func (sp *Super) maybeRotateIdleColdRouter(ctx context.Context, live map[string]
 	sp.mu.Lock()
 	routerKind := sp.st.Settings.RouterKind
 	at := sp.rotateAtLocked()
-	if at <= 0 || sp.st.Settings.Paused || sp.hubUpdating || sp.hubRestartWaiters > 0 || sp.handover != nil || sp.dream != nil ||
+	if at <= 0 || sp.st.Settings.Paused || sp.isHubUpdatingLocked() || sp.handover != nil || sp.dream != nil ||
 		sp.routerLaunching || sp.routerRetrying || !sp.routerAskedAt.IsZero() || len(sp.routerPendingAck) > 0 {
 		sp.mu.Unlock()
 		return false
@@ -642,7 +642,7 @@ func (sp *Super) maybeRotateIdleColdRouter(ctx context.Context, live map[string]
 	sp.routerUsage = u
 	if (!launched.IsZero() && now.Sub(launched) < policy.ttl) ||
 		!shouldRotateIdleColdCacheWithBaseline(kind, u, at, idleDur, claudeCfg, declaredTTL, baseline) ||
-		sp.st.Settings.Paused || sp.hubUpdating || sp.hubRestartWaiters > 0 || sp.handover != nil || sp.dream != nil || sp.routerLaunching {
+		sp.st.Settings.Paused || sp.isHubUpdatingLocked() || sp.handover != nil || sp.dream != nil || sp.routerLaunching {
 		sp.mu.Unlock()
 		return false
 	}
@@ -755,7 +755,7 @@ func (sp *Super) handoverPrompt(u ctxUsage) string {
 	}
 	return fmt.Sprintf(`[collie] Handover. Your context window is %s, so Collie will restart you in a fresh session as soon as you finish this. Nothing from this conversation carries over except %s (layout in ROUTER.md), so bring it up to date now:
 - instructions.md: every standing instruction or preference the human gave; merge duplicates.
-- tasks/: skip one-off single-worker jobs (%s list is the live source of truth); keep only ≤1 KB pointer files (goal, worker/timer pointers, next step) for multi-step work or items waiting on the human, external replies, or a timer. Put umbrella plans/queues in notes/<topic>.md or okr.md, and move finished ones to tasks/done/ (the hub maintains tasks/index.md automatically).
+- tasks/: skip one-off single-worker jobs (%s list is the live source of truth); keep only ≤1 KB pointer files (goal, worker/timer pointers, next step) for multi-step work or items waiting on the human, external replies, or a timer. Put umbrella plans/queues in notes/<topic>.md or okr.md. Move a task to tasks/done/ ONLY with clear closure evidence — NEVER archive tasks whose worker is running or recently hibernated awaiting human decision, still in read-only triage/diagnosis/proposal phase, holding an unresolved pending decision card, or tied to an enabled timer (when in doubt, keep open; the hub maintains tasks/index.md automatically).
 - notes/: what you learned that will matter later; keep notes/index.md in step.
 Keep the up-front files (instructions.md, notes/index.md, tasks/index.md) under ~%d KB together, and keep open tasks ≤1.5 KB and main notes ≤10 KB.%s
 This turn is for the files alone: edit them, then stop. Your next session handles the human and the workers.`, sizeDesc, memRef, sp.cliBin(), upFrontBudget/1024, func() string {
@@ -792,7 +792,7 @@ func (sp *Super) RequestHandover(ctx context.Context) (int, error) {
 	case sp.dream != nil:
 		sp.mu.Unlock()
 		return 0, ErrHandoverInProgress
-	case sp.hubUpdating || sp.hubRestartWaiters > 0:
+	case sp.isHubUpdatingLocked():
 		sp.mu.Unlock()
 		return 0, ErrHandoverHubUpdating
 	}
@@ -816,6 +816,21 @@ func (sp *Super) RequestHandover(ctx context.Context) (int, error) {
 	hNew := &handover{at: time.Now(), kind: kind, session: sess, pane: a.Pane, pct: u.Pct()}
 	sp.mu.Lock()
 	sp.handover = hNew
+	// The old router was verified idle/done and has accepted handover: mark its
+	// already-delivered turn triggers handled and clear active turn state so
+	// finishHandover -> RestartRouter never re-queues or re-delivers them.
+	if len(sp.routerTurnTriggers) > 0 {
+		sp.markRouterTriggersHandledLocked(sp.routerTurnTriggers, sp.now())
+	}
+	sp.routerAskedAt = time.Time{}
+	sp.routerAskedChat = false
+	sp.routerTurnTriggers = nil
+	sp.routerTurnDeliverAfter = nil
+	sp.routerTurnPane = ""
+	sp.routerTurnSession = ""
+	sp.routerTurnPreUserCnt = 0
+	sp.routerPendingAck = nil
+	sp.clearActiveTurnCheckpointLocked()
 	sp.addSilentEntryLocked("event", mainThread, fmt.Sprintf("Collie 的上下文用了 %d%%，正在把要记住的事写进记忆，马上换一个新会话", u.Pct()), "", "info")
 	sp.mu.Unlock()
 	sp.setActiveHandover(hNew)
@@ -866,6 +881,7 @@ func (sp *Super) retireSupersededHandover(ctx context.Context, h *handover, cano
 	}
 	sp.mu.Unlock()
 	sp.clearActiveHandover()
+	sp.notifyPendingUpdateWake()
 	log.Printf("handover: retired superseded handover pane=%s session=%s in favor of canonical pane=%s session=%s", h.pane, h.session, canonical.Pane, canonical.Session)
 }
 
@@ -905,4 +921,5 @@ func (sp *Super) finishHandover(ctx context.Context, h *handover) {
 	sp.addSilentEntryLocked("event", mainThread, msg, histRef, "info")
 	sp.mu.Unlock()
 	sp.clearActiveHandover()
+	sp.notifyPendingUpdateWake()
 }

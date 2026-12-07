@@ -21,6 +21,8 @@
   --q-ring-track: #deded9;
   --q-ring-fill: #55554f;
   --q-ring-fill-hover: #111111;
+  --q-fallback-ring: #82827c;
+  --q-fallback-track: #e6e6e1;
   --q-muted-ring: #9a9a94;
   --q-muted-fg: #73736d;
   --q-muted-sub: #8a8a84;
@@ -42,6 +44,8 @@
     --q-ring-track: #303038;
     --q-ring-fill: #9b9b95;
     --q-ring-fill-hover: #ededeb;
+    --q-fallback-ring: #767670;
+    --q-fallback-track: #28282f;
     --q-muted-ring: #6f6f6a;
     --q-muted-fg: #8f8f89;
     --q-muted-sub: #767670;
@@ -63,6 +67,8 @@
   --q-ring-track: #303038;
   --q-ring-fill: #9b9b95;
   --q-ring-fill-hover: #ededeb;
+  --q-fallback-ring: #767670;
+  --q-fallback-track: #28282f;
   --q-muted-ring: #6f6f6a;
   --q-muted-fg: #8f8f89;
   --q-muted-sub: #767670;
@@ -73,6 +79,8 @@
   :root,
   :root[data-theme="light"],
   :root[data-theme="dark"] {
+    --q-fallback-ring: var(--fg-2);
+    --q-fallback-track: var(--q-ring-track);
     --q-muted-ring: var(--fg-2);
     --q-muted-fg: var(--fg-2);
     --q-muted-sub: var(--fg-2);
@@ -85,6 +93,10 @@
 }
 .sr-quota-btn {
   anchor-name: --quota-anchor-rail;
+}
+.sf-quota-btn[hidden],
+.sr-quota-btn[hidden] {
+  display: none;
 }
 
 .sf-quota-btn[aria-expanded="true"] {
@@ -105,10 +117,10 @@
   --ring-stroke: 2.1px;
 }
 
-.sf-quota-btn:hover .q-ring:not(.is-low):not(.is-exhausted):not(.is-unknown),
-.sr-quota-btn:hover .q-ring:not(.is-low):not(.is-exhausted):not(.is-unknown),
-.sf-quota-btn[aria-expanded="true"] .q-ring:not(.is-low):not(.is-exhausted):not(.is-unknown),
-.sr-quota-btn[aria-expanded="true"] .q-ring:not(.is-low):not(.is-exhausted):not(.is-unknown) {
+.sf-quota-btn:hover .q-ring:not(.is-low):not(.is-exhausted):not(.is-unknown):not(.is-fallback),
+.sr-quota-btn:hover .q-ring:not(.is-low):not(.is-exhausted):not(.is-unknown):not(.is-fallback),
+.sf-quota-btn[aria-expanded="true"] .q-ring:not(.is-low):not(.is-exhausted):not(.is-unknown):not(.is-fallback),
+.sr-quota-btn[aria-expanded="true"] .q-ring:not(.is-low):not(.is-exhausted):not(.is-unknown):not(.is-fallback) {
   --fill: var(--q-ring-fill-hover);
 }
 
@@ -165,7 +177,8 @@
   color: var(--q-danger);
   font-weight: 550;
 }
-.menu .hm-sub.is-muted {
+.menu .hm-sub.is-muted,
+.menu .hm-sub.is-fallback {
   color: var(--q-muted-fg);
   font-weight: 400;
 }
@@ -250,7 +263,7 @@ progress.q-ring.is-exhausted {
   --fill: var(--q-danger);
   --track: color-mix(in srgb, var(--q-danger) 42%, transparent);
 }
-.q-ring-box:has(> progress.q-ring.is-exhausted)::after {
+.q-ring-box:has(> progress.q-ring.is-exhausted:not(.is-fallback))::after {
   content: "";
   position: absolute;
   width: 4px;
@@ -258,6 +271,16 @@ progress.q-ring.is-exhausted {
   border-radius: 50%;
   background: var(--q-danger);
   pointer-events: none;
+}
+progress.q-ring.is-fallback {
+  --fill: var(--q-fallback-ring);
+  --track: var(--q-fallback-track);
+}
+.sf-quota-btn:hover .q-ring.is-fallback,
+.sr-quota-btn:hover .q-ring.is-fallback,
+.sf-quota-btn[aria-expanded="true"] .q-ring.is-fallback,
+.sr-quota-btn[aria-expanded="true"] .q-ring.is-fallback {
+  --fill: var(--q-ring-fill);
 }
 progress.q-ring.is-unknown {
   background: none;
@@ -293,6 +316,12 @@ progress.q-ring.is-unavailable {
     forced-color-adjust: none;
     --fill: CanvasText;
     --track: Canvas;
+  }
+  progress.q-ring.is-fallback {
+    --fill: GrayText;
+    --track: Canvas;
+    outline: 1px solid GrayText;
+    outline-offset: -1px;
   }
   progress.q-ring.is-unknown,
   progress.q-ring.is-unavailable {

@@ -51,6 +51,8 @@ const (
 	quotaRemoteFetchTimeout   = 8 * time.Second
 	quotaRemoteRefreshTimeout = 60 * time.Second
 	quotaCursorConsoleURL     = "https://cursor.com/settings"
+	quotaRecentWorkerWindow   = 7 * 24 * time.Hour
+	quotaRecentWorkerMaxItems = 64
 )
 
 var quotaAgentOrder = []string{"agy", "codex", "claude", "cursor"}
@@ -60,14 +62,28 @@ var quotaAgentOrder = []string{"agy", "codex", "claude", "cursor"}
 // When queried with ?machine=all on a hub, Machines contains one grouped entry
 // per online machine (local hub first, followed by connected remote nodes).
 type QuotaSnapshot struct {
-	UpdatedAt          string           `json:"updated_at,omitempty"`
-	Stale              bool             `json:"stale,omitempty"`
-	Refreshing         bool             `json:"refreshing,omitempty"`
-	RefreshCooldownSec int              `json:"refresh_cooldown_sec,omitempty"`
-	Agents             []AgentQuota     `json:"agents"`
-	Machines           []MachineQuota   `json:"machines,omitempty"`
-	TokenUsage         *QuotaTokenUsage `json:"token_usage,omitempty"`
-	UsageLink          *QuotaUsageLink  `json:"usage_link,omitempty"`
+	UpdatedAt          string             `json:"updated_at,omitempty"`
+	Stale              bool               `json:"stale,omitempty"`
+	Refreshing         bool               `json:"refreshing,omitempty"`
+	RefreshCooldownSec int                `json:"refresh_cooldown_sec,omitempty"`
+	Agents             []AgentQuota       `json:"agents"`
+	Machines           []MachineQuota     `json:"machines,omitempty"`
+	TokenUsage         *QuotaTokenUsage   `json:"token_usage,omitempty"`
+	UsageLink          *QuotaUsageLink    `json:"usage_link,omitempty"`
+	RecentWorkerUsage  []QuotaWorkerUsage `json:"recent_worker_usage,omitempty"`
+}
+
+// QuotaWorkerUsage summarizes recent worker dispatch frequency for a single
+// (machine, kind, quota_kind, model) tuple within the trailing 7-day window.
+// Clients use it to prioritize the most frequently used live quota pool when
+// the active router engine exposes no rolling quota of its own.
+type QuotaWorkerUsage struct {
+	Kind       string `json:"kind"`
+	QuotaKind  string `json:"quota_kind,omitempty"`
+	Model      string `json:"model,omitempty"`
+	Machine    string `json:"machine,omitempty"`
+	Count      int    `json:"count"`
+	LastUsedAt string `json:"last_used_at,omitempty"`
 }
 
 // MachineQuota groups one machine's subscription quota snapshot so multi-machine
@@ -396,6 +412,7 @@ func (s *Server) getQuota(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snap := qm.Get(r.Context(), syncMode)
+	s.attachRecentWorkerUsage(&snap, qm.nowTime())
 	writeJSON(w, 200, snap)
 }
 
@@ -411,6 +428,7 @@ func (s *Server) refreshQuota(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snap := qm.Refresh(r.Context())
+	s.attachRecentWorkerUsage(&snap, qm.nowTime())
 	writeJSON(w, 200, snap)
 }
 
@@ -506,7 +524,7 @@ func (s *Server) collectAllMachinesQuota(ctx context.Context, refresh, syncMode 
 		}
 	}
 
-	return QuotaSnapshot{
+	snap := QuotaSnapshot{
 		UpdatedAt:          mergedUpdated,
 		Stale:              anyStale,
 		Refreshing:         anyRefreshing,
@@ -516,6 +534,8 @@ func (s *Server) collectAllMachinesQuota(ctx context.Context, refresh, syncMode 
 		TokenUsage:         mergeQuotaTokenUsage(tokenUsageParts...),
 		UsageLink:          cloneQuotaUsageLink(localSnap.UsageLink),
 	}
+	s.attachRecentWorkerUsage(&snap, qm.nowTime())
+	return snap
 }
 
 func (s *Server) fetchRemoteMachineQuota(ctx context.Context, m Machine, refresh, syncMode bool) MachineQuota {
@@ -593,6 +613,201 @@ func (s *Server) onWorkerSettledQuota(kind string) {
 		return
 	}
 	s.quota.OnWorkerSettled(kind)
+}
+
+func (s *Server) notifyQuotaWorkerUsage() {
+	if s == nil || s.quota == nil {
+		return
+	}
+	s.quota.notifyAsync()
+}
+
+func workerRecentUsageTime(w *Worker) time.Time {
+	if w == nil {
+		return time.Time{}
+	}
+	last := w.CreatedAt
+	if w.ReportAt.After(last) {
+		last = w.ReportAt
+	}
+	if w.EndedAt.After(last) {
+		last = w.EndedAt
+	}
+	if w.IdleSince != nil && w.IdleSince.After(last) {
+		last = *w.IdleSince
+	}
+	return last
+}
+
+// collectRecentWorkerUsage aggregates persisted workers active within the
+// trailing 7-day window by (machine, kind, quota_kind, model) for fallback
+// quota ring prioritization.
+func (s *Server) collectRecentWorkerUsage(now time.Time) []QuotaWorkerUsage {
+	if s == nil || s.sup == nil {
+		return nil
+	}
+	sp := s.sup
+	type rawSample struct {
+		rawKind string
+		model   string
+		machine string
+		lastAt  time.Time
+	}
+
+	sp.mu.Lock()
+	if sp.st == nil || len(sp.st.Workers) == 0 {
+		sp.mu.Unlock()
+		return nil
+	}
+	if now.IsZero() {
+		now = sp.now()
+	}
+	cutoff := now.Add(-quotaRecentWorkerWindow)
+	overrides := cloneEngineOverrides(sp.st.Settings.EngineOverrides)
+	samples := make([]rawSample, 0, len(sp.st.Workers))
+	for _, w := range sp.st.Workers {
+		if w == nil || w.StartupFailed {
+			continue
+		}
+		rawKind := strings.TrimSpace(w.Kind)
+		if rawKind == "" || strings.EqualFold(rawKind, "shell") {
+			continue
+		}
+		lastAt := workerRecentUsageTime(w)
+		if lastAt.IsZero() || lastAt.Before(cutoff) {
+			continue
+		}
+		model, _, _ := resolveWorkerEffectiveRun(w)
+		samples = append(samples, rawSample{
+			rawKind: rawKind,
+			model:   strings.TrimSpace(model),
+			machine: strings.TrimSpace(w.Machine),
+			lastAt:  lastAt,
+		})
+	}
+	sp.mu.Unlock()
+
+	if len(samples) == 0 {
+		return nil
+	}
+
+	type aggKey struct {
+		machine   string
+		kind      string
+		quotaKind string
+		modelLow  string
+	}
+	type aggVal struct {
+		kind      string
+		quotaKind string
+		model     string
+		machine   string
+		count     int
+		lastAt    time.Time
+	}
+
+	qkCache := map[string]string{}
+	resolveLocalQuotaKind := func(rawKind string) string {
+		key := strings.ToLower(strings.TrimSpace(rawKind))
+		if qk, ok := qkCache[key]; ok {
+			return qk
+		}
+		qk := s.resolveRouterQuotaKind(rawKind, overrides)
+		qkCache[key] = qk
+		return qk
+	}
+
+	byKey := make(map[aggKey]*aggVal, len(samples))
+	for _, sm := range samples {
+		kind := normalizeQuotaKind(sm.rawKind)
+		if kind == "" {
+			continue
+		}
+		quotaKind := ""
+		if sm.machine == "" {
+			if qk := resolveLocalQuotaKind(sm.rawKind); qk != "" && qk != kind {
+				quotaKind = qk
+			}
+		}
+		k := aggKey{
+			machine:   sm.machine,
+			kind:      kind,
+			quotaKind: quotaKind,
+			modelLow:  strings.ToLower(sm.model),
+		}
+		cur := byKey[k]
+		if cur == nil {
+			byKey[k] = &aggVal{
+				kind:      kind,
+				quotaKind: quotaKind,
+				model:     sm.model,
+				machine:   sm.machine,
+				count:     1,
+				lastAt:    sm.lastAt,
+			}
+			continue
+		}
+		cur.count++
+		if sm.lastAt.After(cur.lastAt) {
+			cur.lastAt = sm.lastAt
+			if sm.model != "" {
+				cur.model = sm.model
+			}
+		}
+	}
+
+	if len(byKey) == 0 {
+		return nil
+	}
+	vals := make([]*aggVal, 0, len(byKey))
+	for _, v := range byKey {
+		vals = append(vals, v)
+	}
+	sort.Slice(vals, func(i, j int) bool {
+		a, b := vals[i], vals[j]
+		if a.count != b.count {
+			return a.count > b.count
+		}
+		if !a.lastAt.Equal(b.lastAt) {
+			return a.lastAt.After(b.lastAt)
+		}
+		aLocal, bLocal := a.machine == "", b.machine == ""
+		if aLocal != bLocal {
+			return aLocal
+		}
+		if a.machine != b.machine {
+			return a.machine < b.machine
+		}
+		if a.kind != b.kind {
+			return a.kind < b.kind
+		}
+		if a.quotaKind != b.quotaKind {
+			return a.quotaKind < b.quotaKind
+		}
+		return a.model < b.model
+	})
+	if len(vals) > quotaRecentWorkerMaxItems {
+		vals = vals[:quotaRecentWorkerMaxItems]
+	}
+	out := make([]QuotaWorkerUsage, len(vals))
+	for i, v := range vals {
+		out[i] = QuotaWorkerUsage{
+			Kind:       v.kind,
+			QuotaKind:  v.quotaKind,
+			Model:      v.model,
+			Machine:    v.machine,
+			Count:      v.count,
+			LastUsedAt: v.lastAt.UTC().Format(time.RFC3339),
+		}
+	}
+	return out
+}
+
+func (s *Server) attachRecentWorkerUsage(snap *QuotaSnapshot, now time.Time) {
+	if s == nil || snap == nil {
+		return
+	}
+	snap.RecentWorkerUsage = s.collectRecentWorkerUsage(now)
 }
 
 // subscribe returns a channel notified whenever the cached quota snapshot changes.

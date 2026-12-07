@@ -19,7 +19,11 @@ const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 
 // 1) Static HTML & CSS contracts for v0.2.94
 // 1a) #super-working aligns identically with #super-thread in wide notebook mode and mobile
-assert.ok(cssSrc.includes("#v-collie.has-notes .thread,\n  #v-collie.has-notes .working-row"), "working-row must share exact padding with .thread under #v-collie.has-notes");
+assert.ok(
+  cssSrc.includes("#v-collie.has-notes.is-collie-gliding .thread,\n  #v-collie.has-notes.is-collie-gliding .working-row")
+    && cssSrc.includes("#v-collie.has-notes:not(.is-collie-gliding) .thread,\n  #v-collie.has-notes:not(.is-collie-gliding) .working-row"),
+  "working-row must share exact shift/alignment with .thread under #v-collie.has-notes",
+);
 assert.ok(cssSrc.includes(".working-row { padding: 0 16px 18px; }"), "mobile working-row must match mobile .thread 16px side padding");
 
 // 1b) Top bar has neither 22px fog veil nor 1px scrolled bottom hairline (seamless header into chat stream)

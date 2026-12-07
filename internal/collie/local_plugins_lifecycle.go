@@ -39,7 +39,7 @@ func (m *LocalPluginManager) Update(ctx context.Context, id string, req LocalPlu
 			}
 		}
 
-		pvResp, err := m.createPreview(ctx, src, ref, it.id, it.meta.Subpath)
+		pvResp, st, stagedSrc, err := m.createPreviewDetailed(ctx, src, ref, it.id, it.meta.Subpath)
 		if err != nil {
 			if strings.TrimSpace(req.Source) == "" && strings.TrimSpace(req.Ref) == "" {
 				m.recordPluginUpdateCheckError(it, err.Error())
@@ -49,7 +49,8 @@ func (m *LocalPluginManager) Update(ctx context.Context, id string, req LocalPlu
 		}
 		mf := pvResp.Plugins[0]
 		diff := mf.Diff
-		hasUpdate := pluginHasUpdate(it, &mf, pvResp.Commit, diff)
+		subCmp := m.buildPluginSubpathCompare(ctx, it, st, stagedSrc)
+		hasUpdate := pluginHasUpdate(it, &mf, pvResp.Commit, diff, subCmp)
 		if reqSource := strings.TrimSpace(req.Source); reqSource != "" {
 			if _, normSrc, verr := validateSourceURLOrPath(reqSource, m.home); verr == nil {
 				if !it.meta.Managed || strings.TrimSpace(it.meta.Source) != normSrc {
@@ -61,7 +62,7 @@ func (m *LocalPluginManager) Update(ctx context.Context, id string, req LocalPlu
 			hasUpdate = true
 		}
 		if strings.TrimSpace(req.Source) == "" && strings.TrimSpace(req.Ref) == "" {
-			m.recordPluginUpdateCheckSuccess(it, mf.Version, pvResp.Commit, hasUpdate)
+			m.recordPluginUpdateCheckResult(it, mf.Version, pvResp.Commit, hasUpdate, subCmp.subpath != "")
 			m.refreshSummaryIfChanged()
 		}
 		return LocalPluginUpdateResponse{
@@ -299,15 +300,17 @@ func (m *LocalPluginManager) previewUpdateAll(ctx context.Context) (LocalPluginB
 				continue
 			}
 
+			m.populateStagedSubpathState(ctx, stagedSrc, st)
 			mf := m.buildPreviewManifest(st, it)
 			diff := mf.Diff
-			hasUpd := pluginHasUpdate(it, &mf, stagedSrc.commit, diff)
+			subCmp := m.buildPluginSubpathCompare(ctx, it, st, stagedSrc)
+			hasUpd := pluginHasUpdate(it, &mf, stagedSrc.commit, diff, subCmp)
 			items[idx].LatestVersion = mf.Version
 			items[idx].Subpath = st.subpath
 			items[idx].HasUpdate = hasUpd
 			items[idx].Manifest = &mf
 			items[idx].Diff = diff
-			m.recordPluginUpdateCheckSuccess(it, mf.Version, stagedSrc.commit, hasUpd)
+			m.recordPluginUpdateCheckResult(it, mf.Version, stagedSrc.commit, hasUpd, subCmp.subpath != "")
 			if hasUpd {
 				items[idx].Status = "update_available"
 				sourceKeyByID[it.id] = key

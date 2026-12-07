@@ -457,7 +457,7 @@ func TestSilentWorkerGuardP1DetectAsShowAndHibernateActiveTime(t *testing.T) {
 	})
 
 	t.Run("worker_gc_hibernation_preserves_last_active_time_for_show", func(t *testing.T) {
-		now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+		now := time.Now().UTC().Truncate(time.Second)
 		createdAt := now.Add(-5 * time.Hour)
 		lastActiveAt := now.Add(-150 * time.Minute) // 2h30m ago
 
@@ -509,7 +509,7 @@ func TestSilentWorkerGuardP1DetectAsShowAndHibernateActiveTime(t *testing.T) {
 // and keeps reported workers transitioning to "done" cleanly.
 func TestSilentWorkerGuardP2HibernateUnreportedNotDone(t *testing.T) {
 	resetHistoryForTest(t)
-	now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	oldIdle := now.Add(-150 * time.Minute)
 	repAt := now.Add(-155 * time.Minute)
 
@@ -520,6 +520,7 @@ func TestSilentWorkerGuardP2HibernateUnreportedNotDone(t *testing.T) {
 		{name: "wk-reported", paneID: "w2:p1", wsID: "w2", kind: "claude", status: "done", cwd: "/tmp/p", sess: "s-rep", screen: "> "},
 	}}
 	srv, sp := newWorkerGCTestEnv(t, local, nil)
+	sp.nowFn = func() time.Time { return now }
 	sp.st.Settings.WorkerMaxLivePerMachine = -1
 	sp.st.Workers["wk-unreported"] = &Worker{
 		Name: "wk-unreported", Kind: "claude", Cwd: "/tmp/p", Task: "never reported",

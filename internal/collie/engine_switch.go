@@ -376,7 +376,7 @@ func (sp *Super) handoverPreflight(ctx context.Context) error {
 	case sp.handover != nil, sp.dream != nil:
 		sp.mu.Unlock()
 		return ErrHandoverInProgress
-	case sp.hubUpdating:
+	case sp.isHubUpdatingLocked():
 		sp.mu.Unlock()
 		return ErrHandoverHubUpdating
 	}

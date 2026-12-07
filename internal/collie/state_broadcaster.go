@@ -49,7 +49,7 @@ func superViewHasEphemeralTTL(v *superView) bool {
 	if v == nil {
 		return false
 	}
-	if v.Router.SilentAck != nil {
+	if v.Router.SilentAck != nil || v.UpdateError != nil {
 		return true
 	}
 	for _, w := range v.Workers {
@@ -67,6 +67,7 @@ type broadcasterRunState struct {
 	lastSuperBuilt   bool
 	lastSuperGen     uint64
 	lastSuperLive    superLiveDigest
+	lastTasksSig     string
 	lastSuperHasTTL  bool
 	lastSuperBuildAt time.Time
 }
@@ -251,6 +252,7 @@ func (b *stateBroadcaster) refresh(ctx context.Context, s *Server, runGen uint64
 		var quotaJSON []byte
 		if qm := s.quotaMgr(); qm != nil {
 			if snap, ok := qm.CachedSnapshot(); ok {
+				s.attachRecentWorkerUsage(&snap, qm.nowTime())
 				quotaJSON, _ = json.Marshal(snap)
 				hasQuota = true
 				b.quotaBuilds.Add(1)
@@ -304,9 +306,10 @@ func (b *stateBroadcaster) refresh(ctx context.Context, s *Server, runGen uint64
 	if s.sup != nil {
 		curGen := s.sup.sseGeneration()
 		curDigest := computeSuperLiveDigest(rs.lastLive)
+		curTasksSig := memoryTasksDirSig(s.sup.memDir())
 		now := s.sup.now()
 		rebuildSuper := kind != refreshTick || !rs.lastSuperBuilt || rs.lastSuperHasTTL ||
-			curGen != rs.lastSuperGen || curDigest != rs.lastSuperLive ||
+			curGen != rs.lastSuperGen || curDigest != rs.lastSuperLive || curTasksSig != rs.lastTasksSig ||
 			now.Sub(rs.lastSuperBuildAt) >= superResyncInterval || now.Before(rs.lastSuperBuildAt)
 		if rebuildSuper {
 			sv := s.superStateWithLive(rs.lastLive)
@@ -315,6 +318,7 @@ func (b *stateBroadcaster) refresh(ctx context.Context, s *Server, runGen uint64
 			rs.lastSuperBuilt = true
 			rs.lastSuperGen = curGen
 			rs.lastSuperLive = curDigest
+			rs.lastTasksSig = sv.TasksSig
 			rs.lastSuperHasTTL = superViewHasEphemeralTTL(&sv)
 			rs.lastSuperBuildAt = now
 			b.superBuilds.Add(1)
@@ -325,6 +329,7 @@ func (b *stateBroadcaster) refresh(ctx context.Context, s *Server, runGen uint64
 	if kind == refreshFull {
 		if qm := s.quotaMgr(); qm != nil {
 			if snap, ok := qm.CachedSnapshot(); ok {
+				s.attachRecentWorkerUsage(&snap, qm.nowTime())
 				quotaJSON, _ = json.Marshal(snap)
 				hasQuota = true
 				b.quotaBuilds.Add(1)

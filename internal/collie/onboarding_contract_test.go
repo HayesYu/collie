@@ -248,10 +248,11 @@ func TestWebOnboardingStyleAContracts(t *testing.T) {
   assert.equal(I.D.en["collie.onb.launchStarting"], "Starting…");
   assert.equal(I.D.zh["collie.onb.readyPrefix"], "Collie 已就绪");
   assert.equal(I.D.zh["collie.onb.idea1Prompt"], "帮我同时做两件事：一边看当前项目最近的改动和未解决的报错，一边查一下待办里今天最紧要的事项，两路做完合一份简短结论给我。");
-  assert.equal(I.D.zh["collie.onb.idea2Prompt"], "帮我打开每天早上 9 点的 30 秒晨报：只汇总还在推进的事、刚做完的结论和需要我拍板的项，没事就别打扰我。");
+  assert.equal(I.D.zh["collie.onb.idea2Prompt"], "帮我设一个 30 分钟后的提醒：到时候检查一下当前项目里还在跑的任务或未提交的改动，有需要处理的直接提醒我，没事就静默跳过。");
   assert.equal(I.D.zh["collie.onb.idea3Prompt"], "记住两条我的习惯，写进长期记忆：以后汇报先给结论再给细节；改完代码先自己跑验证，没把握的改动先问我再动手。");
   assert.equal(I.D.zh["collie.onb.composer.pick"], "选好引擎并启动后，即可在这里直接对话…");
   assert.ok(I.D.en["collie.onb.idea1Prompt"].includes("two checks in parallel"), "en idea1 prompt must match approved parallel-check intent");
+  assert.ok(I.D.en["collie.onb.idea2Prompt"].includes("in 30 minutes") && !/morning brief/i.test(I.D.en["collie.onb.idea2Prompt"]), "en idea2 prompt must be an on-demand reminder that does not collide with default morning brief");
   // #t16878: the zero-CLI subtitle must point out desktop App != CLI in both
   // locales, and the desktop-probe / no-command guide copies must be pinned.
   assert.ok(I.D.zh["collie.onb.noneSub"].includes("桌面端 App")
@@ -540,7 +541,7 @@ func TestWebOnboardingStyleAContracts(t *testing.T) {
     assert.equal((html.match(/class="idea-btn"/g) || []).length, 3, "must render exactly 3 idea buttons");
     assert.ok(html.indexOf("idea-btn-arrow") < 0, "ready idea buttons must not render the trailing arrow");
     assert.ok(html.indexOf(READY_ONB ? "帮我同时做两件事" : "") >= 0, "idea1 prompt");
-    assert.ok(html.indexOf("帮我打开每天早上 9 点的 30 秒晨报") >= 0, "idea2 prompt");
+    assert.ok(html.indexOf("帮我设一个 30 分钟后的提醒") >= 0, "idea2 prompt");
     assert.ok(html.indexOf("记住两条我的习惯，写进长期记忆") >= 0, "idea3 prompt");
     assert.equal(h.getEl("#super-input").disabled, false, "ready composer must stay enabled");
     assert.ok(!h.getEl("#super-input").dataset.onbGated, "ready composer must not carry the gate marker");

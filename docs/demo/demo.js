@@ -747,10 +747,10 @@
     policies: [{ source: "chat", action: "respond" }, { source: "github", action: "candidate" }, { source: "timer", action: "respond" }],
     settings: {
       router_kind: "claude", router_model: "sonnet", router_fallback_kind: "", router_fallback_model: "", worker_model: "", worker_effort: "", worker_kind: "codex", worker_cwd: "~/code", worker_machine: "", notify_level: "normal", default_web_plugin: "", stall_minutes: 20, reply_chars: 400, rotate_pct: 70, dream_at: "04:00", ask_permissions: false,
-      morning_brief: { enabled: false, at: "09:00" },
-      weekly_review: { enabled: false, day: "mon", at: "09:00" },
-      stale_follow: { enabled: false, at: "17:30" },
-      proactive_checkin: { enabled: false, start_at: "09:00", end_at: "22:00", interval_hours: 3 },
+      morning_brief: { enabled: true, at: "09:00" },
+      weekly_review: { enabled: true, day: "mon", at: "09:00" },
+      stale_follow: { enabled: true, at: "17:30" },
+      proactive_checkin: { enabled: true, start_at: "09:00", end_at: "22:00", interval_hours: 4 },
     },
   };
   const models = {
@@ -1212,10 +1212,70 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     return {
       date: today,
       tasks: [
-        { id: "v1.4-release", title: "v1.4 发布与 /orders 分页修复", note: "fix-flaky-test 已定位，待开 PR", tone: "live", worker: "fix-flaky-test", path: "tasks/v1.4-release.md", file_path: "~/.collie/router/memory/tasks/v1.4-release.md" },
-        { id: "migrations-cleanup", title: "旧回滚脚本处理待拍板", note: "等待你确认归档或删除", tone: "attn", entry_id: entries[5]?.id || "" },
-        { id: "mobile-lcp", title: "手机端首屏 LCP 与资源瀑布图", note: "排在分页索引上线后启动", tone: "idle", path: "tasks/mobile-lcp.md", file_path: "~/.collie/router/memory/tasks/mobile-lcp.md" },
-        { id: "dark-mode", title: "首页暗色模式适配", note: "claude-1 在 macbook 编写 Header 切换", tone: "live", worker: "claude-1" },
+        {
+          id: "v1.4-release",
+          kind: "task",
+          title: "v1.4 发布与 /orders 分页修复",
+          note: "fix-flaky-test 已定位，待开 PR",
+          tone: "active",
+          worker: "fix-flaky-test",
+          workers: [{ name: "fix-flaky-test", label: "分页修复", status: "working" }],
+          phases: [
+            { text: "复现同秒订单游标抖动", status: "done" },
+            { text: "补齐复合排序键与索引", status: "done" },
+            { text: "跑通 200 轮并发压测回归", status: "doing" },
+          ],
+          progress_done: 2,
+          progress_in_progress: 1,
+          progress_total: 3,
+          path: "tasks/v1.4-release.md",
+          file_path: "~/.collie/router/memory/tasks/v1.4-release.md",
+        },
+        {
+          id: "migrations-cleanup",
+          kind: "task",
+          title: "旧回滚脚本处理待拍板",
+          note: "等待你确认归档或删除",
+          tone: "attn",
+          entry_id: entries[5]?.id || "",
+          phases: [
+            { text: "核对 v1.3 遗留迁移脚本清单", status: "doing" },
+            { text: "归档或清理过期回滚文件", status: "todo" },
+            { text: "复跑空库初始化检查", status: "todo" },
+          ],
+          progress_done: 0,
+          progress_in_progress: 1,
+          progress_total: 3,
+          path: "tasks/migrations-cleanup.md",
+          file_path: "~/.collie/router/memory/tasks/migrations-cleanup.md",
+        },
+        {
+          id: "mobile-lcp",
+          kind: "task",
+          title: "手机端首屏 LCP 与资源瀑布图",
+          note: "排在分页索引上线后启动",
+          tone: "idle",
+          phases: [
+            { text: "采集首屏关键资源瀑布图", status: "done" },
+            { text: "折叠区图片统一延迟加载", status: "todo" },
+            { text: "复测 390px 弱网首屏耗时", status: "todo" },
+            { text: "合并指标对比报告", status: "todo" },
+          ],
+          progress_done: 1,
+          progress_total: 4,
+          path: "tasks/mobile-lcp.md",
+          file_path: "~/.collie/router/memory/tasks/mobile-lcp.md",
+        },
+        {
+          id: "w:claude-1",
+          kind: "ad_hoc",
+          ad_hoc: true,
+          title: "首页暗色模式切换与移动端顶部安全区适配排查",
+          note: "claude-1 在 macbook 编写 Header 切换",
+          tone: "active",
+          worker: "claude-1",
+          workers: [{ name: "claude-1", label: "首页暗色模式适配", status: "working" }],
+        },
       ],
       plans: [o1Items[0], o1Items[1], o1Items[2], o2Items[0], o2Items[1], o1Items[3]],
       okr: {
@@ -1351,9 +1411,11 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     if (p === "/api/super/settings") {
       if (method === "POST") {
         if (body.settings) settings.settings = { ...settings.settings, ...body.settings };
+        if (typeof body.auto_update === "boolean") settings.settings.auto_update = body.auto_update;
         if (body.policies) settings.policies = body.policies;
         pushAll();
       }
+      if (typeof settings.settings.auto_update !== "boolean") settings.settings.auto_update = true;
       return json(settings);
     }
     if (p === "/api/super/router/recover" && method === "POST") {
@@ -2214,14 +2276,45 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       const mDreams = (memory.dreams || []).filter((d) => { const h = hitOf("dreams/" + d.name + "\n" + d.text); if (h) totalHits += h; return h > 0; });
       return json({ query: q.get("q") || "", files: mFiles.slice(0, lim), dreams: mDreams.slice(0, lim), total_files: mFiles.length + mDreams.length, total_hits: totalHits, truncated: mFiles.length + mDreams.length > lim });
     }
+    if (p === "/api/super/memory/task-state" && method === "POST") {
+      const srcPath = String(body.path || "").trim();
+      const target = String(body.state || "").trim().toLowerCase();
+      const mActive = /^tasks\/([^/]+\.md)$/.exec(srcPath);
+      const mDone = /^tasks\/done\/([^/]+\.md)$/.exec(srcPath);
+      const base = (mActive && mActive[1]) || (mDone && mDone[1]) || "";
+      if (!base || /^index\.md$/i.test(base) || (target !== "active" && target !== "done")) {
+        return json({ error: "invalid task state request" }, 400);
+      }
+      const f = (memory.files || []).find((x) => x.name === srcPath);
+      if (!f) return json({ error: "task file not found" }, 404);
+      const curState = mDone ? "done" : "active";
+      if (curState === target) {
+        return json({ ok: true, from: srcPath, path: srcPath, state: target, changed: false, renamed: false });
+      }
+      const dstPrefix = target === "done" ? "tasks/done/" : "tasks/";
+      const stem = base.replace(/\.md$/, "");
+      let candBase = base;
+      for (let n = 2; (memory.files || []).some((x) => x.name === dstPrefix + candBase); n++) {
+        candBase = `${stem}-${n}.md`;
+      }
+      const dstPath = dstPrefix + candBase;
+      f.name = dstPath;
+      f.mod = new Date().toISOString();
+      memory._demoVer = (Number(memory._demoVer) || 1) + 1;
+      memory.up_front = memory.files.filter((x) => x.name === "instructions.md" || x.name === "notes/index.md" || /^tasks\/[^/]+\.md$/.test(x.name)).reduce((s, x) => s + x.size, 0);
+      memory.loaded = memory.up_front + (memory.messages || 0);
+      return json({ ok: true, from: srcPath, path: dstPath, state: target, changed: true, renamed: candBase !== base });
+    }
     if (p === "/api/super/memory") {
       if (method === "POST" && body.path) {
         const f = memory.files.find((x) => x.name === body.path);
         if (f) { f.text = body.text; f.size = new Blob([body.text]).size; f.mod = new Date().toISOString(); }
+        memory._demoVer = (Number(memory._demoVer) || 1) + 1;
         memory.up_front = memory.files.filter((x) => x.name === "instructions.md" || x.name === "notes/index.md" || /^tasks\/[^/]+\.md$/.test(x.name)).reduce((s, x) => s + x.size, 0);
         memory.messages = memory.files.filter((x) => x.name === "messages.md").reduce((s, x) => s + x.size, 0);
         memory.loaded = memory.up_front + memory.messages;
       }
+      const demoVersion = "demo-v" + (Number(memory._demoVer) || 1);
       if (q.get("summary") === "1") {
         const includeDone = q.get("include_done") !== "0";
         const isUpFront = (n) => n === "instructions.md" || n === "notes/index.md" || n === "messages.md" || /^tasks\/[^/]+\.md$/.test(n);
@@ -2232,9 +2325,9 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
         const dreams = (memory.dreams || []).map((d, i) => (
           i === 0 ? d : { name: d.name, text: "", title: demoMemTitle(d.text), preview: demoMemPreview(d.text), summary_only: true, size: d.size, mod: d.mod }
         ));
-        return json({ ...memory, files, dreams, done_count: doneCount, summary_mode: true });
+        return json({ ...memory, files, dreams, done_count: doneCount, summary_mode: true, version: demoVersion });
       }
-      return json(memory);
+      return json({ ...memory, version: demoVersion });
     }
     if (p === "/api/memory/export" && method === "GET") {
       const enc = new TextEncoder();
@@ -2310,8 +2403,11 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     if (p === "/api/hubs") return json({ hubs: [] });
     if (p === "/api/version") return json({
       version: "v0.3.11", latest: "v0.3.11", outdated: null,
+      auto_update: settings.settings.auto_update !== false,
       machines: machines.map((x) => ({ id: x.id, name: x.name, version: x.version, local: !!x.local, online: !!x.online, outdated: false })),
+      ...(q.get("refresh") === "1" ? { check_status: "ok" } : {}),
     });
+    if (p === "/api/update/cancel" && method === "POST") return json({ ok: true, canceled: true });
     if (p === "/api/local-app") return json({ url: "" });
     if (p === "/api/models") { const k = q.get("kind") === "antigravity" ? "agy" : q.get("kind"); return json(models[k] || { models: [], efforts: [] }); }
     if (p === "/api/agent-plugins") return json({ dir: "~/.collie/agents", plugins: [], errors: [] });
@@ -2468,6 +2564,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
         { id: "chrome", kind: "browser", name: "Mac · Chrome", alias: deviceAliases.chrome || "", current: true, created_at: ago(60 * 24 * 2), last_seen: ago(0) },
       ],
       hub: { name: "devbox", alias: deviceAliases[""] || "", home: "/home/alex", herdr: true, version: "v0.3.11", agents: ["claude", "codex", "agy"] }, addresses: ["http://192.168.1.20:7788"], latest: "v0.3.11",
+      auto_update: settings.settings.auto_update !== false,
     });
     if (p === "/api/machine/rename" && method === "POST") {
       const id = String(body.id || "");

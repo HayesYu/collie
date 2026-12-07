@@ -751,3 +751,54 @@ func TestMachineTokenAuthForVersionAndUpdate(t *testing.T) {
 	// Sanity check: make sure io import stays used via unused-free pattern if needed.
 	_ = io.Discard
 }
+
+func TestCLIUpdateAllHandles202QueuedHub(t *testing.T) {
+	saveUpdateCLIHooks(t)
+
+	hubTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/version":
+			writeJSON(w, 200, versionAPIResp{
+				Version: "v0.4.3",
+				Latest:  "v0.4.4",
+				Machines: []versionMachine{
+					{ID: "", Name: "hub-box", Version: "v0.4.3", Local: true, Online: true, Outdated: true},
+					{ID: "mac", Name: "mac", Version: "v0.4.3", Local: false, Online: true, Outdated: true},
+				},
+			})
+		case "/api/update":
+			if r.URL.Query().Get("machine") == "mac" {
+				writeJSON(w, 200, map[string]any{"ok": true, "from": "v0.4.3", "version": "v0.4.4"})
+				return
+			}
+			writeJSON(w, http.StatusAccepted, map[string]any{
+				"ok":             true,
+				"queued":         true,
+				"from":           "v0.4.3",
+				"version":        "v0.4.4",
+				"reason":         "router_blocked",
+				"download_state": "downloading",
+				"router_blocked": true,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer hubTS.Close()
+
+	updateCLITarget = func() (string, string, error) { return hubTS.URL, "tok", nil }
+
+	var out, errOut bytes.Buffer
+	if err := runUpdateCLI("update", []string{"--all"}, &out, &errOut); err != nil {
+		t.Fatalf("update --all with 202 queued hub failed: %v\n%s", err, out.String())
+	}
+	for _, want := range []string{
+		"mac", "v0.4.3 → v0.4.4",
+		"hub-box", "queued: waiting for your confirmation",
+		"Summary (1 updated, 1 queued, 0 up to date, 0 skipped, 0 offline, 0 failed)",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("update --all 202 output missing %q:\n%s", want, out.String())
+		}
+	}
+}

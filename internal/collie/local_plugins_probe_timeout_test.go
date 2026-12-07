@@ -616,14 +616,19 @@ func TestIntegrationsErrorStylesUseSemanticDangerNotAccent(t *testing.T) {
 		checkRule(pair[0], pair[1], ".int-modal-alert strong", []string{"var(--danger)"})
 	}
 
-	// Verify pine theme overrides --attn to green while leaving --danger red in :root.
-	pineRe := regexp.MustCompile(`(?s):root\[data-accent="pine"\]\s*\{([^}]*)\}`)
-	pineMatch := pineRe.FindStringSubmatch(tokensCSS)
-	if len(pineMatch) < 2 {
-		t.Fatal("web/css/00-tokens-layout.css missing :root[data-accent=\"pine\"] block")
+	// Verify legacy data-accent presets are removed and no coat theme overrides semantic --danger.
+	if strings.Contains(tokensCSS, `data-accent="`) {
+		t.Fatal("web/css/00-tokens-layout.css must not retain legacy data-accent override blocks")
 	}
-	if strings.Contains(pineMatch[1], "--danger") {
-		t.Fatalf("pine accent preset must not override semantic --danger token: %s", pineMatch[1])
+	coatRe := regexp.MustCompile(`(?s):root(?:\[data-theme="dark"\]|:not\(\[data-theme="light"\]\))?\[data-coat="[^"]+"\]\s*\{([^}]*)\}`)
+	coatMatches := coatRe.FindAllStringSubmatch(tokensCSS, -1)
+	if len(coatMatches) == 0 {
+		t.Fatal("web/css/00-tokens-layout.css missing :root[data-coat=...] blocks")
+	}
+	for _, m := range coatMatches {
+		if strings.Contains(m[1], "--danger") {
+			t.Fatalf("coat theme block must not override semantic --danger token: %s", m[1])
+		}
 	}
 	if !strings.Contains(tokensCSS, "--danger: #b42318;") || !strings.Contains(tokensCSS, "--danger-soft: #fdf3f2;") {
 		t.Fatal("00-tokens-layout.css missing semantic red --danger / --danger-soft root definitions")

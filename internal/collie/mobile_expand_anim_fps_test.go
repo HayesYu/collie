@@ -85,14 +85,14 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
   assert.ok(src.includes(".notepane .np-fold,\n  .notepane.is-expanded .np-fold { display: block;"), name + " mobile/tablet notebook must flatten .np-fold to display: block");
   assert.ok(src.includes(".rv-head, .set-save-state { backdrop-filter: none; -webkit-backdrop-filter: none; }"), name + " mobile must disable backdrop-filter on .rv-head and .set-save-state");
 
-  // 1h) Any content-visibility: auto on #super-thread and #td-list must explicitly exclude
-  // Safari/WebKit (even iPadOS 26 Safari which supports overflow-anchor: auto), skip the
-  // bottom initial fold (n+25), exclude .is-layout-parked, and pair with contain-intrinsic-size.
+  // 1h) Bounded #super-thread sliding window must NEVER apply content-visibility: auto
+  // (avoids intrinsic-size collapse/jitter during search jumps while retaining contain: layout style
+  // and drawer-glide .is-layout-parked); #td-list content-visibility: auto must still exclude Safari/WebKit.
   assert.ok(
-    src.includes("@supports (content-visibility: auto) and (overflow-anchor: auto) and (contain-intrinsic-size: auto none auto 7rem) and (not (-webkit-touch-callout: none)) and (not (hanging-punctuation: first))")
-      && src.includes("#super-thread > :is(.say, .mine):nth-last-child(n+25):not(.is-layout-parked)")
-      && src.includes("contain-intrinsic-size: auto none auto 7rem;"),
-    name + " #super-thread content-visibility: auto must exclude WebKit, be overflow-anchor-gated, skip bottom fold, and exclude .is-layout-parked",
+    !/#super-thread[^{]*\{[^}]*content-visibility:\s*auto/s.test(src)
+      && src.includes("#super-thread > .say, #super-thread > .mine, #super-thread > .event { contain: layout style; }")
+      && src.includes("#super-thread > .is-layout-parked"),
+    name + " bounded #super-thread must not use content-visibility: auto and must retain contain: layout style + .is-layout-parked",
   );
   assert.ok(
     src.includes("@supports (content-visibility: auto) and (not (-webkit-touch-callout: none)) and (not (hanging-punctuation: first)) {\n  #td-list > .td-node:nth-last-child(n+31),")

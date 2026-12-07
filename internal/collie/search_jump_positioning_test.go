@@ -853,10 +853,11 @@ for (const [label, css] of cssTargets) {
     label + ": active-thread indicator must yield while row flash is active",
   );
 
-  // 4) Release content-visibility: auto paint containment on older rows while flashing so halo/left bar never clips
+  // 4) Bounded #super-thread rows never apply content-visibility: auto (nor paint containment on .say/.mine) so flash halo/left bar never clips or collapses
   assert.ok(
-    css.includes("#super-thread > :is(.say, .mine):nth-last-child(n+25):not(.is-layout-parked):not(:has(.rv-html-card)):not(:has(> .msg.flash))"),
-    label + ": older rows must exclude flashing messages from content-visibility: auto paint clipping",
+    !/#super-thread[^{]*\{[^}]*content-visibility:\s*auto/s.test(css)
+      && css.includes("#super-thread > .say, #super-thread > .mine, #super-thread > .event { contain: layout style; }"),
+    label + ": #super-thread rows must avoid content-visibility: auto so flash halo/left bar never clips or causes layout collapse",
   );
 
   // 5) Mobile breakpoint keeps flash padding within 16px .thread gutter and aligned with --say-av/--say-gap

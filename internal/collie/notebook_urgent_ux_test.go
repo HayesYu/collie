@@ -390,7 +390,27 @@ function createHarness(label, appSrc) {
     assert.ok(hit, label + ": task row " + taskId + " not found");
     const fakeBtn = makeEl("BUTTON");
     fakeBtn.dataset = parseBtnAttrs(hit);
-    fakeBtn.closest = (sel) => (sel && sel.includes("data-np-task") ? fakeBtn : null);
+    fakeBtn.closest = (sel) => (sel === "[data-np-task-toggle]" || sel === "[data-np-task]" ? fakeBtn : null);
+    getEl("#notes-pane").dispatch("click", { target: fakeBtn });
+  };
+  const clickTaskJump = (taskId) => {
+    const html = getEl("#np-tasks-list").innerHTML;
+    const btns = html.match(/<button[^>]*data-np-task-jump="[^"]*"[\s\S]*?<\/button>/g) || [];
+    const hit = btns.find((r) => r.includes('data-np-task-jump="' + taskId + '"'));
+    assert.ok(hit, label + ": task jump link for " + taskId + " not found");
+    const fakeBtn = makeEl("BUTTON");
+    fakeBtn.dataset = parseBtnAttrs(hit);
+    fakeBtn.closest = (sel) => (sel === "[data-np-task-jump]" ? fakeBtn : null);
+    getEl("#notes-pane").dispatch("click", { target: fakeBtn });
+  };
+  const clickTaskWorker = (workerName) => {
+    const html = getEl("#np-tasks-list").innerHTML;
+    const btns = html.match(/<button[^>]*data-np-task-worker="[^"]*"[\s\S]*?<\/button>/g) || [];
+    const hit = btns.find((r) => r.includes('data-np-task-worker="' + workerName + '"'));
+    assert.ok(hit, label + ": task worker link " + workerName + " not found");
+    const fakeBtn = makeEl("BUTTON");
+    fakeBtn.dataset = parseBtnAttrs(hit);
+    fakeBtn.closest = (sel) => (sel === "[data-np-task-worker]" ? fakeBtn : null);
     getEl("#notes-pane").dispatch("click", { target: fakeBtn });
   };
 
@@ -400,7 +420,7 @@ function createHarness(label, appSrc) {
     setFetchHandler: (fn) => { fetchHandler = fn; },
     getTdNode: (id) => tdNodes.get(id) || null,
     getMsgNode: (id) => msgNodes.get(id) || null,
-    clickThreadRow, clickTaskRow,
+    clickThreadRow, clickTaskRow, clickTaskJump, clickTaskWorker,
     threadRows: () => getEl("#collie-threads-list").innerHTML.match(/<button[^>]*class="th-pop-item[\s\S]*?<\/button>/g) || [],
     taskRows: () => getEl("#np-tasks-list").innerHTML.match(/<button[^>]*class="np-item[\s\S]*?<\/button>/g) || [],
   };
@@ -587,31 +607,39 @@ async function runSuite(label, appSrc) {
     label + ": idle task stays colorless hollow ring with zero cue: " + tkRowOf("tk-idle"),
   );
 
-  // 5a) Clicking Tab 2 pending task WITH owning topic opens thread drawer at e31 (NOT worker drawer / file preview!)
+  // 5a) Clicking Tab 2 pending task row expands in-place (NOT hijacked by worker drawer), then jump link opens thread drawer at e31
   H.clickTaskRow("tk-opt-topic");
-  assert.equal(T.getActiveThreadRoot(), "e30", label + ": Tab 2 pending task with topic opens thread drawer e30");
-  assert.equal(Boolean(T.getActiveWorkerKey()), false, label + ": Tab 2 pending task with topic must NOT hijack into worker drawer");
+  assert.equal(Boolean(T.getActiveWorkerKey()), false, label + ": clicking task row expands in-place and must NOT hijack into worker drawer");
+  assert.equal(Boolean(T.getActiveThreadRoot()), false, label + ": clicking task row toggles in-place disclosure first");
+  assert.ok(H.taskRows().find((h) => h.includes('data-np-task="tk-opt-topic"')).includes('aria-expanded="true"'),
+    label + ": clicked Tab 2 task row expands in-place");
+  H.clickTaskJump("tk-opt-topic");
+  assert.equal(T.getActiveThreadRoot(), "e30", label + ": Tab 2 pending task jump link opens thread drawer e30");
+  assert.equal(Boolean(T.getActiveWorkerKey()), false, label + ": Tab 2 pending task jump must NOT hijack into worker drawer");
   const tdTaskE31 = H.getTdNode("e31");
-  assert.ok(tdTaskE31 && tdTaskE31.classList.contains("is-focused") && tdTaskE31.classList.contains("is-focus-attn"),
-    label + ": Tab 2 pending task click focuses & amber-pulses e31 inside topic");
+  assert.ok(Boolean(tdTaskE31 && tdTaskE31.classList.contains("is-focused") && tdTaskE31.classList.contains("is-focus-attn")),
+    label + ": Tab 2 pending task jump focuses & amber-pulses e31 inside topic");
   T.closeThreadDrawer({ immediate: true });
 
-  // 5b) Clicking Tab 2 stuck task WITHOUT topic on mobile closes sheet & jumps main chat to blocked event e70 with red pulse
+  // 5b) Expanding Tab 2 stuck task WITHOUT topic on mobile and clicking its jump link closes sheet & flashes blocked event e70
   ctx.innerWidth = 390;
   T.openNotesOverlay("notes");
   H.clickTaskRow("tk-stuck-solo");
+  H.clickTaskJump("tk-stuck-solo");
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(T.getActiveThreadRoot(), null, label + ": Tab 2 topicless stuck task must NOT open thread drawer");
   assert.equal(T.getNotesOpen(), false, label + ": mobile notebook sheet closes on Tab 2 main-chat fallback jump");
   const msgE70 = H.getMsgNode("e70");
-  assert.ok(msgE70 && msgE70.classList.contains("flash") && msgE70.classList.contains("is-flash-stuck"),
+  assert.ok(Boolean(msgE70 && msgE70.classList.contains("flash") && msgE70.classList.contains("is-flash-stuck")),
     label + ": main chat flashes & red-pulses blocked event e70");
 
-  // 5c) Normal non-urgent active task with worker still opens worker drawer (zero regression)
+  // 5c) Normal non-urgent active task expands in-place and its worker link opens worker drawer
   ctx.innerWidth = 1440;
   T.syncNotebookVisibility({ immediate: true });
   H.clickTaskRow("tk-run");
-  assert.equal(T.getActiveWorkerKey(), "wk-run", label + ": normal active task with worker preserves worker drawer click");
+  assert.equal(Boolean(T.getActiveWorkerKey()), false, label + ": clicking normal task row expands in-place first");
+  H.clickTaskWorker("wk-run");
+  assert.equal(T.getActiveWorkerKey(), "wk-run", label + ": clicking worker short link inside expanded task opens worker drawer");
   T.closeWorkerDrawer({ immediate: true });
 
   // ── 6) Far off-window pending entry in split-boundary topic fetches anchor window into thread drawer ──

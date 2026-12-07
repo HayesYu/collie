@@ -665,16 +665,9 @@ func (sp *Super) handleNoAgentTimeout(ctx context.Context, w *Worker, a liveAgen
 		sp.mu.Unlock()
 		return
 	}
-	delete(sp.noAgent, w.Name)
-	sp.cancelWorkerRetryLocked(w.Name)
-	delete(sp.workerBgCheckAt, w.Name)
-	delete(sp.workerBaseline, w.Name)
-	delete(sp.workerPendingAck, w.Name)
-	delete(sp.workerReportState, w.Name)
-	delete(sp.workerStaleWorking, w.Name)
-	sp.clearWorkerBlockedLocked(w.Name)
+	sp.clearWorkerEndedRuntimeLocked(w.Name)
 	w.markEnded(now)
-	w.Status, w.PaneID = "failed", a.Pane
+	w.PaneID = a.Pane
 	if w.Session == "" {
 		w.StartupFailed = true
 	}
@@ -682,6 +675,7 @@ func (sp *Super) handleNoAgentTimeout(ctx context.Context, w *Worker, a liveAgen
 		t := now
 		w.IdleSince = &t
 	}
+	sp.transitionWorkerStatusLocked(w, workerStatusFailed, workerTransitionNoAgentTimeout)
 	for _, t := range sp.st.Triggers {
 		if t.Status == "queued" && len(t.Targets) == 1 && t.Targets[0] == w.Name {
 			t.Status = "ignored"
@@ -786,12 +780,15 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked bool, set
 	// click. Anything else still goes to them.
 	sp.mu.Lock()
 	ask := sp.st.Settings.AskPermissions
+	trustPaneID, trustCwd := w.PaneID, w.Cwd
 	sp.mu.Unlock()
-	if blocked && !ask && sp.answerTrust(ctx, w.PaneID, w.Cwd) {
+	if blocked && !ask && sp.answerTrust(ctx, trustPaneID, trustCwd) {
 		sp.mu.Lock()
-		sp.noteAnsweredLocked(w)
+		if cur := sp.st.Workers[w.Name]; cur == w && !w.Ended && !w.Stopped {
+			sp.noteAnsweredLocked(w)
+		}
 		sp.mu.Unlock()
-		log.Printf("worker %s: trusted its folder %s", w.Name, w.Cwd)
+		log.Printf("worker %s: trusted its folder %s", w.Name, trustCwd)
 		return
 	}
 	if fromWaiting && !blocked && !errorOnly {
@@ -885,7 +882,11 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked bool, set
 	now := sp.now()
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	if cur := sp.st.Workers[w.Name]; cur != w || w.Stopped || w.Ended || (fromWaiting && w.Status != "waiting") {
+	if cur := sp.st.Workers[w.Name]; cur != w || w.Stopped || w.Ended || (fromWaiting && w.Status != workerStatusWaiting) {
+		return
+	}
+	_, hasPendingReport := sp.workerReportState[w.Name]
+	if !errorOnly && (w.Status == workerStatusError || w.Status == workerStatusBlocked || (w.Status == workerStatusStarting && !hasPendingReport)) {
 		return
 	}
 	// Error detection always runs first and is never swallowed by `collie report`.
@@ -903,11 +904,14 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked bool, set
 		sp.markWorkerPostReportWorkLocked(w.Name)
 		sp.cancelWorkerRetryLocked(w.Name)
 		sp.initWorkerRetryMapsLocked()
+		delete(sp.workerStaleWorking, w.Name)
+		sp.clearWorkerBlockedLocked(w.Name)
+		delete(sp.workerStartupWarned, w.Name)
 		w.RetryCount = 0
 		w.LastError = ""
-		w.Status = "waiting"
 		w.IdleSince = nil
 		sp.workerBgCheckAt[w.Name] = now
+		sp.transitionWorkerStatusLocked(w, workerStatusWaiting, workerTransitionSettledBackground)
 		sp.changedLocked()
 		log.Printf("worker %s: turn ended with background work active; suppressing mid-turn wake", w.Name)
 		if sp.s != nil {
@@ -919,6 +923,8 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked bool, set
 	fromWorking := prevStatus == "working"
 	suppressSettled := sp.shouldSuppressSettledByReportLocked(w, turnAt, checkedReportAt, now, hasTranscript, txPostReportWorked, screenToolAfter)
 	sp.cancelWorkerRetryLocked(w.Name)
+	sp.clearWorkerBlockedLocked(w.Name)
+	delete(sp.workerStartupWarned, w.Name)
 	delete(sp.workerStaleWorking, w.Name)
 	delete(sp.workerBgCheckAt, w.Name)
 	delete(sp.workerPendingAck, w.Name)
@@ -953,16 +959,14 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked bool, set
 	}
 	w.RetryCount = 0
 	w.LastError = ""
-	if settledStatus == "" {
-		if suppressSettled {
-			settledStatus = "done"
-		} else {
-			settledStatus = "idle"
-		}
+	if suppressSettled {
+		settledStatus = workerStatusDone
+	} else if settledStatus == "" {
+		settledStatus = workerStatusIdle
 	}
-	w.Status = settledStatus
 	t := now
 	w.IdleSince = &t
+	sp.transitionWorkerStatusLocked(w, settledStatus, workerTransitionTurnSettled)
 	sp.changedLocked()
 	if suppressSettled {
 		log.Printf("worker %s: closing report already delivered for this turn; suppressing duplicate finished-a-turn", w.Name)
@@ -1706,6 +1710,7 @@ func (sp *Super) verifyWorkerPendingAck(ctx context.Context, w *Worker, ack pend
 			if errInfo.Retryable && sendEnterIfUnsent() {
 				return
 			}
+			errInfo = sp.enrichWorkerAPIError(w, errInfo)
 			sp.mu.Lock()
 			if cur := sp.st.Workers[w.Name]; cur == w && !w.Ended && !w.Stopped {
 				sp.handleWorkerAPIErrorLocked(w, errInfo, "")
@@ -1928,14 +1933,18 @@ func (sp *Super) noteAnsweredLocked(w *Worker) {
 	if sp.lastAnswer == nil {
 		sp.lastAnswer = map[string]time.Time{}
 	}
-	if w != nil {
-		if w.PaneID != "" {
-			sp.lastAnswer[w.PaneID] = time.Now()
-		}
-		if w.Status == "blocked" {
-			w.Status = "idle"
-		}
-		sp.clearWorkerBlockedLocked(w.Name)
+	if w == nil || w.Ended || w.Stopped {
+		return
+	}
+	if w.PaneID != "" {
+		sp.lastAnswer[w.PaneID] = time.Now()
+	}
+	sp.clearWorkerBlockedLocked(w.Name)
+	if w.Status == workerStatusBlocked {
+		delete(sp.workerBgCheckAt, w.Name)
+		delete(sp.workerStartupWarned, w.Name)
+		sp.transitionWorkerStatusLocked(w, workerStatusIdle, workerTransitionDialogAnswered)
+		sp.changedLocked()
 	}
 }
 

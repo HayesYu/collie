@@ -25,6 +25,9 @@ func TestClassifyStartupLog(t *testing.T) {
 		raw          string
 		wantBootOnly bool
 		wantAlert    string
+		wantDetail   string
+		wantContains []string
+		wantAbsent   []string
 	}{
 		{
 			name:         "empty_screen",
@@ -63,6 +66,7 @@ func TestClassifyStartupLog(t *testing.T) {
 			}, "\n"),
 			wantBootOnly: false,
 			wantAlert:    "error",
+			wantDetail:   "bash: claude: command not found",
 		},
 		{
 			name: "api_error_during_startup",
@@ -72,6 +76,100 @@ func TestClassifyStartupLog(t *testing.T) {
 			}, "\n"),
 			wantBootOnly: false,
 			wantAlert:    "error",
+			wantDetail:   "API Error: 502 Bad Gateway",
+		},
+		{
+			name: "bare_warning_prefix_auth_notice_never_false_error",
+			raw: strings.Join([]string{
+				`dev@box:~/repo$ claude --dangerously-skip-permissions`,
+				`⚠ Auth conflict: Both a token (claude.ai) and an API key (ANTHROPIC_API_KEY) are set.`,
+				`Claude Code v2.4.0`,
+				`❯ `,
+			}, "\n"),
+			wantBootOnly: false,
+			wantAlert:    "",
+		},
+		{
+			name: "warning_prefix_with_real_api_error_body_reports_error_and_detail",
+			raw: strings.Join([]string{
+				`⚠ API Error: 502 Bad Gateway`,
+			}, "\n"),
+			wantBootOnly: false,
+			wantAlert:    "error",
+			wantDetail:   "API Error: 502 Bad Gateway",
+		},
+		{
+			name: "warning_prefix_with_quota_error_in_body_reports_error_and_detail",
+			raw: strings.Join([]string{
+				`⚠ Request rejected: invalid api key`,
+			}, "\n"),
+			wantBootOnly: false,
+			wantAlert:    "error",
+			wantDetail:   "Request rejected: invalid api key",
+		},
+		{
+			name: "hard_error_prefix_cross_reports_error_with_detail",
+			raw: strings.Join([]string{
+				`✗ Failed to load configuration`,
+			}, "\n"),
+			wantBootOnly: false,
+			wantAlert:    "error",
+			wantDetail:   "Failed to load configuration",
+		},
+		{
+			name: "hard_error_prefix_heavy_cross_reports_error_with_detail",
+			raw: strings.Join([]string{
+				`✘ Startup aborted: port already in use`,
+			}, "\n"),
+			wantBootOnly: false,
+			wantAlert:    "error",
+			wantDetail:   "Startup aborted: port already in use",
+		},
+		{
+			name: "hard_error_prefix_square_decodes_json_error",
+			raw: strings.Join([]string{
+				`■ {"error":{"code":"InvalidParameter","message":"Model unknown is not available"}}`,
+			}, "\n"),
+			wantBootOnly: false,
+			wantAlert:    "error",
+			wantDetail:   "InvalidParameter: Model unknown is not available",
+		},
+		{
+			name: "hard_error_prefix_zero_errors_not_error",
+			raw: strings.Join([]string{
+				`✗ 0 errors`,
+			}, "\n"),
+			wantBootOnly: false,
+			wantAlert:    "",
+		},
+		{
+			name: "error_detail_strips_flags_tokens_urls_and_sensitive_paths",
+			raw: strings.Join([]string{
+				`Error: failed launching /srv/home/alice.dev/.local/bin/claude --dangerously-skip-permissions --allowedTools 'Bash(collie *),Read' --append-system-prompt "secret prompt" --api-key sk-ant-secret123456789 --model opus against https://alice:hunter2@api.example.com/v1/chat?token=xyz999 (Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload12345.sig67890)`,
+			}, "\n"),
+			wantBootOnly: false,
+			wantAlert:    "error",
+			wantContains: []string{"Error: failed launching", "…/claude", "https://api.example.com/v1/chat", "[REDACTED]"},
+			wantAbsent:   []string{"--dangerously-skip-permissions", "--allowedTools", "--append-system-prompt", "secret prompt", "--api-key", "sk-ant-", "alice.dev", "hunter2", "token=xyz999", "eyJhbGci"},
+		},
+		{
+			name: "error_detail_redacts_macos_path_and_env_secret",
+			raw: strings.Join([]string{
+				`bash: /Users/bob/private-repo/bin/codex: Permission denied (ANTHROPIC_API_KEY=sk-ant-1234567890)`,
+			}, "\n"),
+			wantBootOnly: false,
+			wantAlert:    "error",
+			wantContains: []string{"bash: …/codex: Permission denied", "ANTHROPIC_API_KEY=[REDACTED]"},
+			wantAbsent:   []string{"bob", "private-repo", "sk-ant-1234567890"},
+		},
+		{
+			name: "error_detail_truncates_to_160_runes_single_line",
+			raw: strings.Join([]string{
+				"✗ Failed to initialize session: " + strings.Repeat("reason ", 40),
+			}, "\n"),
+			wantBootOnly: false,
+			wantAlert:    "error",
+			wantContains: []string{"Failed to initialize session:", "…"},
 		},
 		{
 			name: "login_timeout_banner",
@@ -160,6 +258,7 @@ func TestClassifyStartupLog(t *testing.T) {
 			}, "\n"),
 			wantBootOnly: false,
 			wantAlert:    "error",
+			wantDetail:   "bash: codex: command not found",
 		},
 		{
 			name: "gemini_auth_method_selector",
@@ -186,10 +285,32 @@ func TestClassifyStartupLog(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			gotBoot, gotAlert := classifyStartupLog(tc.raw)
+			gotBoot, gotAlert, gotDetail := classifyStartupLog(tc.raw)
 			if gotBoot != tc.wantBootOnly || gotAlert != tc.wantAlert {
-				t.Fatalf("classifyStartupLog() = (bootOnly=%v, alert=%q), want (bootOnly=%v, alert=%q)",
-					gotBoot, gotAlert, tc.wantBootOnly, tc.wantAlert)
+				t.Fatalf("classifyStartupLog() = (bootOnly=%v, alert=%q, detail=%q), want (bootOnly=%v, alert=%q)",
+					gotBoot, gotAlert, gotDetail, tc.wantBootOnly, tc.wantAlert)
+			}
+			if tc.wantAlert != "error" && gotDetail != "" {
+				t.Fatalf("non-error alert %q should not attach detail, got %q", gotAlert, gotDetail)
+			}
+			if tc.wantDetail != "" && gotDetail != tc.wantDetail {
+				t.Fatalf("detail = %q, want %q", gotDetail, tc.wantDetail)
+			}
+			if len([]rune(gotDetail)) > startupErrorDetailMaxRunes {
+				t.Fatalf("detail rune len = %d > %d: %q", len([]rune(gotDetail)), startupErrorDetailMaxRunes, gotDetail)
+			}
+			if strings.ContainsAny(gotDetail, "\r\n") {
+				t.Fatalf("detail must be single-line, got %q", gotDetail)
+			}
+			for _, sub := range tc.wantContains {
+				if !strings.Contains(gotDetail, sub) {
+					t.Fatalf("detail %q missing expected substring %q", gotDetail, sub)
+				}
+			}
+			for _, bad := range tc.wantAbsent {
+				if strings.Contains(gotDetail, bad) {
+					t.Fatalf("detail %q leaked sensitive substring %q", gotDetail, bad)
+				}
 			}
 		})
 	}
@@ -500,10 +621,14 @@ const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
 for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCssSrc]]) {
   assert.ok(src.includes(".wd-startup-btn.is-ghost"), name + " must style quiet on-demand terminal button in startup rail");
   assert.ok(src.includes(".wd-startup-note.is-delayed.is-alert"), name + " must highlight startup alert fallback");
+  assert.ok(src.includes(".wd-startup-note.is-ready"), name + " must style neutral ready startup note");
+  assert.ok(src.includes(".wd-startup-detail") && src.includes("overflow-wrap: anywhere") && src.includes("word-break: break-word"), name + " must style soft-wrapping .wd-startup-detail");
   assert.ok(!src.includes(".wd-startup-term"), name + " must not keep removed .wd-startup-term styles");
   assert.ok(src.includes(".side.is-plan-a .sub-todo-ratio"), name + " must style sidebar tabular-nums todo ratio");
 }
 for (const [name, src] of [["web/i18n.js", i18nSrc], ["docs/demo/i18n.js", demoI18nSrc]]) {
+  assert.ok(src.includes('"worker.startupReady": "新会话已就绪，等待消息"'), name + " must define ZH worker.startupReady");
+  assert.ok(src.includes('"worker.startupReady": "Session ready, waiting for first message"'), name + " must define EN worker.startupReady");
   assert.ok(src.includes('"worker.startupAlertAuth":'), name + " must define worker.startupAlertAuth");
   assert.ok(src.includes('"worker.startupAlertPrompt":'), name + " must define worker.startupAlertPrompt");
   assert.ok(src.includes('"worker.startupAlertError":'), name + " must define worker.startupAlertError");
@@ -512,6 +637,8 @@ for (const [name, src] of [["web/app.js", appSrc], ["docs/demo/app.js", demoAppS
   assert.ok(src.includes("const STARTUP_FALLBACK_MS = 20000;"), name + " must use 20s startup fallback window");
   assert.ok(src.includes("function formatSidebarTodo("), name + " must define formatSidebarTodo");
   assert.ok(src.includes("function resolveStartupLogAlert("), name + " must define resolveStartupLogAlert");
+  assert.ok(src.includes("function syncStartupStatus("), name + " must define syncStartupStatus");
+  assert.ok(src.includes("function normalizeStartupDetail("), name + " must define normalizeStartupDetail");
 }
 
 // ─── 2. Runtime VM Harness ───
@@ -667,7 +794,7 @@ const ctx = {
   isSecureContext: true, innerWidth: 1440, innerHeight: 900,
   CSS: { escape: (s) => String(s), supports: () => false },
   HTMLDialogElement: { prototype: {} },
-  Blob, Uint8Array, TextEncoder, TextDecoder, atob, AbortController,
+  Blob, Uint8Array, TextEncoder, TextDecoder, atob, AbortController, DOMException,
   crypto: { randomUUID: () => "boot-progress-uuid" },
   performance: { now: () => nowMs },
   Event: class Event { constructor(t) { this.type = t; } },
@@ -1012,6 +1139,113 @@ for (const [idx, [label, engineKind, logPayload, wantCls, wantCopy]] of [
   T.closeWorkerDrawer({ immediate: true });
 }
 
+// ─── Case F: Startup alert dynamic reset, bare ⚠ tolerance, neutral ready state, and sanitized error detail ───
+{
+  const createdNow = new FakeDate(nowMs - 2000).toISOString();
+  T.setState({
+    ok: true,
+    agents: [
+      { pane_id: "w1:p77", name: "wk-ready", label: "交接就绪", kind: "claude", status: "starting", is_agent: true, cwd: "/tmp/repo", created_at: createdNow },
+      { pane_id: "w1:p78", name: "collie-router", label: "Collie 的终端", kind: "claude", status: "idle", is_agent: true, cwd: "/tmp/repo", created_at: createdNow },
+    ],
+    shells: [],
+    machines: [{ id: "", name: "local", local: true, online: true }],
+  });
+  T.setSup({
+    router: { status: "idle", alive: true, pane_id: "w1:p78" },
+    workers: [
+      { name: "wk-ready", label: "交接就绪", pane_id: "w1:p77", kind: "claude", status: "starting", task: "Verify startup banner", cwd: "/tmp/repo", created_at: createdNow, ended: false },
+    ],
+    entries: [],
+  });
+
+  // F1: Bare ⚠ warning line must NOT trigger error alert in client fallback
+  T.openWorkerDrawer({ worker: "wk-ready", immediate: true });
+  const esF1 = openedES[openedES.length - 1];
+  esF1.emit("meta", { kind: "claude", status: "starting", structured: false });
+  esF1.emit("log", { text: "⚠ Auth conflict: Both a token and an API key are set." });
+  assert.equal(wdThread.innerHTML.includes("is-alert-error"), false, "bare ⚠ warning must not false-trigger error alert");
+  assert.equal(wdThread.innerHTML.includes("正在启动，等待首条输出…"), true, "bare ⚠ warning stays in quiet startup rail");
+
+  // F2: Server alert="error" with sanitized detail displays .wd-startup-detail (HTML-escaped), clears on alert:"", and transitions cleanly to ready:true without 20s timeout
+  esF1.emit("log", { text: "", alert: "error", detail: "bash: …/codex: command not found <tag>" });
+  assert.equal(wdThread.innerHTML.includes("is-alert-error"), true, "server error alert mounts red card");
+  assert.equal(wdThread.innerHTML.includes('role="alert"'), true, "error alert carries role=alert");
+  assert.equal(wdThread.innerHTML.includes('class="wd-startup-detail"'), true, "sanitized detail renders inside alert card");
+  assert.equal(wdThread.innerHTML.includes("bash: …/codex: command not found &lt;tag&gt;"), true, "detail text is HTML-escaped");
+  assert.equal(wdThread.innerHTML.includes("<tag>"), false, "raw HTML must never inject into detail");
+
+  // Server clears alert with alert:"" while still starting
+  esF1.emit("log", { text: "", alert: "" });
+  assert.equal(wdThread.innerHTML.includes("is-alert-error"), false, "server alert:\"\" clears stale startup error");
+  assert.equal(wdThread.innerHTML.includes("wd-startup-detail"), false, "clearing alert also clears detail");
+  assert.equal(wdThread.innerHTML.includes("正在启动，等待首条输出…"), true, "clearing alert restores starting rail");
+
+  // Re-trigger error then clear via ready:true
+  esF1.emit("log", { text: "", alert: "error", detail: "API Error: 502 Bad Gateway" });
+  assert.equal(wdThread.innerHTML.includes("API Error: 502 Bad Gateway"), true, "detail updates for new error");
+  esF1.emit("log", { text: "", ready: true, alert: "" });
+  assert.equal(wdThread.innerHTML.includes("is-alert-error"), false, "ready:true clears error alert");
+  assert.equal(wdThread.innerHTML.includes("wd-startup-fallback"), false, "ready:true exits fallback card");
+  assert.equal(wdThread.innerHTML.includes("wd-startup-note") && wdThread.innerHTML.includes("is-ready"), true, "ready:true mounts neutral ready note");
+  assert.equal(wdThread.innerHTML.includes("新会话已就绪，等待消息"), true, "ZH ready copy renders");
+  assert.equal(wdThread.innerHTML.includes("aria-live"), false, "neutral ready state must not emit live-region spam");
+
+  // Locale toggle ZH <-> EN updates neutral ready copy cleanly
+  ctx.window.CollieI18n.setLang("en");
+  assert.equal(wdThread.innerHTML.includes("Session ready, waiting for first message"), true, "EN ready copy renders");
+  ctx.window.CollieI18n.setLang("zh");
+  assert.equal(wdThread.innerHTML.includes("新会话已就绪，等待消息"), true, "ZH ready copy restores");
+
+  // Advancing well past 20s must NEVER trigger yellow timeout box while ready
+  advanceTimers(T.STARTUP_FALLBACK_MS + 15000);
+  assert.equal(wdThread.innerHTML.includes("is-timeout"), false, "ready session must never trip 20s timeout warning");
+  assert.equal(wdThread.innerHTML.includes("is-ready"), true, "ready state persists past 20s waiting for first message");
+  T.closeWorkerDrawer({ immediate: true });
+
+  // F3: Standalone #detail (post-handover Router): live/meta idle/done clears stale non-auth error, preserves auth wall, and ready:true renders solo neutral ready state
+  T.setView("pane");
+  T.setCurrent("w1:p78");
+  T.openChat("w1:p78");
+  const esF3 = openedES[openedES.length - 1];
+  const detailTh = getEl("#thread");
+  esF3.emit("meta", { kind: "claude", status: "starting", structured: false });
+  esF3.emit("log", { text: "", alert: "error", detail: "Transient startup failure" });
+  assert.equal(detailTh.innerHTML.includes("is-alert-error") && detailTh.innerHTML.includes("Transient startup failure"), true, "detail view shows startup error + detail");
+
+  esF3.emit("live", { status: "idle" });
+  assert.equal(detailTh.innerHTML.includes("is-alert-error"), false, "live status=idle clears stale startup error alert");
+  assert.equal(detailTh.innerHTML.includes("Transient startup failure"), false, "live status=idle clears stale error detail");
+
+  esF3.emit("log", { text: "", alert: "error", detail: "Another stale error" });
+  assert.equal(detailTh.innerHTML.includes("is-alert-error"), true, "error alert mounted before meta done");
+  esF3.emit("meta", { kind: "claude", status: "done", structured: false });
+  assert.equal(detailTh.innerHTML.includes("is-alert-error"), false, "meta status=done clears stale startup error alert");
+
+  // Explicit auth wall must NOT be cleared by idle/done meta or live
+  esF3.emit("log", { text: "", alert: "auth" });
+  assert.equal(detailTh.innerHTML.includes("is-alert-auth"), true, "auth alert mounts");
+  esF3.emit("live", { status: "idle" });
+  assert.equal(detailTh.innerHTML.includes("is-alert-auth"), true, "live status=idle preserves explicit auth wall alert");
+  esF3.emit("meta", { kind: "claude", status: "done", structured: false });
+  assert.equal(detailTh.innerHTML.includes("is-alert-auth"), true, "meta status=done preserves explicit auth wall alert");
+
+  // Explicit ready:true clears auth alert and shows centered neutral ready prompt without 20s timeout
+  esF3.emit("log", { text: "", ready: true, alert: "" });
+  assert.equal(detailTh.innerHTML.includes("is-alert-auth"), false, "explicit ready:true clears auth alert");
+  assert.equal(detailTh.innerHTML.includes("wd-startup-note is-solo is-ready"), true, "standalone detail renders centered neutral ready state");
+  assert.equal(detailTh.innerHTML.includes("新会话已就绪，等待消息"), true, "standalone detail shows ZH ready copy");
+  advanceTimers(T.STARTUP_FALLBACK_MS + 10000);
+  assert.equal(detailTh.innerHTML.includes("is-timeout"), false, "standalone ready session never triggers 20s timeout");
+
+  // First real message replaces ready placeholder cleanly
+  esF3.emit("patch", { base: 0, from: 0, msgs: [{ kind: "user", text: "Hello" }, { kind: "assistant", text: "Ready to help." }] });
+  assert.equal(detailTh.innerHTML.includes("is-ready"), false, "first transcript patch clears neutral ready placeholder");
+  assert.equal(detailTh.innerHTML.includes("Ready to help."), true, "first transcript message renders");
+  T.closeStream();
+  T.setView("collie");
+}
+
 console.log("ALL_WORKER_BOOT_AND_PROGRESS_TESTS_OK");
 `
 	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
@@ -1305,6 +1539,201 @@ func TestStreamChatKnownWorkerOmitsRawTerminalLogAndPreservesAgentMeta(t *testin
 		}
 		if !sawMeta {
 			t.Fatal("expected meta event from remote node streamChat")
+		}
+		cancel()
+		<-done
+	})
+
+	t.Run("idle_ready_with_bare_warning_emits_ready_and_no_error", func(t *testing.T) {
+		t.Parallel()
+		claudeKind := "claude"
+		ms := &mockState{
+			agentKind: &claudeKind,
+			agentSt:   "idle",
+			screen: strings.Join([]string{
+				`dev@box:~/repo$ claude --dangerously-skip-permissions`,
+				`⚠ Auth conflict: Both a token (claude.ai) and an API key (ANTHROPIC_API_KEY) are set.`,
+				`Claude Code v2.4.0`,
+				`❯ `,
+				`? for shortcuts`,
+			}, "\n"),
+		}
+		h := newHerdr(filepath.Join(t.TempDir(), "mock.sock"), "devbox", t.TempDir())
+		h.local.conn = newMockServer(ms)
+		srv := &Server{home: t.TempDir(), herdr: h}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		req := httptest.NewRequest(http.MethodGet, "/api/panes/w5:p1/chat", nil).WithContext(ctx)
+		req.SetPathValue("id", "w5:p1")
+		rec := newSSETestRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.streamChat(rec, req)
+		}()
+
+		evs := waitEvents(t, rec, func(es []parsedSSEEvent) bool {
+			for _, e := range es {
+				if e.Event == "log" {
+					return true
+				}
+			}
+			return false
+		})
+		var logEv *parsedSSEEvent
+		for i := range evs {
+			if evs[i].Event == "log" {
+				logEv = &evs[i]
+				break
+			}
+		}
+		if logEv == nil {
+			t.Fatal("expected log event for idle ready session")
+		}
+		if logEv.Data["ready"] != true {
+			t.Fatalf("idle ready session must emit ready=true, got %+v", logEv.Data)
+		}
+		if logEv.Data["alert"] != "" {
+			t.Fatalf("idle ready session must emit alert=\"\", got %+v", logEv.Data)
+		}
+		if logEv.Data["text"] != "" {
+			t.Fatalf("idle ready session must omit raw terminal text, got %+v", logEv.Data)
+		}
+		if _, hasDetail := logEv.Data["detail"]; hasDetail {
+			t.Fatalf("idle ready session must not emit error detail, got %+v", logEv.Data)
+		}
+		cancel()
+		<-done
+	})
+
+	t.Run("idle_screen_with_auth_wall_still_reports_auth_not_ready", func(t *testing.T) {
+		t.Parallel()
+		claudeKind := "claude"
+		ms := &mockState{
+			agentKind: &claudeKind,
+			agentSt:   "idle",
+			screen: strings.Join([]string{
+				`⏺ Login reached its time limit · Please run /login`,
+				`❯ `,
+				`? for shortcuts`,
+			}, "\n"),
+		}
+		h := newHerdr(filepath.Join(t.TempDir(), "mock.sock"), "devbox", t.TempDir())
+		h.local.conn = newMockServer(ms)
+		srv := &Server{home: t.TempDir(), herdr: h}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		req := httptest.NewRequest(http.MethodGet, "/api/panes/w5:p2/chat", nil).WithContext(ctx)
+		req.SetPathValue("id", "w5:p2")
+		rec := newSSETestRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.streamChat(rec, req)
+		}()
+
+		evs := waitEvents(t, rec, func(es []parsedSSEEvent) bool {
+			for _, e := range es {
+				if e.Event == "log" && e.Data["alert"] == "auth" {
+					return true
+				}
+			}
+			return false
+		})
+		for _, e := range evs {
+			if e.Event == "log" && e.Data["ready"] == true {
+				t.Fatalf("auth wall must never emit ready=true, got %+v", e.Data)
+			}
+		}
+		cancel()
+		<-done
+	})
+
+	t.Run("real_startup_error_emits_sanitized_detail_then_clears_on_idle_ready", func(t *testing.T) {
+		t.Parallel()
+		codexKind := "codex"
+		ms := &mockState{
+			agentKind: &codexKind,
+			agentSt:   "starting",
+			screen: strings.Join([]string{
+				`dev@box:~/repo$ codex --dangerously-bypass-approvals-and-sandbox --api-key sk-secret12345678`,
+				`✗ Failed to read /Users/alice/secret-proj/config.toml with --api-key sk-secret12345678`,
+			}, "\n"),
+		}
+		h := newHerdr(filepath.Join(t.TempDir(), "mock.sock"), "devbox", t.TempDir())
+		h.local.conn = newMockServer(ms)
+		srv := &Server{home: t.TempDir(), herdr: h}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		req := httptest.NewRequest(http.MethodGet, "/api/panes/w5:p3/chat", nil).WithContext(ctx)
+		req.SetPathValue("id", "w5:p3")
+		rec := newSSETestRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.streamChat(rec, req)
+		}()
+
+		evs := waitEvents(t, rec, func(es []parsedSSEEvent) bool {
+			for _, e := range es {
+				if e.Event == "log" && e.Data["alert"] == "error" {
+					return true
+				}
+			}
+			return false
+		})
+		var errEv *parsedSSEEvent
+		for i := range evs {
+			if evs[i].Event == "log" && evs[i].Data["alert"] == "error" {
+				errEv = &evs[i]
+				break
+			}
+		}
+		if errEv == nil {
+			t.Fatal("expected error log event")
+		}
+		detail, _ := errEv.Data["detail"].(string)
+		if !strings.Contains(detail, "Failed to read") || !strings.Contains(detail, "…/config.toml") {
+			t.Fatalf("expected sanitized detail with reason and basename, got %q", detail)
+		}
+		for _, bad := range []string{"--api-key", "sk-secret", "alice", "secret-proj", "--dangerously-bypass"} {
+			if strings.Contains(detail, bad) {
+				t.Fatalf("detail %q leaked sensitive text %q", detail, bad)
+			}
+		}
+		if errEv.Data["text"] != "" {
+			t.Fatalf("known worker error log must keep text empty, got %+v", errEv.Data)
+		}
+
+		// Recover into idle prompt -> emits ready:true + alert:"" with no detail.
+		ms.mu.Lock()
+		ms.agentSt = "idle"
+		ms.screen = "⚠ Auth notice: local config\n› \n? for shortcuts"
+		ms.mu.Unlock()
+
+		evs2 := waitEvents(t, rec, func(es []parsedSSEEvent) bool {
+			for _, e := range es {
+				if e.Event == "log" && e.Data["ready"] == true {
+					return true
+				}
+			}
+			return false
+		})
+		var readyEv *parsedSSEEvent
+		for i := range evs2 {
+			if evs2[i].Event == "log" && evs2[i].Data["ready"] == true {
+				readyEv = &evs2[i]
+				break
+			}
+		}
+		if readyEv == nil || readyEv.Data["alert"] != "" {
+			t.Fatalf("recovery ready event = %+v, want ready=true alert=\"\"", readyEv)
+		}
+		if _, hasDetail := readyEv.Data["detail"]; hasDetail {
+			t.Fatalf("recovery ready event must omit detail, got %+v", readyEv.Data)
 		}
 		cancel()
 		<-done

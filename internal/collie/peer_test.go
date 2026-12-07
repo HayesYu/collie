@@ -791,15 +791,13 @@ func TestPeerCLIAndRouterDoc(t *testing.T) {
 		t.Fatalf("parsePeerRevoke mismatch: %q block=%v err=%v", rpid, block, err)
 	}
 
-	// Verify routerDoc covers Peer Hub v2 CLI, self-setup guidance, self-admin index & safety rules.
+	// Verify routerDoc covers Peer Hub CLI discoverability (`--help`), modes & confirmation safety rules.
 	for _, want := range []string{
-		"Collie's Pals (好狗友)",
-		"Automation → Integrations → Collie's Pals",
+		"Collie's Pals",
 		"`notify`", "`advise`", "`propose`",
-		"peer ls", "peer config", "peer enable|disable", "peer invite", "peer ping", "peer rename",
-		"peer pair", "peer approve", "peer reject|revoke", "peer send", "--confirm",
-		"[好友边牧来信", "[狗友来信", "assist", "fyi", "notes/index.md", "tasks/<slug>.md",
-		"pair [--computer]", "update --check", "memory export|import", "`hook`", "--help",
+		"`peer`", "--confirm=TOKEN",
+		"`ask`", "`assist`", "`fyi`", "`reply`", "notes/index.md", "tasks/<slug>.md",
+		"`pair`", "`update --check`", "`memory`", "`hook`", "--help",
 	} {
 		if !strings.Contains(routerDoc, want) {
 			t.Fatalf("routerDoc missing %q", want)

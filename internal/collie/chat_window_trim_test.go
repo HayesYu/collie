@@ -1212,19 +1212,25 @@ async function runSuite(label, appSrc) {
   assert.ok(HB.earlierCalls.length === 1 && HB.earlierCalls[0].includes("before=e1143"), label + ": upward scroll after restore prefetches before=e1143");
 }
 
-// ── 8) CSS content-visibility: auto & is-layout-parked sync contract (web + docs/demo) ──
+// ── 8) CSS no-collapse bounded-window & is-layout-parked sync contract (web + docs/demo) ──
 const fs = require("node:fs");
 const cssTargets = [
   ["web/app.css", bundle.readWebAppCSS(rootDir)],
   ["docs/demo/app.css", fs.readFileSync(path.join(rootDir, "docs", "demo", "app.css"), "utf8")],
 ];
 for (const [name, css] of cssTargets) {
-  const cvAutoIdx = css.indexOf("@supports (content-visibility: auto) and (overflow-anchor: auto) and (contain-intrinsic-size: auto none auto 7rem) and (not (-webkit-touch-callout: none)) and (not (hanging-punctuation: first))");
-  const cvParkIdx = css.indexOf("@supports (content-visibility: hidden)");
-  assert.ok(cvAutoIdx > 0, name + ": must gate main-feed content-visibility: auto on overflow-anchor: auto, contain-intrinsic-size, and explicit WebKit exclusion");
-  assert.ok(cvParkIdx > cvAutoIdx, name + ": is-layout-parked (CV:hidden) must follow CV:auto block");
-  assert.ok(css.includes("#super-thread > :is(.say, .mine):nth-last-child(n+25):not(.is-layout-parked)"), name + ": CV:auto skips bottom 24 rows and excludes .is-layout-parked");
-  assert.ok(css.includes("#super-thread > :is(.event):nth-last-child(n+25):not(.is-layout-parked)"), name + ": CV:auto covers off-screen event rows with compact intrinsic size");
+  assert.ok(
+    css.includes("#super-thread > .say, #super-thread > .mine, #super-thread > .event { contain: layout style; }"),
+    name + ": #super-thread rows must retain contain: layout style without paint clipping",
+  );
+  assert.ok(
+    !/#super-thread[^{]*\{[^}]*content-visibility:\s*auto/s.test(css) && !css.includes("contain-intrinsic-size: auto none auto 7rem"),
+    name + ": bounded #super-thread sliding window must NOT apply content-visibility: auto (prevents intrinsic-size collapse jitter on search/history jumps)",
+  );
+  assert.ok(
+    css.includes("@supports (content-visibility: hidden)") && css.includes("#super-thread > .is-layout-parked") && css.includes("content-visibility: hidden;"),
+    name + ": drawer-glide #super-thread > .is-layout-parked (content-visibility: hidden) must be preserved",
+  );
 }
 
 (async () => {

@@ -107,18 +107,23 @@
       chatPatchDrawRAF = rafId;
     };
     let metaAgent = false;
+    let metaStatus = "";
     es.addEventListener("meta", (e) => {
       if (!alive()) return;
       const meta = JSON.parse(e.data);
       const v = find(id);
       const w = findWorkerForPane(id, v);
       metaAgent = !!(meta && meta.kind && meta.status !== "shell");
+      metaStatus = meta?.status || "";
       if (meta && meta.structured === true) {
         if (th._startup?.timer) {
           clearTimeout(th._startup.timer);
           th._startup.timer = 0;
         }
         return;
+      }
+      if (meta && meta.status && !th._msgs?.length) {
+        syncStartupStatus(th, meta.status);
       }
       if (meta && meta.structured === false && !th._msgs?.length && (isKnownAgentPane(id, v, w) || metaAgent || isMetaPending(v))) {
         scheduleStartupFallback(th, {
@@ -128,6 +133,7 @@
           isAlive: alive,
           liveAgent: (v && v.is_agent) ? v : { status: w?.status || (meta?.status && meta.status !== "shell" ? meta.status : "starting"), created_at: w?.created_at },
           supW: w,
+          status: metaStatus,
         });
         renderStartupPlaceholder(th, w?.task || "");
       }
@@ -146,12 +152,25 @@
     es.addEventListener("log", (e) => {
       if (!alive()) return;
       const d = JSON.parse(e.data);
-      drawFallback(d.text, { isAlive: alive, paneId: id, metaAgent, alert: d.alert, bootOnly: d.boot_only });
+      drawFallback(d.text, {
+        isAlive: alive,
+        paneId: id,
+        metaAgent,
+        status: metaStatus,
+        alert: d.alert,
+        bootOnly: d.boot_only,
+        ready: d.ready,
+        detail: d.detail,
+      });
     });
     es.addEventListener("live", (e) => {
       if (!alive()) return;
       const lv = JSON.parse(e.data);
       if (lv && lv.status !== "working" && chatPatchDrawPending) flushChatPatchDraw();
+      if (lv && lv.status) {
+        metaStatus = lv.status;
+        if (!th._msgs?.length) syncStartupStatus(th, lv.status);
+      }
       drawLive(lv);
     });
     es.addEventListener("gone", () => { if (!alive()) return; flushChatPatchDraw(); flushThreadStreamPacer(th); clearStartupFallback(th); clearDetailLive(); $("#gone").hidden = false; closeStream(); });
@@ -241,6 +260,34 @@
       const el = sc._activePinEl;
       if (el && el._scrollPin) reconcileThreadScrollPin(el);
     }, { capture: true, passive: true });
+  }
+
+  function setDetailsOpenProgrammatic(det, wantOpen) {
+    if (!det) return false;
+    const next = !!wantOpen;
+    if (!!det.open === next) return false;
+    if (det._progToggleTimer) {
+      clearTimeout(det._progToggleTimer);
+      det._progToggleTimer = 0;
+    }
+    det._programmaticToggle = true;
+    det.open = next;
+    if (det._programmaticToggle && typeof setTimeout === "function") {
+      det._progToggleTimer = setTimeout(() => {
+        det._progToggleTimer = 0;
+        det._programmaticToggle = false;
+      }, 0);
+    }
+    return true;
+  }
+  function consumeProgrammaticToggle(det) {
+    if (!det || !det._programmaticToggle) return false;
+    det._programmaticToggle = false;
+    if (det._progToggleTimer) {
+      clearTimeout(det._progToggleTimer);
+      det._progToggleTimer = 0;
+    }
+    return true;
   }
 
   function cancelFoldRevealScroll(sc) {

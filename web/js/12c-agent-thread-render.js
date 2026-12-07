@@ -596,13 +596,14 @@
         det.classList?.remove?.("is-restored-open", "is-opening-prep", "is-closing");
       }
       if (det.classList?.contains?.("compact-sep")) {
+        const wasProgrammatic = consumeProgrammaticToggle(det);
         const ck = det.dataset?.compactKey;
         if (ck) {
           if (!el._openCompactKeys) el._openCompactKeys = new Set();
           if (det.open) el._openCompactKeys.add(ck);
           else el._openCompactKeys.delete(ck);
         }
-        if (det.open && !det._programmaticToggle) {
+        if (det.open && !wasProgrammatic) {
           scrollExpandedFoldIntoView(el, det, det.querySelector?.("summary") || det);
         }
         return;
@@ -620,12 +621,13 @@
       }
       const st = ensureTlState(el);
       if (det.classList?.contains?.("tl-step-det")) {
+        const wasProgrammatic = consumeProgrammaticToggle(det);
         const sid = det.dataset?.detStep;
         if (!sid) return;
         if (det.open) {
           if (det.classList?.contains?.("is-closing")) return;
           syncStepDetOpenState(el, det, true);
-          if (!det._programmaticToggle && !det.classList?.contains?.("is-restored-open")) {
+          if (!wasProgrammatic && !det.classList?.contains?.("is-restored-open")) {
             scrollExpandedFoldIntoView(el, det, det.querySelector?.("summary.tl-step-sum") || det);
           }
         } else {
@@ -803,10 +805,12 @@
       copyText(payload).then((ok) => {
         if (!ok) return;
         btn.textContent = tx("common.copied", "已复制");
+        btn.classList?.add("is-copied");
         clearTimeout(btn._copyResetTimer);
         btn._copyResetTimer = setTimeout(() => {
           btn.textContent = tx("common.copy", "复制");
-        }, 1200);
+          btn.classList?.remove("is-copied");
+        }, 1500);
       });
     });
   }
@@ -1663,9 +1667,7 @@
               dirtyNodes?.push(curBody);
             }
             if ((curOpen || nextDet.open) && !curClosing && !curDet.open) {
-              curDet._programmaticToggle = true;
-              curDet.open = true;
-              queueMicrotask(() => { curDet._programmaticToggle = false; });
+              setDetailsOpenProgrammatic(curDet, true);
             }
           } else if (curEl.innerHTML !== nextEl.innerHTML) {
             cancelStepDetAnim(curDet);
@@ -1998,9 +2000,7 @@
             dirtyNodes?.push(curBody);
           }
           if (curOpen) {
-            curChild._programmaticToggle = true;
-            curChild.open = true;
-            queueMicrotask(() => { curChild._programmaticToggle = false; });
+            setDetailsOpenProgrammatic(curChild, true);
           }
         } else if ((k.startsWith("rty:") || k.startsWith("err:")) && curChild.classList?.contains?.("tl-sys-note") && nextChild.classList?.contains?.("tl-sys-note")) {
           if (curChild.className !== nextChild.className) curChild.className = nextChild.className;

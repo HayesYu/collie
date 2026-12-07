@@ -259,9 +259,9 @@ var (
 )
 
 func allGuardedCSSFiles() []string {
-	files := make([]string, 0, len(AppCSSFiles)+1)
+	files := make([]string, 0, len(AppCSSFiles)+2)
 	files = append(files, AppCSSFiles...)
-	files = append(files, "quota.css")
+	files = append(files, "quota.css", "share-card.css")
 	return files
 }
 

@@ -49,9 +49,9 @@ for (const [label, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoC
   );
   assert.ok(
     css.includes(".rv-html-frame.is-loading") &&
-      css.includes("transition: opacity 220ms var(--ease-out-expo), transform 220ms var(--ease-out-expo);") &&
-      css.includes("transform: translateY(6px);"),
-    label + " must reveal .rv-html-frame from opacity:0 + 2D translateY(6px) over 220ms ease-out-expo"
+      css.includes("transition: opacity 220ms var(--ease-out-expo);") &&
+      !css.includes("transform: translateY(6px);"),
+    label + " must reveal .rv-html-frame via pure opacity fade over 220ms ease-out-expo without translateY"
   );
   assert.ok(
     css.includes(".rv-card.is-rv-pre-reveal > .rv-mermaid-stage > svg") &&
@@ -508,7 +508,7 @@ function makeHtmlCard(hash, htmlBody = "<div>Metric 99.8%</div>") {
   await Promise.resolve();
   const iframe = stage.querySelector("iframe");
   assert.ok(iframe, "iframe mounted on prefetch IO");
-  assert.equal(iframe.classList.contains("is-loading"), true, "iframe starts .is-loading (opacity:0 + translateY(6px))");
+  assert.equal(iframe.classList.contains("is-loading"), true, "iframe starts .is-loading (opacity:0 pure fade)");
   assert.equal(iframe.classList.contains("is-loaded"), false, "iframe not .is-loaded before load event");
   assert.equal(stage.querySelector(".rv-html-skeleton"), skel, "skeleton stays mounted while iframe loads (zero blank hole)");
   assert.equal(card.dataset.rvMountedHash, "anim-html-1", "rvMountedHash stamped immediately for liveAnchorKey reuse");

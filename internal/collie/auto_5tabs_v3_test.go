@@ -60,7 +60,7 @@ func TestAuto5TabsV3StaticContracts(t *testing.T) {
 			"#v-auto .d-head { min-height: 52px; flex: none; }",
 			"#v-auto .d-head .d-name { font-size: 13.5px; font-weight: 500; }",
 			".tabs button { flex: none; border: 0; background: transparent; padding: 6px 12px; border-radius: 8px; color: var(--fg-2); font-size: 13px; white-space: nowrap; }",
-			".tabs button.on { background: var(--bg-3); color: var(--fg); font-weight: 500; }",
+			".tabs button.on { background: var(--st-tint-strong); color: var(--fg); font-weight: 550; }",
 			"calc((100% - 820px) / 2)",
 			".card { border: 1px solid var(--line); border-radius: 14px; background: var(--bg);",
 			".card-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--line); font-weight: 500; font-size: 13px; }",

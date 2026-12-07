@@ -298,17 +298,22 @@ func (s *Server) superEarlier(w http.ResponseWriter, r *http.Request) {
 		if es == nil {
 			es = []*Entry{}
 		}
+		inPlace := entryInPlaceRepliesForTargets(sp.db, mainThread, es)
+		if inPlace == nil {
+			inPlace = []*Entry{}
+		}
 		oldestID, newestID := "", ""
 		if len(es) > 0 {
 			oldestID, newestID = es[0].ID, es[len(es)-1].ID
 		}
 		writeJSON(w, 200, map[string]any{
-			"entries":   es,
-			"more":      hasOlder,
-			"has_older": hasOlder,
-			"has_newer": hasNewer,
-			"oldest_id": oldestID,
-			"newest_id": newestID,
+			"entries":         es,
+			"inplace_entries": inPlace,
+			"more":            hasOlder,
+			"has_older":       hasOlder,
+			"has_newer":       hasNewer,
+			"oldest_id":       oldestID,
+			"newest_id":       newestID,
 		})
 		return
 	}

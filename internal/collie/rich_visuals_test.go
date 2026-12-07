@@ -1248,20 +1248,29 @@ func TestRouterDocIncludesRichReplyGuidance(t *testing.T) {
 	talkingSection := routerStr[start:end]
 	normalizedTalking := strings.Join(strings.Fields(talkingSection), " ")
 	for _, want := range []string{
-		"**Save the human's attention**: speak up only for an outcome, a decision needed, or a blocker; stay silent otherwise.",
-		"1–3 plain sentences stating outcome, user impact, key numbers, and decisions needed",
-		"keep technical details in the background",
-		"fenced `metrics`, each line `Label | Value | +Delta` or `Label | Value`",
-		"fenced `steps`, each line `[x]`/`[~]`/`[!]`/`[ ] Title | Note` for done/active/error/todo",
+		"**Save attention**",
+		"quick updates & takeaways",
+		"1–3 sentences",
+		"background",
+		"pair with blocks below for status/risk/review/comparisons",
+		"design/review write-ups",
+		"multi-item progress → fenced `steps`",
+		"parallel numbers → `metrics`",
+		"risks/alerts → `> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION]`",
+		"multi-option comparisons → tables",
+		"long lists/drafts → `<details><summary>…</summary>…</details>`",
+		"`metrics`",
+		"`steps`",
 		"`<details><summary>…</summary>…</details>`",
-		"callouts (`> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION]`)",
-		"Markdown tables",
-		"KaTeX math",
+		"`> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION]`",
+		"tables",
+		"KaTeX",
 		"code blocks",
-		"prefer one clear diagram over prose",
-		"`svg` (accurate `viewBox` fitting width, script-free; prefer restrained low-saturation `--collie-*` semantic hues for module layers, with optional lightweight pure-CSS flow motion for data flows, working in both light and dark modes)",
+		"`svg`",
+		"`viewBox`",
+		"`--collie-*`",
 		"`html-card`",
-		"share files/heavy charts via `--file PATH` as clean tappable file cards",
+		"`--file PATH`",
 	} {
 		if !strings.Contains(normalizedTalking, want) {
 			t.Fatalf("ROUTER.md Talking to the human section missing %q:\n%s", want, talkingSection)
@@ -1273,16 +1282,16 @@ func TestRouterDocIncludesRichReplyGuidance(t *testing.T) {
 	if strings.Contains(talkingSection, "Use them only when") {
 		t.Fatalf("ROUTER.md should use intuitive scenario guidance instead of discouraging 'Use them only when':\n%s", talkingSection)
 	}
-	if talkingLen := len(strings.TrimSpace(talkingSection)); talkingLen > 1900 {
-		t.Fatalf("ROUTER.md Talking to the human section too verbose (%d bytes > 1900):\n%s", talkingLen, talkingSection)
+	if talkingLen := len(strings.TrimSpace(talkingSection)); talkingLen > 1250 {
+		t.Fatalf("ROUTER.md Talking to the human section too verbose (%d bytes > 1250):\n%s", talkingLen, talkingSection)
 	}
-	richStart := strings.Index(talkingSection, "- Match format to information shape")
-	richEnd := strings.Index(talkingSection, "\n- Always pass `--re")
+	richStart := strings.Index(talkingSection, "- Match format to shape")
+	richEnd := strings.Index(talkingSection, "\n- Pass `--re")
 	if richStart < 0 || richEnd <= richStart {
 		t.Fatalf("ROUTER.md Talking to the human section missing format-mapping block:\n%s", talkingSection)
 	}
-	if richLen := len(strings.TrimSpace(talkingSection[richStart:richEnd])); richLen > 1150 {
-		t.Fatalf("ROUTER.md format-mapping guidance too verbose (%d bytes > 1150):\n%s", richLen, talkingSection[richStart:richEnd])
+	if richLen := len(strings.TrimSpace(talkingSection[richStart:richEnd])); richLen > 750 {
+		t.Fatalf("ROUTER.md format-mapping guidance too verbose (%d bytes > 750):\n%s", richLen, talkingSection[richStart:richEnd])
 	}
 	activeMirror := routerInstructionFile(sp.st.Settings.RouterKind)
 	b, err := os.ReadFile(filepath.Join(sp.routerDir(), activeMirror))

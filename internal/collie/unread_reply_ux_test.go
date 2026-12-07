@@ -204,7 +204,7 @@ const htmlSrc = fs.readFileSync(path.join(root, "web", "index.html"), "utf8");
 // 1) CSS & restrained copy checks (zero prototype jargon; modern field-sizing + fallback).
 assert.ok(cssSrc.includes(".super-jump.stage-unread"), "CSS must style stage 1 compact unread jump pill");
 assert.ok(cssSrc.includes("field-sizing: content") && cssSrc.includes("@supports not (field-sizing: content)"), "CSS must provide field-sizing: content + Grid fallback");
-assert.ok(cssSrc.includes(".reply-inline-send") && cssSrc.includes("max-width: min(340px, 100%)") && cssSrc.includes(".reply-inline.is-multiline") && cssSrc.includes(".inplace-receipt"), "CSS must style in-place morphing inline pill & minimal 1-line in-place receipt");
+assert.ok(cssSrc.includes(".reply-inline-send") && cssSrc.includes("flex: 0 1 400px;") && cssSrc.includes("width: min(100%, 400px);") && cssSrc.includes("max-width: 100%;") && cssSrc.includes(".reply-inline.is-multiline") && cssSrc.includes(".inplace-receipt"), "CSS must style in-place capped-width inline pill & minimal 1-line in-place receipt");
 for (const banned of ["原地收口 · 不刷主底", "留在原地记入话题线", "跳到最新 · 余", "落主底 · 0px"]) {
   assert.ok(!appSrc.includes(banned) && !htmlSrc.includes(banned), "UI copy must remain restrained without prototype jargon: " + banned);
 }

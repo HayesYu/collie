@@ -15,9 +15,11 @@ import (
 	"unicode/utf8"
 )
 
-// Official optional routines: Morning Briefing, Weekly Review, Stale Follow-up,
-// and Proactive Check-in. All four default to disabled, persist inside Settings,
-// and run a pure-Go zero-token gate before ever waking the Router.
+// Official routines: Morning Briefing, Weekly Review, Stale Follow-up, and
+// Proactive Check-in. New installs default-enable all four (with 4h daytime
+// cooldown for Proactive Check-in), while effectiveRoutines() still treats nil
+// pointers on legacy/zero Settings structs as disabled. Every routine runs a
+// pure-Go zero-token gate before ever waking the Router.
 
 const (
 	routineMorningBrief     = "morning_brief"
@@ -26,19 +28,23 @@ const (
 	routineStaleFollow      = "stale_follow"
 	routineProactiveCheckin = "proactive_checkin"
 
-	defaultMorningBriefAt         = "09:00"
-	defaultWeeklyReviewDay        = "mon"
-	defaultWeeklyReviewAt         = "09:00"
-	defaultStaleFollowAt          = "17:30"
-	defaultProactiveStartAt       = "09:00"
-	defaultProactiveEndAt         = "22:00"
-	defaultProactiveIntervalHours = 3
-	minProactiveIntervalHours     = 1
-	maxProactiveIntervalHours     = 12
-	maxProactivePromptRunes       = 2000
+	defaultMorningBriefAt               = "09:00"
+	defaultWeeklyReviewDay              = "mon"
+	defaultWeeklyReviewAt               = "09:00"
+	defaultStaleFollowAt                = "17:30"
+	defaultProactiveStartAt             = "09:00"
+	defaultProactiveEndAt               = "22:00"
+	defaultProactiveIntervalHours       = 4
+	legacyDefaultProactiveIntervalHours = 3
+	minProactiveIntervalHours           = 1
+	maxProactiveIntervalHours           = 12
+	maxProactivePromptRunes             = 2000
 
-	routineCatchupWindow = 3 * time.Hour
-	routineKVPrefix      = "routine_state_"
+	morningBriefPureChatMinUserMsgs = 3
+
+	routineCatchupWindow     = 3 * time.Hour
+	routineKVPrefix          = "routine_state_"
+	routinesDefaultOnV1KVKey = "routines_default_on_v1"
 )
 
 // RoutineConfig configures one official optional routine.
@@ -71,6 +77,162 @@ var allOfficialRoutineKinds = []string{
 type routineSignal struct {
 	Fired   bool
 	Summary []string
+}
+
+func defaultMorningBriefConfig() *RoutineConfig {
+	return &RoutineConfig{
+		Enabled: true,
+		At:      defaultMorningBriefAt,
+	}
+}
+
+func defaultWeeklyReviewConfig() *RoutineConfig {
+	return &RoutineConfig{
+		Enabled: true,
+		Day:     defaultWeeklyReviewDay,
+		At:      defaultWeeklyReviewAt,
+	}
+}
+
+func defaultStaleFollowConfig() *RoutineConfig {
+	return &RoutineConfig{
+		Enabled: true,
+		At:      defaultStaleFollowAt,
+	}
+}
+
+func defaultProactiveCheckinConfig() *RoutineConfig {
+	return &RoutineConfig{
+		Enabled:       true,
+		StartAt:       defaultProactiveStartAt,
+		EndAt:         defaultProactiveEndAt,
+		IntervalHours: defaultProactiveIntervalHours,
+	}
+}
+
+var morningBriefConflictTokens = []string{
+	"晨报",
+	"早报",
+	"morning brief",
+	"morning-brief",
+	"morning_brief",
+	"morning briefing",
+	"daily brief",
+	"daily-brief",
+	"daily_brief",
+	"daily briefing",
+}
+
+var weeklyReviewConflictTokens = []string{
+	"周报",
+	"每周复盘",
+	"周复盘",
+	"每周总结",
+	"周总结",
+	"weekly review",
+	"weekly-review",
+	"weekly_review",
+	"weekly brief",
+	"weekly-brief",
+	"weekly summary",
+	"weekly-summary",
+	"weekly recap",
+}
+
+func hasConflictingCustomRoutineTimer(kind string, timers []*Timer) bool {
+	var tokens []string
+	switch kind {
+	case routineMorningBrief:
+		tokens = morningBriefConflictTokens
+	case routineWeeklyReview:
+		tokens = weeklyReviewConflictTokens
+	default:
+		return false
+	}
+	for _, tm := range timers {
+		if tm == nil || !tm.Enabled {
+			continue
+		}
+		hay := strings.ToLower(tm.Spec + " " + tm.Text)
+		for _, tok := range tokens {
+			if strings.Contains(hay, tok) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isUntouchedRoutineForDefaultOn reports whether a routine in an existing DB
+// was never explicitly configured/disabled by the user:
+//   - nil pointer (field never persisted), OR
+//   - Enabled == false with exact pre-upgrade factory defaults AND no
+//     routine_state_<kind> history in kv (covers users whose frontend passively
+//     wrote back effectiveRoutines()'s default-off snapshot when saving another
+//     setting such as router model or notify level).
+func isUntouchedRoutineForDefaultOn(kind string, cfg *RoutineConfig, kv map[string]string) bool {
+	if cfg == nil {
+		return true
+	}
+	if cfg.Enabled {
+		return false
+	}
+	if strings.TrimSpace(kv[routineKVPrefix+kind]) != "" {
+		return false
+	}
+	at := strings.TrimSpace(cfg.At)
+	day := strings.TrimSpace(cfg.Day)
+	start := strings.TrimSpace(cfg.StartAt)
+	end := strings.TrimSpace(cfg.EndAt)
+	prompt := strings.TrimSpace(cfg.Prompt)
+	switch kind {
+	case routineMorningBrief:
+		return (at == "" || normalizeRoutineClock(at, "") == defaultMorningBriefAt) &&
+			day == "" && start == "" && end == "" && cfg.IntervalHours == 0 && prompt == ""
+	case routineWeeklyReview:
+		return (day == "" || normalizeRoutineDay(day, "") == defaultWeeklyReviewDay) &&
+			(at == "" || normalizeRoutineClock(at, "") == defaultWeeklyReviewAt) &&
+			start == "" && end == "" && cfg.IntervalHours == 0 && prompt == ""
+	case routineStaleFollow:
+		return (at == "" || normalizeRoutineClock(at, "") == defaultStaleFollowAt) &&
+			day == "" && start == "" && end == "" && cfg.IntervalHours == 0 && prompt == ""
+	case routineProactiveCheckin:
+		return (start == "" || normalizeRoutineClock(start, "") == defaultProactiveStartAt) &&
+			(end == "" || normalizeRoutineClock(end, "") == defaultProactiveEndAt) &&
+			(cfg.IntervalHours == 0 || cfg.IntervalHours == legacyDefaultProactiveIntervalHours) &&
+			prompt == "" && at == "" && day == ""
+	default:
+		return false
+	}
+}
+
+// migrateDefaultRoutinesV1 applies the one-time default-on upgrade to existing
+// databases, respecting explicit user opt-outs/customizations and skipping
+// morning_brief / weekly_review when an active custom timer already covers it.
+func migrateDefaultRoutinesV1(s *Settings, timers []*Timer, kv map[string]string) bool {
+	if s == nil {
+		return false
+	}
+	changed := false
+	if isUntouchedRoutineForDefaultOn(routineMorningBrief, s.MorningBrief, kv) &&
+		!hasConflictingCustomRoutineTimer(routineMorningBrief, timers) {
+		s.MorningBrief = defaultMorningBriefConfig()
+		changed = true
+	}
+	if isUntouchedRoutineForDefaultOn(routineWeeklyReview, s.WeeklyReview, kv) &&
+		!hasConflictingCustomRoutineTimer(routineWeeklyReview, timers) {
+		s.WeeklyReview = defaultWeeklyReviewConfig()
+		changed = true
+	}
+	if isUntouchedRoutineForDefaultOn(routineStaleFollow, s.StaleFollow, kv) {
+		s.StaleFollow = defaultStaleFollowConfig()
+		changed = true
+	}
+	if isUntouchedRoutineForDefaultOn(routineProactiveCheckin, s.ProactiveCheckin, kv) {
+		s.ProactiveCheckin = defaultProactiveCheckinConfig()
+		changed = true
+	}
+	return changed
 }
 
 func cloneRoutineConfig(c *RoutineConfig) *RoutineConfig {
@@ -413,18 +575,19 @@ func proactiveDueAt(cfg *RoutineConfig, prev routineState, now time.Time) bool {
 	if !proactiveInWindow(cfg, now) {
 		return false
 	}
+	if prev.At.IsZero() {
+		return false
+	}
 	interval := time.Duration(normalizeProactiveInterval(cfg.IntervalHours)) * time.Hour
-	if !prev.At.IsZero() {
-		if now.Before(prev.At) || now.Sub(prev.At) < interval {
-			return false
-		}
+	if now.Before(prev.At) || now.Sub(prev.At) < interval {
+		return false
 	}
 	return true
 }
 
 func (sp *Super) checkRoutinesAt(_ context.Context, now time.Time, _ map[string]liveAgent, _ bool) {
 	sp.mu.Lock()
-	if sp.dream != nil || sp.handover != nil || sp.hubUpdating || sp.st.Settings.Paused {
+	if sp.dream != nil || sp.handover != nil || sp.isHubUpdatingLocked() || sp.st.Settings.Paused {
 		sp.mu.Unlock()
 		return
 	}
@@ -538,7 +701,19 @@ func (sp *Super) checkRoutinesAt(_ context.Context, now time.Time, _ map[string]
 
 	if proactiveInWindow(proactiveCfg, now) {
 		prev := sp.getProactiveState()
-		if proactiveDueAt(proactiveCfg, prev, now) {
+		if prev.At.IsZero() {
+			// Anchor the cooldown baseline on the first in-window observation so
+			// newly enabled proactive check-ins wait at least one full interval
+			// instead of firing immediately on a user's first chat.
+			sp.saveProactiveState(routineState{
+				Date:            today,
+				Outcome:         "baseline",
+				At:              now,
+				LastTriggeredAt: prev.LastTriggeredAt,
+				StandingKeys:    prev.StandingKeys,
+				Runs:            prev.Runs,
+			})
+		} else if proactiveDueAt(proactiveCfg, prev, now) {
 			sig, nextStanding := sp.evalProactiveCheckinGate(now, proactiveCfg, prev)
 			if !sig.Fired {
 				end := now
@@ -858,8 +1033,12 @@ func dedupStrings(in []string) []string {
 
 // evalMorningBriefGate checks near-24h signals purely in Go (0 tokens):
 // (a) open tasks in memory/tasks/ or tasks completed in memory/tasks/done/ within 24h,
-// (b) recent 24h worker activity (running/finished/errored/reported) or active main chat,
-// (c) latest dreams/ journal (within 24h) containing attention items or env anomalies.
+// (b) recent 24h worker activity (running/finished/errored/reported),
+// (c) latest dreams/ journal (within 24h) containing attention items or env anomalies,
+// (d) pure main-chat activity only when no other substantive signal exists AND
+//
+//	at least morningBriefPureChatMinUserMsgs (3) human messages occurred in 24h
+//	(preventing a single casual "hello" from waking the Router the next morning).
 func (sp *Super) evalMorningBriefGate(now time.Time, prevTriggeredAt time.Time) routineSignal {
 	since := now.Add(-24 * time.Hour)
 	var summary []string
@@ -982,13 +1161,20 @@ func (sp *Super) evalMorningBriefGate(now time.Time, prevTriggeredAt time.Time) 
 			summary = append(summary, fmt.Sprintf("近 24h 有 %d 条 worker 完工/汇报/异常事件", max(workerEvents, workerTriggers)))
 		}
 	}
-	if userMsgs > 0 || collieMsgs > 0 {
-		summary = append(summary, fmt.Sprintf("近 24h 主会话活跃（用户 %d 条、Collie %d 条）", userMsgs, collieMsgs))
-	}
 
 	// (c) Latest dreams/ journal attention or environment anomalies.
 	if dreamName, hits := sp.latestDreamAttention(since, now.Location()); dreamName != "" {
 		summary = append(summary, fmt.Sprintf("做梦日志 dreams/%s 记录待关注/异常：%s", dreamName, strings.Join(hits, "；")))
+	}
+
+	// (d) Chat activity: attach as context whenever substantive signals exist,
+	// or fire on pure chat only when human engagement reached multi-turn depth.
+	if len(summary) > 0 {
+		if userMsgs > 0 || collieMsgs > 0 {
+			summary = append(summary, fmt.Sprintf("近 24h 主会话活跃（用户 %d 条、Collie %d 条）", userMsgs, collieMsgs))
+		}
+	} else if userMsgs >= morningBriefPureChatMinUserMsgs {
+		summary = append(summary, fmt.Sprintf("近 24h 主会话活跃（用户 %d 条、Collie %d 条）", userMsgs, collieMsgs))
 	}
 
 	if len(summary) == 0 {
@@ -1158,10 +1344,10 @@ func intersectStandingKeys(prev, cur []string) []string {
 //
 // (2) Delta signals strictly newer than LastTriggeredAt (recent completed tasks,
 //
-//	worker completions/reports/blocks, external collaboration triggers, and
-//	human chat messages — never Collie's own replies to prevent self-echo).
+//	worker completions/reports/blocks, and external collaboration triggers —
+//	never plain chat messages or Collie's own replies alone).
 //
-// Returns Fired=false whenever nothing new has occurred since the last check-in.
+// Returns Fired=false whenever no substantive work signal has occurred since the last check-in.
 func (sp *Super) evalProactiveCheckinGate(now time.Time, cfg *RoutineConfig, prev routineState) (routineSignal, []string) {
 	interval := time.Duration(normalizeProactiveInterval(cfg.IntervalHours)) * time.Hour
 	since := prev.LastTriggeredAt
@@ -1323,9 +1509,6 @@ func (sp *Super) evalProactiveCheckinGate(now time.Time, cfg *RoutineConfig, pre
 	if collabTriggers > 0 {
 		deltaSummary = append(deltaSummary, fmt.Sprintf("近期有 %d 条外部协作/仓库动态", collabTriggers))
 	}
-	if userMsgs > 0 {
-		deltaSummary = append(deltaSummary, fmt.Sprintf("近期主会话有 %d 条新讨论上下文", userMsgs))
-	}
 
 	sort.Strings(standingKeys)
 	standingKeys = dedupStrings(standingKeys)
@@ -1338,6 +1521,9 @@ func (sp *Super) evalProactiveCheckinGate(now time.Time, cfg *RoutineConfig, pre
 	var summary []string
 	summary = append(summary, standingSummary...)
 	summary = append(summary, deltaSummary...)
+	if userMsgs > 0 {
+		summary = append(summary, fmt.Sprintf("近期主会话有 %d 条新讨论上下文", userMsgs))
+	}
 	if !okrFlagged && (okrUnfinishedTodo > 0 || okrUnfinishedDoing > 0) {
 		summary = append(summary, fmt.Sprintf("memory/okr.md 当前有 %d 项待办、%d 项进行中", okrUnfinishedTodo, okrUnfinishedDoing))
 	}
@@ -1366,13 +1552,13 @@ func buildProactiveCheckinPrompt(bin string, now time.Time, customPrompt string,
 	if custom != "" {
 		fmt.Fprintf(&b, "Custom check-in instructions from the human:\n%s\n\n"+
 			"Cross-check memory/okr.md, memory/tasks/*.md, and memory/messages.md before replying via `%s reply` in the human's language (use one fixed topic title with no date/time prefix; anti-duplicate `--opt` rule: skip `--opt` for any item that already has an open pending decision card earlier in chat).\n"+
-			"Strict silence rule: send a brief message ONLY when there is a genuinely new actionable item or new suggestion. If there is nothing new, or the same items were already raised recently in memory/messages.md, stay strictly silent and do NOT reply.", custom, bin)
+			"Proactive nudge guideline: send 1 brief, scannable message whenever this check-in surfaces high-value progress, a blocker or stalled item to move forward, a timely next step, or a useful cross-task insight aligned with the instructions above. Save the human's attention and stay silent when there is no substantive progress, only routine/trivial churn, or points already covered recently in memory/messages.md with nothing new to add.", custom, bin)
 		return b.String()
 	}
-	fmt.Fprintf(&b, "Run a lightweight proactive check-in against memory/okr.md (goals and deferred plans), memory/tasks/*.md (in-progress tasks), memory/messages.md (recent replies), and recent code, project progress, and collaboration context:\n"+
-		"1. Ready or idle planned items — check deferred plans whose trigger condition is now ready and open tasks that have sat idle too long without landing.\n"+
-		"2. High-value suggestions — combining recent code, project progress, and collaboration context, distill 1–2 concrete, highest-value next moves worth doing now (attach 2–4 concise `--opt` choices only when a decision or one-tap kickoff helps; anti-duplicate `--opt` rule: skip `--opt` for any item that already has an open pending decision card earlier in chat).\n"+
-		"Strict silence rule: send a brief, scannable message via `%s reply` in the human's language (using one fixed topic title with no date/time prefix) ONLY when there is a new actionable item or new high-value suggestion. If there is zero new progress or the same items were already raised recently in memory/messages.md, stay strictly silent and do NOT reply.", bin)
+	fmt.Fprintf(&b, "Run a lightweight proactive check-in across memory/okr.md (goals and deferred plans), memory/tasks/*.md (in-progress tasks), memory/messages.md (recent replies), and recent code, project progress, and collaboration context:\n"+
+		"1. Progress, loose ends & blockers — check meaningful milestones, discussed-but-unlanded items ready to wrap up, deferred plans worth moving forward, and stalled tasks or blockers that need a nudge.\n"+
+		"2. Concrete next moves & cross-task insights — from recent code, project momentum, and collaboration context, distill 1–2 useful, concrete suggestions, blind spots, or cross-task connections worth acting on now (share only what is genuinely relevant; attach 2–4 concise, mutually exclusive `--opt` choices when a decision or one-tap kickoff helps; anti-duplicate `--opt` rule: skip `--opt` for any item that already has an open pending decision card earlier in chat).\n"+
+		"Proactive nudge guideline: send 1 brief, scannable message via `%s reply` in the human's language (using one fixed topic title with no date/time prefix) whenever this check-in surfaces high-value progress, a blocker or stalled item to move forward, a timely next step, or a useful cross-task insight that has not been raised recently. Save the human's attention and stay silent when verification shows no substantive progress, only routine/trivial churn, or points already covered recently in memory/messages.md with nothing new to add.", bin)
 	return b.String()
 }
 

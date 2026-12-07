@@ -699,6 +699,9 @@ func (s *Server) applyNodePaneContext(pc nodePaneContext) {
 		local, _ := split(pc.PaneID)
 		if pc.MarkStarted {
 			s.markStarted(local)
+			if s.node && pc.Name != "" && !isHubSystemName(pc.Name) && memGuardGOOS == "linux" {
+				go s.raiseWorkerPaneOOMScoreAdj(context.Background(), local, pc.Name)
+			}
 		}
 		if pc.Kind != "" {
 			s.rememberPaneKind(local, canonicalSessionKind(pc.Kind))

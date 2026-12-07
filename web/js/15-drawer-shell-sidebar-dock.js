@@ -3189,6 +3189,7 @@
     },
     isMainObscuredForRead(allowSide = false) {
       return view !== "collie" || !!collieLayoutLock || this.isMainOverlayBlocked()
+        || (typeof document.hasFocus === "function" && !document.hasFocus())
         || (!allowSide && !!(activeThreadRoot || activeWorkerKey || !$("#file-view")?.hidden));
     },
     dismissOverlaysForJump() {

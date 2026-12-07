@@ -265,11 +265,11 @@ collie reply [--re ID] [--opt "选项"]... [--check] "…"        # Router → �
 collie spawn [-kind claude] [-machine mac] [-cwd ~/x] \
              [-model ID] [-effort E] [-name n] [-thread t] [-subscribe] "任务"
 collie send <worker> "追加指令"                               # 给运行中的 worker 发消息
-collie report "结果或 BLOCKED: 需要你决定的问题"               # worker → Router（按 HERDR_PANE_ID 识别）
+collie report [--worker <name>] "结果或 BLOCKED: 问题"         # worker → Router（按 HERDR_PANE_ID 识别）
 collie answer <worker> <编号 | 选项关键词 | esc>              # 回复 worker 的确认框
 collie subscribe [--off] <worker> <thread>                   # 将线程后续事件直达指定 worker
 collie stop <worker>                                         # 停止 worker
-collie show <trigger-id | thread | worker>                   # 取回被截断的完整内容
+collie show [--screen [--lines N] [--source S]] <id|worker>  # 取回被截断内容或读取远端/本机 worker 实时屏幕
 collie list                                                  # 查看 worker、线程与定时器
 collie timer add [--thread T] [--to worker] "<时间表达式>" "内容"
 collie timer ls | rm <id>
@@ -295,6 +295,7 @@ collie update [--check | --all | --force]                    # 检查或更新 c
 | `-socket` | `HERDR_SOCKET_PATH` | `~/.config/herdr/herdr.sock` |
 | `-token` | `COLLIE_TOKEN` | 自动生成（主令牌） |
 | `-url` | `COLLIE_URL` | 自动探测本机 IPv4 / IPv6 地址，用于二维码与配对命令 |
+| `-name` | `COLLIE_NAME` | 本机主机名（hub 显示名称） |
 | — | `COLLIE_HOME` | `~/.collie` |
 
 > 拿到令牌的人就能控制你的终端。主令牌仅自己保管；其他设备一律通过配对获取独立可撤销令牌（电脑令牌只能建隧道与调 CLI，打不开 Web 控制台）。

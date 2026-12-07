@@ -698,14 +698,23 @@ function runSuite(label, quotaPath, cachePath, appPath, headerPath) {
   Q.init({ api: async () => snap, toast() {}, getContext: resolveRouterCtx });
   Q.onEvent(snap);
 
-  // Scenario 1: Normal native engine (agy 80% ok; native claude degraded -> dashed ring).
+  // Scenario 1: Normal native engine (agy 80% ok; native degraded claude falls back to healthiest valid engine agy 80% with calm styling and explicit disclosure).
+  assert.strictEqual(getEl("#nav-quota").hidden, false);
   assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-unknown"), false, label + ": native agy must show solid ring");
+  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-fallback"), false, label + ": direct match must NOT carry is-fallback");
   assert.strictEqual(getEl("#nav-quota-ring").style.getPropertyValue("--q-val"), "80", label + ": native agy ring must show 80%");
 
   curRouter = { alive: true, kind: "claude", quota_kind: "claude", model: "sonnet" };
   Q.onContextChange();
-  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-unknown"), true, label + ": native degraded claude must remain dashed ring");
-  assert.strictEqual(getEl("#nav-quota-ring").style.getPropertyValue("--q-val"), "0");
+  assert.strictEqual(getEl("#nav-quota").hidden, false, label + ": fallback engine available must keep ring visible");
+  assert.strictEqual(getEl("#nav-quota").classList.contains("is-quota-fallback"), true, label + ": native degraded claude must mark fallback");
+  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-unknown"), false);
+  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-fallback"), true, label + ": fallback ring must carry calm is-fallback");
+  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-low"), false, label + ": fallback ring must NEVER activate is-low");
+  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-exhausted"), false, label + ": fallback ring must NEVER activate is-exhausted");
+  assert.strictEqual(getEl("#nav-quota-ring").style.getPropertyValue("--q-val"), "80");
+  assert.strictEqual(getEl("#chp-quota-sub").textContent, "兜底 agy 80%");
+  assert.ok(getEl("#nav-quota").title.includes("Claude Code") && getEl("#nav-quota").title.includes("agy") && getEl("#nav-quota").title.includes("80%"));
 
   // Scenario 2a: Custom detect_as=claude plugin self-reporting quota (78%).
   curRouter = { alive: true, kind: "claude", quota_kind: "self-claude-proxy", model: "sonnet" };
@@ -730,40 +739,76 @@ function runSuite(label, quotaPath, cachePath, appPath, headerPath) {
   assert.strictEqual(sumAssoc.min, 85);
   assert.strictEqual(sumAssoc.bottleneck.kind, "shared-gw");
 
-  // Scenario 3a: Untracked detect_as=claude proxy with no quota stays dashed unknown ring (never borrows agy 80% or shared-gw 85%).
+  // Scenario 3: Active proxy has no valid numeric quota:
+  // 3a. With other valid engines present, falls back to the healthiest engine (agy 80%, not shared-gw 18%) with calm neutral styling and clear attribution.
   curRouter = { alive: true, kind: "claude", quota_kind: "untracked-proxy", model: "sonnet" };
   Q.onContextChange();
-  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-unknown"), true, label + ": untracked proxy must render dashed ring");
+  assert.strictEqual(getEl("#nav-quota").hidden, false);
+  assert.strictEqual(getEl("#nav-quota").classList.contains("is-quota-fallback"), true);
+  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-fallback"), true);
+  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-low"), false);
+  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-exhausted"), false);
+  assert.strictEqual(getEl("#nav-quota-ring").style.getPropertyValue("--q-val"), "80");
+  assert.strictEqual(getEl("#chp-quota-sub").textContent, "兜底 agy 80%");
+  assert.ok(getEl("#nav-quota").title.includes("untracked-proxy 未接入额度") && getEl("#nav-quota").title.includes("agy"));
+
+  curRouter = { alive: true, kind: "claude", quota_kind: "degraded-gw", model: "sonnet" };
+  Q.onContextChange();
+  assert.strictEqual(getEl("#nav-quota").hidden, false);
+  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-fallback"), true);
+  assert.strictEqual(getEl("#nav-quota-ring").style.getPropertyValue("--q-val"), "80");
+  assert.ok(getEl("#nav-quota").title.includes("Degraded Gateway") && getEl("#nav-quota").title.includes("agy") && !getEl("#nav-quota").title.includes("无额度"));
+
+  curRouter = { alive: true, kind: "claude", quota_kind: "err-gw", model: "sonnet" };
+  Q.onContextChange();
+  assert.strictEqual(getEl("#nav-quota").hidden, false);
+  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-fallback"), true);
+  assert.strictEqual(getEl("#nav-quota-ring").style.getPropertyValue("--q-val"), "80");
+  assert.ok(getEl("#nav-quota").title.includes("Error Gateway 暂未获取到额度") && getEl("#nav-quota").title.includes("agy") && !getEl("#nav-quota").title.includes("无额度"));
+
+  // 3b. When NO engine in the snapshot has valid numeric quota, hide footer/rail ring triggers and keep calm status labels.
+  const noValidSnap = {
+    updated_at: iso(-60 * 1000),
+    agents: [snap.agents[1], snap.agents[4], snap.agents[5]],
+  };
+  Q.onEvent(noValidSnap);
+
+  curRouter = { alive: true, kind: "claude", quota_kind: "untracked-proxy", model: "sonnet" };
+  Q.onContextChange();
+  assert.strictEqual(getEl("#nav-quota").hidden, true, label + ": untracked proxy with zero valid siblings must hide #nav-quota");
+  assert.strictEqual(getEl("#rail-quota").hidden, true, label + ": untracked proxy with zero valid siblings must hide #rail-quota");
+  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-unknown"), true);
   assert.strictEqual(getEl("#nav-quota-ring").style.getPropertyValue("--q-val"), "0");
   assert.strictEqual(getEl("#chp-quota-sub").textContent, "未接入");
 
-  // Scenario 3b: Upstream gateway plugin reporting degraded status (no rolling quota) stays dashed unknown ring without saying 无额度.
   curRouter = { alive: true, kind: "claude", quota_kind: "degraded-gw", model: "sonnet" };
   Q.onContextChange();
-  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-unknown"), true, label + ": degraded upstream must render dashed ring");
-  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-unavailable"), false, label + ": non-rolling degraded upstream must not use error-muted class");
-  assert.strictEqual(getEl("#nav-quota-ring").style.getPropertyValue("--q-val"), "0");
+  assert.strictEqual(getEl("#nav-quota").hidden, true, label + ": degraded upstream with zero valid siblings must hide #nav-quota");
+  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-unknown"), true);
+  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-unavailable"), false);
   assert.strictEqual(getEl("#chp-quota-sub").textContent, "无周期额度");
 
-  const sumDegAssoc = Q.summarizeQuota(snap, nowMs, { kind: "degraded-proxy", model: "sonnet", source: "router" });
-  assert.strictEqual(sumDegAssoc.known, false, label + ": degraded agent_kinds association must stay unknown");
+  const sumDegAssoc = Q.summarizeQuota(noValidSnap, nowMs, { kind: "degraded-proxy", model: "sonnet", source: "router" });
+  assert.strictEqual(sumDegAssoc.known, false, label + ": degraded agent_kinds association with zero valid siblings must stay unknown");
+  assert.strictEqual(sumDegAssoc.fallback, false);
   assert.strictEqual(sumDegAssoc.level, "unknown");
   assert.strictEqual(sumDegAssoc.muted, false);
   assert.strictEqual(sumDegAssoc.shortLabel, "无周期额度");
   assert.ok(sumDegAssoc.tooltip.includes("Degraded Gateway") && !sumDegAssoc.tooltip.includes("无额度"), label + ": tooltip should name matched degraded provider without saying 无额度");
 
-  // Scenario 3c: Upstream gateway plugin returning status=error (e.g. HTTP 503) renders muted dashed ring & calm unavailable copy.
   curRouter = { alive: true, kind: "claude", quota_kind: "err-gw", model: "sonnet" };
   Q.onContextChange();
-  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-unknown"), true, label + ": error upstream must render dashed ring");
-  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-unavailable"), true, label + ": error upstream must render muted unavailable ring");
+  assert.strictEqual(getEl("#nav-quota").hidden, true, label + ": error upstream with zero valid siblings must hide #nav-quota");
+  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-unknown"), true);
+  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-unavailable"), true);
   assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-exhausted"), false, label + ": error upstream must never look exhausted");
   assert.strictEqual(getEl("#chp-quota-sub").textContent, "暂未获取");
   assert.strictEqual(getEl("#chp-quota-sub").classList.contains("is-muted"), true);
   assert.ok(getEl("#nav-quota").title.includes("Error Gateway 暂未获取到额度") && !getEl("#nav-quota").title.includes("无额度") && !getEl("#nav-quota").title.includes("0%"));
 
-  const sumErrAssoc = Q.summarizeQuota(snap, nowMs, { kind: "err-proxy", model: "sonnet", source: "router" });
-  assert.strictEqual(sumErrAssoc.known, false, label + ": error agent_kinds association must stay unknown");
+  const sumErrAssoc = Q.summarizeQuota(noValidSnap, nowMs, { kind: "err-proxy", model: "sonnet", source: "router" });
+  assert.strictEqual(sumErrAssoc.known, false, label + ": error agent_kinds association with zero valid siblings must stay unknown");
+  assert.strictEqual(sumErrAssoc.fallback, false);
   assert.strictEqual(sumErrAssoc.level, "unknown");
   assert.strictEqual(sumErrAssoc.muted, true);
   assert.strictEqual(sumErrAssoc.unavailableKind, "error");

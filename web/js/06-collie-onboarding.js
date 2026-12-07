@@ -114,7 +114,7 @@
   };
   const ONB_IDEAS = [
     { labelKey: "collie.onb.idea1Label", labelZh: "同时查两件事，把结论合给我", promptKey: "collie.onb.idea1Prompt", promptZh: "帮我同时做两件事：一边看当前项目最近的改动和未解决的报错，一边查一下待办里今天最紧要的事项，两路做完合一份简短结论给我。" },
-    { labelKey: "collie.onb.idea2Label", labelZh: "每天 9 点给我发 30 秒晨报", promptKey: "collie.onb.idea2Prompt", promptZh: "帮我打开每天早上 9 点的 30 秒晨报：只汇总还在推进的事、刚做完的结论和需要我拍板的项，没事就别打扰我。" },
+    { labelKey: "collie.onb.idea2Label", labelZh: "半小时后提醒我复查当前进度", promptKey: "collie.onb.idea2Prompt", promptZh: "帮我设一个 30 分钟后的提醒：到时候检查一下当前项目里还在跑的任务或未提交的改动，有需要处理的直接提醒我，没事就静默跳过。" },
     { labelKey: "collie.onb.idea3Label", labelZh: "记住我的规矩，以后照着办", promptKey: "collie.onb.idea3Prompt", promptZh: "记住两条我的习惯，写进长期记忆：以后汇报先给结论再给细节；改完代码先自己跑验证，没把握的改动先问我再动手。" },
   ];
 
@@ -279,7 +279,7 @@
     if (ev.target === dlg) { dlg.close(); return; }
     const copyBtn = ev.target.closest?.("[data-mc-copy]");
     if (copyBtn) {
-      try { await copy(copyBtn.dataset.mcCopy); toast(tx("common.copied", "已复制")); } catch (err) { toast(err.message, "attn"); }
+      try { await copy(copyBtn.dataset.mcCopy); flashCopyButtonOk(copyBtn, 1500); toast(tx("common.copied", "已复制")); } catch (err) { toast(err.message, "attn"); }
       return;
     }
     const gotoBtn = ev.target.closest?.("[data-mc-goto]");
@@ -964,7 +964,7 @@
           onb.copyTimer = setTimeout(() => {
             onb.copiedCli = "";
             try { renderSuper({ force: true }); } catch {}
-          }, 1800);
+          }, 1500);
           try { renderSuper({ force: true }); } catch {}
         } else {
           toast(tx("collie.onb.toast.actionFailed", "操作失败，请稍后重试"), "attn");
@@ -980,7 +980,7 @@
           onb.diagTimer = setTimeout(() => {
             onb.copiedDiag = false;
             try { renderSuper({ force: true }); } catch {}
-          }, 1800);
+          }, 1500);
           try { renderSuper({ force: true }); } catch {}
         } else {
           toast(tx("collie.onb.toast.actionFailed", "操作失败，请稍后重试"), "attn");

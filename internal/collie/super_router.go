@@ -1116,6 +1116,12 @@ var agentErrRe = regexp.MustCompile(`(?i)(` + agentFatalErrPattern + `|^[\W]*(�
 // warning for a fatal API error.
 var agentWarnRe = regexp.MustCompile(`(?i)^[\W]*⚠(?:[\s:：\-—–·•|│\[\(【（]*(?:warn(?:ing)?\b|警告)|.*(?:is no longer available\.?\s+using\b|falling back to\b))`)
 
+// agentWarnHardAPIErrRe matches explicit HTTP/API/RPC crash headers that must
+// still be caught even when prefixed by "⚠ Warning" (e.g. "⚠ Warning: API Error: 529 overloaded"
+// or a "└ unexpected status 429 ..." continuation), while preventing broad prose
+// in agentFatalErrRe from overriding non-fatal warnings.
+var agentWarnHardAPIErrRe = regexp.MustCompile(`(?i)(?:\bapi error:\s*\d{3}\b|^[\W]*(?:⚠|■|⎿|└|├|│|╰|┃)?\s*api error\s*[:：]|unexpected status\s+\d{3}\b|rpc error\s+-32000\b)`)
+
 // isAgentErrLine reports whether a single terminal line looks like a fatal
 // agent/API error rather than normal output, tool JSON stdout, or a non-fatal
 // CLI warning.
@@ -1127,11 +1133,11 @@ func isAgentErrLine(line string) bool {
 	if looksLikeToolJSONLine(stripToolOutputPrefix(l)) {
 		return false
 	}
+	if agentWarnRe.MatchString(l) {
+		return agentWarnHardAPIErrRe.MatchString(l)
+	}
 	if agentFatalErrRe.MatchString(l) {
 		return true
-	}
-	if agentWarnRe.MatchString(l) {
-		return false
 	}
 	return agentErrRe.MatchString(l)
 }
@@ -1146,8 +1152,8 @@ func isWarnContinuation(s string) bool {
 }
 
 // routerScreenError scans the router's recent screen output after our last
-// prompt and returns the first fatal agent/API error block, skipping non-fatal
-// CLI warnings and their tree-indented continuation lines.
+// prompt and returns the first fatal agent/API error block, skipping tool
+// output, code/diff lines, and non-fatal CLI warnings with their continuation lines.
 func routerScreenError(screen string) string {
 	lines := strings.Split(screen, "\n")
 	// Only look at what the agent printed after our prompt, never at the event text itself.
@@ -1157,30 +1163,10 @@ func routerScreenError(screen string) string {
 			start = i + 1
 		}
 	}
-	for i := start; i < len(lines); i++ {
-		l := strings.TrimSpace(lines[i])
-		if l == "" {
-			continue
-		}
-		if isCollieRelayOrMetaLine(l) || isToolCallHeaderLine(l) || isDetectorSourceOrGrepLine(l) {
-			continue
-		}
-		if agentWarnRe.MatchString(l) && !agentFatalErrRe.MatchString(l) {
-			for i+1 < len(lines) {
-				next := strings.TrimSpace(lines[i+1])
-				if !isWarnContinuation(next) || agentFatalErrRe.MatchString(next) {
-					break
-				}
-				i++
-			}
-			continue
-		}
-		if !isAgentErrLine(l) {
-			continue
-		}
+	formatErrBlock := func(idx int, first string) string {
 		// Messages wrap in the terminal: keep following lines of the same block.
-		msg := l
-		for j := i + 1; j < len(lines) && j <= i+3; j++ {
+		msg := first
+		for j := idx + 1; j < len(lines) && j <= idx+3; j++ {
 			next := strings.TrimSpace(lines[j])
 			if next == "" || strings.HasPrefix(next, "─") || strings.HasPrefix(next, "✻") || strings.HasPrefix(next, "Error ID") {
 				break
@@ -1191,6 +1177,33 @@ func routerScreenError(screen string) string {
 			msg = string(r[:240]) + "…"
 		}
 		return msg
+	}
+	for i := start; i < len(lines); i++ {
+		l := strings.TrimSpace(lines[i])
+		if l == "" {
+			continue
+		}
+		if isCollieRelayOrMetaLine(l) || isToolCallHeaderLine(l) || isDetectorSourceOrGrepLine(l) ||
+			isToolOutputLine(l) || isCodeOrDiffLine(l) {
+			continue
+		}
+		if agentWarnRe.MatchString(l) && !agentWarnHardAPIErrRe.MatchString(l) {
+			for i+1 < len(lines) {
+				next := strings.TrimSpace(lines[i+1])
+				if !isWarnContinuation(next) {
+					break
+				}
+				if agentWarnHardAPIErrRe.MatchString(next) {
+					return formatErrBlock(i+1, next)
+				}
+				i++
+			}
+			continue
+		}
+		if !isAgentErrLine(l) {
+			continue
+		}
+		return formatErrBlock(i, l)
 	}
 	return ""
 }
@@ -1221,6 +1234,7 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 	sp.routerRestoredTurn = nil
 	if hadAnyReply && len(unansweredIDs) == 0 {
 		now := sp.now()
+		sp.markRouterTriggersHandledLocked(turnTriggers, now)
 		sp.settleRunningTimerTriggersLocked(turnTriggers, timerRunStatusSilent, "", now)
 		sp.routerRetries = 0
 		sp.cancelRouterRetryLocked()
@@ -1233,10 +1247,22 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 		sp.routerTurnPreUserCnt = 0
 		sp.clearBlockedTriggersLocked()
 		sp.clearActiveTurnCheckpointLocked()
+		sp.notifyPendingUpdateWakeLocked()
 		sp.mu.Unlock()
 		return
 	}
 	if hadAnyReply && len(unansweredIDs) > 0 {
+		unansweredSet := make(map[string]bool, len(unansweredIDs))
+		for _, id := range unansweredIDs {
+			unansweredSet[id] = true
+		}
+		handledPartial := make([]string, 0, len(turnTriggers))
+		for _, id := range turnTriggers {
+			if !unansweredSet[id] {
+				handledPartial = append(handledPartial, id)
+			}
+		}
+		sp.markRouterTriggersHandledLocked(handledPartial, sp.now())
 		sp.routerTurnTriggers = append([]string(nil), unansweredIDs...)
 		sp.saveActiveTurnCheckpointLocked()
 	}
@@ -1259,6 +1285,7 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 				sp.routerTurnTriggers = nil
 				sp.routerTurnDeliverAfter = nil
 				sp.clearActiveTurnCheckpointLocked()
+				sp.notifyPendingUpdateWakeLocked()
 			}
 			sp.mu.Unlock()
 		}
@@ -1276,11 +1303,22 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 		// from short backoff retries: skip all 3 retries immediately and either
 		// auto-switch to the configured fallback or present one-click switch
 		// options synced across Web UI and Feishu.
+		quotaMismatch := false
 		if exhausted, reset := classifyRouterQuotaError(msg); exhausted {
-			sp.handleRouterQuotaExhausted(ctx, pane, msg, reset)
-			return
+			sp.mu.Lock()
+			curKind, curModel := sp.activeRouterTargetLocked()
+			sp.mu.Unlock()
+			if sp.confirmRouterQuotaErrorMatchesActivePool(curKind, curModel, msg) {
+				sp.handleRouterQuotaExhausted(ctx, pane, msg, reset)
+				return
+			}
+			quotaMismatch = true
+			log.Printf("router quota error mismatch with active pool (%s/%s), downgrading to backoff retry: %s", curKind, curModel, msg)
 		}
 		class := classifyRouterTurnError(msg)
+		if quotaMismatch && class == routerErrPermanent {
+			class = routerErrServerTransient
+		}
 		sp.mu.Lock()
 		if class != routerErrPermanent {
 			waits := sp.routerRetryScheduleLocked(class)
@@ -1330,12 +1368,14 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 			if e := sp.st.Entries[i]; e.Role == "event" && e.Ref == routerName && e.Tone == "error" && e.Text == text && time.Since(e.At) < 10*time.Minute {
 				sp.routerErr = classifiedErr
 				sp.changedLocked()
+				sp.notifyPendingUpdateWakeLocked()
 				sp.mu.Unlock()
 				return // same failure again; one notice is enough
 			}
 		}
 		sp.addEntryLocked("event", mainThread, text, routerName, "error")
 		sp.routerErr = classifiedErr
+		sp.notifyPendingUpdateWakeLocked()
 		sp.mu.Unlock()
 		return
 	}
@@ -1373,6 +1413,7 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 			sp.markMissedChatTriggersLocked(unansweredIDs, asked, deliverAfter, "restart", now)
 			sp.settleRunningTimerTriggersLocked(turnTriggers, timerRunStatusFailed, "", now)
 		} else {
+			sp.markRouterTriggersHandledLocked(turnTriggers, now)
 			sp.settleRunningTimerTriggersLocked(turnTriggers, timerRunStatusSilent, "", now)
 			checkIDs := unansweredIDs
 			if len(checkIDs) == 0 && len(turnTriggers) > 0 {
@@ -1395,6 +1436,7 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 			}
 		}
 	}
+	sp.notifyPendingUpdateWakeLocked()
 	sp.mu.Unlock()
 }
 
@@ -1637,11 +1679,12 @@ func (sp *Super) runRouterRetry(gen uint64, wasChat bool) {
 	}
 	sp.routerRetryTimer = nil
 	sp.routerRetryNextAt = time.Time{}
-	busy := !sp.routerAskedAt.IsZero() || sp.routerLaunching || sp.hasQueuedRouterChatLocked()
+	busy := !sp.routerAskedAt.IsZero() || sp.routerLaunching || sp.hubUpdating || sp.hasQueuedRouterChatLocked()
 	if busy {
 		sp.routerRetrying = false
 		sp.routerRetryWasChat = false
 		sp.broadcastSSELocked()
+		sp.notifyPendingUpdateWakeLocked()
 		sp.mu.Unlock()
 		return
 	}
@@ -1664,6 +1707,7 @@ func (sp *Super) runRouterRetry(gen uint64, wasChat bool) {
 				sp.settleRunningTimerTriggersLocked(ids, timerRunStatusFailed, "", now)
 			}
 			sp.broadcastSSELocked()
+			sp.notifyPendingUpdateWakeLocked()
 		}
 		sp.mu.Unlock()
 		return
@@ -1687,6 +1731,7 @@ func (sp *Super) runRouterRetry(gen uint64, wasChat bool) {
 				sp.settleRunningTimerTriggersLocked(ids, timerRunStatusFailed, "", now)
 			}
 			sp.broadcastSSELocked()
+			sp.notifyPendingUpdateWakeLocked()
 		}
 		sp.mu.Unlock()
 		return
@@ -1805,7 +1850,7 @@ func (sp *Super) relaunchRouterWithFlagsResult(ctx context.Context, oldPane, can
 	}
 	now := sp.now()
 	sp.mu.Lock()
-	if sp.routerLaunching || sp.handover != nil || sp.dream != nil || sp.hubUpdating {
+	if sp.routerLaunching || sp.handover != nil || sp.dream != nil || sp.isHubUpdatingLocked() {
 		sp.mu.Unlock()
 		return false, false, ""
 	}
@@ -1889,7 +1934,7 @@ func (sp *Super) relaunchRouterWithFlagsResult(ctx context.Context, oldPane, can
 	}
 
 	sp.mu.Lock()
-	if sp.handover != nil || sp.dream != nil || sp.hubUpdating {
+	if sp.handover != nil || sp.dream != nil || sp.isHubUpdatingLocked() {
 		sp.mu.Unlock()
 		return false, false, ""
 	}
@@ -2508,6 +2553,7 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 	}
 	if len(kept) == 0 {
 		sp.routerPendingAck = nil
+		sp.notifyPendingUpdateWakeLocked()
 	} else {
 		sp.routerPendingAck = kept
 		if routerIdle {
@@ -2538,6 +2584,7 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 		log.Printf("router delivery ack: auth wall on %s (rule=%s); hand off to router error path (triggers=%v)", checkPane, firstNonEmpty(wall.Rule, classifyCLIAuthRule(wall.Reason)), due.triggerIDs)
 		sp.mu.Lock()
 		sp.routerPendingAck = nil
+		sp.notifyPendingUpdateWakeLocked()
 		sp.mu.Unlock()
 		return true
 	}
@@ -2545,6 +2592,7 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 		log.Printf("router delivery ack: screen error on %s; hand off to router error path (triggers=%v)", checkPane, due.triggerIDs)
 		sp.mu.Lock()
 		sp.routerPendingAck = nil
+		sp.notifyPendingUpdateWakeLocked()
 		sp.mu.Unlock()
 		return true
 	}
@@ -2553,6 +2601,9 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 			due.triggerIDs, checkPane, due.wasMidTurn, due.attempts, now.Sub(due.deliveredAt).Round(time.Millisecond))
 		sp.mu.Lock()
 		sp.removeRouterPendingAckLocked(due.seq)
+		if len(sp.routerPendingAck) == 0 {
+			sp.notifyPendingUpdateWakeLocked()
+		}
 		sp.mu.Unlock()
 		return false
 	}

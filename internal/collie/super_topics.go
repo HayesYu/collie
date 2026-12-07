@@ -59,7 +59,7 @@ func (sp *Super) resolveSpawnOriginLocked(thread, name, by, resume, explicitOrig
 	switch {
 	case explicitOrigin != "":
 		return sp.resolveExplicitOriginLocked(explicitOrigin)
-	case by == "" || by == routerName:
+	case by == "" || isRouterCreatedBy(by):
 		if captured, _ := sp.captureActiveOriginLocked(thread); captured != "" {
 			return captured
 		}
@@ -144,10 +144,7 @@ func (sp *Super) effectiveEntryTopicDisplayLocked(e *Entry) string {
 				return tp
 			}
 		}
-		if cur.Role == "event" && cur.Ref != "" && cur.Ref != routerName &&
-			!strings.HasPrefix(cur.Ref, "h:") &&
-			!strings.HasPrefix(cur.Ref, "peer:") &&
-			!strings.HasPrefix(cur.Ref, "peer-req:") {
+		if cur.Role == "event" && isWorkerEntryRef(cur.Ref) {
 			if tp := walkWorker(cur.Ref, depth+1); tp != "" {
 				return tp
 			}
@@ -193,7 +190,7 @@ func (sp *Super) effectiveEntryTopicDisplay(e *Entry) string {
 }
 
 func isWorkerEntryRef(ref string) bool {
-	return ref != "" && ref != routerName &&
+	return ref != "" && ref != routerName && ref != memGuardRef &&
 		!strings.HasPrefix(ref, "h:") &&
 		!strings.HasPrefix(ref, "peer:") &&
 		!strings.HasPrefix(ref, "peer-req:")
@@ -373,10 +370,7 @@ func (sp *Super) resolveExplicitOriginLocked(raw string) string {
 		case "user", "collie":
 			return e.ID
 		case "event":
-			if e.Ref != "" && e.Ref != routerName &&
-				!strings.HasPrefix(e.Ref, "h:") &&
-				!strings.HasPrefix(e.Ref, "peer:") &&
-				!strings.HasPrefix(e.Ref, "peer-req:") {
+			if isWorkerEntryRef(e.Ref) {
 				if w := sp.st.Workers[e.Ref]; w != nil && strings.TrimSpace(w.OriginEntry) != "" {
 					return strings.TrimSpace(w.OriginEntry)
 				}
@@ -527,10 +521,7 @@ func (sp *Super) originEntryChainLocked(re *Quote, reID string) []string {
 			// message cannot inherit that Feishu group/topic route.
 			return
 		case "event":
-			if e.Ref != "" && e.Ref != routerName &&
-				!strings.HasPrefix(e.Ref, "h:") &&
-				!strings.HasPrefix(e.Ref, "peer:") &&
-				!strings.HasPrefix(e.Ref, "peer-req:") {
+			if isWorkerEntryRef(e.Ref) {
 				walkWorker(e.Ref, depth+1)
 			}
 		case "collie":
@@ -903,7 +894,7 @@ func isIgnoredThreadWorkerName(name string) bool {
 		return true
 	}
 	switch strings.ToLower(name) {
-	case "you", "user", "system", "watchdog", "collie", "assistant", "router", "feishu", "lark", "github", "gitlab", "webhook", "timer", "cron":
+	case "you", "user", "system", "watchdog", "collie", "assistant", "router", "feishu", "lark", "github", "gitlab", "webhook", "timer", "cron", memGuardRef:
 		return true
 	}
 	return false

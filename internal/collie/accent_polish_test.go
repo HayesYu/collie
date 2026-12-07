@@ -16,13 +16,16 @@ const assert = require("assert");
 const htmlSrc = fs.readFileSync("web/index.html", "utf8");
 const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
 const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
+const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
 
 // ─── 1. Static HTML & CSS visual hierarchy contracts ───
-assert.ok(htmlSrc.includes('<meta name="color-scheme" content="light dark">'), "index.html must declare color-scheme meta");
-assert.ok(
-  htmlSrc.includes('g("accent")') && htmlSrc.includes('document.documentElement.dataset.accent = a'),
-  "index.html pre-paint script must restore collie.accent before first paint"
-);
+assert.equal(htmlSrc.includes('<meta name="color-scheme" content="light dark">'), true, "index.html must declare color-scheme meta");
+assert.equal(htmlSrc.includes('g("accent")'), false, "index.html pre-paint script must not read retired collie.accent");
+assert.equal(htmlSrc.includes("dataset.accent"), false, "index.html pre-paint script must not write retired data-accent");
+assert.equal(cssSrc.includes('data-accent="'), false, "CSS must not retain legacy :root[data-accent=...] override blocks");
+assert.equal(cssSrc.includes(".accent-pick"), false, "CSS must remove retired .accent-pick picker styles");
+assert.equal(cssSrc.includes("--swatch-amber"), false, "CSS must remove retired --swatch-* accent tokens");
+assert.equal(i18nSrc.includes('"prefs.accent"'), false, "i18n must remove retired prefs.accent keys");
 
 function cssBlock(selector) {
   const esc = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -67,6 +70,13 @@ assert.ok(
   cssBlock(".msg-acts button.pin-btn svg").includes("stroke-width: 1.6"),
   "all site-wide pin SVG icons must share unified 1.6 linear stroke-width"
 );
+assert.ok(
+  cssBlock(".msg-acts button.pin-btn .pin-body").includes("fill: transparent") &&
+  cssBlock(".msg-acts button.pin-btn.on .pin-body").includes("fill: currentColor") &&
+  cssBlock(".msg-acts button.pin-btn.on:hover").includes("color: var(--fg)") &&
+  cssBlock(".pin-ind .pin-body").includes("fill: currentColor"),
+  "unpinned pin icon must stay hollow while pinned button and indicator use solid currentColor fill with crisp hover"
+);
 assert.ok(cssSrc.includes(".msg-acts .act-sep"), "message action bar must include subtle group divider .act-sep");
 assert.ok(cssSrc.includes("@supports (-webkit-touch-callout: none)"), "iPadOS/iOS WebKit scroll-clip guard must exist");
 assert.ok(
@@ -86,13 +96,22 @@ assert.ok(
 );
 assert.ok(!cssSrc.includes("#9a4208; color: #fff"), "dark .toast.attn must not hardcode amber background");
 
-// All 4 accent presets exist in both light and dark modes with WCAG AA >= 4.5:1 contrast
-for (const preset of ["cobalt", "pine", "ink"]) {
-  assert.ok(cssSrc.includes(':root[data-accent="' + preset + '"]'), "missing light CSS preset for " + preset);
-  assert.ok(cssSrc.includes(':root[data-theme="dark"][data-accent="' + preset + '"]'), "missing explicit dark CSS preset for " + preset);
-  assert.ok(cssSrc.includes(':root:not([data-theme="light"])[data-accent="' + preset + '"]'), "missing system dark CSS preset for " + preset);
+// Dynamic oklab --attn-soft / --attn-line & dark --st-solid-* base repairs
+{
+  const lightRoot = cssBlock(":root");
+  const sysDarkRoot = cssBlock(':root:not([data-theme="light"])');
+  const expDarkRoot = cssBlock(':root[data-theme="dark"]');
+  assert.equal(lightRoot.includes("--attn-soft: color-mix(in oklab, var(--attn) 10%, var(--bg));"), true, "light --attn-soft must use oklab 10% mix");
+  assert.equal(lightRoot.includes("--attn-line: color-mix(in oklab, var(--attn) 38%, var(--line-2));"), true, "light --attn-line must use oklab 38% mix");
+  for (const [label, blk] of [["system dark", sysDarkRoot], ["explicit dark", expDarkRoot]]) {
+    assert.equal(blk.includes("--attn-soft: color-mix(in oklab, var(--attn) 14%, var(--bg));"), true, label + " --attn-soft must use oklab 14% mix");
+    assert.equal(blk.includes("--attn-line: color-mix(in oklab, var(--attn) 38%, var(--line-2));"), true, label + " --attn-line must use oklab 38% mix");
+    assert.equal(blk.includes("--st-solid-bg: var(--accent);"), true, label + " --st-solid-bg must follow var(--accent)");
+    assert.equal(blk.includes("--st-solid-fg: var(--on-accent);"), true, label + " --st-solid-fg must follow var(--on-accent)");
+  }
 }
 
+// All 6 coats x light/dark (12 screens) calibrated --attn tokens meet WCAG AA >= 4.5 on bg and bg-2
 function hexToRgb(h) {
   const s = h.replace("#", "");
   return [0, 2, 4].map((i) => parseInt(s.slice(i, i + 2), 16) / 255);
@@ -105,30 +124,95 @@ function contrast(a, b) {
   const la = relLum(a), lb = relLum(b);
   return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
 }
-function extractTokens(block) {
+function extractHexTokens(block) {
   const out = {};
-  for (const m of block.matchAll(/--(attn|attn-soft|attn-solid|on-attn|on-attn-solid):\s*(#[0-9a-fA-F]{6})\s*;/g)) {
-    out[m[1]] = m[2];
+  for (const m of block.matchAll(/--([a-z0-9-]+):\s*(#[0-9a-fA-F]{6})\s*;/g)) {
+    out[m[1]] = m[2].toLowerCase();
   }
   return out;
 }
-function checkPaletteContrast(label, block, bg, bg2) {
-  const tok = extractTokens(block);
-  for (const k of ["attn", "attn-soft", "attn-solid", "on-attn", "on-attn-solid"]) {
-    assert.ok(tok[k], label + " missing --" + k);
+function checkCoatAttnContrast(label, block, wantAttn, wantSolid) {
+  const tok = extractHexTokens(block);
+  for (const k of ["bg", "bg-2", "attn", "attn-solid", "on-attn", "on-attn-solid"]) {
+    assert.equal(Boolean(tok[k]), true, label + " missing --" + k);
   }
-  assert.ok(contrast(tok["attn"], bg) >= 4.5, label + " --attn vs bg < 4.5");
-  assert.ok(contrast(tok["attn"], bg2) >= 4.5, label + " --attn vs bg2 < 4.5");
-  assert.ok(contrast(tok["attn"], tok["attn-soft"]) >= 4.5, label + " --attn vs --attn-soft < 4.5");
-  assert.ok(contrast(tok["on-attn"], tok["attn"]) >= 4.5, label + " --on-attn vs --attn < 4.5");
-  assert.ok(contrast(tok["on-attn-solid"], tok["attn-solid"]) >= 4.5, label + " --on-attn-solid vs --attn-solid < 4.5");
+  assert.equal(tok["attn"], wantAttn, label + " --attn hex mismatch");
+  assert.equal(tok["attn-solid"], wantSolid, label + " --attn-solid hex mismatch");
+  assert.equal(contrast(tok["attn"], tok["bg"]) >= 4.5, true, label + " --attn vs --bg < 4.5");
+  assert.equal(contrast(tok["attn"], tok["bg-2"]) >= 4.5, true, label + " --attn vs --bg-2 < 4.5");
+  assert.equal(contrast(tok["on-attn"], tok["attn"]) >= 4.5, true, label + " --on-attn vs --attn < 4.5");
+  assert.equal(contrast(tok["on-attn-solid"], tok["attn-solid"]) >= 4.5, true, label + " --on-attn-solid vs --attn-solid < 4.5");
 }
-checkPaletteContrast("amber light", cssBlock(":root"), "#ffffff", "#f7f7f6");
-checkPaletteContrast("amber dark", cssBlock(':root[data-theme="dark"]'), "#111113", "#151518");
-for (const preset of ["cobalt", "pine", "ink"]) {
-  checkPaletteContrast(preset + " light", cssBlock(':root[data-accent="' + preset + '"]'), "#ffffff", "#f7f7f6");
-  checkPaletteContrast(preset + " dark", cssBlock(':root[data-theme="dark"][data-accent="' + preset + '"]'), "#111113", "#151518");
+checkCoatAttnContrast("border-collie light", cssBlock(":root"), "#9e4908", "#9e4908");
+checkCoatAttnContrast("border-collie system dark", cssBlock(':root:not([data-theme="light"])'), "#e0a258", "#9e4908");
+checkCoatAttnContrast("border-collie explicit dark", cssBlock(':root[data-theme="dark"]'), "#e0a258", "#9e4908");
+for (const [coatId, lAttn, lSolid, dAttn, dSolid] of [
+  ["shiba", "#a44127", "#a44127", "#e0886b", "#9c3b22"],
+  ["husky", "#9e4908", "#9e4908", "#e0a258", "#9e4908"],
+  ["russian-blue", "#9e4908", "#9e4908", "#e0a258", "#9e4908"],
+  ["ragdoll", "#9e4908", "#9e4908", "#e0a258", "#9e4908"],
+  ["black-cat", "#8f6008", "#8f6008", "#dda642", "#8f6008"],
+]) {
+  checkCoatAttnContrast(coatId + " light", cssBlock(':root[data-coat="' + coatId + '"]'), lAttn, lSolid);
+  checkCoatAttnContrast(coatId + " system dark", cssBlock(':root:not([data-theme="light"])[data-coat="' + coatId + '"]'), dAttn, dSolid);
+  checkCoatAttnContrast(coatId + " explicit dark", cssBlock(':root[data-theme="dark"][data-coat="' + coatId + '"]'), dAttn, dSolid);
 }
+
+// Residual real error/failed/invalid selectors converged to brick-red --danger-fg (no --attn leakage)
+for (const sel of [
+  "input:where(:not([type=range], [type=checkbox], [type=radio])):user-invalid, textarea:user-invalid",
+  '.login-card input[aria-invalid="true"]',
+  ".login-error",
+  ".event.error",
+  ".tool.err summary::before",
+  ".tool.subagent.err",
+  ".tool.subagent.err > summary.sub-sum::before",
+  ".tool.subagent.err .sub-dot",
+  ".tool.subagent.err .sub-state",
+  ".file.err",
+  ".file.err > svg.fi-ico",
+  ".file.err .fs",
+  ".file button.retry",
+  ".wd-todo-item.is-failed",
+  ".set-save-state.error",
+  ".form-error",
+  ".toolrun .errs",
+  ".tm-rec-state.error",
+  ".tm-run-dot.is-failed",
+  ".tm-run-st.is-failed",
+  ".tm-sum.err",
+  ".int-field-err",
+  ".int-test-status.err",
+  ".int-char-cnt.is-over",
+  ".chp-eng-confirm-err",
+  ".side.is-plan-a .nav-auto-slim .auto-meta.is-err",
+  ".tl-step.is-error .tl-dot",
+  ".tl-badge.is-err",
+  ".tool-panel.is-err",
+]) {
+  const blk = cssBlock(sel);
+  assert.equal(blk.includes("var(--danger-fg)"), true, sel + " must use var(--danger-fg)");
+  assert.equal(blk.includes("--attn"), false, sel + " must not use --attn");
+}
+
+function extractPinToken(block, label) {
+  const m = block.match(/--pin:\s*(#[0-9a-fA-F]{6})\s*;/);
+  assert.ok(m, label + " missing --pin hex token");
+  return m[1].toLowerCase();
+}
+function isNeutralMono(hex) {
+  const [r, g, b] = hexToRgb(hex).map((c) => Math.round(c * 255));
+  return Math.max(r, g, b) - Math.min(r, g, b) <= 8;
+}
+const pinLight = extractPinToken(cssBlock(":root"), "light :root");
+const pinSysDark = extractPinToken(cssBlock(':root:not([data-theme="light"])'), "system dark");
+const pinDark = extractPinToken(cssBlock(':root[data-theme="dark"]'), "explicit dark");
+assert.equal(pinSysDark, pinDark, "system dark and explicit dark --pin tokens must stay identical");
+assert.ok(isNeutralMono(pinLight), "light --pin must stay monochrome ink, got " + pinLight);
+assert.ok(isNeutralMono(pinDark), "dark --pin must stay monochrome graphite white, got " + pinDark);
+assert.ok(contrast(pinLight, "#ffffff") >= 10 && contrast(pinLight, "#f7f7f6") >= 10, "light --pin contrast must be >= 10:1");
+assert.ok(contrast(pinDark, "#111113") >= 10 && contrast(pinDark, "#151518") >= 10, "dark --pin contrast must be >= 10:1");
+assert.ok(relLum(pinDark) > relLum("#858580") * 2.5, "dark --pin must clearly stand out from unpinned --fg-3");
 
 // ─── 2. Live DOM / JS behavior tests ───
 function makeClassList() {
@@ -418,81 +502,35 @@ pickOlder.closest = (sel) => (sel === "[data-goto-pending]" ? pickOlder : null);
 pendingWrap.dispatch("click", { target: pickOlder });
 assert.equal(pendingWrap.classList.contains("open"), false, "jumping to a row closes list");
 
-// 2c) 4-accent preferences picker: default amber, click switching, persistence, invalid fallback, keyboard arrows, cross-tab sync
+// 2c) Standalone accent picker removed; legacy localStorage collie.accent silently ignored
 const htmlEl = doc.documentElement;
-assert.equal(T.prefs.accent(), "amber");
-assert.equal(htmlEl.dataset.accent, undefined, "default amber must omit data-accent");
+assert.equal(typeof T.prefs.accent, "undefined", "retired prefs.accent accessor must be removed");
+assert.equal(htmlEl.dataset.accent, undefined, "boot must not set data-accent");
 
 T.setView("prefs");
 T.renderPrefs();
 const prefsBody = getEl("#prefs-body");
 const initialHtml = prefsBody.innerHTML;
-assert.ok(initialHtml.includes('role="radiogroup" aria-label="点睛色" data-pref="accent"'), "accent radiogroup missing");
-for (const [val, lbl] of [["amber", "暖琥珀"], ["cobalt", "钴蓝"], ["pine", "松绿"], ["ink", "纯黑白"]]) {
-  assert.ok(initialHtml.includes('data-v="' + val + '"') && initialHtml.includes(lbl), "missing accent option " + val);
-}
-assert.ok(
-  initialHtml.indexOf('data-pref="theme"') < initialHtml.indexOf('data-pref="accent"') &&
-  initialHtml.indexOf('data-pref="accent"') < initialHtml.indexOf('data-pref="text"'),
-  "accent picker must sit directly beneath light/dark theme toggle in 外观"
+assert.equal(initialHtml.includes('data-pref="accent"'), false, "appearance panel must not render standalone accent row");
+assert.equal(initialHtml.includes("accent-pick"), false, "appearance panel must not render .accent-pick");
+assert.equal(initialHtml.includes("点睛色"), false, "appearance panel must not show retired 点睛色 label");
+assert.equal(
+  initialHtml.indexOf('data-pref="lang"') < initialHtml.indexOf('data-pref="theme"') &&
+  initialHtml.indexOf('data-pref="theme"') < initialHtml.indexOf('data-pref="coat"') &&
+  initialHtml.indexOf('data-pref="coat"') < initialHtml.indexOf('data-pref="text"'),
+  true,
+  "appearance panel must stay converged as lang -> theme -> coat -> text"
 );
 
-// Click each accent option and verify real-time dataset + localStorage persistence
-function clickAccent(v) {
-  const group = makeEl("accent-group");
-  group.dataset.pref = "accent";
-  const btn = makeEl("accent-" + v);
-  btn.dataset.v = v;
-  btn.closest = (sel) => {
-    if (sel.includes(".accent-pick")) return btn;
-    if (sel === "[data-pref]") return group;
-    return null;
-  };
-  prefsBody.dispatch("click", { target: btn });
+// Legacy browser localStorage collie.accent values are silently ignored on applyLook and storage events
+for (const rawLegacy of [JSON.stringify("cobalt"), JSON.stringify("pine"), JSON.stringify("ink"), JSON.stringify("amber"), "{corrupt"]) {
+  storage.set("collie.accent", rawLegacy);
+  htmlEl.dataset.accent = "cobalt";
+  T.applyLook();
+  assert.equal(htmlEl.dataset.accent, undefined, "applyLook must clear/ignore legacy collie.accent: " + rawLegacy);
+  ctx.dispatchEvent({ type: "storage", key: "collie.accent" });
+  assert.equal(htmlEl.dataset.accent, undefined, "storage event for collie.accent must not write data-accent");
 }
-
-clickAccent("cobalt");
-assert.equal(storage.get("collie.accent"), JSON.stringify("cobalt"));
-assert.equal(htmlEl.dataset.accent, "cobalt");
-assert.ok(prefsBody.innerHTML.includes('class="accent-opt on" role="radio" aria-checked="true" tabindex="0" data-v="cobalt"'));
-
-clickAccent("pine");
-assert.equal(storage.get("collie.accent"), JSON.stringify("pine"));
-assert.equal(htmlEl.dataset.accent, "pine");
-
-clickAccent("ink");
-assert.equal(storage.get("collie.accent"), JSON.stringify("ink"));
-assert.equal(htmlEl.dataset.accent, "ink");
-
-clickAccent("amber");
-assert.equal(storage.get("collie.accent"), JSON.stringify("amber"));
-assert.equal(htmlEl.dataset.accent, undefined, "switching back to amber clears data-accent");
-
-// Keyboard ArrowRight navigation across radiogroup
-const fakeGroup = makeEl("rg");
-const radioBtns = ["amber", "cobalt", "pine", "ink"].map((v) => {
-  const b = makeEl("r-" + v);
-  b.dataset.v = v;
-  b.closest = (sel) => (sel.includes("radiogroup") ? fakeGroup : sel.includes('role="radio"') ? b : null);
-  return b;
-});
-fakeGroup._qsa['button[role="radio"]'] = radioBtns;
-prefsBody.dispatch("keydown", { key: "ArrowRight", target: radioBtns[0] });
-assert.equal(htmlEl.dataset.accent, "cobalt", "ArrowRight from amber must select cobalt");
-prefsBody.dispatch("keydown", { key: "ArrowLeft", target: radioBtns[0] });
-assert.equal(htmlEl.dataset.accent, "ink", "ArrowLeft from amber must wrap to ink");
-
-// Invalid stored accent falls back cleanly to amber
-storage.set("collie.accent", JSON.stringify("neon-pink"));
-T.applyLook();
-assert.equal(T.prefs.accent(), "amber");
-assert.equal(htmlEl.dataset.accent, undefined);
-
-// Cross-tab storage event updates accent and re-renders prefs
-storage.set("collie.accent", JSON.stringify("pine"));
-ctx.dispatchEvent({ type: "storage", key: "collie.accent" });
-assert.equal(htmlEl.dataset.accent, "pine");
-assert.ok(prefsBody.innerHTML.includes('aria-checked="true" tabindex="0" data-v="pine"'));
 
 // Theme switching keeps <meta name="color-scheme"> synchronized
 storage.set("collie.theme", JSON.stringify("dark"));

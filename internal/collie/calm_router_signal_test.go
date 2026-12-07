@@ -439,22 +439,22 @@ func TestRouterDocCalmContractAndByteBudget(t *testing.T) {
 	}
 	doc := string(b)
 
-	// Strictly disciplined prompt size (shorter than prior ~12.2 KB baseline).
-	if len(b) > 12700 {
-		t.Fatalf("ROUTER.md grew too large (%d bytes > 12700)", len(b))
+	// Strictly disciplined prompt size after router-slim (down from ~12.6–13.4 KB baseline).
+	if len(b) > 8200 {
+		t.Fatalf("ROUTER.md grew too large (%d bytes > 8200)", len(b))
 	}
 	for _, want := range []string{
-		"Keep turns light and responsive: delegate deep dives to workers, and send each reply as you handle its event.",
+		"Keep turns light",
 		"skip `tasks/` for one-off single-worker jobs",
-		"≤1 KB pointer `tasks/<slug>.md`",
+		"`tasks/<slug>.md`",
 		"worthwhile one-tap next step",
-		"gather facts via a read-only worker for a clear pick",
+		"read-only worker",
 		"handling only routing and `memory/` yourself",
-		"Make every `--opt` a distinct, concrete next action (the UI already has a free-text reply box).",
-		"new side-work from patrols",
-		"**Ask first** (`--opt` buttons)",
-		"say plainly that the task is unfinished and which step awaits the human",
-		"At natural milestones (deliverable done, batch merged, before release), surface deferred plans whose trigger is now met and 1–2 high-value next steps you spotted.",
+		"`--opt`",
+		"patrol side-work",
+		"**Ask first**",
+		"state plainly what remains",
+		"At milestones",
 	} {
 		if !strings.Contains(doc, want) {
 			t.Fatalf("ROUTER.md missing %q:\n%s", want, doc)

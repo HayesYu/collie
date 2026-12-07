@@ -35,7 +35,7 @@ const demoCssSrc = fs.readFileSync(path.join(rootDir, "docs", "demo", "app.css")
 const riBlockMatch = cssSrc.match(/\.reply-inline\s*\{[\s\S]*?\}/);
 assert.ok(riBlockMatch, "1A: .reply-inline rule must exist");
 const riBlock = riBlockMatch[0];
-assert.ok(/width:\s*min\(340px,\s*100%\)/.test(riBlock), "1A: .reply-inline must keep a fixed width min(340px, 100%)");
+assert.ok(/flex:\s*0\s+1\s+400px/.test(riBlock) && /width:\s*min\(100%,\s*400px\)/.test(riBlock) && /min-width:\s*0/.test(riBlock) && /max-width:\s*100%/.test(riBlock), "1A: .reply-inline must keep constant capped width (min(100%, 400px)) with zero overflow");
 assert.ok(!/--ri-w/.test(riBlock), "1A: .reply-inline must not drive width from dynamic --ri-w");
 assert.ok(!/transition:[^;]*\bwidth\b/.test(riBlock), "1A: .reply-inline must not animate width while typing");
 assert.ok(/overflow-anchor:\s*none/.test(riBlock), "1A: .reply-inline must disable scroll anchoring");
@@ -107,7 +107,8 @@ assert.ok(demoAppSrc.includes("const INLINE_PILL_FIXED_W = 340")
   && demoAppSrc.includes("function entryArtifactsSig(e)")
   && demoAppSrc.includes("function applyNoCollapseTextareaHeight(el, maxH)"),
   "4: docs/demo/app.js must be synchronized with web/app.js");
-assert.ok(demoCssSrc.includes("width: min(340px, 100%)")
+assert.ok(demoCssSrc.includes("flex: 0 1 400px;")
+  && demoCssSrc.includes("width: min(100%, 400px);")
   && demoCssSrc.includes("grid-template-columns: minmax(0, 1fr)")
   && demoCssSrc.includes(".file-gallery:not(.is-1) .gal-tile img"),
   "4: docs/demo/app.css must be synchronized with web/app.css");

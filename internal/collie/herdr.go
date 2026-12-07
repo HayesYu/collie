@@ -32,39 +32,43 @@ type herdrConn struct {
 }
 
 var (
-	herdrBootWait                   = 10 * time.Second
-	herdrReconnectWait              = 4 * time.Second
-	herdrDialPollInterval           = 200 * time.Millisecond
-	herdrRetryDelay                 = 150 * time.Millisecond
-	herdrStartCooldown              = int64(30)
-	herdrRecoveredGuard             = int64(5)
-	herdrSystemdProbeTimeout        = 2 * time.Second
-	herdrSystemdFallbackWindow      = 2 * time.Second
-	startHerdrServerFn              = startHerdrServer
-	herdrGOOS                       = runtime.GOOS
-	herdrLookPath                   = exec.LookPath
-	herdrSystemdUserReachable       = probeHerdrSystemdUserSession
-	herdrSystemdUserMemoryAvailable = probeHerdrSystemdUserMemoryController
-	herdrMemTotalBytes              = readLinuxMemTotalBytes
-	herdrGetenv                     = os.Getenv
-	herdrCgroupRoot                 = "/sys/fs/cgroup"
-	herdrProcSelfCgroupPath         = "/proc/self/cgroup"
-	herdrProcMeminfoPath            = "/proc/meminfo"
-	herdrGetUID                     = os.Getuid
-	herdrUserHomeDir                = os.UserHomeDir
-	herdrFindBin                    = findBin
-	herdrStartCmd                   = func(cmd *exec.Cmd) error { return cmd.Start() }
-	herdrWaitCmd                    = func(cmd *exec.Cmd) error { return cmd.Wait() }
+	herdrBootWait                       = 10 * time.Second
+	herdrReconnectWait                  = 4 * time.Second
+	herdrDialPollInterval               = 200 * time.Millisecond
+	herdrRetryDelay                     = 150 * time.Millisecond
+	herdrStartCooldown                  = int64(30)
+	herdrRecoveredGuard                 = int64(5)
+	herdrSystemdProbeTimeout            = 2 * time.Second
+	herdrSystemdFallbackWindow          = 2 * time.Second
+	startHerdrServerFn                  = startHerdrServer
+	herdrGOOS                           = runtime.GOOS
+	herdrLookPath                       = exec.LookPath
+	herdrSystemdUserReachable           = probeHerdrSystemdUserSession
+	herdrSystemdUserMemoryAvailable     = probeHerdrSystemdUserMemoryController
+	herdrSystemdScopeOOMPolicySupported = probeHerdrSystemdScopeOOMPolicy
+	herdrMemTotalBytes                  = readLinuxMemTotalBytes
+	herdrGetenv                         = os.Getenv
+	herdrCgroupRoot                     = "/sys/fs/cgroup"
+	herdrProcSelfCgroupPath             = "/proc/self/cgroup"
+	herdrProcMeminfoPath                = "/proc/meminfo"
+	herdrGetUID                         = os.Getuid
+	herdrUserHomeDir                    = os.UserHomeDir
+	herdrFindBin                        = findBin
+	herdrStartCmd                       = func(cmd *exec.Cmd) error { return cmd.Start() }
+	herdrWaitCmd                        = func(cmd *exec.Cmd) error { return cmd.Wait() }
 )
 
 const (
-	herdrMemoryMaxEnv      = "COLLIE_HERDR_MEMORY_MAX"
-	herdrMiB               = uint64(1 << 20)
-	herdrGiB               = uint64(1 << 30)
-	herdrAutoMemMinHost    = 32 * herdrGiB
-	herdrAutoMemMinReserve = 32 * herdrGiB
-	herdrOverrideMinMemory = 64 * herdrMiB
-	herdrMemoryHighPct     = 85
+	herdrMemoryMaxEnv               = "COLLIE_HERDR_MEMORY_MAX"
+	herdrMiB                        = uint64(1 << 20)
+	herdrGiB                        = uint64(1 << 30)
+	herdrAutoMemMinHost             = 8 * herdrGiB
+	herdrAutoMemLargeHost           = 32 * herdrGiB
+	herdrAutoMemSmallMinReserve     = 2 * herdrGiB
+	herdrAutoMemMinReserve          = 32 * herdrGiB
+	herdrOverrideMinMemory          = 64 * herdrMiB
+	herdrMemoryHighPct              = 85
+	herdrMinSystemdOOMPolicyVersion = 253
 )
 
 func unixDialer(socket string) func(ctx context.Context) (net.Conn, error) {
@@ -366,6 +370,61 @@ func probeHerdrSystemdUserSession() bool {
 	return exec.CommandContext(ctx, systemctl, "--user", "show-environment").Run() == nil
 }
 
+// parseSystemdMajorVersion extracts the major version number from `systemctl --version`
+// output such as "systemd 252 (252.30-1~deb12u2)" or "systemd 255.4".
+func parseSystemdMajorVersion(raw string) (int, bool) {
+	line := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+		line = strings.TrimSpace(line[:idx])
+	}
+	fields := strings.Fields(line)
+	for i := 0; i < len(fields)-1; i++ {
+		if !strings.EqualFold(fields[i], "systemd") {
+			continue
+		}
+		tok := strings.TrimPrefix(strings.TrimPrefix(fields[i+1], "v"), "V")
+		end := 0
+		for end < len(tok) && tok[end] >= '0' && tok[end] <= '9' {
+			end++
+		}
+		if end == 0 {
+			return 0, false
+		}
+		v, err := strconv.Atoi(tok[:end])
+		if err != nil || v <= 0 {
+			return 0, false
+		}
+		return v, true
+	}
+	return 0, false
+}
+
+// probeHerdrSystemdScopeOOMPolicy reports whether systemd is >= v253, which
+// introduced OOMPolicy= support on transient .scope units. Older versions
+// (e.g. v249/v252) reject -p OOMPolicy=continue on --scope and would fall back
+// to unguarded setsid, dropping MemoryHigh/MemoryMax isolation.
+func probeHerdrSystemdScopeOOMPolicy() bool {
+	if herdrGOOS != "linux" {
+		return false
+	}
+	systemctl, err := herdrLookPath("systemctl")
+	if err != nil || systemctl == "" {
+		return false
+	}
+	timeout := herdrSystemdProbeTimeout
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, systemctl, "--version").Output()
+	if err != nil {
+		return false
+	}
+	ver, ok := parseSystemdMajorVersion(string(out))
+	return ok && ver >= herdrMinSystemdOOMPolicyVersion
+}
+
 func herdrSystemdRunPath() string {
 	if herdrGOOS != "linux" {
 		return ""
@@ -569,10 +628,11 @@ func parseHerdrMemoryMaxValue(raw string, memTotal uint64) (maxBytes uint64, dis
 }
 
 // calcHerdrMemoryLimits computes MemoryHigh and MemoryMax for the herdr
-// systemd-run user scope. Hosts with >= 32 GiB RAM automatically reserve
-// max(20%, 32 GiB) (capped at 50% on 32-64 GiB hosts) for OS/Hub/SSH/PageCache
-// and set MemoryHigh = 85% * MemoryMax to apply gentle kernel pressure before
-// the hard OOM boundary.
+// systemd-run user scope. Hosts with 8–32 GiB RAM automatically reserve
+// max(20%, 2 GiB), and hosts with >= 32 GiB RAM reserve max(20%, 32 GiB)
+// (capped at 50% on 32–64 GiB hosts) for OS/Hub/SSH/PageCache, with
+// MemoryHigh = 85% * MemoryMax to apply gentle kernel pressure before the
+// hard OOM boundary.
 func calcHerdrMemoryLimits(memTotal uint64, envOverride string) (herdrMemoryLimits, bool) {
 	trimmed := strings.TrimSpace(envOverride)
 	if trimmed != "" && !strings.EqualFold(trimmed, "auto") {
@@ -598,8 +658,12 @@ func calcHerdrMemoryLimits(memTotal uint64, envOverride string) (herdrMemoryLimi
 		return herdrMemoryLimits{}, false
 	}
 	reserve := memTotal / 5 // 20%
-	if reserve < herdrAutoMemMinReserve {
-		reserve = herdrAutoMemMinReserve
+	minReserve := herdrAutoMemMinReserve
+	if memTotal < herdrAutoMemLargeHost {
+		minReserve = herdrAutoMemSmallMinReserve
+	}
+	if reserve < minReserve {
+		reserve = minReserve
 	}
 	if maxReserve := memTotal / 2; reserve > maxReserve {
 		reserve = maxReserve
@@ -631,10 +695,15 @@ func herdrScopeMemoryArgs() []string {
 	if !ok {
 		return nil
 	}
-	return []string{
-		"-p", "MemoryHigh=" + formatSystemdMemorySize(limits.HighBytes),
-		"-p", "MemoryMax=" + formatSystemdMemorySize(limits.MaxBytes),
+	args := make([]string, 0, 6)
+	if herdrSystemdScopeOOMPolicySupported() {
+		args = append(args, "-p", "OOMPolicy=continue")
 	}
+	args = append(args,
+		"-p", "MemoryHigh="+formatSystemdMemorySize(limits.HighBytes),
+		"-p", "MemoryMax="+formatSystemdMemorySize(limits.MaxBytes),
+	)
+	return args
 }
 
 func herdrCmdMemorySummary(cmd *exec.Cmd) string {
@@ -643,7 +712,7 @@ func herdrCmdMemorySummary(cmd *exec.Cmd) string {
 	}
 	var parts []string
 	for i := 0; i < len(cmd.Args)-1; i++ {
-		if cmd.Args[i] == "-p" && (strings.HasPrefix(cmd.Args[i+1], "MemoryHigh=") || strings.HasPrefix(cmd.Args[i+1], "MemoryMax=")) {
+		if cmd.Args[i] == "-p" && (strings.HasPrefix(cmd.Args[i+1], "OOMPolicy=") || strings.HasPrefix(cmd.Args[i+1], "MemoryHigh=") || strings.HasPrefix(cmd.Args[i+1], "MemoryMax=")) {
 			parts = append(parts, cmd.Args[i+1])
 		}
 	}
@@ -954,4 +1023,81 @@ func (h *Herdr) CreateWorkspace(ctx context.Context, machine, cwd, label string)
 	}
 	err = h.Call(ctx, "workspace.create", p, &r)
 	return r.Workspace.ID, r.RootPane.ID, err
+}
+
+const workerOOMScoreAdj = 500
+
+// bumpProcessOOMScoreAdj performs a best-effort one-way increase of Linux
+// /proc/<pid>/oom_score_adj to targetAdj (unprivileged users may raise but not
+// lower it). Never touches PID <= 1 or the current Collie process.
+func bumpProcessOOMScoreAdj(pid, targetAdj int) bool {
+	if memGuardGOOS != "linux" || pid <= 1 || pid == memGuardSelfPID() || targetAdj <= 0 || targetAdj > 1000 {
+		return false
+	}
+	p := filepath.Join(memGuardProcRoot, strconv.Itoa(pid), "oom_score_adj")
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return false
+	}
+	cur, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || cur >= targetAdj {
+		return false
+	}
+	return os.WriteFile(p, []byte(strconv.Itoa(targetAdj)+"\n"), 0o644) == nil
+}
+
+func bumpProcessTreeOOMScoreAdj(rootPID int, extraPIDs []int, targetAdj int) int {
+	if memGuardGOOS != "linux" || targetAdj <= 0 {
+		return 0
+	}
+	seen, targets := map[int]bool{}, []int{}
+	add := func(pid int) {
+		if pid > 1 && pid != memGuardSelfPID() && !seen[pid] {
+			seen[pid] = true
+			targets = append(targets, pid)
+		}
+	}
+	if rootPID > 1 {
+		children, _ := readLinuxProcTree(memGuardProcRoot)
+		add(rootPID)
+		for q := []int{rootPID}; len(q) > 0; q = q[1:] {
+			for _, ch := range children[q[0]] {
+				if !seen[ch] {
+					add(ch)
+					q = append(q, ch)
+				}
+			}
+		}
+	}
+	for _, pid := range extraPIDs {
+		add(pid)
+	}
+	bumped := 0
+	for _, pid := range targets {
+		if bumpProcessOOMScoreAdj(pid, targetAdj) {
+			bumped++
+		}
+	}
+	return bumped
+}
+
+// raiseWorkerPaneOOMScoreAdj raises Linux oom_score_adj for a local non-Router
+// worker pane's shell and descendant tree so global OOM kills workers first.
+func (s *Server) raiseWorkerPaneOOMScoreAdj(ctx context.Context, paneID, name string) {
+	if s == nil || s.herdr == nil || memGuardGOOS != "linux" || paneID == "" || name == "" || isHubSystemName(name) || machineOf(paneID) != "" {
+		return
+	}
+	pctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	pi, err := s.herdr.ProcessInfo(pctx, paneID)
+	if err != nil {
+		return
+	}
+	extra := make([]int, 0, len(pi.ForegroundProcesses))
+	for _, p := range pi.ForegroundProcesses {
+		if p.PID > 1 {
+			extra = append(extra, p.PID)
+		}
+	}
+	bumpProcessTreeOOMScoreAdj(pi.ShellPID, extra, workerOOMScoreAdj)
 }

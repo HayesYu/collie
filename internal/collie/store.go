@@ -65,7 +65,7 @@ type Worker struct {
 	// Run is the model and effort it was launched with, settings' defaults
 	// applied; "" is the agent's own default. Nil for workers from before.
 	Run        *[2]string `json:"run,omitempty"`
-	Status     string     `json:"status"` // starting | working | idle | done | blocked | error | retrying | unknown | gone | failed
+	Status     string     `json:"status"` // starting | working | idle | done | blocked | waiting | error | retrying | unknown | gone | failed
 	Note       string     `json:"note,omitempty"`
 	LastError  string     `json:"last_error,omitempty"`
 	RetryCount int        `json:"retry_count,omitempty"`
@@ -110,9 +110,9 @@ type Worker struct {
 	cwdFallbackNote string
 }
 
-// markEnded preserves the first end time across repeated stops and later cleanup.
+// markEnded preserves the first non-zero end time across repeated stops and later cleanup.
 func (w *Worker) markEnded(at time.Time) {
-	if !w.Ended {
+	if !w.Ended || w.EndedAt.IsZero() {
 		w.EndedAt = at
 	}
 	w.Ended = true
@@ -129,6 +129,7 @@ func cleanTopic(s string) string {
 	if s == "" {
 		return ""
 	}
+	s = strings.ToValidUTF8(s, "\ufffd")
 	s = strings.Map(func(r rune) rune {
 		if r == '\r' || r == '\n' || r == '\t' {
 			return ' '
@@ -368,6 +369,7 @@ func cleanSourceLabel(s string) string {
 	if s == "" {
 		return ""
 	}
+	s = strings.ToValidUTF8(s, "\ufffd")
 	s = strings.Map(func(r rune) rune {
 		if r == '\r' || r == '\n' || r == '\t' {
 			return ' '
@@ -470,6 +472,7 @@ func cleanSourceContext(s string) string {
 	if s == "" {
 		return ""
 	}
+	s = strings.ToValidUTF8(s, "\ufffd")
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
 	s = strings.Map(func(r rune) rune {
@@ -718,7 +721,7 @@ type Settings struct {
 	// When Collie dreams (reviews recent sessions and tidies its memory):
 	// "HH:MM" each night, "" for 04:00, "off" never.
 	DreamAt string `json:"dream_at,omitempty"`
-	// Official optional routines (all off by default; zero-token gated before waking Router).
+	// Official routines (default-enabled for fresh installs; zero-token gated before waking Router).
 	MorningBrief     *RoutineConfig `json:"morning_brief,omitempty"`
 	WeeklyReview     *RoutineConfig `json:"weekly_review,omitempty"`
 	StaleFollow      *RoutineConfig `json:"stale_follow,omitempty"`
@@ -735,6 +738,15 @@ type Settings struct {
 	// Optional local loopback web plugin ID to redirect authenticated `/`
 	// navigations to (`/plugins/<id>/`). Empty (default) serves native `/`.
 	DefaultWebPlugin string `json:"default_web_plugin,omitempty"`
+	// AutoUpdate enables silent background upgrades to newer stable minor/patch
+	// releases during idle windows. Nil defaults to true.
+	AutoUpdate *bool `json:"auto_update,omitempty"`
+}
+
+func newBool(v bool) *bool { return &v }
+
+func (s Settings) autoUpdateEnabled() bool {
+	return s.AutoUpdate == nil || *s.AutoUpdate
 }
 
 type State struct {
@@ -762,6 +774,11 @@ func defaultSettings(home string) Settings {
 	return Settings{
 		RouterKind: "claude", WorkerKind: "claude", WorkerCwd: home,
 		NotifyLevel: "quiet", StallMinutes: 12, ReplyChars: 200,
+		MorningBrief:     defaultMorningBriefConfig(),
+		WeeklyReview:     defaultWeeklyReviewConfig(),
+		StaleFollow:      defaultStaleFollowConfig(),
+		ProactiveCheckin: defaultProactiveCheckinConfig(),
+		AutoUpdate:       newBool(true),
 	}
 }
 

@@ -1264,15 +1264,14 @@ func (sp *Super) Show(id string) (string, bool) {
 	if wc.Note != "" {
 		fmt.Fprintf(&b, "\nnote: %s\n", wc.Note)
 	}
-	if isLocal {
-		src := "recent-unwrapped"
-		if wc.Status == "working" || wc.Status == "starting" {
-			src = "visible"
-		}
-		fmt.Fprintf(&b, "\nterminal: herdr agent read %s --source %s --lines 80\n", wc.Name, src)
-	} else {
-		fmt.Fprintf(&b, "\nmachine: %s (remote worker; local `herdr agent read` only works on hub workers)\n", wc.Machine)
+	src := "recent-unwrapped"
+	if wc.Status == "working" || wc.Status == "starting" {
+		src = "visible"
 	}
+	if !isLocal {
+		fmt.Fprintf(&b, "\nmachine: %s (remote worker)", wc.Machine)
+	}
+	fmt.Fprintf(&b, "\nterminal: %s show --screen %s --source %s --lines 80\n", sp.cliBin(), wc.Name, src)
 	return b.String(), true
 }
 
@@ -1291,7 +1290,8 @@ func (sp *Super) List() string {
 			if m.Local {
 				id = "hub"
 			}
-			fmt.Fprintf(&b, "  %-14s %-8s %s  home=%s\n", id, state, m.Name, m.Home)
+			displayName := firstNonEmpty(strings.TrimSpace(m.Alias), strings.TrimSpace(m.Name), id)
+			fmt.Fprintf(&b, "  %-14s %-8s %s  home=%s\n", id, state, displayName, m.Home)
 		}
 	}
 	b.WriteString("workers:\n")

@@ -1369,6 +1369,7 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 		return nil
 	}
 	var entryID, recededID string
+	resolvedPickTarget := false
 	promptText := strings.TrimSpace(ev.Prompt)
 	if promptText == "" {
 		promptText = text
@@ -1381,6 +1382,7 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 		sp.persistEntryMutationLocked(pickTarget)
 		entryID = pickTarget.ID
 		sp.changedLocked()
+		resolvedPickTarget = true
 		promptText = "[The human picked option \"" + clip(oneLine(text), 300) + "\" in reply to your message \"" + clip(pickTarget.Text, 240) + "\"]\n" + promptText
 	} else {
 		beforeIdx := len(sp.st.Entries)
@@ -1390,7 +1392,7 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 		entryID = e.ID
 		if reTarget != nil {
 			// #t17337 Rule 1: quoted text reply settles the referenced --opt or --check card.
-			sp.resolveQuotedPendingLocked(reTarget, thread, text, now, false)
+			resolvedPickTarget = sp.resolveQuotedPendingLocked(reTarget, thread, text, now, false) && reTarget == pickTarget
 		} else if re == nil && strings.TrimSpace(ev.ReEntryID) == "" {
 			// #t17337 Rule 2: unquoted reply gently recedes ONLY an immediately
 			// preceding same-topic --opt card sent within 5 minutes (keeping buttons clickable).
@@ -1412,7 +1414,7 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 	// below syncs their cards (the originating card is patched by the
 	// callback handler itself).
 	var sweptPeerIDs []string
-	if pickTarget != nil && len(pickTarget.Options) > 0 {
+	if resolvedPickTarget && pickTarget != nil && len(pickTarget.Options) > 0 {
 		sweptPeerIDs = sp.supersedeExactPeersOnPickLocked(pickTarget, now)
 	}
 	// Source "chat" guarantees human-interrupt priority in Super.tick() (fromHuman).

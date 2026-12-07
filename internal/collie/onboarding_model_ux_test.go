@@ -23,16 +23,16 @@ func TestRouterDocDispatchReceiptAndPreferenceContract(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", fname, err)
 		}
-		if len(b) > 12700 {
-			t.Fatalf("%s exceeded 12700 byte budget: %d", fname, len(b))
+		if len(b) > 8200 {
+			t.Fatalf("%s exceeded 8200 byte budget: %d", fname, len(b))
 		}
 		doc := string(b)
 		for _, want := range []string{
-			"Dispatch directly without asking;",
-			"weave the concrete engine/model name (`Codex`/`Claude`/`Gemini`, never vague \"default agent\"/「默认引擎」) naturally into the receipt without stiff parentheses next to the worker name.",
-			"已用 Codex 派 xxx 处理；以后这类任务想换别的引擎，直接告诉我一声，我会记住。",
-			"Sent xxx on it with Codex — let me know if you'd prefer another agent for tasks like this, and I'll remember.",
-			"save it to `memory/instructions.md` and follow it.",
+			"dispatch directly",
+			"`Codex`/`Claude`/`Gemini`",
+			"no parentheses",
+			"hint once early",
+			"save corrections to `memory/instructions.md`",
 		} {
 			if !strings.Contains(doc, want) {
 				t.Fatalf("%s missing %q", fname, want)

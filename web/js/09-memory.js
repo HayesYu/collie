@@ -598,8 +598,30 @@
     }).join("")}</span>`;
   }
 
+  function memoryTaskTargetState(name) {
+    const p = String(name || "");
+    if (/^tasks\/[^/]+\.md$/.test(p) && !/^tasks\/index\.md$/i.test(p)) return "done";
+    if (/^tasks\/done\/[^/]+\.md$/.test(p) && !/^tasks\/done\/index\.md$/i.test(p)) return "active";
+    return "";
+  }
+
+  function renderMemTaskStateBtnHTML(path, targetState, displayName, extraCls = "") {
+    if (!path || (targetState !== "active" && targetState !== "done")) return "";
+    const isRestore = targetState === "active";
+    const text = isRestore ? tx("mem.taskRestoreBtn", "恢复到进行中") : tx("mem.taskArchiveBtn", "归档");
+    const label = String(displayName || path.replace(/^tasks\/(?:done\/)?/, "")).trim();
+    const aria = isRestore
+      ? tx("mem.taskRestoreAria", "恢复到进行中：{name}", { name: label })
+      : tx("mem.taskArchiveAria", "归档：{name}", { name: label });
+    const cls = `mem-task-act${isRestore ? " is-restore" : " is-archive"}${extraCls ? " " + extraCls : ""}`;
+    return `<button type="button" class="${cls}" data-act="mem-task-state" data-path="${esc(path)}" data-target-state="${targetState}" aria-label="${esc(aria)}">${esc(text)}</button>`;
+  }
+
   function memToolsHTML(f, wantCrew) {
-    return `<div class="mem-tools">${wantCrew ? renderMemCrewHTML(f.text) : ""}<span class="muted grow">${esc(tx("mem.updatedAt", "{time} 更新", { time: dayTime(f.mod) }))}</span><button type="button" class="btn small" data-act="mem-edit">${esc(tx("common.edit", "编辑"))}</button></div>`;
+    const targetState = f && !f.legacy ? memoryTaskTargetState(f.name) : "";
+    const displayName = f?.title || memTitleFromText(f?.text || "") || String(f?.name || "").replace(/^tasks\/(?:done\/)?/, "");
+    const stateBtn = targetState ? renderMemTaskStateBtnHTML(f.name, targetState, displayName) : "";
+    return `<div class="mem-tools">${wantCrew ? renderMemCrewHTML(f.text) : ""}<span class="muted grow">${esc(tx("mem.updatedAt", "{time} 更新", { time: dayTime(f.mod) }))}</span>${stateBtn}<button type="button" class="btn small" data-act="mem-edit">${esc(tx("common.edit", "编辑"))}</button></div>`;
   }
 
   function resolveCachedMemFile(path, kind = "file") {
@@ -896,16 +918,17 @@
     const isOpen = wantOpen && (hasBody || !!o.customBody);
     const foldCls = `mem-fold${isLabelOnly ? " is-label-only" : ""}${o.plain ? " is-plain" : ""}`;
     const summaryHtml = `<summary><span class="grow mem-sub${snipHtml ? " is-snip" : ""}">${subHtml}</span><span class="mem-name" title="${esc(fUse.name)}">${labelHtml}</span><span class="mem-meta-r">${hitBadge}<span class="muted mem-size">${kb(fUse.size)}</span>${modHtml}${chevHtml}</span></summary>`;
-    if (isOpen) {
-      const bodyHtml = o.customBody ? o.customBody(fUse) : md(stripH1 ? stripLeadingMemHeading(fUse.text || "") : (fUse.text || ""));
-      return `<details class="${foldCls}" open data-path="${esc(fUse.name)}" data-mem-key="file:${esc(fUse.name)}">${summaryHtml}
-        <div class="mem-body msg assistant" data-view>${bodyHtml}</div>
+    const taskTargetState = !f.legacy ? memoryTaskTargetState(fUse.name) : "";
+    const rowActionHtml = taskTargetState ? renderMemTaskStateBtnHTML(fUse.name, taskTargetState, subText || label, "mem-task-row-act") : "";
+    const detailsHtml = isOpen
+      ? `<details class="${foldCls}" open data-path="${esc(fUse.name)}" data-mem-key="file:${esc(fUse.name)}">${summaryHtml}
+        <div class="mem-body msg assistant" data-view>${o.customBody ? o.customBody(fUse) : md(stripH1 ? stripLeadingMemHeading(fUse.text || "") : (fUse.text || ""))}</div>
         ${edit ? memToolsHTML(fUse, !!o.crew) : ""}
-      </details>`;
-    }
-    return `<details class="${foldCls}" data-path="${esc(fUse.name)}" data-mem-key="file:${esc(fUse.name)}">${summaryHtml}
+      </details>`
+      : `<details class="${foldCls}" data-path="${esc(fUse.name)}" data-mem-key="file:${esc(fUse.name)}">${summaryHtml}
       <div class="mem-body msg assistant" data-view data-mem-lazy="1" data-mem-crew="${o.crew ? "1" : ""}" data-mem-edit="${edit ? "1" : ""}" data-mem-strip-h1="${stripH1 ? "1" : ""}" data-mem-kind="file"></div>
     </details>`;
+    return rowActionHtml ? `<div class="mem-task-row">${detailsHtml}${rowActionHtml}</div>` : detailsHtml;
   }
 
   function renderMemoryHTML(r, query = "", opts = null) {

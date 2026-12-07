@@ -34,6 +34,7 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 		Settings      *Settings `json:"settings"`
 		Policies      []Policy  `json:"policies"`
 		ClearFallback bool      `json:"clear_fallback,omitempty"`
+		AutoUpdate    *bool     `json:"auto_update,omitempty"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -65,11 +66,21 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	var resolvedSwitchSummary string
 	var syncMgr *IntegrationManager
 	var wakeRouter bool
+	var autoUpdateDisabled bool
+	var autoUpdateEnabledNow bool
 	sp.mu.Lock()
+	prevAutoUpdate := sp.st.Settings.autoUpdateEnabled()
 	if body.Settings != nil {
 		prev := sp.st.Settings
 		effPrev := sp.effectiveRouterSettingsLocked()
 		ns := *body.Settings
+		if body.AutoUpdate != nil {
+			ns.AutoUpdate = newBool(*body.AutoUpdate)
+		} else if ns.AutoUpdate == nil {
+			ns.AutoUpdate = newBool(prev.autoUpdateEnabled())
+		} else {
+			ns.AutoUpdate = newBool(*ns.AutoUpdate)
+		}
 		ov, ovErr := normalizeAndValidateEngineOverrides(ns.EngineOverrides)
 		if ovErr != nil {
 			sp.mu.Unlock()
@@ -184,6 +195,15 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 			wakeRouter = true
 		}
 		sp.st.Settings = ns
+	} else if body.AutoUpdate != nil {
+		sp.st.Settings.AutoUpdate = newBool(*body.AutoUpdate)
+	}
+	nextAutoUpdate := sp.st.Settings.autoUpdateEnabled()
+	if prevAutoUpdate && !nextAutoUpdate {
+		autoUpdateDisabled = true
+	} else if !prevAutoUpdate && nextAutoUpdate {
+		autoUpdateEnabledNow = true
+		sp.resetAutoUpdateBackoffLocked()
 	}
 	if body.Policies != nil {
 		valid := []Policy{}
@@ -206,6 +226,11 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if wakeRouter {
 		sp.wakeRouterLoop()
+	}
+	if autoUpdateDisabled {
+		sp.cancelPendingUpdate(true, false)
+	} else if autoUpdateEnabledNow {
+		sp.wakeAutoUpdate()
 	}
 	if syncMgr != nil && len(resolvedSwitchIDs) > 0 {
 		for _, rid := range resolvedSwitchIDs {

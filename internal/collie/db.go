@@ -246,6 +246,9 @@ func migrateDB(db *sql.DB) error {
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS entries_downvoted ON entries(downvoted) WHERE downvoted != 0`); err != nil {
 		return err
 	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS entries_inplace_target ON entries(json_extract(data, '$.re.entry'), n) WHERE json_extract(data, '$.in_place') = 1`); err != nil {
+		return err
+	}
 	hasSourceLabel, err := tableHasColumn(db, "entries", "source_label")
 	if err != nil {
 		return err
@@ -831,11 +834,12 @@ func loadState(db *sql.DB, home string) (*State, error) {
 	return st, err
 }
 
-// initState loads durable state from db and, only on first initialization when
-// no persisted "settings" row exists yet, auto-detects default agent settings
-// and persists them without ever overwriting existing settings.
+// initState loads durable state from db, persists detected defaults on first
+// initialization (when no "settings" row exists yet), and runs the one-time
+// routines_default_on_v1 migration for existing databases without overwriting
+// explicit user preferences or colliding with active custom timers.
 func initState(db *sql.DB, home string, detect func(string) Settings) (*State, error) {
-	st, hasSettings, err := loadStateWithMeta(db, home)
+	st, kv, hasSettings, err := loadStateWithKV(db, home)
 	if err != nil {
 		return nil, err
 	}
@@ -848,7 +852,42 @@ func initState(db *sql.DB, home string, detect func(string) Settings) (*State, e
 		if err != nil {
 			return nil, err
 		}
-		if _, err := db.Exec(`INSERT INTO kv(k,v) VALUES('settings',?) ON CONFLICT(k) DO NOTHING`, string(b)); err != nil {
+		tx, err := db.Begin()
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		if _, err := tx.Exec(`INSERT INTO kv(k,v) VALUES('settings',?) ON CONFLICT(k) DO NOTHING`, string(b)); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO NOTHING`, routinesDefaultOnV1KVKey, "1"); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return st, nil
+	}
+	if strings.TrimSpace(kv[routinesDefaultOnV1KVKey]) == "" {
+		changed := migrateDefaultRoutinesV1(&st.Settings, st.Timers, kv)
+		tx, err := db.Begin()
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		if changed {
+			b, err := json.Marshal(st.Settings)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := tx.Exec(`INSERT INTO kv(k,v) VALUES('settings',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(b)); err != nil {
+				return nil, err
+			}
+		}
+		if _, err := tx.Exec(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, routinesDefaultOnV1KVKey, "1"); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
 	}
@@ -856,11 +895,16 @@ func initState(db *sql.DB, home string, detect func(string) Settings) (*State, e
 }
 
 func loadStateWithMeta(db *sql.DB, home string) (*State, bool, error) {
+	st, _, hasSettings, err := loadStateWithKV(db, home)
+	return st, hasSettings, err
+}
+
+func loadStateWithKV(db *sql.DB, home string) (*State, map[string]string, bool, error) {
 	st := defaultState(home)
 	kv := map[string]string{}
 	rows, err := db.Query(`SELECT k, v FROM kv`)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	for rows.Next() {
 		var k, v string
@@ -873,6 +917,12 @@ func loadStateWithMeta(db *sql.DB, home string) (*State, bool, error) {
 	}
 	v, hasSettings := kv["settings"]
 	if hasSettings {
+		// Clear default-on routine pointers before unmarshaling persisted
+		// settings so omitted fields remain nil (never silently overwritten).
+		st.Settings.MorningBrief = nil
+		st.Settings.WeeklyReview = nil
+		st.Settings.StaleFollow = nil
+		st.Settings.ProactiveCheckin = nil
 		json.Unmarshal([]byte(v), &st.Settings)
 		st.Settings.migrateReply()
 	}
@@ -899,7 +949,7 @@ func loadStateWithMeta(db *sql.DB, home string) (*State, bool, error) {
 	var trig []*Trigger
 	err = loadRows(db, `SELECT data FROM (SELECT data, n FROM triggers ORDER BY n DESC LIMIT 600) ORDER BY n`, func(t *Trigger) { trig = append(trig, t) })
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	// Anything still queued but older than the working set is pulled in too.
 	seen := map[string]bool{}
@@ -915,7 +965,7 @@ func loadStateWithMeta(db *sql.DB, home string) (*State, bool, error) {
 	loadEntryRows(db, `SELECT data, claps, downvoted, source_label, source_url, source_handoff FROM (SELECT data, claps, downvoted, source_label, source_url, source_handoff, n FROM entries ORDER BY n DESC LIMIT 600) ORDER BY n`, func(e *Entry) { st.Entries = append(st.Entries, e) })
 	loadRows(db, `SELECT data FROM threads ORDER BY last_at DESC LIMIT 500`, func(t *Thread) { st.Threads[t.ID] = t })
 	if err := loadWorkers(db, func(w *Worker) { st.Workers[w.Name] = w }); err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	loadRows(db, `SELECT data FROM timers`, func(t *Timer) { st.Timers = append(st.Timers, t) })
 	loadNow := time.Now()
@@ -1116,7 +1166,7 @@ func loadStateWithMeta(db *sql.DB, home string) (*State, bool, error) {
 			}
 		}
 	}
-	return st, hasSettings, nil
+	return st, kv, hasSettings, nil
 }
 
 // flushCache remembers the last JSON payload persisted to SQLite for each row
@@ -1719,6 +1769,88 @@ func entryHistoryWindow(db *sql.DB, thread string, anchor int64, win int) (entri
 	entries = append(entries, older...)
 	entries = append(entries, newer...)
 	return entries, hasOlder, hasNewer
+}
+
+// entryInPlaceRepliesForTargets returns all in_place user replies in `thread`
+// whose re.entry targets any entry ID in `targets`, ordered oldest first.
+// Runs in a single batched IN (...) query backed by entries_inplace_target.
+func entryInPlaceRepliesForTargets(db *sql.DB, thread string, targets []*Entry) []*Entry {
+	if db == nil || len(targets) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(targets))
+	ids := make([]string, 0, len(targets))
+	for _, e := range targets {
+		if e == nil || e.ID == "" {
+			continue
+		}
+		if _, ok := seen[e.ID]; ok {
+			continue
+		}
+		seen[e.ID] = struct{}{}
+		ids = append(ids, e.ID)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var out []*Entry
+	outSeen := make(map[string]struct{})
+	const chunkSize = 500
+	for off := 0; off < len(ids); off += chunkSize {
+		end := off + chunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		part := ids[off:end]
+		placeholders := strings.Repeat("?,", len(part))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, 0, len(part)+1)
+		for _, id := range part {
+			args = append(args, id)
+		}
+		var q string
+		if thread == mainThread {
+			q = `SELECT ` + entryHistoryCols + ` FROM entries ` +
+				`WHERE json_extract(data, '$.in_place') = 1 ` +
+				`AND json_extract(data, '$.re.entry') IN (` + placeholders + `) ` +
+				`AND (+thread = ? OR +thread = '') ` +
+				`ORDER BY n ASC`
+			args = append(args, mainThread)
+		} else {
+			q = `SELECT ` + entryHistoryCols + ` FROM entries ` +
+				`WHERE json_extract(data, '$.in_place') = 1 ` +
+				`AND json_extract(data, '$.re.entry') IN (` + placeholders + `) ` +
+				`AND +thread = ? ` +
+				`ORDER BY n ASC`
+			args = append(args, thread)
+		}
+		_ = loadEntryRowsWithN(db, q, func(e *Entry) {
+			if e == nil || e.ID == "" || e.Role != "user" || !e.InPlace || e.Re == nil || e.Re.Entry == "" {
+				return
+			}
+			if thread == mainThread {
+				if e.Thread != "" && e.Thread != mainThread {
+					return
+				}
+			} else if e.Thread != thread {
+				return
+			}
+			if _, ok := seen[e.Re.Entry]; !ok {
+				return
+			}
+			if _, dup := outSeen[e.ID]; dup {
+				return
+			}
+			outSeen[e.ID] = struct{}{}
+			out = append(out, e)
+		}, args...)
+	}
+	if len(out) > 1 {
+		sort.Slice(out, func(i, j int) bool {
+			return idNum(out[i].ID) < idNum(out[j].ID)
+		})
+	}
+	return out
 }
 
 // threadEntries reads all stored entries of a thread from SQLite, newest first.

@@ -421,10 +421,10 @@ func TestRouterThreeGuardrailsAndDreamIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc := string(docBytes)
-	if len(docBytes) > 13000 {
-		t.Fatalf("ROUTER.md size with absolute bin = %d > 13000", len(docBytes))
+	if len(docBytes) > 8600 {
+		t.Fatalf("ROUTER.md size with absolute bin = %d > 8600", len(docBytes))
 	}
-	// Also verify default short-bin ROUTER.md stays within the strict 12700B budget.
+	// Also verify default short-bin ROUTER.md stays within the slimmed 8200B budget.
 	sp.bin = "collie"
 	if err := sp.writeRouterFiles(); err != nil {
 		t.Fatalf("writeRouterFiles short bin: %v", err)
@@ -433,20 +433,19 @@ func TestRouterThreeGuardrailsAndDreamIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(shortDocBytes) > 12700 {
-		t.Fatalf("ROUTER.md size with default bin = %d > 12700", len(shortDocBytes))
+	if len(shortDocBytes) > 8200 {
+		t.Fatalf("ROUTER.md size with default bin = %d > 8200", len(shortDocBytes))
 	}
 	sp.bin = "/usr/local/bin/collie"
 	if err := sp.writeRouterFiles(); err != nil {
 		t.Fatalf("writeRouterFiles restore bin: %v", err)
 	}
 	for _, want := range []string{
-		"Delegate coding, source/log root-cause checks, and builds to workers; read only memory/ and uploaded attachments yourself to triage, brief, and route.",
+		"Delegate coding, source/log checks, and builds to workers; read only `memory/` and uploads yourself to triage, brief, and route.",
 		"gather facts via a read-only worker for a clear pick",
 		"handling only routing and `memory/` yourself",
-		"investigate via a read-only worker",
-		"lookup via a read-only worker",
-		"verify prereqs via a read-only worker",
+		"investigate via read-only worker",
+		"read-only check",
 	} {
 		if !strings.Contains(doc, want) {
 			t.Fatalf("ROUTER.md missing tightened guardrail %q", want)

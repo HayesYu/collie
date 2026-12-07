@@ -756,6 +756,7 @@ func (s *Server) hubRoutes(mux *http.ServeMux) {
 	api("GET /api/qr", s.qr)
 	api("GET /api/devices", s.listDevices)
 	api("GET /api/version", s.getVersion)
+	api("POST /api/update/cancel", s.cancelUpdate)
 	api("GET /api/history", s.listHistory)
 	api("POST /api/history/{id}/delete", s.deleteHistory)
 	api("POST /api/devices/{id}/delete", s.deleteDevice)
@@ -998,7 +999,7 @@ func (s *Server) listDevices(w http.ResponseWriter, r *http.Request) {
 	}
 	local := s.herdr.Machines()[0]
 	_, herdrErr := s.herdr.local.conn.call(r.Context(), "workspace.list", nil)
-	writeJSON(w, 200, map[string]any{
+	resp := map[string]any{
 		"devices": out,
 		"hub": map[string]any{
 			"name":              local.Name,
@@ -1013,7 +1014,17 @@ func (s *Server) listDevices(w http.ResponseWriter, r *http.Request) {
 		},
 		"addresses": s.addresses(r),
 		"latest":    latestVersion(true),
-	})
+	}
+	if s.sup != nil && !s.node {
+		resp["auto_update"] = s.sup.autoUpdateEnabled()
+		if pu := s.sup.pendingUpdateView(); pu != nil {
+			resp["pending_update"] = pu
+		}
+		if ue := s.sup.lastUpdateErrorView(); ue != nil {
+			resp["update_error"] = ue
+		}
+	}
+	writeJSON(w, 200, resp)
 }
 
 func (s *Server) deleteDevice(w http.ResponseWriter, r *http.Request) {

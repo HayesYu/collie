@@ -11,9 +11,9 @@ import (
 //  1. Per-message resting will-change on .clap-ico / .dv-ico / .clap-burst / .clap-float /
 //     details.md-fold > summary::before (caused 70-160+ composited layers & Overlap layer
 //     tearing right under message text on both desktop and mobile).
-//  2. Giant transparent 3D composited layer on resting #v-collie .thread and double-promoted
-//     #v-collie .viewer.chatbg on >= 1001px viewports (now transient via .is-collie-gliding
-//     and 2D integer-snapped translateX at rest when Notes is open).
+//  2. Giant transparent 3D composited layer on resting #v-collie .thread / .working-row /
+//     .composer and permanent will-change: scroll-position on .viewer.chatbg (now transient
+//     via .is-collie-gliding and 2D integer-snapped translateX at rest when Notes is open).
 //  3. Main-thread scrollbar-color CSS transition repaint storm on long scrollers (.viewer.chatbg,
 //     .wd-thread, .td-body, .fv-body) when .is-scrolling toggles mid-scroll.
 //  4. Transparent desktop #v-collie .composer seam below .viewer.chatbg.
@@ -25,6 +25,9 @@ import (
 //  7. Rich-card compositing amplifiers: resting translate3d on .rv-html-frame & .rv-scroll-cue,
 //     missing contain: layout style paint on .rv-html-stage, and off-screen / mid-scroll
 //     skeleton sweep & breathe animations inside #super-thread.
+//  8. Residual 3D hover transforms on .msg-worker-row / .event.is-dispatch, pre-scroll wheel
+//     and programmatic-jump hover freeze gaps on #v-collie .viewer.chatbg, and semi-transparent
+//     .super-jump background compositing over light chat text.
 func TestWebMainChatUpwardScrollGlitchRegression(t *testing.T) {
 	t.Parallel()
 	requireNode(t)
@@ -164,30 +167,37 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
     assert.ok(desktopSibRestIdx >= 0 && desktopSibHoverIdx >= 0 && desktopClapIdx > desktopSibHoverIdx, name + ": reacted-row sibling fade rules must precede .clap-btn width transition rule");
   }
 
-  // Desktop >=1001px scroller stays on a single opaque OverflowScrolling layer at rest.
-  const dockedIdx = src.indexOf("@media (min-width: 1001px) {\n  #v-collie .viewer.chatbg {");
-  assert.ok(dockedIdx > 0, name + ": must keep @media (min-width: 1001px) #v-collie .viewer.chatbg block");
+  // Desktop >=1001px scroller stays unpromoted at rest (no permanent will-change: scroll-position
+  // or resting 3D transform layers); GPU transform promotion is strictly transient during glides.
+  assert.ok(
+    !/\.viewer\.chatbg[^{]*\{[^}]*will-change:\s*scroll-position/m.test(src),
+    name + ": .viewer.chatbg must not declare resting will-change: scroll-position",
+  );
+  const dockedMarker = "@media (min-width: 1001px) {\n  .app:is(.is-side-opening, .is-side-closing, .is-drawer-opening, .is-drawer-widening, .is-drawer-narrowing) #v-collie .viewer.chatbg,";
+  const dockedIdx = src.indexOf(dockedMarker);
+  assert.ok(dockedIdx > 0, name + ": must keep @media (min-width: 1001px) transient glide will-change block");
   const dockedBlock = src.slice(dockedIdx, dockedIdx + 700);
   assert.ok(
-    dockedBlock.includes("will-change: scroll-position;")
-      && !dockedBlock.includes("will-change: scroll-position, transform;")
+    !dockedBlock.includes("will-change: scroll-position")
       && !dockedBlock.includes("transform: translate3d(0, 0, 0);"),
-    name + ": resting >=1001px #v-collie scroller/thread must not permanently promote 3D transform layers",
+    name + ": resting >=1001px #v-collie scroller/thread must not permanently promote scroll-position or 3D transform layers",
   );
   assert.ok(
-    dockedBlock.includes("#v-collie.is-collie-gliding .thread"),
-    name + ": #v-collie .thread transform promotion must be scoped transiently to .is-collie-gliding",
+    dockedBlock.includes("#v-collie.is-collie-gliding .thread")
+      && dockedBlock.includes("#v-collie.is-collie-gliding .working-row")
+      && dockedBlock.includes("#v-collie.is-collie-gliding .composer"),
+    name + ": #v-collie .thread/.working-row/.composer transform promotion must be scoped transiently to .is-collie-gliding",
   );
 
-  // Wide desktop Notes keeps integer-snapped --notes-shift and 2D translateX at rest.
+  // Wide desktop Notes keeps integer-snapped --notes-shift and 2D translateX at rest for thread, working-row, and composer.
   assert.ok(
     src.includes("@supports (width: round(nearest, 1px, 1px))")
       && src.includes("--notes-shift: round(nearest, calc(-1 * var(--notes-shift-abs)), 1px);"),
     name + ": --notes-shift must snap to integer CSS pixels when round() is supported",
   );
   assert.ok(
-    src.includes("#v-collie.has-notes:not(.is-collie-gliding) .thread {\n    transform: translateX(var(--notes-shift));\n  }"),
-    name + ": resting wide-notes #super-thread must use 2D translateX to stay inside .viewer.chatbg's opaque scroll layer",
+    src.includes("#v-collie.has-notes:not(.is-collie-gliding) .thread,\n  #v-collie.has-notes:not(.is-collie-gliding) .working-row,\n  #v-collie.has-notes:not(.is-collie-gliding) .composer {\n    transform: translateX(var(--notes-shift));\n  }"),
+    name + ": resting wide-notes .thread/.working-row/.composer must all use 2D translateX to avoid permanent 3D composited layers",
   );
 
   // Main-thread scrollbar-color transition must never run on long scrollers.
@@ -238,6 +248,51 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
     clapFloatRule && /transform:\s*translateX\(-50%\)/.test(clapFloatRule.body),
     name + ": .clap-float resting offset must stay 2D translateX(-50%)",
   );
+
+  // Guard: forbid resting 3D layers on .working-row / .composer (3D transform allowed only while .is-collie-gliding).
+  for (const r of staticRules) {
+    if (!/(?:translate3d|translateZ|matrix3d)\s*\(/i.test(r.body)) continue;
+    for (const part of r.sel.split(",")) {
+      const sel = part.trim();
+      if (!/\.(?:working-row|composer)\b/.test(sel)) continue;
+      if (/\.is-collie-gliding\b/.test(sel)) continue;
+      assert.fail(
+        name + ": resting .working-row/.composer must not declare 3D transform outside .is-collie-gliding: " + sel + " => " + r.body,
+      );
+    }
+  }
+
+  // Guard: forbid 3D transforms (including hover) on .msg-worker-row and .event.is-dispatch.
+  for (const r of staticRules) {
+    if (!/(?:translate3d|translateZ|matrix3d)\s*\(/i.test(r.body)) continue;
+    if (!/\.msg-worker-row\b|\.event\.is-dispatch\b/.test(r.sel)) continue;
+    assert.fail(
+      name + ": .msg-worker-row and .event.is-dispatch must never declare 3D transforms: " + r.sel + " => " + r.body,
+    );
+  }
+  assert.ok(
+    staticRules.some((r) => r.sel.includes("a.event.is-dispatch:hover .dl-chev") && /transform:\s*translateX\(2px\)/.test(r.body))
+      && staticRules.some((r) => r.sel.includes("a.msg-worker-row:hover .dl-chev") && /transform:\s*translateX\(2px\)/.test(r.body)),
+    name + ": .event.is-dispatch:hover and .msg-worker-row:hover .dl-chev must use 2D translateX(2px)",
+  );
+
+  // Guard: .super-jump must use 100% opaque solid backgrounds (var(--bg) light / var(--bg-2) dark).
+  const superJumpBase = staticRules.find((r) => r.sel === ".super-jump" && r.body.includes("position: absolute"));
+  assert.ok(
+    superJumpBase && /\bbackground:\s*var\(--bg\)\s*;/.test(superJumpBase.body) && !/\btransparent\b/.test(superJumpBase.body),
+    name + ": light .super-jump must use opaque solid background: var(--bg), got " + (superJumpBase ? superJumpBase.body : "missing"),
+  );
+  const superJumpDarkRules = staticRules.filter(
+    (r) => (r.sel === ':root[data-theme="dark"] .super-jump' || r.sel === ':root:not([data-theme="light"]) .super-jump')
+      && /\bbackground\s*:/.test(r.body),
+  );
+  assert.equal(superJumpDarkRules.length, 2, name + ": dark .super-jump rules (explicit + prefers-color-scheme) must both exist");
+  for (const r of superJumpDarkRules) {
+    assert.ok(
+      /\bbackground:\s*var\(--bg-2\)\s*;/.test(r.body) && !/\btransparent\b/.test(r.body),
+      name + ": dark .super-jump must use opaque solid background: var(--bg-2): " + r.sel + " => " + r.body,
+    );
+  }
 
   // ── P0-2: Compact non-intruding .say .msg-acts, visibility: hidden, no resting z-index: 1, scroll freeze ──
   const msgActsBase = staticRules.find((r) => r.sel === ".msg-acts");
@@ -421,6 +476,25 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
     ),
     name + ": .viewer.chatbg.is-scrolling must suppress hover-only .re-tail reveal",
   );
+  assert.ok(
+    staticRules.some(
+      (r) => r.sel.includes("#v-collie .viewer.chatbg.is-scrolling :is(.msg-worker-row, .msg-worker-row .dl-chev, .event.is-dispatch, .event.is-dispatch .dl-chev)")
+        && /transition:\s*none\s*!important/.test(r.body),
+    ),
+    name + ": .viewer.chatbg.is-scrolling must freeze .msg-worker-row and .event.is-dispatch transitions",
+  );
+  assert.ok(
+    staticRules.some(
+      (r) => r.sel.includes("#v-collie .viewer.chatbg.is-scrolling .msg-worker-row:hover")
+        && r.sel.includes("#v-collie .viewer.chatbg.is-scrolling .event.is-dispatch:hover")
+        && /\bbackground:\s*transparent\b/.test(r.body),
+    ) && staticRules.some(
+      (r) => r.sel.includes("#v-collie .viewer.chatbg.is-scrolling .msg-worker-row:hover")
+        && r.sel.includes(".dl-chev")
+        && /\btransform:\s*none\b/.test(r.body),
+    ),
+    name + ": .viewer.chatbg.is-scrolling must suppress .msg-worker-row:hover and .event.is-dispatch:hover visual changes",
+  );
 
   // ── P1-3: Rich content cards (.rv-html-frame, .rv-html-stage, skeletons, .rv-scroll-cue) ──
   const htmlStageRule = staticRules.find((r) => r.sel === ".rv-html-stage");
@@ -438,9 +512,9 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
   }
   const htmlFrameLoadingRules = staticRules.filter((r) => r.sel === ".rv-html-frame.is-loading");
   assert.ok(
-    htmlFrameLoadingRules.some((r) => /transform:\s*translateY\(6px\)/.test(r.body))
-      && htmlFrameLoadingRules.every((r) => !/translate3d/i.test(r.body)),
-    name + ": .rv-html-frame.is-loading must enter via 2D translateY(6px) without translate3d",
+    htmlFrameLoadingRules.some((r) => /opacity:\s*0\b/.test(r.body))
+      && htmlFrameLoadingRules.every((r) => !/translate3d|translateY/i.test(r.body)),
+    name + ": .rv-html-frame.is-loading must enter via pure opacity fade without translateY/translate3d",
   );
 
   assert.ok(
@@ -618,7 +692,7 @@ const ctx = {
 };
 ctx.window = ctx; ctx.self = ctx; ctx.globalThis = ctx;
 
-const probe = "\nwindow.__SG = { syncCollieLeftShift, clearCollieShiftInline, runDesktopDrawerGlide, finishDrawerGlide, setView: (v) => { view = v; } };\n";
+const probe = "\nwindow.__SG = { syncCollieLeftShift, clearCollieShiftInline, runDesktopDrawerGlide, finishDrawerGlide, markProgrammaticScroll, setView: (v) => { view = v; } };\n";
 vm.runInNewContext(appSrc.replace(/\}\)\(\);\s*$/, probe + "})();\n"), ctx, { filename: "web/app.js" });
 const T = ctx.__SG;
 
@@ -666,15 +740,43 @@ assert.equal(colEl.classList.contains("is-collie-gliding"), false, "finishDrawer
 // ─── 3. Runtime VM Verification: .viewer.chatbg.is-scrolling lifecycle ───
 const viewerEl = makeEl("collie-viewer");
 viewerEl.classList.add("viewer", "chatbg");
+viewerEl.parentElement = colEl;
 viewerEl.scrollHeight = 4000;
 viewerEl.clientHeight = 700;
-doc.dispatchEvent({ type: "wheel", target: viewerEl });
-doc.dispatchEvent({ type: "scroll", target: viewerEl });
-assert.equal(viewerEl.classList.contains("is-scrolling"), true, "user wheel+scroll marks .viewer.chatbg.is-scrolling");
+const msgChildEl = makeEl("msg-child");
+msgChildEl.parentElement = viewerEl;
+
+// 3a) Wheel directly pre-arms .is-scrolling on #v-collie .viewer.chatbg BEFORE any scroll event fires.
+doc.dispatchEvent({ type: "wheel", target: msgChildEl });
+assert.equal(viewerEl.classList.contains("is-scrolling"), true, "wheel over #v-collie .viewer.chatbg descendant pre-arms .is-scrolling before scroll fires");
 advanceTimers(400);
-assert.equal(viewerEl.classList.contains("is-scrolling"), true, ".is-scrolling remains active during inertial coast");
+assert.equal(viewerEl.classList.contains("is-scrolling"), true, "pre-armed .is-scrolling remains active during coast");
+doc.dispatchEvent({ type: "scroll", target: viewerEl });
+advanceTimers(400);
+assert.equal(viewerEl.classList.contains("is-scrolling"), true, "scroll extends .is-scrolling settle timer");
 advanceTimers(500);
 assert.equal(viewerEl.classList.contains("is-scrolling"), false, ".is-scrolling clears cleanly once scroll settles");
+
+// 3b) Programmatic scroll (e.g. clicking unread jump) inside programmaticScrollUntil STILL freezes hover on #v-collie .viewer.chatbg.
+advanceTimers(2000);
+T.markProgrammaticScroll(300);
+doc.dispatchEvent({ type: "scroll", target: viewerEl });
+assert.equal(viewerEl.classList.contains("is-scrolling"), true, "programmatic scroll on #v-collie .viewer.chatbg still adds .is-scrolling to freeze hover");
+advanceTimers(800);
+assert.equal(viewerEl.classList.contains("is-scrolling"), false, "programmatic .is-scrolling clears cleanly after settle");
+
+// 3c) Non-Collie scroller (e.g. #v-ext .viewer.chatbg) keeps quiet-scrollbar programmatic suppression and does not pre-arm on wheel.
+const extSection = makeEl("v-ext", "SECTION");
+const extViewer = makeEl("ext-viewer");
+extViewer.classList.add("viewer", "chatbg");
+extViewer.parentElement = extSection;
+extViewer.scrollHeight = 4000;
+extViewer.clientHeight = 700;
+doc.dispatchEvent({ type: "wheel", target: extViewer });
+assert.equal(extViewer.classList.contains("is-scrolling"), false, "wheel on #v-ext .viewer.chatbg does not pre-arm .is-scrolling");
+T.markProgrammaticScroll(300);
+doc.dispatchEvent({ type: "scroll", target: extViewer });
+assert.equal(extViewer.classList.contains("is-scrolling"), false, "programmatic scroll on non-Collie scroller keeps quiet-scrollbar suppression");
 
 console.log("OK: main chat upward-scroll glitch regression verified");
 `

@@ -73,7 +73,7 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
   assert.ok(
     src.includes(".app.side-collapsed.is-side-closing,\n  .app.is-side-closing { --side-w: var(--side-anim-w, 300px); }")
       && src.includes(".app.is-side-closing > .main { overflow: visible; }")
-      && src.includes("@media (min-width: 1001px) {\n  #v-collie .viewer.chatbg {"),
+      && src.includes("@media (min-width: 1001px) {\n  .app:is(.is-side-opening, .is-side-closing, .is-drawer-opening, .is-drawer-widening, .is-drawer-narrowing) #v-collie .viewer.chatbg,"),
     name + " sidebar collapse must stage --side-w on .app.is-side-closing and pre-promote #v-collie GPU layers from 1001px+",
   );
   const notesMediaIdx = src.indexOf("@media (max-width: 1359px), (hover: none), (pointer: coarse) {");

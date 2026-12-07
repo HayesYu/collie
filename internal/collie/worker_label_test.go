@@ -464,7 +464,7 @@ func TestWorkerLabelSpawnResumeStateListShowAndRouterDoc(t *testing.T) {
 	if !strings.Contains(showOut, "worker fix-pagination (claude)\nlabel: 修分页单测\n") {
 		t.Fatalf("collie show labeled unexpected:\n%s", showOut)
 	}
-	if !strings.Contains(showOut, "herdr agent read fix-pagination ") {
+	if !strings.Contains(showOut, "show --screen fix-pagination ") {
 		t.Fatalf("collie show terminal command must stay ASCII name:\n%s", showOut)
 	}
 	showPlain, ok := sp.Show("plain-worker")
@@ -523,8 +523,8 @@ func TestWorkerLabelSpawnResumeStateListShowAndRouterDoc(t *testing.T) {
 	routerStr := string(routerBytes)
 	for _, want := range []string{
 		"[--label L]",
-		"pass a concise `--label` in the human's language",
-		"keep `--name` ASCII",
+		"`--label` in human's language",
+		"`--name` ASCII",
 		"spawn --resume WORKER [--label L]",
 	} {
 		if !strings.Contains(routerStr, want) {

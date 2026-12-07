@@ -36,17 +36,31 @@ func (sp *Super) watchdog(ctx context.Context, live map[string]liveAgent, router
 }
 
 func (sp *Super) watchdogAt(ctx context.Context, live map[string]liveAgent, routerAlive, routerStale bool, now time.Time) {
+	type watchCandidate struct {
+		w         *Worker
+		name      string
+		thread    string
+		task      string
+		createdAt time.Time
+	}
 	sp.mu.Lock()
 	stall := time.Duration(sp.st.Settings.StallMinutes) * time.Minute
-	var watch []*Worker
+	var watch []watchCandidate
 	for _, w := range sp.st.Workers {
-		if !w.Ended && w.Status == "working" {
-			watch = append(watch, w)
+		if w != nil && !w.Ended && !w.Stopped && w.Status == "working" {
+			watch = append(watch, watchCandidate{
+				w:         w,
+				name:      w.Name,
+				thread:    w.Thread,
+				task:      w.Task,
+				createdAt: w.CreatedAt,
+			})
 		}
 	}
 	sp.mu.Unlock()
-	for _, w := range watch {
-		a, ok := live[w.Name]
+	for _, cand := range watch {
+		w := cand.w
+		a, ok := live[cand.name]
 		if !ok {
 			continue
 		}
@@ -54,73 +68,87 @@ func (sp *Super) watchdogAt(ctx context.Context, live map[string]liveAgent, rout
 		if err != nil {
 			continue
 		}
+		sp.mu.Lock()
+		cur, sameGen := sp.workerMatchesGenerationLocked(cand.name, w, cand.createdAt)
+		stillWorking := sameGen && !cur.Ended && !cur.Stopped && cur.Status == "working" &&
+			(cur.PaneID == "" || a.Pane == "" || cur.PaneID == a.Pane)
+		sp.mu.Unlock()
+		if !stillWorking {
+			continue
+		}
 		if wall, ok := detectCLIAuthWallEx(res.Text, sp.workerAuthDetectOptions(w)); ok {
-			if sp.confirmAuthWall(w.Name, a.Pane, wall, now) {
+			if sp.confirmAuthWall(cand.name, a.Pane, wall, now) {
 				sp.failWorkerCLIAuthWall(ctx, w, wall)
 			}
 			continue
 		}
-		if msg, ok := detectWorkerHardQuotaScreen(res.Text, w.Task); ok {
+		if msg, ok := detectWorkerHardQuotaScreen(res.Text, cand.task); ok {
 			// Hard quota exhaustion cannot be fixed by the CLI's built-in retries;
 			// abort early so the Router can switch to a backup engine.
-			if sp.confirmAuthWall(w.Name, a.Pane, cliAuthWall{Rule: workerHardQuotaRule, Reason: msg}, now) {
+			if sp.confirmAuthWall(cand.name, a.Pane, cliAuthWall{Rule: workerHardQuotaRule, Reason: msg}, now) {
 				sp.failWorkerHardQuota(ctx, w, msg)
 			}
 			continue
 		}
 		if errInfo, ok := sp.detectWorkerStaleAPIError(ctx, w, res.Text, a.TerminalTitle); ok {
-			if sp.confirmAuthWall(w.Name, a.Pane, cliAuthWall{Rule: workerStaleAPIErrorRule, Reason: errInfo.Message}, now) {
+			if sp.confirmAuthWall(cand.name, a.Pane, cliAuthWall{Rule: workerStaleAPIErrorRule, Reason: errInfo.Message}, now) {
 				screenHash := progressHash(res.Text)
 				sp.mu.Lock()
-				if cur := sp.st.Workers[w.Name]; cur == w && !w.Stopped && !w.Ended && w.Status == "working" {
+				if cur, ok := sp.workerMatchesGenerationLocked(cand.name, w, cand.createdAt); ok && !cur.Stopped && !cur.Ended && cur.Status == "working" &&
+					(cur.PaneID == "" || a.Pane == "" || cur.PaneID == a.Pane) {
 					sp.handleWorkerStaleWorkingErrorLocked(w, a.Pane, errInfo, screenHash, now)
 				}
 				sp.mu.Unlock()
 			}
 			continue
 		}
-		sp.clearAuthWallPending(w.Name)
 		h := progressHash(res.Text)
-		var fireMins int
 		sp.mu.Lock()
-		sp.observeWorkerPostReportScreenLocked(w.Name, a.Pane, res, now)
+		if cur, ok := sp.workerMatchesGenerationLocked(cand.name, w, cand.createdAt); !ok || cur.Ended || cur.Stopped || cur.Status != "working" ||
+			(cur.PaneID != "" && a.Pane != "" && cur.PaneID != a.Pane) {
+			sp.mu.Unlock()
+			continue
+		}
+		delete(sp.authWallPending, cand.name)
+		sp.observeWorkerPostReportScreenLocked(cand.name, a.Pane, res, now)
 		if sp.lastScreen == nil {
 			sp.lastScreen = map[string]screenMark{}
 		}
 		if sp.workerWatchdog == nil {
 			sp.workerWatchdog = map[string]workerWatchdogState{}
 		}
-		turnAt := sp.workerTurnAt[w.Name]
-		ws := sp.workerWatchdog[w.Name]
+		turnAt := sp.workerTurnAt[cand.name]
+		ws := sp.workerWatchdog[cand.name]
 		if (!turnAt.IsZero() && !ws.turnAt.Equal(turnAt)) || (!w.ReportAt.IsZero() && !ws.lastAlertAt.IsZero() && w.ReportAt.After(ws.lastAlertAt)) {
 			ws = workerWatchdogState{turnAt: turnAt}
 		} else if ws.turnAt.IsZero() && !turnAt.IsZero() {
 			ws.turnAt = turnAt
 		}
-		m := sp.lastScreen[w.Name]
+		m := sp.lastScreen[cand.name]
 		if m.hash != h {
-			sp.lastScreen[w.Name] = screenMark{hash: h, since: now}
-			sp.workerWatchdog[w.Name] = ws
+			sp.lastScreen[cand.name] = screenMark{hash: h, since: now}
+			sp.workerWatchdog[cand.name] = ws
 			sp.mu.Unlock()
 			continue
 		}
+		var fireMins int
 		threshold := workerWatchdogThreshold(stall, ws.alerts)
 		if threshold > 0 && now.Sub(m.since) >= threshold && (ws.lastAlertAt.IsZero() || now.Sub(ws.lastAlertAt) >= threshold) {
 			ws.alerts++
 			ws.lastAlertAt = now
-			sp.workerWatchdog[w.Name] = ws
+			sp.workerWatchdog[cand.name] = ws
 			m.flag = true
-			sp.lastScreen[w.Name] = m
+			sp.lastScreen[cand.name] = m
 			fireMins = int(now.Sub(m.since).Minutes())
 			if minTh := int(threshold.Minutes()); fireMins < minTh {
 				fireMins = minTh
 			}
 		}
-		sp.mu.Unlock()
 		if fireMins > 0 {
-			sp.Ingest("system", w.Thread, "watchdog",
-				fmt.Sprintf("watchdog: worker %s has shown no visible progress for %d min while 'working'. Inspect with `%s show %s`; send guidance, stop it, or tell the human.", w.Name, fireMins, sp.cliBin(), w.Name), "", "", w.Name)
+			sp.ingestLocked("system", cand.thread, "watchdog",
+				fmt.Sprintf("watchdog: worker %s has shown no visible progress for %d min while 'working'. Inspect with `%s show %s`; send guidance, stop it, or tell the human.", cand.name, fireMins, sp.cliBin(), cand.name), "", "", cand.name)
 		}
+		sp.mu.Unlock()
 	}
 	sp.watchStartingWorkersAt(ctx, live, now)
 	sp.watchRouter(ctx, live, stall, routerStale, now)
@@ -417,11 +445,13 @@ func (sp *Super) recoverStartingWorkers(ctx context.Context) {
 
 		if liveStatus == "blocked" || (rerr == nil && screenAsks(rr.Text)) {
 			sp.mu.Lock()
-			if cur, ok := sp.workerMatchesGenerationLocked(wName, w, wCreatedAt); ok && !cur.Ended && !cur.Stopped {
-				w.Status = "blocked"
+			if cur, ok := sp.workerMatchesGenerationLocked(wName, w, wCreatedAt); ok && !cur.Ended && !cur.Stopped && cur.Status == workerStatusStarting {
 				w.IdleSince = nil
+				delete(sp.workerPendingAck, wName)
 				sp.recordWorkerBlockedAtLocked(wName, now)
 				delete(sp.workerStartupWarned, wName)
+				sp.clearWorkerSpawnLocked(w)
+				sp.transitionWorkerStatusLocked(w, workerStatusBlocked, workerTransitionStartupRecoverBlock)
 				sp.changedLocked()
 			}
 			sp.mu.Unlock()
@@ -430,7 +460,7 @@ func (sp *Super) recoverStartingWorkers(ctx context.Context) {
 		}
 
 		sp.mu.Lock()
-		if cur, ok := sp.workerMatchesGenerationLocked(wName, w, wCreatedAt); ok && !cur.Ended && !cur.Stopped && cur.Status == "starting" {
+		if cur, ok := sp.workerMatchesGenerationLocked(wName, w, wCreatedAt); ok && !cur.Ended && !cur.Stopped && cur.Status == workerStatusStarting {
 			if sp.workerSeenLive == nil {
 				sp.workerSeenLive = map[string]bool{}
 			}
@@ -439,18 +469,22 @@ func (sp *Super) recoverStartingWorkers(ctx context.Context) {
 			delete(sp.workerStartupWarned, wName)
 			if liveKind != "" {
 				switch liveStatus {
-				case "working":
-					w.Status = "working"
+				case workerStatusWorking:
+					sp.clearWorkerBlockedLocked(wName)
+					sp.clearWorkerSpawnLocked(w)
 					w.IdleSince = nil
 					sp.noteWorkerEnteredWorkingLocked(wName, now)
-				case "idle", "done":
-					w.Status = liveStatus
+					sp.transitionWorkerStatusLocked(w, workerStatusWorking, workerTransitionStartupRecoverWork)
+				case workerStatusIdle, workerStatusDone:
+					sp.clearWorkerBlockedLocked(wName)
+					sp.clearWorkerSpawnLocked(w)
 					t := now
 					w.IdleSince = &t
 					if sp.workerReadyAt == nil {
 						sp.workerReadyAt = map[string]time.Time{}
 					}
 					sp.workerReadyAt[wName] = now
+					sp.transitionWorkerStatusLocked(w, liveStatus, workerTransitionStartupRecoverReady)
 				}
 			}
 			sp.changedLocked()
@@ -478,30 +512,19 @@ func (sp *Super) failStartingWorker(ctx context.Context, w *Worker, reason, scre
 	}
 	createdAt := w.CreatedAt
 	name, thread, paneID, wsID, kind := w.Name, w.Thread, w.PaneID, w.WorkspaceID, w.Kind
-	sp.cancelWorkerRetryLocked(name)
-	sp.cancelWorkerSpawnLocked(name)
-	delete(sp.noAgent, name)
-	delete(sp.workerBgCheckAt, name)
-	delete(sp.workerPendingAck, name)
-	delete(sp.workerPromptAt, name)
-	delete(sp.workerWatchdog, name)
-	delete(sp.workerStartupWarned, name)
-	delete(sp.lastScreen, name)
-	delete(sp.workerReportState, name)
-	delete(sp.workerStaleWorking, name)
-	sp.clearWorkerBlockedLocked(name)
+	sp.clearWorkerEndedRuntimeLocked(name)
 
 	errMsg := strings.TrimSpace(reason)
 	if why := deathReason(screenTail); why != "" {
 		errMsg = why
 	}
-	w.Status = "failed"
-	w.Ended = true
+	w.markEnded(now)
 	w.StartupFailed = true
 	w.LastError = clip(errMsg, 200)
 	w.Note = errMsg
 	t := now
 	w.IdleSince = &t
+	sp.transitionWorkerStatusLocked(w, workerStatusFailed, workerTransitionStartupFailed)
 	for _, tr := range sp.st.Triggers {
 		if tr != nil && tr.Status == "queued" && len(tr.Targets) == 1 && tr.Targets[0] == name {
 			tr.Status = "ignored"
@@ -724,11 +747,10 @@ func (sp *Super) checkStartingWorker(ctx context.Context, w *Worker, live map[st
 
 	if liveAg.Status == "blocked" || (haveScreen && screenAsks(rr.Text)) {
 		sp.mu.Lock()
-		if cur, ok := sp.workerMatchesGenerationLocked(name, w, createdAt); !ok || cur.Ended || cur.Stopped || cur.Status != "starting" {
+		if cur, ok := sp.workerMatchesGenerationLocked(name, w, createdAt); !ok || cur.Ended || cur.Stopped || cur.Status != workerStatusStarting {
 			sp.mu.Unlock()
 			return
 		}
-		w.Status = "blocked"
 		w.IdleSince = nil
 		if paneID != "" {
 			w.PaneID = paneID
@@ -737,9 +759,11 @@ func (sp *Super) checkStartingWorker(ctx context.Context, w *Worker, live map[st
 			w.WorkspaceID = wsID
 			w.WorkspaceHistory = appendUniqueWorkspace(w.WorkspaceHistory, wsID)
 		}
+		delete(sp.workerPendingAck, name)
 		sp.recordWorkerBlockedAtLocked(name, now)
 		delete(sp.workerStartupWarned, name)
 		sp.cancelWorkerSpawnLocked(name)
+		sp.transitionWorkerStatusLocked(w, workerStatusBlocked, workerTransitionStartupWatchdogBlock)
 		sp.changedLocked()
 		sp.mu.Unlock()
 		sp.workerSettled(ctx, w, true, "blocked", time.Time{}, false, false)
@@ -759,16 +783,18 @@ func (sp *Super) checkStartingWorker(ctx context.Context, w *Worker, live map[st
 		}
 		if !spawning {
 			sp.mu.Lock()
-			if cur, ok := sp.workerMatchesGenerationLocked(name, w, createdAt); ok && !cur.Ended && !cur.Stopped && cur.Status == "starting" {
+			if cur, ok := sp.workerMatchesGenerationLocked(name, w, createdAt); ok && !cur.Ended && !cur.Stopped && cur.Status == workerStatusStarting {
 				delete(sp.workerStartupWarned, name)
+				sp.clearWorkerBlockedLocked(name)
+				sp.clearWorkerSpawnLocked(w)
 				if activeWorking {
-					w.Status = "working"
 					w.IdleSince = nil
 					sp.noteWorkerEnteredWorkingLocked(name, now)
+					sp.transitionWorkerStatusLocked(w, workerStatusWorking, workerTransitionStartupWatchdogWork)
 				} else {
-					w.Status = liveAg.Status
 					t := now
 					w.IdleSince = &t
+					sp.transitionWorkerStatusLocked(w, liveAg.Status, workerTransitionStartupWatchdogReady)
 				}
 				sp.changedLocked()
 			}

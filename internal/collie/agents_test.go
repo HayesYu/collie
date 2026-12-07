@@ -143,7 +143,7 @@ func TestAgentErrRe(t *testing.T) {
 		"⚠ Connection timed out":               true,
 		"⚠ Warning: API Error: 529 overloaded": true,
 
-		// Non-fatal CLI warnings (including model fallback) -> false
+		// Non-fatal CLI warnings (including model fallback and soft quota/limit notices) -> false
 		`⚠ Warning`: false,
 		`⚠ Warning └ "gemini-4-neon-xhigh" is no longer available. Using "Gemini 4 Neon (High)"`:         false,
 		`⚠ Warning: "gemini-4-neon-xhigh" is no longer available. Using "Gemini 4 Neon (High)" instead.`: false,
@@ -153,6 +153,9 @@ func TestAgentErrRe(t *testing.T) {
 		`⚠ 警告：当前模型已自动回退`:                                                                                 false,
 		`⚠ "gemini-4-neon-xhigh" is no longer available. Using "Gemini 4 Neon (High)"`:                   false,
 		`└ "gemini-4-neon-xhigh" is no longer available. Using "Gemini 4 Neon (High)"`:                   false,
+		`⚠ Warning: Third-party quota reached; falling back to Gemini 4 Neon`:                            false,
+		`⚠ Warning: Approaching your 5-hour limit (90% used)`:                                            false,
+		`⚠ 警告：第三方模型额度已满，当前继续使用 Gemini`:                                                                   false,
 
 		// Tool JSON / third-party API error stdout -> false
 		`  └ {"status":"error","data":null,"error":{"message":"Remote API error: missing cluster or queue name"}}`: false,
@@ -235,6 +238,42 @@ func TestRouterScreenError(t *testing.T) {
 				"reply with collie reply if needed.",
 				"• Ran cli-tool query --dry-run",
 				`  └ {"status":"error","data":null,"error":{"message":"Remote API error: missing cluster or queue name"}}`,
+				"❯ ",
+			}, "\n"),
+			want: "",
+		},
+		{
+			name: "tool output tree lines with quota text are ignored",
+			screen: strings.Join([]string{
+				"reply with collie reply if needed.",
+				"• Ran collie peek worker-a",
+				"  │ Third-party quota reached. Please switch to Gemini models.",
+				"  ├ Error: rate/usage limit reached",
+				"  └ insufficient_quota",
+				"❯ ",
+			}, "\n"),
+			want: "",
+		},
+		{
+			name: "code and diff lines with quota error literals are ignored",
+			screen: strings.Join([]string{
+				"reply with collie reply if needed.",
+				`+	msg := "Third-party quota reached. Please switch to Gemini models."`,
+				`-	// Error: usage limit reached`,
+				`142 | Error: insufficient_quota`,
+				`"quota exceeded"`,
+				"❯ ",
+			}, "\n"),
+			want: "",
+		},
+		{
+			name: "non-fatal warning containing quota/limit prose is not overridden by broad agentFatalErrRe",
+			screen: strings.Join([]string{
+				"reply with collie reply if needed.",
+				"⚠ Warning: Third-party quota reached; falling back to Gemini 4 Neon",
+				"⚠ Warning",
+				"└ Approaching your 5-hour limit; continuing with current model.",
+				"⚠ 警告：第三方模型额度已满，继续使用当前模型",
 				"❯ ",
 			}, "\n"),
 			want: "",

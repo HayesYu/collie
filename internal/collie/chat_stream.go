@@ -33,26 +33,164 @@ func isStreamChatFast(status string, tr *transcript, lastWrite, now time.Time) b
 }
 
 var (
-	startupShellPromptRe = regexp.MustCompile(`^(?:[\w.-]+@[\w.-]+[:\s][^\n]*?[$%#❯›>]|\[[^\]]+\][$%#]|[$%#❯›>])\s*(.*)$`)
-	startupLaunchFlagsRe = regexp.MustCompile(`(?:--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--full-auto|--ask-for-approval|--sandbox\b|model_reasoning_effort=|--allowedTools|--disallowedTools|--permission-mode|--append-system-prompt|--output-format|--input-format|--session-id|--resume\b|--auto-approve|--approve\b|\bcollie\s+_bridge\b)`)
-	startupCLIBinRe      = regexp.MustCompile(`^(?:(?:env|exec|nohup|cd\s+\S+\s*&&)\s+)*(?:[A-Z_][A-Z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)*(?:/[\w./-]+/)?(?:claude|codex|gemini|agy|antigravity|cursor-agent|cursor|doubao|pi|omp|oh-my-pi|collie)\b`)
-	startupLaunchContRe  = regexp.MustCompile(`^(?:--?[\w-]+|['"\x60,/]|Bash\(|Read\b|Edit\b|Write\b|Grep\b|Glob\b)`)
-	startupTrustPromptRe = regexp.MustCompile(`(?i)(?:do you trust (?:the (?:files|contents) (?:in|of) )?this (?:folder|directory|workspace|project)|trust this (?:folder|directory|workspace|project)|yes,\s*(?:i\s+)?trust\s+this\s+folder|hooks\s+need\s+review|continue\s+without\s+trusting|quick safety check|do you want to (?:proceed|continue|allow|trust)|press enter to (?:continue|confirm)|enter to confirm|信任此文件夹|是否信任|确认继续|按回车继续)`)
-	startupShellErrRe    = regexp.MustCompile(`(?i)(?:\b(?:command not found|no such file or directory|permission denied|exec format error|cannot execute|segmentation fault|cannot find module)\b|\bexited with code [1-9]\d*\b|^panic:|^traceback \(most recent call last\)|^(?:syntax|reference|type)error\s*:)`)
-	startupBannerLineRe  = regexp.MustCompile(`(?i)^(?:claude code|>?_?\s*openai codex|gemini cli|antigravity|cursor agent|welcome to |loading\b|initializing\b|booting\b|starting\b|connecting\b|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s|\?\s*for shortcuts|shift\+tab)`)
-	startupArtLineRe     = regexp.MustCompile(`^[\s█▀▄▌▐░▒▓╔╗╚╝═║╭╮╰╯─━│┃┌┐└┘├┤┬┴┼·•~]+$`)
-	startupZeroErrRe     = regexp.MustCompile(`(?i)\b0\s+errors?\b`)
+	startupShellPromptRe      = regexp.MustCompile(`^(?:[\w.-]+@[\w.-]+[:\s][^\n]*?[$%#❯›>]|\[[^\]]+\][$%#]|[$%#❯›>])\s*(.*)$`)
+	startupLaunchFlagsRe      = regexp.MustCompile(`(?:--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--full-auto|--ask-for-approval|--sandbox\b|model_reasoning_effort=|--allowedTools|--disallowedTools|--permission-mode|--append-system-prompt|--output-format|--input-format|--session-id|--resume\b|--auto-approve|--approve\b|\bcollie\s+_bridge\b)`)
+	startupCLIBinRe           = regexp.MustCompile(`^(?:(?:env|exec|nohup|cd\s+\S+\s*&&)\s+)*(?:[A-Z_][A-Z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)*(?:/[\w./-]+/)?(?:claude|codex|gemini|agy|antigravity|cursor-agent|cursor|doubao|pi|omp|oh-my-pi|collie)\b`)
+	startupLaunchContRe       = regexp.MustCompile(`^(?:--?[\w-]+|['"\x60,/]|Bash\(|Read\b|Edit\b|Write\b|Grep\b|Glob\b)`)
+	startupTrustPromptRe      = regexp.MustCompile(`(?i)(?:do you trust (?:the (?:files|contents) (?:in|of) )?this (?:folder|directory|workspace|project)|trust this (?:folder|directory|workspace|project)|yes,\s*(?:i\s+)?trust\s+this\s+folder|hooks\s+need\s+review|continue\s+without\s+trusting|quick safety check|do you want to (?:proceed|continue|allow|trust)|press enter to (?:continue|confirm)|enter to confirm|信任此文件夹|是否信任|确认继续|按回车继续)`)
+	startupShellErrRe         = regexp.MustCompile(`(?i)(?:\b(?:command not found|no such file or directory|permission denied|exec format error|cannot execute|segmentation fault|cannot find module)\b|\bexited with code [1-9]\d*\b|^panic:|^traceback \(most recent call last\)|^(?:syntax|reference|type)error\s*:)`)
+	startupBannerLineRe       = regexp.MustCompile(`(?i)^(?:claude code|>?_?\s*openai codex|gemini cli|antigravity|cursor agent|welcome to |loading\b|initializing\b|booting\b|starting\b|connecting\b|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s|\?\s*for shortcuts|shift\+tab)`)
+	startupArtLineRe          = regexp.MustCompile(`^[\s█▀▄▌▐░▒▓╔╗╚╝═║╭╮╰╯─━│┃┌┐└┘├┤┬┴┼·•~]+$`)
+	startupZeroErrRe          = regexp.MustCompile(`(?i)\b0\s+errors?\b`)
+	startupDetailQuotedFlagRe = regexp.MustCompile(`['"]--[A-Za-z][A-Za-z0-9_-]*(?:=[^'"]*)?['"]`)
+	startupDetailFlagKVRe     = regexp.MustCompile(`(^|[\s(\[])(?:--[A-Za-z][A-Za-z0-9_-]*(?:=(?:'[^']*'|"[^"]*"|[^\s,;)'"]+)|\s+(?:'[^']*'|"[^"]*"))|--(?:api-key|token|auth-token|access-token|refresh-token|secret|password|passwd|key|header|allowedTools|disallowedTools|append-system-prompt|system-prompt|permission-mode|approval-mode|sandbox|ask-for-approval|output-format|input-format|session-id|resume|model|config|cwd|dir|profile|proxy|base-url|endpoint|mcp-config)\s+[^\s:,;)'"]+|-[mcHpk]\s+(?:[A-Za-z0-9_.-]+=(?:'[^']*'|"[^"]*"|\S+)|'[^']*'|"[^"]*"|[^\s:,;)'"]+))`)
+	startupDetailFlagBareRe   = regexp.MustCompile(`(^|[\s(\[])--[A-Za-z][A-Za-z0-9_-]*`)
+	startupDetailEnvSecRe     = regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:API_?KEY|TOKEN|SECRET|PASS(?:WORD)?|CREDENTIAL|COOKIE)[A-Z0-9_]*)\s*=\s*(?:'[^']*'|"[^"]*"|[^\s,;)'"]+)`)
+	startupDetailBasicRe      = regexp.MustCompile(`(?i)\b(basic\s+)([A-Za-z0-9+/=]{8,})`)
+	startupDetailJWTRe        = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?\b`)
+	startupDetailCloudKeyRe   = regexp.MustCompile(`\b(?:AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b`)
+	startupDetailURLCredRe    = regexp.MustCompile(`(https?://)[^\s/@'"]+(:[^\s/@'"]*)?@`)
+	startupDetailURLQueryRe   = regexp.MustCompile(`(https?://[^\s?#'"]+)\?[^\s#'")]+`)
+	startupDetailHomeUnixRe   = regexp.MustCompile(`(?:/[A-Za-z0-9._-]+)?/(?:home|Users)/[^/\s:'")]+`)
+	startupDetailHomeWinRe    = regexp.MustCompile(`(?i)[A-Za-z]:\\Users\\[^\\\s:'")]+`)
+	startupDetailUnixPathRe   = regexp.MustCompile(`(^|[\s'"(=,:])((?:~|/[A-Za-z0-9._~@+-]+)(?:/[A-Za-z0-9._~@+-]+)+/?)`)
+	startupDetailWinPathRe    = regexp.MustCompile(`(^|[\s'"(=,:])((?:~(?:\\[^\\\s:'")]+)+|[A-Za-z]:(?:\\[^\\\s:'")]+){2,})\\?)`)
+	startupDetailEmptyWrapRe  = regexp.MustCompile(`(?:\(\s*\)|\[\s*\]|''|"")`)
+	startupDetailColonGapRe   = regexp.MustCompile(`\s+([,:;])`)
 )
 
-func isStartupLaunchCmdLine(ln string) bool {
-	if startupLaunchFlagsRe.MatchString(ln) {
-		return true
+const startupErrorDetailMaxRunes = 160
+
+func hasHardStartupErrorPrefix(line string) bool {
+	t := strings.TrimSpace(line)
+	for _, p := range []string{"✗", "✘", "■"} {
+		if strings.HasPrefix(t, p) {
+			return true
+		}
 	}
+	return false
+}
+
+func isStartupLaunchCmdLine(ln string) bool {
 	body := ln
 	if m := startupShellPromptRe.FindStringSubmatch(ln); len(m) > 1 {
 		body = strings.TrimSpace(m[1])
 	}
-	return body != "" && startupCLIBinRe.MatchString(body)
+	if body != "" && startupCLIBinRe.MatchString(body) {
+		return true
+	}
+	if !startupLaunchFlagsRe.MatchString(ln) {
+		return false
+	}
+	lead := trimWorkerErrorLine(ln)
+	if startupShellErrRe.MatchString(ln) ||
+		(lead != "" && (startupShellErrRe.MatchString(lead) || workerSummaryLeadRe.MatchString(lead))) ||
+		hasHardStartupErrorPrefix(ln) {
+		return false
+	}
+	return true
+}
+
+func matchStartupErrorLine(ln, lead string) (bool, string) {
+	if ln == "" {
+		return false, ""
+	}
+	if startupShellErrRe.MatchString(ln) {
+		if lead != "" {
+			return true, lead
+		}
+		return true, ln
+	}
+	if lead != "" && startupShellErrRe.MatchString(lead) {
+		return true, lead
+	}
+	if lead != "" && strings.HasPrefix(lead, "{") && hasExplicitErrorPrefix(ln) {
+		if extracted, ok := extractCodexJSONError(lead); ok {
+			return true, extracted
+		}
+	}
+	if lead != "" && workerSummaryLeadRe.MatchString(lead) {
+		return true, lead
+	}
+	if strings.HasPrefix(ln, "⚠") && lead != "" && workerQuotaRe.MatchString(lead) && !startupZeroErrRe.MatchString(ln) {
+		return true, lead
+	}
+	if hasHardStartupErrorPrefix(ln) && lead != "" && !startupZeroErrRe.MatchString(ln) {
+		return true, lead
+	}
+	return false, ""
+}
+
+// sanitizeStartupErrorDetail produces a single-line, redacted summary (<=160
+// runes) of a startup error line with CLI flags, credentials/tokens, URL
+// secrets, and sensitive directory prefixes removed.
+func sanitizeStartupErrorDetail(raw string) string {
+	s := stripANSI(raw)
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+	s = trimWorkerErrorLine(s)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "{") {
+		if extracted, ok := extractCodexJSONError(s); ok {
+			s = extracted
+		}
+	}
+	// Strip CLI flags and launch arguments (including quoted/key-value forms).
+	s = startupDetailQuotedFlagRe.ReplaceAllString(s, " ")
+	s = startupDetailFlagKVRe.ReplaceAllString(s, "${1}")
+	s = startupDetailFlagBareRe.ReplaceAllString(s, "${1}")
+	// Redact credentials, env secrets, tokens, and URL query/userinfo.
+	s = startupDetailURLCredRe.ReplaceAllString(s, "${1}")
+	s = startupDetailURLQueryRe.ReplaceAllString(s, "${1}")
+	s = startupDetailEnvSecRe.ReplaceAllString(s, "${1}=[REDACTED]")
+	s = redactPluginText(nil, s)
+	s = startupDetailBasicRe.ReplaceAllString(s, "${1}[REDACTED]")
+	s = startupDetailJWTRe.ReplaceAllString(s, "[REDACTED]")
+	s = startupDetailCloudKeyRe.ReplaceAllString(s, "[REDACTED]")
+	// Shorten user home prefixes and deep filesystem paths to …/<basename>.
+	s = startupDetailHomeUnixRe.ReplaceAllString(s, "~")
+	s = startupDetailHomeWinRe.ReplaceAllString(s, "~")
+	s = startupDetailUnixPathRe.ReplaceAllStringFunc(s, func(m string) string {
+		sub := startupDetailUnixPathRe.FindStringSubmatch(m)
+		if len(sub) < 3 {
+			return m
+		}
+		prefix, p := sub[1], sub[2]
+		trimmed := strings.TrimRight(p, "/")
+		idx := strings.LastIndexByte(trimmed, '/')
+		if idx < 0 || idx+1 >= len(trimmed) {
+			return prefix + "…"
+		}
+		return prefix + "…/" + trimmed[idx+1:]
+	})
+	s = startupDetailWinPathRe.ReplaceAllStringFunc(s, func(m string) string {
+		sub := startupDetailWinPathRe.FindStringSubmatch(m)
+		if len(sub) < 3 {
+			return m
+		}
+		prefix, p := sub[1], sub[2]
+		trimmed := strings.TrimRight(p, `\`)
+		idx := strings.LastIndexByte(trimmed, '\\')
+		if idx < 0 || idx+1 >= len(trimmed) {
+			return prefix + "…"
+		}
+		return prefix + "…/" + trimmed[idx+1:]
+	})
+	// Normalize residual spacing/empty wrappers and enforce single-line rune cap.
+	s = startupDetailEmptyWrapRe.ReplaceAllString(s, " ")
+	s = strings.Join(strings.Fields(s), " ")
+	s = startupDetailColonGapRe.ReplaceAllString(s, "$1")
+	s = strings.TrimSpace(s)
+	if len([]rune(strings.Trim(s, " \t:-–—·•,;()[]'\""))) < 2 {
+		return ""
+	}
+	return clipRunes(s, startupErrorDetailMaxRunes)
 }
 
 // classifyStartupLog inspects raw terminal output captured before a worker's
@@ -62,8 +200,9 @@ func isStartupLaunchCmdLine(ln string) bool {
 //   - bootOnly: true when only shell prompts, CLI launch commands, ASCII art,
 //     or boot banners/spinners are present;
 //   - alert: "prompt" | "auth" | "error" when an interactive trust/confirm
-//     dialog, login/auth wall, or explicit startup error is detected.
-func classifyStartupLog(raw string) (bootOnly bool, alert string) {
+//     dialog, login/auth wall, or explicit startup error is detected;
+//   - detail: single-line redacted error summary (<=160 runes) when alert=="error".
+func classifyStartupLog(raw string) (bootOnly bool, alert, detail string) {
 	norm := strings.ReplaceAll(raw, "\r\n", "\n")
 	rawLines := strings.Split(norm, "\n")
 	var kept []string
@@ -111,23 +250,21 @@ func classifyStartupLog(raw string) (bootOnly bool, alert string) {
 		kept = append(kept, rl)
 	}
 	if len(kept) == 0 {
-		return true, ""
+		return true, "", ""
 	}
 	body := strings.Join(kept, "\n")
 	if _, ok := detectCLIAuthWall(body); ok {
-		return false, "auth"
+		return false, "auth", ""
 	}
 	if screenAsks(body) || startupTrustPromptRe.MatchString(body) {
-		return false, "prompt"
+		return false, "prompt", ""
 	}
 	bootOnly = true
 	for _, rl := range kept {
 		ln := strings.TrimSpace(rl)
 		lead := trimWorkerErrorLine(ln)
-		if startupShellErrRe.MatchString(ln) ||
-			(lead != "" && workerSummaryLeadRe.MatchString(lead)) ||
-			(hasExplicitErrorPrefix(ln) && !startupZeroErrRe.MatchString(ln)) {
-			return false, "error"
+		if ok, rawDetail := matchStartupErrorLine(ln, lead); ok {
+			return false, "error", sanitizeStartupErrorDetail(rawDetail)
 		}
 		if m := startupShellPromptRe.FindStringSubmatch(ln); len(m) > 1 && strings.TrimSpace(m[1]) == "" {
 			continue
@@ -137,7 +274,7 @@ func classifyStartupLog(raw string) (bootOnly bool, alert string) {
 		}
 		bootOnly = false
 	}
-	return bootOnly, ""
+	return bootOnly, "", ""
 }
 
 // streamChat wraps an agent terminal as a conversation: structured messages
@@ -285,20 +422,34 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			} else if kind != "" {
-				// Known agent/worker without a structured transcript yet: classify
-				// startup alerts server-side and emit structured status only — never
-				// stream raw terminal text into the chat conversation feed.
+				// Known agent/worker without a structured transcript yet: if the
+				// session is already idle/done at an interactive prompt without an
+				// auth wall, treat it as ready and waiting for the first message;
+				// otherwise classify startup alerts server-side and emit structured
+				// status only — never stream raw terminal text into the chat feed.
 				if res, e := s.herdr.Read(ctx, id, "recent_unwrapped", "text", 400); e == nil {
-					bootOnly, alert := classifyStartupLog(res.Text)
-					sig := boolStr(bootOnly) + "|" + alert
+					var ready, bootOnly bool
+					var alert, detail string
+					if (status == "idle" || status == "done") && screenLooksIdle(res.Text) {
+						if _, authWall := detectCLIAuthWall(res.Text); !authWall {
+							ready = true
+						}
+					}
+					if !ready {
+						bootOnly, alert, detail = classifyStartupLog(res.Text)
+					}
+					sig := boolStr(ready) + "|" + boolStr(bootOnly) + "|" + alert + "|" + detail
 					if sig != lastAgentLogSig {
 						lastAgentLogSig = sig
-						payload := map[string]any{"text": ""}
+						payload := map[string]any{"text": "", "alert": alert}
+						if ready {
+							payload["ready"] = true
+						}
 						if bootOnly {
 							payload["boot_only"] = true
 						}
-						if alert != "" {
-							payload["alert"] = alert
+						if detail != "" {
+							payload["detail"] = detail
 						}
 						if !send("log", payload) {
 							cancel()
@@ -309,13 +460,16 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 			} else if res, e := s.herdr.Read(ctx, id, "recent_unwrapped", "text", 400); e == nil && res.Text != lastLog {
 				// Plain shell pane: keep raw terminal log fallback unchanged.
 				lastLog = res.Text
-				bootOnly, alert := classifyStartupLog(res.Text)
+				bootOnly, alert, detail := classifyStartupLog(res.Text)
 				payload := map[string]any{"text": res.Text}
 				if bootOnly {
 					payload["boot_only"] = true
 				}
 				if alert != "" {
 					payload["alert"] = alert
+				}
+				if detail != "" {
+					payload["detail"] = detail
 				}
 				if !send("log", payload) {
 					cancel()

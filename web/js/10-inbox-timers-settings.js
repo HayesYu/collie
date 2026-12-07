@@ -904,7 +904,7 @@
     morning_brief: { enabled: false, at: "09:00" },
     weekly_review: { enabled: false, day: "mon", at: "09:00" },
     stale_follow: { enabled: false, at: "17:30" },
-    proactive_checkin: { enabled: false, start_at: "09:00", end_at: "22:00", interval_hours: 3, prompt: "" },
+    proactive_checkin: { enabled: false, start_at: "09:00", end_at: "22:00", interval_hours: 4, prompt: "" },
   };
   const RECOMMENDED_TIME_FALLBACK = {
     morning_brief_at: "09:00",
@@ -1326,6 +1326,28 @@
     const dispM = m ? (typeof friendlyModelDisplay === "function" ? friendlyModelDisplay(m, { kind: k, keepEffortInName: true }).name || m : m) : "";
     return dispM ? `${eng} · ${dispM}` : `${eng} · ${tx("set.routerFallbackDefaultModel", "默认模型")}`;
   }
+  function routerFallbackModelBaseKey(raw) {
+    let s = String(raw || "").trim();
+    if (!s) return "";
+    if (s.includes("/") && !/\s\/\s/.test(s)) {
+      const parts = s.split("/").filter(Boolean);
+      if (parts.length >= 2) s = parts[parts.length - 1];
+    }
+    s = s.replace(/\[[^\]]*\]/g, " ").trim();
+    for (let i = 0; i < 6; i++) {
+      const prev = s;
+      s = s.replace(/\s*\((off|none|minimal|low|medium|high|xhigh|max|ultra|auto|thinking)\)\s*$/i, "").trim();
+      const tm = s.match(/[-:_](off|none|minimal|low|medium|high|xhigh|max|ultra|auto|thinking)$/i);
+      if (tm && tm.index > 0) s = s.slice(0, tm.index).trim();
+      if (s === prev) break;
+    }
+    return s
+      .toLowerCase()
+      .replace(/[\s._:]+/g, "-")
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^-|-$/g, "");
+  }
   async function fillRouterFallback(form) {
     const fbSel = form && form.router_fallback;
     if (!fbSel) return;
@@ -1363,11 +1385,16 @@
     const defModelText = tx("set.routerFallbackDefaultModel", "默认模型");
     let html = `<option value="" data-sub="${esc(offSub)}" ${want === "" ? "selected" : ""}>${esc(offLabel)}</option>`;
 
-    // Group 1: same-engine alternative models.
+    // Group 1: same-engine alternative models (excluding same-baseModel thinking variants).
     const sameOpts = [];
     const curGlyph = routerFallbackGlyph(curKind);
     const curEngLabel = routerFallbackEngineLabel(curKind);
-    if (curModel) {
+    const curDefaultModel = String(curModelsInfo?.default || "").trim();
+    const curDefaultBase = routerFallbackModelBaseKey(curDefaultModel);
+    const curBase = routerFallbackModelBaseKey(curModel || curDefaultModel);
+    const seenBaseModels = new Set();
+    if (curBase) seenBaseModels.add(curBase);
+    if (curModel && (!curDefaultBase || curDefaultBase !== curBase)) {
       const defVal = encodeRouterFallback(curKind, "");
       if (!seenVals.has(defVal)) {
         seenVals.add(defVal);
@@ -1378,9 +1405,12 @@
     for (const m of curList) {
       const mid = String(m && m.id || "").trim();
       if (!mid || mid === curModel) continue;
+      const mBase = routerFallbackModelBaseKey(mid) || routerFallbackModelBaseKey(m && m.label);
+      if (mBase && seenBaseModels.has(mBase)) continue;
       const val = encodeRouterFallback(curKind, mid);
       if (seenVals.has(val)) continue;
       seenVals.add(val);
+      if (mBase) seenBaseModels.add(mBase);
       const disp = friendlyCatalogModelName(m) || mid;
       const sub = disp && disp !== mid ? mid : "";
       sameOpts.push(`<option value="${esc(val)}" data-glyph="${esc(curGlyph)}"${sub ? ` data-sub="${esc(sub)}"` : ""} ${want === val ? "selected" : ""}>${esc(curEngLabel)} · ${esc(disp)}</option>`);
@@ -1572,7 +1602,7 @@
   // lands in another panel would then be silently written back by the next autosave of an
   // untouched field, so every successful settings write pushes the notification keys into
   // all live bases.
-  const NOTIFY_BASE_KEYS = ["notify_level", "notify_lark", "notify_webhook", "always_notify"];
+  const NOTIFY_BASE_KEYS = ["notify_level", "notify_lark", "notify_webhook", "always_notify", "auto_update"];
   const notifyBaseSync = new Set();
   function absorbNotifySettings(target, settings) {
     if (!target || !settings || typeof settings !== "object") return;
@@ -2473,6 +2503,57 @@
       if (box) loadMoreDoneMemory(box, { reset: false });
       return;
     }
+    if (t.dataset.act === "mem-task-state") {
+      const path = t.dataset.path || t.closest?.("[data-path]")?.dataset?.path || "";
+      const state = t.dataset.targetState || "";
+      if (!path || (state !== "active" && state !== "done") || t.disabled) return;
+      t.disabled = true;
+      try {
+        const res = await api("/api/super/memory/task-state", { body: { path, state } });
+        const nextPath = res?.path || path;
+        memFileCache.delete(path);
+        if (nextPath !== path) memFileCache.delete(nextPath);
+        if (memDoneState.loaded) {
+          if (state === "active") {
+            const beforeLen = memDoneState.files.length;
+            memDoneState.files = memDoneState.files.filter((x) => x.name !== path);
+            if (memDoneState.files.length < beforeLen) {
+              memDoneState.total = Math.max(memDoneState.files.length, (Number(memDoneState.total) || 1) - 1);
+            }
+            if (memDoneState.total <= 0) {
+              memDoneState.loaded = false;
+              memDoneState.hasMore = false;
+            }
+          }
+          memDoneState.version = "";
+        }
+        if (memSearchRemote && Array.isArray(memSearchRemote.files)) {
+          const hitFile = memSearchRemote.files.find((x) => x.name === path);
+          if (hitFile) {
+            hitFile.name = nextPath;
+            hitFile.mod = new Date().toISOString();
+          }
+        }
+        const autoBody = $("#auto-body");
+        if (autoBody) autoBody._memSig = "";
+        const nextLabel = nextPath.replace(/^tasks\/(?:done\/)?/, "");
+        if (state === "active") {
+          toast(res?.renamed
+            ? tx("mem.taskRestoredRenamedToast", "已恢复到进行中（重命名为 {name}）", { name: nextLabel })
+            : tx("mem.taskRestoredToast", "已恢复到进行中"));
+        } else {
+          toast(res?.renamed
+            ? tx("mem.taskArchivedRenamedToast", "已归档（重命名为 {name}）", { name: nextLabel })
+            : tx("mem.taskArchivedToast", "已归档到已结束"));
+        }
+        await loadAuto();
+        if (typeof loadNotebook === "function") loadNotebook(true);
+      } catch (err) {
+        t.disabled = false;
+        toast(err?.message || tx("mem.taskMoveFailed", "切换任务状态失败"), "attn");
+      }
+      return;
+    }
     if (t.dataset.act === "timers-ended-more") {
       const box = t.closest("details[data-ended-timers]");
       if (box) loadMoreEndedTimers(box, { reset: false });
@@ -2647,7 +2728,7 @@
       await api(`/api/super/timers/${t.dataset.delTimer}/delete`, { method: "POST", body: {} }).catch((err) => toast(err.message));
       loadAuto();
     } else if (t.dataset.copy) {
-      await copy(t.dataset.copy); toast(tx("common.copied", "已复制"));
+      await copy(t.dataset.copy); flashCopyButtonOk(t, 1500); toast(tx("common.copied", "已复制"));
     }
   });
 

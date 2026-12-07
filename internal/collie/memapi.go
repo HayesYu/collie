@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -829,6 +830,197 @@ func (s *Server) superSaveMemory(w http.ResponseWriter, r *http.Request) {
 	s.sup.syncMemorySearchDocs()
 	s.sup.bumpMemoryVersion(false)
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+var (
+	errInvalidTaskPath  = errors.New("只能操作 memory/tasks/ 或 memory/tasks/done/ 下的单个任务 .md 文件")
+	errInvalidTaskState = errors.New("state 必须为 active 或 done")
+	errTaskNotFound     = errors.New("任务文件不存在")
+	errTaskConflict     = errors.New("目标目录同名任务过多，无法自动重命名")
+)
+
+// parseMemoryTaskPath strictly validates a relative task path under
+// memory/tasks/<slug>.md (curState="active") or memory/tasks/done/<slug>.md
+// (curState="done"), rejecting traversal, absolute paths, nested dirs,
+// hidden files, non-.md files, and hub-maintained index.md.
+func parseMemoryTaskPath(raw string) (curState, baseName, normRel string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\\\x00") || strings.HasPrefix(trimmed, "/") {
+		return "", "", "", false
+	}
+	parts := strings.Split(trimmed, "/")
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", "", "", false
+		}
+	}
+	switch len(parts) {
+	case 2:
+		if parts[0] != "tasks" {
+			return "", "", "", false
+		}
+		curState = "active"
+		baseName = parts[1]
+	case 3:
+		if parts[0] != "tasks" || parts[1] != "done" {
+			return "", "", "", false
+		}
+		curState = "done"
+		baseName = parts[2]
+	default:
+		return "", "", "", false
+	}
+	if strings.HasPrefix(baseName, ".") || !strings.HasSuffix(baseName, ".md") || len(baseName) <= 3 || isTasksIndexName(baseName) {
+		return "", "", "", false
+	}
+	if curState == "active" {
+		normRel = "tasks/" + baseName
+	} else {
+		normRel = "tasks/done/" + baseName
+	}
+	return curState, baseName, normRel, true
+}
+
+func moveFileNoOverwrite(srcAbs, dstAbs string) error {
+	if err := os.Link(srcAbs, dstAbs); err == nil {
+		if rmErr := os.Remove(srcAbs); rmErr != nil {
+			_ = os.Remove(dstAbs)
+			return rmErr
+		}
+		return nil
+	} else if os.IsExist(err) {
+		return err
+	}
+	if _, statErr := os.Lstat(dstAbs); statErr == nil {
+		return os.ErrExist
+	} else if !os.IsNotExist(statErr) {
+		return statErr
+	}
+	return os.Rename(srcAbs, dstAbs)
+}
+
+func (sp *Super) moveMemoryTaskState(rawPath, rawState string) (fromRel, dstRel, targetState string, changed, renamed bool, err error) {
+	curState, baseName, srcRel, ok := parseMemoryTaskPath(rawPath)
+	if !ok {
+		return "", "", "", false, false, errInvalidTaskPath
+	}
+	targetState = strings.ToLower(strings.TrimSpace(rawState))
+	if targetState != "active" && targetState != "done" {
+		return "", "", "", false, false, errInvalidTaskState
+	}
+
+	sp.memTaskMoveMu.Lock()
+	locked := true
+	unlock := func() {
+		if locked {
+			sp.memTaskMoveMu.Unlock()
+			locked = false
+		}
+	}
+	defer unlock()
+
+	tasksDir := filepath.Join(sp.memDir(), "tasks")
+	srcAbs := filepath.Join(sp.memDir(), filepath.FromSlash(srcRel))
+	if !pathWithinDir(tasksDir, srcAbs) {
+		return "", "", "", false, false, errInvalidTaskPath
+	}
+	fi, statErr := os.Lstat(srcAbs)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			return "", "", "", false, false, errTaskNotFound
+		}
+		return "", "", "", false, false, statErr
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() || !fi.Mode().IsRegular() {
+		return "", "", "", false, false, errInvalidTaskPath
+	}
+	if curState == targetState {
+		return srcRel, srcRel, targetState, false, false, nil
+	}
+
+	dstDir := tasksDir
+	dstPrefix := "tasks/"
+	if targetState == "done" {
+		dstDir = filepath.Join(tasksDir, "done")
+		dstPrefix = "tasks/done/"
+	}
+	if mkErr := os.MkdirAll(dstDir, 0o700); mkErr != nil {
+		return "", "", "", false, false, mkErr
+	}
+	if !pathWithinDir(tasksDir, dstDir) {
+		return "", "", "", false, false, errInvalidTaskPath
+	}
+
+	stem := strings.TrimSuffix(baseName, ".md")
+	const maxCollisionAttempts = 1000
+	var movedBase string
+	for n := 1; n <= maxCollisionAttempts; n++ {
+		candBase := baseName
+		if n > 1 {
+			candBase = fmt.Sprintf("%s-%d.md", stem, n)
+		}
+		if isTasksIndexName(candBase) {
+			continue
+		}
+		dstAbs := filepath.Join(dstDir, candBase)
+		if !pathWithinDir(dstDir, dstAbs) {
+			return "", "", "", false, false, errInvalidTaskPath
+		}
+		mvErr := moveFileNoOverwrite(srcAbs, dstAbs)
+		if mvErr == nil {
+			now := time.Now()
+			_ = os.Chtimes(dstAbs, now, now)
+			movedBase = candBase
+			break
+		}
+		if os.IsExist(mvErr) {
+			continue
+		}
+		return "", "", "", false, false, mvErr
+	}
+	if movedBase == "" {
+		return "", "", "", false, false, errTaskConflict
+	}
+	dstRel = dstPrefix + movedBase
+	renamed = movedBase != baseName
+	unlock()
+
+	sp.refreshTasksIndex()
+	sp.syncMemorySearchDocs()
+	sp.bumpMemoryVersion(true)
+	return srcRel, dstRel, targetState, true, renamed, nil
+}
+
+func (s *Server) superMemoryTaskState(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path  string `json:"path"`
+		State string `json:"state"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	fromRel, dstRel, targetState, changed, renamed, err := s.sup.moveMemoryTaskState(body.Path, body.State)
+	if err != nil {
+		switch {
+		case errors.Is(err, errInvalidTaskPath), errors.Is(err, errInvalidTaskState):
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		case errors.Is(err, errTaskNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		case errors.Is(err, errTaskConflict):
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		default:
+			fail(w, err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"from":    fromRel,
+		"path":    dstRel,
+		"state":   targetState,
+		"changed": changed,
+		"renamed": renamed,
+	})
 }
 
 func (s *Server) superDream(w http.ResponseWriter, r *http.Request) {

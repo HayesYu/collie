@@ -29,18 +29,38 @@ var claudeBgShellFooterRe = regexp.MustCompile(
 
 var bgPromptLineRe = regexp.MustCompile(`^[❯›>](?:\s|$)`)
 
+// bgAbovePromptStatusRe matches an explicit status-bar line immediately above
+// a footerless bare prompt (e.g. "status: 1 timer running\n> " or
+// "1 background task running · ↓ to view\n❯ "), while rejecting ordinary
+// assistant/summary prose above an idle prompt (e.g. "Summary: 1 background
+// task running on another host").
+var bgAbovePromptStatusRe = regexp.MustCompile(
+	`(?i)^(?:(?:status\s*:\s*)|(?:[⏵·•✻✽]\s*)*)(?:[1-9]\d*\s+(?:background\s+(?:task|shell|job|agent|subagent|timer|terminal)s?(?:\s+(?:still\s+)?running)?|task\(s\)|timer\(s\)|subagent\(s\)|agent\(s\)|(?:tasks?|jobs?|shells?|agents?|subagents?|timers?|terminals?|monitors?)\s+(?:still\s+)?running|active\s+timers?|local\s+agents?|running\s+(?:tasks?|jobs?|shells?|agents?|subagents?|timers?|terminals?|monitors?))|background\s+(?:task|shell|job|agent|subagent|timer|terminal)s?\s+(?:still\s+)?running|timer\s+(?:running|active|pending)|[1-9]\d*\s+(?:shells?|monitors?)\s*·\s*↓\s*to\s+manage)(?:\s*[·•|].*)?$`,
+)
+
 func matchBottomFooter(screen string, match func(string) bool) bool {
 	lines := bottomNonEmptyLines(screen, 5)
 	sawFooter := false
+	abovePrompt := false
 	for _, l := range lines {
 		if bgPromptLineRe.MatchString(l) {
-			if sawFooter {
+			if sawFooter || abovePrompt {
+				break
+			}
+			abovePrompt = true
+			continue
+		}
+		if strings.HasPrefix(l, "●") || strings.HasPrefix(l, "⏺") {
+			if abovePrompt {
 				break
 			}
 			continue
 		}
-		if strings.HasPrefix(l, "●") || strings.HasPrefix(l, "⏺") {
-			continue
+		if abovePrompt {
+			if bgAbovePromptStatusRe.MatchString(l) && match(l) {
+				return true
+			}
+			break
 		}
 		sawFooter = true
 		if match(l) {

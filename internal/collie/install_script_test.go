@@ -954,3 +954,101 @@ func TestInstallScriptNoHerdrOptOut(t *testing.T) {
 		})
 	}
 }
+
+// TestInstallScriptHerdrSystemdScopeGuard ensures docs/install.sh does not
+// race ahead with a bare `nohup herdr server &` on Linux hosts that have a
+// reachable systemd user session (so Collie launches herdr inside its
+// memory-guarded transient scope), while keeping the fallback when no user
+// systemd session is available.
+func TestInstallScriptHerdrSystemdScopeGuard(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux systemd scope guard test")
+	}
+	scriptPath, err := filepath.Abs(filepath.Join("..", "..", "docs", "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("sh", "-n", scriptPath).CombinedOutput(); err != nil {
+		t.Fatalf("sh -n docs/install.sh failed: %v\n%s", err, string(out))
+	}
+
+	runCase := func(t *testing.T, systemdOK bool) (outStr, herdrCalls string) {
+		t.Helper()
+		tmp := t.TempDir()
+		homeDir := filepath.Join(tmp, "home")
+		binDir := filepath.Join(tmp, "bin")
+		mockDir := filepath.Join(tmp, "mock")
+		stubBin := filepath.Join(tmp, "collie-stub")
+		herdrLog := filepath.Join(tmp, "herdr-calls.log")
+		herdrSock := guardInstallTestHerdrLeak(t, tmp, homeDir)
+		for _, d := range []string{homeDir, mockDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(stubBin, []byte("#!/bin/sh\necho 'collie v0.4.3-test'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		systemctlExit := "1"
+		if systemdOK {
+			systemctlExit = "0"
+		}
+		if err := os.WriteFile(filepath.Join(mockDir, "systemctl"), []byte("#!/bin/sh\nexit "+systemctlExit+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(mockDir, "sleep"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stubHerdr := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case "${1:-}" in
+  --version) echo "herdr 0.9.5" ;;
+  status) echo "status: stopped" ;;
+esac
+exit 0
+`, herdrLog)
+		if err := os.WriteFile(filepath.Join(mockDir, "herdr"), []byte(stubHerdr), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "sh", scriptPath, "hub")
+		cmd.Env = []string{
+			"PATH=" + mockDir + ":" + os.Getenv("PATH"),
+			"HOME=" + homeDir,
+			"HERDR_SOCKET_PATH=" + herdrSock,
+			"COLLIE_BIN_DIR=" + binDir,
+			"COLLIE_BINARY=" + stubBin,
+			"COLLIE_DRY_SERVICE=1",
+			"COLLIE_NO_INTEGRATION=1",
+			"COLLIE_NO_OPEN=1",
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("install.sh hub failed: %v\n%s", err, string(out))
+		}
+		b, _ := os.ReadFile(herdrLog)
+		return string(out), string(b)
+	}
+
+	t.Run("linux_with_systemd_user_skips_bare_herdr_server", func(t *testing.T) {
+		t.Parallel()
+		out, calls := runCase(t, true)
+		if strings.Contains(calls, "server") {
+			t.Fatalf("install.sh must not spawn bare `herdr server` when user systemd is available; calls:\n%s", calls)
+		}
+		if !strings.Contains(out, "systemd scope") {
+			t.Fatalf("expected systemd scope deferral message in output:\n%s", out)
+		}
+	})
+
+	t.Run("linux_without_systemd_user_keeps_herdr_server_fallback", func(t *testing.T) {
+		t.Parallel()
+		_, calls := runCase(t, false)
+		if !strings.Contains(calls, "server") {
+			t.Fatalf("expected bare `herdr server` fallback when user systemd is unavailable; calls:\n%s", calls)
+		}
+	})
+}

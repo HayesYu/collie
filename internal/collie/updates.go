@@ -38,28 +38,39 @@ const (
 )
 
 var (
-	selfUpdateMu             sync.Mutex
-	releaseRepoURL           = "https://github.com/" + repo
-	selfUpdateTimeout        = 2*time.Minute + 30*time.Second
-	selfUpdateForwardTimeout = 2*time.Minute + 50*time.Second
-	selfUpdateRelayTimeout   = 2*time.Minute + 30*time.Second
-	hubUpdateIdleWait        = 8 * time.Second
-	hubUpdateDreamWait       = 3 * time.Minute
-	hubUpdateIdlePoll        = 400 * time.Millisecond
-	maxRelayBinarySize       = int64(128 << 20)
-	relayCacheTTL            = 15 * time.Minute
-	relayCacheMaxEntries     = 8
-	updateMaxAttempts        = 3
-	updateRetryBaseDelay     = 600 * time.Millisecond
-	updateDialTimeout        = 12 * time.Second
-	updateTLSTimeout         = 12 * time.Second
-	updateHeaderTimeout      = 20 * time.Second
-	updateIdleReadTimeout    = 25 * time.Second
-	updateTagAttemptTimeout  = 15 * time.Second
-	updateFileAttemptTimeout = 20 * time.Second
-	updateBinAttemptTimeout  = 90 * time.Second
-	updateProxyFunc          = http.ProxyFromEnvironment
-	updateDialContext        = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	selfUpdateMu              sync.Mutex
+	releaseRepoURL            = "https://github.com/" + repo
+	selfUpdateTimeout         = 2*time.Minute + 30*time.Second
+	selfUpdateForwardTimeout  = 2*time.Minute + 50*time.Second
+	selfUpdateRelayTimeout    = 2*time.Minute + 30*time.Second
+	hubUpdateIdleWait         = 8 * time.Second
+	hubUpdateDreamWait        = 3 * time.Minute
+	hubUpdateIdlePoll         = 400 * time.Millisecond
+	pendingUpdatePollInterval = 500 * time.Millisecond
+	manualUpdateErrTTL        = 2 * time.Minute
+	autoUpdateCheckInterval   = 1 * time.Minute
+	autoUpdateRetryBase       = 5 * time.Minute
+	autoUpdateRetryMax        = 6 * time.Hour
+	autoUpdateMaxFailures     = 5
+	maxRelayBinarySize        = int64(128 << 20)
+	relayCacheTTL             = 15 * time.Minute
+	relayCacheMaxEntries      = 8
+	updateMaxAttempts         = 3
+	updateRetryBaseDelay      = 600 * time.Millisecond
+	updateDialTimeout         = 12 * time.Second
+	updateTLSTimeout          = 12 * time.Second
+	updateHeaderTimeout       = 20 * time.Second
+	updateIdleReadTimeout     = 25 * time.Second
+	updateTagAttemptTimeout   = 15 * time.Second
+	updateFileAttemptTimeout  = 20 * time.Second
+	updateBinAttemptTimeout   = 90 * time.Second
+	latestBackgroundCooldown  = 10 * time.Minute
+	latestRefreshCooldown     = 30 * time.Second
+	latestForceCooldown       = 5 * time.Second
+	latestRefreshWaitTimeout  = 8 * time.Second
+	latestCheckTimeout        = 45 * time.Second
+	updateProxyFunc           = http.ProxyFromEnvironment
+	updateDialContext         = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		d := &net.Dialer{Timeout: updateDialTimeout, KeepAlive: 30 * time.Second}
 		return d.DialContext(ctx, network, addr)
 	}
@@ -449,14 +460,12 @@ var latestRel struct {
 	once    sync.Once
 	tag     string
 	checked time.Time
+	lastErr bool
 	busy    bool
+	done    chan struct{}
 }
 
-// latestVersion returns the newest release tag seen so far ("" until known).
-// It checks every hour; soon asks for another check in the background when the
-// last one is more than a few minutes old (the devices page, where updates are
-// looked at).
-func latestVersion(soon bool) string {
+func ensureLatestLoop() {
 	latestRel.once.Do(func() {
 		go func() {
 			for {
@@ -465,12 +474,184 @@ func latestVersion(soon bool) string {
 			}
 		}()
 	})
+}
+
+// startLatestRefreshLocked launches a singleflight refresh if none is running
+// and returns the active completion channel. If busy was pinned externally
+// without a goroutine (e.g. unit tests), it returns nil without fetching.
+func startLatestRefreshLocked() chan struct{} {
+	if latestRel.busy {
+		return latestRel.done
+	}
+	done := make(chan struct{})
+	latestRel.busy = true
+	latestRel.done = done
+	go runLatestRefresh(done)
+	return done
+}
+
+var latestTagListeners = struct {
+	sync.Mutex
+	subs map[chan string]struct{}
+}{subs: map[chan string]struct{}{}}
+
+func subscribeLatestTag() (<-chan string, func()) {
+	ch := make(chan string, 1)
+	latestTagListeners.Lock()
+	if latestTagListeners.subs == nil {
+		latestTagListeners.subs = map[chan string]struct{}{}
+	}
+	latestTagListeners.subs[ch] = struct{}{}
+	latestTagListeners.Unlock()
+	return ch, func() {
+		latestTagListeners.Lock()
+		delete(latestTagListeners.subs, ch)
+		latestTagListeners.Unlock()
+	}
+}
+
+func notifyLatestTag(tag string) {
+	if tag == "" {
+		return
+	}
+	latestTagListeners.Lock()
+	for ch := range latestTagListeners.subs {
+		select {
+		case ch <- tag:
+		default:
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- tag:
+			default:
+			}
+		}
+	}
+	latestTagListeners.Unlock()
+}
+
+func runLatestRefresh(done chan struct{}) {
+	timeout := latestCheckTimeout
+	if timeout <= 0 {
+		timeout = 45 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	t, _, err := fetchLatestTagErr(ctx)
+	cancel()
+	if err != nil {
+		log.Printf("update check latest failed: %s", sanitizeUpdateErr(err.Error()))
+	}
+
+	latestRel.Lock()
+	latestRel.busy = false
+	latestRel.checked = time.Now()
+	if err == nil && t != "" {
+		latestRel.tag = t
+		latestRel.lastErr = false
+	} else {
+		latestRel.lastErr = true
+	}
+	if latestRel.done == done {
+		latestRel.done = nil
+	}
+	latestRel.Unlock()
+	close(done)
+	if err == nil && t != "" {
+		notifyLatestTag(t)
+	}
+}
+
+// latestVersion returns the newest release tag seen so far ("" until known).
+// It checks every hour; soon asks for another check in the background when the
+// last one is more than latestBackgroundCooldown (10m) old (the devices page
+// periodic poll, which must stay non-blocking).
+func latestVersion(soon bool) string {
+	ensureLatestLoop()
 	latestRel.Lock()
 	defer latestRel.Unlock()
-	if soon && !latestRel.busy && !latestRel.checked.IsZero() && time.Since(latestRel.checked) > 10*time.Minute {
-		go refreshLatest()
+	cd := latestBackgroundCooldown
+	if cd <= 0 {
+		cd = 10 * time.Minute
+	}
+	if soon && !latestRel.busy && !latestRel.checked.IsZero() && time.Since(latestRel.checked) > cd {
+		startLatestRefreshLocked()
 	}
 	return latestRel.tag
+}
+
+// latestVersionSync performs or joins a singleflight live release check for
+// /api/version?refresh=1, using a short debounce (30s default, 5s with
+// force=1) and waiting up to latestRefreshWaitTimeout (8s) before gracefully
+// falling back to the cached tag. checkStatus is "ok", "cached", "error", or
+// "timeout".
+func latestVersionSync(ctx context.Context, force bool) (string, string) {
+	ensureLatestLoop()
+	cd := latestRefreshCooldown
+	if force {
+		cd = latestForceCooldown
+	}
+	if cd < 0 {
+		cd = 0
+	}
+
+	latestRel.Lock()
+	var waitCh chan struct{}
+	if latestRel.busy {
+		if latestRel.done == nil {
+			tag := latestRel.tag
+			status := "cached"
+			if latestRel.lastErr || tag == "" {
+				status = "error"
+			}
+			latestRel.Unlock()
+			return tag, status
+		}
+		waitCh = latestRel.done
+	} else {
+		fresh := !latestRel.checked.IsZero() && time.Since(latestRel.checked) < cd
+		if fresh {
+			tag := latestRel.tag
+			status := "cached"
+			if latestRel.lastErr || tag == "" {
+				status = "error"
+			}
+			latestRel.Unlock()
+			return tag, status
+		}
+		waitCh = startLatestRefreshLocked()
+	}
+	latestRel.Unlock()
+
+	waitTimeout := latestRefreshWaitTimeout
+	if waitTimeout <= 0 {
+		waitTimeout = 8 * time.Second
+	}
+	timer := time.NewTimer(waitTimeout)
+	defer timer.Stop()
+
+	select {
+	case <-waitCh:
+		latestRel.Lock()
+		tag := latestRel.tag
+		failed := latestRel.lastErr || tag == ""
+		latestRel.Unlock()
+		if failed {
+			return tag, "error"
+		}
+		return tag, "ok"
+	case <-timer.C:
+		latestRel.Lock()
+		tag := latestRel.tag
+		latestRel.Unlock()
+		return tag, "timeout"
+	case <-ctx.Done():
+		latestRel.Lock()
+		tag := latestRel.tag
+		latestRel.Unlock()
+		return tag, "timeout"
+	}
 }
 
 func refreshLatest() {
@@ -479,21 +660,10 @@ func refreshLatest() {
 		latestRel.Unlock()
 		return
 	}
-	latestRel.busy = true
+	done := startLatestRefreshLocked()
 	latestRel.Unlock()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	t, _, err := fetchLatestTagErr(ctx)
-	cancel()
-	if err != nil {
-		log.Printf("update check latest failed: %s", sanitizeUpdateErr(err.Error()))
-	}
-
-	latestRel.Lock()
-	defer latestRel.Unlock()
-	latestRel.busy, latestRel.checked = false, time.Now()
-	if t != "" {
-		latestRel.tag = t
+	if done != nil {
+		<-done
 	}
 }
 
@@ -582,10 +752,11 @@ func fetchLatestTagOnceOpts(parentCtx context.Context, forceIPv4, disableProxy b
 	return "", usedProxy, fmt.Errorf("最新版本标签格式异常（%s）", loc[i+5:])
 }
 
-// parseVersion reads "v1.2.3" (nil for "dev" and anything else).
+// parseVersion reads strict stable "v1.2.3" (nil for "dev", "dev-sha",
+// prereleases like "v1.2.3-rc.1", "unknown", and anything else).
 func parseVersion(v string) []int {
 	v, ok := strings.CutPrefix(v, "v")
-	if !ok {
+	if !ok || v == "" {
 		return nil
 	}
 	parts := strings.Split(v, ".")
@@ -594,13 +765,43 @@ func parseVersion(v string) []int {
 	}
 	out := make([]int, 3)
 	for i, p := range parts {
+		if p == "" {
+			return nil
+		}
+		for j := 0; j < len(p); j++ {
+			if p[j] < '0' || p[j] > '9' {
+				return nil
+			}
+		}
 		n, err := strconv.Atoi(p)
-		if err != nil {
+		if err != nil || n < 0 {
 			return nil
 		}
 		out[i] = n
 	}
 	return out
+}
+
+// autoUpdateEligible reports whether automatically upgrading from have to
+// latest satisfies all silent auto-update safety guardrails:
+//   - both have and latest are strict stable semver releases (vX.Y.Z, rejecting
+//     dev-*, unknown, and prerelease tags like v1.2.3-rc.1),
+//   - latest is strictly newer than have,
+//   - major version is unchanged (major bumps require manual update).
+func autoUpdateEligible(have, latest string) bool {
+	a, b := parseVersion(have), parseVersion(latest)
+	if a == nil || b == nil {
+		return false
+	}
+	if a[0] != b[0] {
+		return false
+	}
+	for i := 1; i < 3; i++ {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return false
 }
 
 // outdated: have is a release older than latest. Builds from source ("dev")
@@ -628,7 +829,14 @@ type versionMachine struct {
 }
 
 func (s *Server) getVersion(w http.ResponseWriter, r *http.Request) {
-	latest := latestVersion(r.URL.Query().Get("refresh") == "1")
+	refresh := r.URL.Query().Get("refresh") == "1"
+	force := r.URL.Query().Get("force") == "1"
+	var latest, checkStatus string
+	if refresh {
+		latest, checkStatus = latestVersionSync(r.Context(), force)
+	} else {
+		latest = latestVersion(false)
+	}
 	var old []string
 	machines := []versionMachine{}
 	if s.herdr != nil {
@@ -652,7 +860,125 @@ func (s *Server) getVersion(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	}
-	writeJSON(w, 200, map[string]any{"version": version, "latest": latest, "outdated": old, "machines": machines})
+	resp := map[string]any{"version": version, "latest": latest, "outdated": old, "machines": machines}
+	if checkStatus != "" {
+		resp["check_status"] = checkStatus
+	}
+	if s.sup != nil && !s.node {
+		resp["auto_update"] = s.sup.autoUpdateEnabled()
+		if pu := s.sup.pendingUpdateView(); pu != nil {
+			resp["pending_update"] = pu
+		}
+		if ue := s.sup.lastUpdateErrorView(); ue != nil {
+			resp["update_error"] = ue
+		}
+	}
+	writeJSON(w, 200, resp)
+}
+
+type PendingUpdateView struct {
+	From          string    `json:"from,omitempty"`
+	Version       string    `json:"version"`
+	Source        string    `json:"source,omitempty"`         // "manual" | "auto"
+	State         string    `json:"state"`                    // "queued" | "restarting"
+	Reason        string    `json:"reason,omitempty"`         // "router_turn" | "router_blocked" | "dream" | "handover" | "restarting"
+	DownloadState string    `json:"download_state,omitempty"` // "downloading" | "ready" | "failed"
+	DownloadError string    `json:"download_error,omitempty"`
+	RouterBlocked bool      `json:"router_blocked,omitempty"`
+	QueuedAt      time.Time `json:"queued_at,omitempty"`
+}
+
+type UpdateErrorView struct {
+	Version string    `json:"version,omitempty"`
+	Error   string    `json:"error"`
+	At      time.Time `json:"at"`
+}
+
+type pendingUpdate struct {
+	id            uint64
+	from          string
+	version       string
+	source        string // "manual" | "auto"
+	exe           string
+	preferIPv4    bool
+	queuedAt      time.Time
+	state         string // "queued" | "restarting"
+	reason        string // "router_turn" | "router_blocked" | "dream" | "handover" | "restarting"
+	routerBlocked bool
+	dlState       string // "downloading" | "ready" | "failed"
+	dlErr         string
+	stagedPath    string
+	dlDone        chan struct{}
+	cancelDl      context.CancelFunc
+	wakeCh        chan struct{}
+	cancelWait    context.CancelFunc
+	canceled      bool
+}
+
+func (pu *pendingUpdate) viewLocked() *PendingUpdateView {
+	if pu == nil || pu.canceled {
+		return nil
+	}
+	return &PendingUpdateView{
+		From:          pu.from,
+		Version:       pu.version,
+		Source:        pu.source,
+		State:         pu.state,
+		Reason:        pu.reason,
+		DownloadState: pu.dlState,
+		DownloadError: pu.dlErr,
+		RouterBlocked: pu.routerBlocked,
+		QueuedAt:      pu.queuedAt,
+	}
+}
+
+func (sp *Super) autoUpdateEnabled() bool {
+	if sp == nil {
+		return true
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st == nil {
+		return true
+	}
+	return sp.st.Settings.autoUpdateEnabled()
+}
+
+func (sp *Super) ensureAutoUpdateWakeCh() <-chan struct{} {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.autoUpdWakeCh == nil {
+		sp.autoUpdWakeCh = make(chan struct{}, 1)
+	}
+	return sp.autoUpdWakeCh
+}
+
+func (sp *Super) wakeAutoUpdate() {
+	if sp == nil {
+		return
+	}
+	sp.mu.Lock()
+	ch := sp.autoUpdWakeCh
+	sp.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (sp *Super) isHubUpdatingLocked() bool {
+	if sp == nil {
+		return false
+	}
+	if sp.hubUpdating || sp.hubRestartWaiters > 0 {
+		return true
+	}
+	if pu := sp.pendingUpdate; pu != nil && !pu.canceled {
+		return pu.source != "auto" || pu.state == "restarting"
+	}
+	return false
 }
 
 func (sp *Super) isHubUpdating() bool {
@@ -661,7 +987,100 @@ func (sp *Super) isHubUpdating() bool {
 	}
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	return sp.hubUpdating || sp.hubRestartWaiters > 0
+	return sp.isHubUpdatingLocked()
+}
+
+func (sp *Super) hasReadyPendingUpdateLocked() bool {
+	if sp == nil || sp.pendingUpdate == nil || sp.pendingUpdate.canceled {
+		return false
+	}
+	return sp.pendingUpdate.dlState == "ready" || sp.pendingUpdate.state == "restarting"
+}
+
+func (sp *Super) notifyPendingUpdateWakeLocked() {
+	if sp == nil || sp.pendingUpdate == nil || sp.pendingUpdate.canceled || sp.pendingUpdate.wakeCh == nil {
+		return
+	}
+	select {
+	case sp.pendingUpdate.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (sp *Super) notifyPendingUpdateWake() {
+	if sp == nil {
+		return
+	}
+	sp.mu.Lock()
+	sp.notifyPendingUpdateWakeLocked()
+	sp.mu.Unlock()
+}
+
+func (sp *Super) pendingUpdateViewLocked() *PendingUpdateView {
+	if sp == nil || sp.pendingUpdate == nil || sp.pendingUpdate.canceled {
+		return nil
+	}
+	return sp.pendingUpdate.viewLocked()
+}
+
+func (sp *Super) pendingUpdateView() *PendingUpdateView {
+	if sp == nil {
+		return nil
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	return sp.pendingUpdateViewLocked()
+}
+
+func (sp *Super) lastUpdateErrorViewLocked(now time.Time) *UpdateErrorView {
+	if sp == nil || sp.lastUpdateErr == nil {
+		return nil
+	}
+	ttl := manualUpdateErrTTL
+	if ttl > 0 && !sp.lastUpdateErr.At.IsZero() && now.Sub(sp.lastUpdateErr.At) > ttl {
+		sp.lastUpdateErr = nil
+		return nil
+	}
+	cp := *sp.lastUpdateErr
+	return &cp
+}
+
+func (sp *Super) lastUpdateErrorView() *UpdateErrorView {
+	if sp == nil {
+		return nil
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	return sp.lastUpdateErrorViewLocked(sp.now())
+}
+
+func (sp *Super) recordAutoUpdateFailureLocked(tag string, now time.Time) time.Duration {
+	if sp.autoUpdTag != tag {
+		sp.autoUpdTag = tag
+		sp.autoUpdFailures = 0
+	}
+	sp.autoUpdFailures++
+	base := autoUpdateRetryBase
+	if base <= 0 {
+		base = 5 * time.Minute
+	}
+	maxDelay := autoUpdateRetryMax
+	if maxDelay < base {
+		maxDelay = base
+	}
+	shift := min(sp.autoUpdFailures-1, 20)
+	delay := base << shift
+	if delay <= 0 || delay > maxDelay {
+		delay = maxDelay
+	}
+	sp.autoUpdNextTryAt = now.Add(delay)
+	return delay
+}
+
+func (sp *Super) resetAutoUpdateBackoffLocked() {
+	sp.autoUpdTag = ""
+	sp.autoUpdFailures = 0
+	sp.autoUpdNextTryAt = time.Time{}
 }
 
 func (sp *Super) enterHubRestartWait() func() {
@@ -730,10 +1149,57 @@ func (sp *Super) waitForDreamBeforeRestart(ctx context.Context, maxWait time.Dur
 	}
 }
 
+type hubUpdateBusyInfo struct {
+	busy          bool
+	reason        string // "dream" | "handover" | "router_blocked" | "router_turn" | "restarting"
+	routerBlocked bool
+	humanMessage  string
+}
+
+func (sp *Super) inspectHubUpdateBusy(ctx context.Context, ignoreHubUpdating bool) hubUpdateBusyInfo {
+	if sp == nil {
+		return hubUpdateBusyInfo{}
+	}
+	dreamBusy := sp.dreamInProgress()
+	liveRouterBlocked := false
+	liveRouterBusy := false
+	if !dreamBusy && sp.s != nil && sp.s.herdr != nil {
+		if live, ok := sp.liveAgents(ctx); ok {
+			if a, alive := live[routerName]; alive && a.Status != "idle" && a.Status != "done" {
+				liveRouterBusy = true
+				if a.Status == "blocked" {
+					liveRouterBlocked = true
+				}
+			}
+		}
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	return sp.classifyHubUpdateBusyLocked(dreamBusy, liveRouterBusy, liveRouterBlocked, ignoreHubUpdating)
+}
+
+func (sp *Super) classifyHubUpdateBusyLocked(dreamBusy, liveRouterBusy, liveRouterBlocked, ignoreHubUpdating bool) hubUpdateBusyInfo {
+	switch {
+	case !ignoreHubUpdating && sp.hubUpdating:
+		return hubUpdateBusyInfo{busy: true, reason: "restarting", humanMessage: "Hub 正在执行更新重启，请稍候"}
+	case dreamBusy || sp.dream != nil:
+		return hubUpdateBusyInfo{busy: true, reason: "dream", humanMessage: "Collie 正在做梦整理记忆，为避免中断，请稍等完成后再更新 Hub"}
+	case sp.handover != nil:
+		return hubUpdateBusyInfo{busy: true, reason: "handover", humanMessage: "Collie 正在交接会话记忆，为避免中断，请稍等完成后再更新 Hub"}
+	case liveRouterBlocked:
+		return hubUpdateBusyInfo{busy: true, reason: "router_blocked", routerBlocked: true, humanMessage: "Collie 正在等你确认，确认完成后将自动更新 Hub"}
+	case liveRouterBusy || sp.routerLaunching || !sp.routerAskedAt.IsZero() || sp.routerRetrying || len(sp.routerPendingAck) > 0 || len(sp.routerDelivering) > 0:
+		return hubUpdateBusyInfo{busy: true, reason: "router_turn", humanMessage: "Collie 正在处理当前轮次，为避免中断，请等待本轮结束后再更新 Hub"}
+	default:
+		return hubUpdateBusyInfo{}
+	}
+}
+
 // tryReserveHubRestart checks that the Hub is idle (no active Dream, Handover,
-// running/launching Router turn, or queued unpaused Router trigger) and sets an
-// exclusive hubUpdating guard blocking new Dream/Handover/Router turns until
-// release() is called or the process execs into the new binary.
+// or active Router turn/ack/delivery) and sets an exclusive hubUpdating guard
+// blocking new Dream/Handover/Router turns until release() is called or the
+// process execs into the new binary. Queued SQLite triggers and independent
+// herdr Workers survive exec and do not block restart.
 func (sp *Super) tryReserveHubRestart(ctx context.Context) (func(), bool, string) {
 	release, ok, reason, _ := sp.tryReserveHubRestartKind(ctx)
 	return release, ok, reason
@@ -743,39 +1209,25 @@ func (sp *Super) tryReserveHubRestartKind(ctx context.Context) (func(), bool, st
 	if sp == nil {
 		return func() {}, true, "", false
 	}
-	if sp.dreamInProgress() {
-		return nil, false, "Collie 正在做梦整理记忆，为避免中断，请稍等完成后再更新 Hub", true
-	}
-	if sp.s != nil && sp.s.herdr != nil {
+	dreamBusy := sp.dreamInProgress()
+	liveRouterBlocked := false
+	liveRouterBusy := false
+	if !dreamBusy && sp.s != nil && sp.s.herdr != nil {
 		if live, ok := sp.liveAgents(ctx); ok {
 			if a, alive := live[routerName]; alive && a.Status != "idle" && a.Status != "done" {
-				return nil, false, "Collie 正在处理当前轮次，为避免中断，请等待本轮结束后再更新 Hub", false
+				liveRouterBusy = true
+				if a.Status == "blocked" {
+					liveRouterBlocked = true
+				}
 			}
 		}
 	}
 
 	sp.mu.Lock()
-	switch {
-	case sp.hubUpdating:
+	info := sp.classifyHubUpdateBusyLocked(dreamBusy, liveRouterBusy, liveRouterBlocked, false)
+	if info.busy {
 		sp.mu.Unlock()
-		return nil, false, "Hub 正在执行更新重启，请稍候", false
-	case sp.dream != nil:
-		sp.mu.Unlock()
-		return nil, false, "Collie 正在做梦整理记忆，为避免中断，请稍等完成后再更新 Hub", true
-	case sp.handover != nil:
-		sp.mu.Unlock()
-		return nil, false, "Collie 正在交接会话记忆，为避免中断，请稍等完成后再更新 Hub", false
-	case sp.routerLaunching || !sp.routerAskedAt.IsZero() || sp.routerRetrying:
-		sp.mu.Unlock()
-		return nil, false, "Collie 正在处理当前轮次，为避免中断，请等待本轮结束后再更新 Hub", false
-	}
-	if sp.st != nil && !sp.st.Settings.Paused {
-		for _, t := range sp.st.Triggers {
-			if t.Status == "queued" && (len(t.Targets) == 0 || contains(t.Targets, routerName)) {
-				sp.mu.Unlock()
-				return nil, false, "有待投递给 Collie 的对话消息，请稍等处理完后再更新 Hub", false
-			}
-		}
+		return nil, false, info.humanMessage, info.reason == "dream"
 	}
 	sp.hubUpdating = true
 	sp.mu.Unlock()
@@ -888,11 +1340,487 @@ func (s *Server) execUpdatedAfterDream(ctx context.Context, exe string) {
 	execUpdated(exe)
 }
 
+// startPendingUpdateLocked creates and registers a queued Hub update under sp.mu.
+// Caller must start preDownloadPendingUpdate and waitAndApplyPendingUpdate after unlocking sp.mu.
+func (sp *Super) startPendingUpdateLocked(from, target, source, exe string, preferIPv4 bool, busy hubUpdateBusyInfo) *pendingUpdate {
+	dlCtx, cancelDl := context.WithCancel(context.Background())
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	sp.pendingUpdateSeq++
+	reason := busy.reason
+	if reason == "" {
+		reason = "router_turn"
+	}
+	pu := &pendingUpdate{
+		id:            sp.pendingUpdateSeq,
+		from:          from,
+		version:       target,
+		source:        source,
+		exe:           exe,
+		preferIPv4:    preferIPv4,
+		queuedAt:      sp.now(),
+		state:         "queued",
+		reason:        reason,
+		routerBlocked: busy.routerBlocked,
+		dlState:       "downloading",
+		dlDone:        make(chan struct{}),
+		cancelDl:      cancelDl,
+		wakeCh:        make(chan struct{}, 1),
+		cancelWait:    cancelWait,
+	}
+	sp.pendingUpdate = pu
+	if source != "auto" {
+		sp.lastUpdateErr = nil
+	}
+	dlTimeout := selfUpdateTimeout
+	poll := pendingUpdatePollInterval
+	sp.broadcastSSELocked()
+	sp.pendingUpdWG.Add(2)
+	go func() {
+		defer sp.pendingUpdWG.Done()
+		sp.s.preDownloadPendingUpdate(dlCtx, pu, dlTimeout)
+	}()
+	go func() {
+		defer sp.pendingUpdWG.Done()
+		sp.s.waitAndApplyPendingUpdate(waitCtx, pu, poll)
+	}()
+	return pu
+}
+
+func formatRetryDelay(d time.Duration) time.Duration {
+	if r := d.Round(time.Second); r > 0 {
+		return r
+	}
+	return d.Round(time.Millisecond)
+}
+
+func (s *Server) preDownloadPendingUpdate(parentCtx context.Context, pu *pendingUpdate, dlTimeout time.Duration) {
+	sp := s.sup
+	defer close(pu.dlDone)
+	if sp == nil || pu == nil {
+		return
+	}
+	if dlTimeout <= 0 {
+		dlTimeout = 5 * time.Minute
+	}
+	dlCtx, cancel := context.WithTimeout(parentCtx, dlTimeout)
+	defer cancel()
+
+	staged, err := stageReleaseOpts(dlCtx, pu.version, pu.exe, pu.preferIPv4, false)
+	if err != nil {
+		if staged != "" {
+			_ = os.Remove(staged)
+		}
+		var cancelWait context.CancelFunc
+		var shouldWake bool
+		sp.mu.Lock()
+		if pu.canceled || sp.pendingUpdate != pu {
+			sp.mu.Unlock()
+			return
+		}
+		msg := formatUpdateError(err)
+		pu.dlState = "failed"
+		pu.dlErr = msg
+		sp.pendingUpdate = nil
+		sp.hubUpdating = false
+		cancelWait = pu.cancelWait
+		shouldWake = true
+		if pu.source == "auto" {
+			delay := sp.recordAutoUpdateFailureLocked(pu.version, sp.now())
+			log.Printf("hub auto-update pre-download failed (target=%s attempt=%d/%d next_retry_in=%s): %s",
+				pu.version, sp.autoUpdFailures, autoUpdateMaxFailures, formatRetryDelay(delay), sanitizeUpdateErr(err.Error()))
+		} else {
+			sp.lastUpdateErr = &UpdateErrorView{
+				Version: pu.version,
+				Error:   "更新失败：" + msg,
+				At:      sp.now(),
+			}
+			log.Printf("hub queued-update pre-download failed (target=%s): %s", pu.version, sanitizeUpdateErr(err.Error()))
+		}
+		sp.broadcastSSELocked()
+		sp.mu.Unlock()
+		if cancelWait != nil {
+			cancelWait()
+		}
+		if shouldWake {
+			sp.wakeRouterLoop()
+		}
+		return
+	}
+
+	sp.mu.Lock()
+	if pu.canceled || sp.pendingUpdate != pu {
+		sp.mu.Unlock()
+		_ = os.Remove(staged)
+		return
+	}
+	pu.stagedPath = staged
+	pu.dlState = "ready"
+	pu.dlErr = ""
+	sp.broadcastSSELocked()
+	sp.notifyPendingUpdateWakeLocked()
+	sp.mu.Unlock()
+	log.Printf("hub %s-update staged %s → %s (%s)", pu.source, pu.from, pu.version, filepath.Base(staged))
+}
+
+func (s *Server) waitAndApplyPendingUpdate(waitCtx context.Context, pu *pendingUpdate, poll time.Duration) {
+	sp := s.sup
+	if sp == nil || pu == nil {
+		return
+	}
+	if poll <= 0 {
+		poll = 500 * time.Millisecond
+	}
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+
+	for {
+		if waitCtx.Err() != nil {
+			return
+		}
+		sp.mu.Lock()
+		if sp.pendingUpdate != pu || pu.canceled || pu.dlState == "failed" {
+			sp.mu.Unlock()
+			return
+		}
+		autoDisabled := pu.source == "auto" && sp.st != nil && !sp.st.Settings.autoUpdateEnabled()
+		if autoDisabled {
+			staged := pu.stagedPath
+			pu.stagedPath = ""
+			pu.canceled = true
+			sp.pendingUpdate = nil
+			sp.hubUpdating = false
+			cancelDl := pu.cancelDl
+			sp.broadcastSSELocked()
+			sp.mu.Unlock()
+			if cancelDl != nil {
+				cancelDl()
+			}
+			if staged != "" {
+				_ = os.Remove(staged)
+			}
+			sp.wakeRouterLoop()
+			return
+		}
+		sp.mu.Unlock()
+
+		probeCtx, probeCancel := context.WithTimeout(waitCtx, 3*time.Second)
+		info := sp.inspectHubUpdateBusy(probeCtx, true)
+		probeCancel()
+		if waitCtx.Err() != nil {
+			return
+		}
+
+		sp.mu.Lock()
+		if sp.pendingUpdate != pu || pu.canceled || pu.dlState == "failed" {
+			sp.mu.Unlock()
+			return
+		}
+		// Re-check in-memory blockers atomically under sp.mu to close TOCTOU gaps.
+		if !info.busy {
+			info = sp.classifyHubUpdateBusyLocked(false, false, false, true)
+		}
+		if info.busy {
+			if pu.reason != info.reason || pu.routerBlocked != info.routerBlocked {
+				pu.reason = info.reason
+				pu.routerBlocked = info.routerBlocked
+				sp.broadcastSSELocked()
+			}
+			sp.mu.Unlock()
+			select {
+			case <-waitCtx.Done():
+				return
+			case <-pu.wakeCh:
+			case <-ticker.C:
+			}
+			continue
+		}
+
+		// Hub is idle! If pre-download is still running, hold manual drain lock
+		// and wait for dlDone (still cancelable until os.Rename cutover).
+		if pu.dlState != "ready" {
+			if pu.source != "auto" {
+				sp.hubUpdating = true
+			}
+			dlDone := pu.dlDone
+			sp.mu.Unlock()
+			select {
+			case <-waitCtx.Done():
+				return
+			case <-dlDone:
+			}
+			continue
+		}
+
+		if pu.source == "auto" && sp.st != nil && !sp.st.Settings.autoUpdateEnabled() {
+			staged := pu.stagedPath
+			pu.stagedPath = ""
+			pu.canceled = true
+			sp.pendingUpdate = nil
+			sp.hubUpdating = false
+			sp.broadcastSSELocked()
+			sp.mu.Unlock()
+			if staged != "" {
+				_ = os.Remove(staged)
+			}
+			sp.wakeRouterLoop()
+			return
+		}
+
+		// Promote atomically into irreversible cutover & restart phase.
+		sp.hubUpdating = true
+		pu.state = "restarting"
+		pu.reason = "restarting"
+		pu.routerBlocked = false
+		staged := pu.stagedPath
+		pu.stagedPath = ""
+		exe := pu.exe
+		fromVer, toVer, src := pu.from, pu.version, pu.source
+		sp.broadcastSSELocked()
+		sp.mu.Unlock()
+
+		if !selfUpdateMu.TryLock() {
+			// Another restart is already cutting over; discard our duplicate staged file.
+			if staged != "" {
+				_ = os.Remove(staged)
+			}
+			return
+		}
+		if err := os.Rename(staged, exe); err != nil {
+			_ = os.Remove(staged)
+			selfUpdateMu.Unlock()
+			msg := formatUpdateError(&updateFileError{dir: filepath.Dir(exe), err: err})
+			sp.mu.Lock()
+			sp.hubUpdating = false
+			if sp.pendingUpdate == pu {
+				sp.pendingUpdate = nil
+			}
+			if src == "auto" {
+				delay := sp.recordAutoUpdateFailureLocked(toVer, sp.now())
+				log.Printf("hub auto-update rename failed (target=%s attempt=%d/%d next_retry_in=%s): %v",
+					toVer, sp.autoUpdFailures, autoUpdateMaxFailures, formatRetryDelay(delay), err)
+			} else {
+				sp.lastUpdateErr = &UpdateErrorView{
+					Version: toVer,
+					Error:   "更新失败：" + msg,
+					At:      sp.now(),
+				}
+				log.Printf("hub queued-update rename failed (target=%s): %v", toVer, err)
+			}
+			sp.broadcastSSELocked()
+			sp.mu.Unlock()
+			sp.wakeRouterLoop()
+			return
+		}
+		if sp.hasDB() {
+			sp.flush()
+		}
+		sp.mu.Lock()
+		sp.broadcastSSELocked()
+		sp.mu.Unlock()
+		log.Printf("hub %s-update cutover %s → %s; restarting", src, fromVer, toVer)
+		execUpdated(exe)
+		return
+	}
+}
+
+// cancelPendingUpdate cancels an active queued update (unless already cutting
+// over / restarting), cleans up any staged binary, clears draining state, and
+// immediately wakes the router loop to deliver queued messages.
+func (sp *Super) cancelPendingUpdate(autoOnly bool, recordAutoSkip bool) (canceled bool, conflict bool, target string) {
+	if sp == nil {
+		return false, false, ""
+	}
+	var staged string
+	var cancelDl, cancelWait context.CancelFunc
+	sp.mu.Lock()
+	pu := sp.pendingUpdate
+	if pu == nil || pu.canceled {
+		sp.mu.Unlock()
+		return false, false, ""
+	}
+	if autoOnly && pu.source != "auto" {
+		sp.mu.Unlock()
+		return false, false, ""
+	}
+	if pu.state == "restarting" {
+		sp.mu.Unlock()
+		return false, true, pu.version
+	}
+	pu.canceled = true
+	target = pu.version
+	staged = pu.stagedPath
+	pu.stagedPath = ""
+	cancelDl = pu.cancelDl
+	cancelWait = pu.cancelWait
+	sp.pendingUpdate = nil
+	sp.hubUpdating = false
+	if !autoOnly {
+		sp.lastUpdateErr = nil
+	}
+	if recordAutoSkip && pu.source == "auto" && pu.version != "" {
+		sp.autoUpdTag = pu.version
+		sp.autoUpdFailures = max(autoUpdateMaxFailures, 1)
+		sp.autoUpdNextTryAt = time.Time{}
+	}
+	sp.broadcastSSELocked()
+	sp.mu.Unlock()
+
+	if cancelDl != nil {
+		cancelDl()
+	}
+	if cancelWait != nil {
+		cancelWait()
+	}
+	if staged != "" {
+		_ = os.Remove(staged)
+	}
+	sp.wakeRouterLoop()
+	log.Printf("hub queued-update canceled (target=%s auto_only=%v)", target, autoOnly)
+	return true, false, target
+}
+
+func (s *Server) cancelUpdate(w http.ResponseWriter, r *http.Request) {
+	if s.sup == nil || s.node {
+		writeJSON(w, 200, map[string]any{"ok": true, "canceled": false})
+		return
+	}
+	canceled, conflict, target := s.sup.cancelPendingUpdate(false, true)
+	if conflict {
+		writeJSON(w, 409, map[string]any{"error": "更新已进入重启切换阶段，无法取消"})
+		return
+	}
+	resp := map[string]any{"ok": true, "canceled": canceled}
+	if target != "" {
+		resp["version"] = target
+	}
+	writeJSON(w, 200, resp)
+}
+
+// maybeAutoUpdate silently evaluates and queues an automatic Hub upgrade when
+// auto_update is enabled and latest passes all three safety guardrails:
+//  1. stable semver release only (never dev-*/unknown/prerelease, never major bump)
+//  2. idle-only silent cutover via the shared pre-download + pendingUpdate pipeline
+//     with per-version exponential backoff & attempt cap
+//  3. zero chat noise; immediately stops when auto_update is turned off.
+func (s *Server) maybeAutoUpdate(ctx context.Context, latest string) bool {
+	if s == nil || s.sup == nil || s.node {
+		return false
+	}
+	if !autoUpdateEligible(version, latest) {
+		return false
+	}
+	sp := s.sup
+	now := sp.now()
+	sp.mu.Lock()
+	if sp.st != nil && !sp.st.Settings.autoUpdateEnabled() {
+		sp.mu.Unlock()
+		return false
+	}
+	if sp.hubUpdating || sp.hubRestartWaiters > 0 || (sp.pendingUpdate != nil && !sp.pendingUpdate.canceled) {
+		sp.mu.Unlock()
+		return false
+	}
+	if sp.autoUpdTag != "" && sp.autoUpdTag != latest {
+		sp.autoUpdTag = latest
+		sp.autoUpdFailures = 0
+		sp.autoUpdNextTryAt = time.Time{}
+	}
+	if sp.autoUpdTag == latest {
+		maxFail := autoUpdateMaxFailures
+		if maxFail <= 0 {
+			maxFail = 5
+		}
+		if sp.autoUpdFailures >= maxFail {
+			sp.mu.Unlock()
+			return false
+		}
+		if !sp.autoUpdNextTryAt.IsZero() && now.Before(sp.autoUpdNextTryAt) {
+			sp.mu.Unlock()
+			return false
+		}
+	}
+	sp.mu.Unlock()
+
+	exe, err := executablePath()
+	if err != nil {
+		log.Printf("hub auto-update skipped (exe lookup failed): %v", err)
+		return false
+	}
+	if !selfUpdateMu.TryLock() {
+		return false
+	}
+	selfUpdateMu.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	busy := sp.inspectHubUpdateBusy(probeCtx, false)
+	cancel()
+
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st != nil && !sp.st.Settings.autoUpdateEnabled() {
+		return false
+	}
+	if sp.hubUpdating || sp.hubRestartWaiters > 0 || (sp.pendingUpdate != nil && !sp.pendingUpdate.canceled) {
+		return false
+	}
+	if sp.autoUpdTag == latest {
+		maxFail := autoUpdateMaxFailures
+		if maxFail <= 0 {
+			maxFail = 5
+		}
+		if sp.autoUpdFailures >= maxFail || (!sp.autoUpdNextTryAt.IsZero() && sp.now().Before(sp.autoUpdNextTryAt)) {
+			return false
+		}
+	}
+	if !busy.busy {
+		busy = sp.classifyHubUpdateBusyLocked(false, false, false, false)
+	}
+	sp.startPendingUpdateLocked(version, latest, "auto", exe, false, busy)
+	log.Printf("hub auto-update queued %s → %s (busy=%v reason=%s)", version, latest, busy.busy, busy.reason)
+	return true
+}
+
 // selfUpdate replaces this computer's collie with the latest release and
 // restarts it in place (same process id, so launchd, systemd or nohup keep
 // tracking it). herdr and the agents in it keep running meanwhile.
 func (s *Server) selfUpdate(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+	if parseVersion(version) == nil {
+		log.Printf("self-update rejected (current=%s): source build", version)
+		writeJSON(w, 400, map[string]any{"error": "这台的 collie 是从源码编译的（" + version + "），在源码里 git pull 后重新编译来更新"})
+		return
+	}
+	// If a Hub update is already queued, return 202 idempotently (upgrading
+	// an auto-queued update to manual draining), or 409 if already restarting.
+	if s.sup != nil && !s.node {
+		s.sup.mu.Lock()
+		if pu := s.sup.pendingUpdate; pu != nil && !pu.canceled {
+			if pu.state == "restarting" {
+				s.sup.mu.Unlock()
+				writeJSON(w, 409, map[string]any{"error": "Hub 正在执行更新重启，请稍候"})
+				return
+			}
+			if pu.source == "auto" {
+				pu.source = "manual"
+				s.sup.lastUpdateErr = nil
+				s.sup.broadcastSSELocked()
+				s.sup.notifyPendingUpdateWakeLocked()
+			}
+			resp := map[string]any{
+				"ok":             true,
+				"queued":         true,
+				"from":           pu.from,
+				"version":        pu.version,
+				"reason":         pu.reason,
+				"download_state": pu.dlState,
+				"router_blocked": pu.routerBlocked,
+			}
+			s.sup.mu.Unlock()
+			writeJSON(w, http.StatusAccepted, resp)
+			return
+		}
+		s.sup.mu.Unlock()
+	}
 	if !selfUpdateMu.TryLock() {
 		log.Printf("self-update rejected (current=%s): already in progress", version)
 		writeJSON(w, 409, map[string]any{"error": "升级已在进行中，请稍候"})
@@ -904,11 +1832,6 @@ func (s *Server) selfUpdate(w http.ResponseWriter, r *http.Request) {
 			selfUpdateMu.Unlock()
 		}
 	}()
-	if parseVersion(version) == nil {
-		log.Printf("self-update rejected (current=%s): source build", version)
-		writeJSON(w, 400, map[string]any{"error": "这台的 collie 是从源码编译的（" + version + "），在源码里 git pull 后重新编译来更新"})
-		return
-	}
 	log.Printf("self-update start (current=%s)", version)
 	// Shield the check and download from transient client disconnects or short
 	// browser timeouts while still bounding total update runtime.
@@ -929,30 +1852,79 @@ func (s *Server) selfUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true, "version": version, "latest": true})
 		return
 	}
-	if s.sup != nil && !s.node {
-		waitCap := max(hubUpdateIdleWait, hubUpdateDreamWait) + 10*time.Second
-		if waitCap < selfUpdateTimeout {
-			waitCap = selfUpdateTimeout
-		}
-		waitCtx, waitCancel := context.WithTimeout(r.Context(), waitCap)
-		releaseHubRestart, ok, busyReason := s.sup.waitAndReserveHubRestart(waitCtx, hubUpdateIdleWait)
-		waitCancel()
-		if !ok {
-			log.Printf("self-update deferred (current=%s target=%s dur=%s): %s", version, latest, time.Since(start).Round(time.Millisecond), busyReason)
-			writeJSON(w, 409, map[string]any{"error": busyReason})
-			return
-		}
-		defer func() {
-			if !restarting {
-				releaseHubRestart()
-			}
-		}()
-	}
 	exe, err := executablePath()
 	if err != nil {
 		log.Printf("self-update failed (stage=exe current=%s target=%s dur=%s): %v", version, latest, time.Since(start).Round(time.Millisecond), err)
 		writeJSON(w, 500, map[string]any{"error": "找不到自己的程序文件：" + err.Error()})
 		return
+	}
+	if s.sup != nil && !s.node {
+		probeCtx, probeCancel := context.WithTimeout(r.Context(), 5*time.Second)
+		busy := s.sup.inspectHubUpdateBusy(probeCtx, false)
+		probeCancel()
+
+		s.sup.mu.Lock()
+		if pu := s.sup.pendingUpdate; pu != nil && !pu.canceled {
+			if pu.state == "restarting" {
+				s.sup.mu.Unlock()
+				writeJSON(w, 409, map[string]any{"error": "Hub 正在执行更新重启，请稍候"})
+				return
+			}
+			if pu.source == "auto" {
+				pu.source = "manual"
+				s.sup.lastUpdateErr = nil
+				s.sup.broadcastSSELocked()
+				s.sup.notifyPendingUpdateWakeLocked()
+			}
+			resp := map[string]any{
+				"ok":             true,
+				"queued":         true,
+				"from":           pu.from,
+				"version":        pu.version,
+				"reason":         pu.reason,
+				"download_state": pu.dlState,
+				"router_blocked": pu.routerBlocked,
+			}
+			s.sup.mu.Unlock()
+			writeJSON(w, http.StatusAccepted, resp)
+			return
+		}
+		if !busy.busy {
+			busy = s.sup.classifyHubUpdateBusyLocked(false, false, false, false)
+		}
+		if busy.busy {
+			if busy.reason == "restarting" {
+				s.sup.mu.Unlock()
+				writeJSON(w, 409, map[string]any{"error": busy.humanMessage})
+				return
+			}
+			pu := s.sup.startPendingUpdateLocked(version, latest, "manual", exe, usedIPv4, busy)
+			resp := map[string]any{
+				"ok":             true,
+				"queued":         true,
+				"from":           pu.from,
+				"version":        pu.version,
+				"reason":         pu.reason,
+				"download_state": pu.dlState,
+				"router_blocked": pu.routerBlocked,
+			}
+			s.sup.mu.Unlock()
+			log.Printf("self-update queued (current=%s target=%s reason=%s blocked=%v dur=%s)", version, latest, busy.reason, busy.routerBlocked, time.Since(start).Round(time.Millisecond))
+			writeJSON(w, http.StatusAccepted, resp)
+			return
+		}
+		// Hub is idle: claim exclusive hubUpdating and take the immediate 200 fast path.
+		s.sup.hubUpdating = true
+		s.sup.lastUpdateErr = nil
+		s.sup.mu.Unlock()
+		defer func() {
+			if !restarting {
+				s.sup.mu.Lock()
+				s.sup.hubUpdating = false
+				s.sup.mu.Unlock()
+				s.sup.wakeRouterLoop()
+			}
+		}()
 	}
 	dlCtx, dlCancel := context.WithTimeout(context.WithoutCancel(r.Context()), selfUpdateTimeout)
 	defer dlCancel()
@@ -1499,6 +2471,7 @@ func (s *Server) relayRemoteUpdate(w http.ResponseWriter, r *http.Request, m Mac
 	latestRel.Lock()
 	latestRel.tag = tag
 	latestRel.checked = time.Now()
+	latestRel.lastErr = false
 	latestRel.Unlock()
 
 	if parseVersion(m.Version) != nil && !outdated(m.Version, tag) {
@@ -1611,10 +2584,12 @@ func downloadReleaseWithHint(ctx context.Context, tag, exe string, preferIPv4 bo
 	return downloadReleaseOpts(ctx, tag, exe, preferIPv4, false)
 }
 
-func downloadReleaseOpts(ctx context.Context, tag, exe string, preferIPv4, disableProxy bool) error {
+// stageReleaseOpts downloads and verifies release tag's binary into a temp file
+// in filepath.Dir(exe) without renaming it over exe yet.
+func stageReleaseOpts(ctx context.Context, tag, exe string, preferIPv4, disableProxy bool) (string, error) {
 	dir := filepath.Dir(exe)
 	if probe, err := os.CreateTemp(dir, ".collie.new.*"); err != nil {
-		return &updateFileError{dir: dir, err: err}
+		return "", &updateFileError{dir: dir, err: err}
 	} else {
 		p := probe.Name()
 		probe.Close()
@@ -1626,11 +2601,11 @@ func downloadReleaseOpts(ctx context.Context, tag, exe string, preferIPv4, disab
 
 	want, usedIPv4, err := downloadChecksumsOpts(ctx, base, tag, asset, preferIPv4, disableProxy)
 	if err != nil {
-		return err
+		return "", err
 	}
 	tmp, err := downloadAssetOpts(ctx, base, asset, exe, want, usedIPv4, disableProxy)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer func() {
 		if tmp != "" {
@@ -1639,12 +2614,22 @@ func downloadReleaseOpts(ctx context.Context, tag, exe string, preferIPv4, disab
 	}()
 
 	if err := verifyBinaryVersion(ctx, tmp, tag); err != nil {
+		return "", err
+	}
+	staged := tmp
+	tmp = ""
+	return staged, nil
+}
+
+func downloadReleaseOpts(ctx context.Context, tag, exe string, preferIPv4, disableProxy bool) error {
+	staged, err := stageReleaseOpts(ctx, tag, exe, preferIPv4, disableProxy)
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, exe); err != nil {
-		return &updateFileError{dir: dir, err: err}
+	if err := os.Rename(staged, exe); err != nil {
+		_ = os.Remove(staged)
+		return &updateFileError{dir: filepath.Dir(exe), err: err}
 	}
-	tmp = ""
 	return nil
 }
 

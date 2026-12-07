@@ -32,27 +32,26 @@
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" data-theme-color="light">
   <meta name="theme-color" content="#111113" media="(prefers-color-scheme: dark)" data-theme-color="dark">
-  <meta name="mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="default">
-  <meta name="apple-mobile-web-app-title" content="Collie">
-  <title>Collie</title>
-  <link rel="icon" href="/icon.svg" type="image/svg+xml">
-  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
-  <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="stylesheet" href="/app.css">
-  <link rel="stylesheet" href="/quota.css">
-  <link rel="stylesheet" href="/custom.css">
   <script>
-    // Apply this device's look & language before first paint (see 偏好设置).
+    // Apply this device's look & language before stylesheets and first paint (see 偏好设置).
     try {
-      const g = (k) => JSON.parse(localStorage.getItem("collie." + k) || "null");
-      const t = g("theme"), a = g("accent"), x = g("text");
+      const g = (k) => { try { return JSON.parse(localStorage.getItem("collie." + k) || "null"); } catch { return null; } };
+      const t = g("theme"), c = g("coat"), f = g("font"), x = g("text");
+      const coatBg = {
+        shiba: ["#faf4e8", "#1c1713"],
+        husky: ["#f4f7fa", "#11161d"],
+        "russian-blue": ["#f3f6f6", "#111616"],
+        ragdoll: ["#f8f7fb", "#14131b"],
+        "black-cat": ["#f7f7f8", "#0d0d0f"],
+      };
+      const pair = Object.prototype.hasOwnProperty.call(coatBg, c) ? coatBg[c] : null;
+      if (pair) document.documentElement.dataset.coat = c;
+      const bgL = pair ? pair[0] : "#ffffff", bgD = pair ? pair[1] : "#111113";
       if (t === "light" || t === "dark") {
         document.documentElement.dataset.theme = t;
         const cs = document.querySelector('meta[name="color-scheme"]');
         if (cs) cs.content = t;
-        const tc = t === "dark" ? "#111113" : "#ffffff";
+        const tc = t === "dark" ? bgD : bgL;
         document.querySelectorAll('meta[name="theme-color"]').forEach((m, i) => {
           if (i === 0) {
             m.removeAttribute("media");
@@ -62,8 +61,14 @@
             m.content = tc;
           }
         });
+      } else if (pair) {
+        document.querySelectorAll('meta[name="theme-color"]').forEach((m, i) => {
+          const k = m.dataset && m.dataset.themeColor;
+          if (k === "light" || (!k && i === 0)) m.content = bgL;
+          else if (k === "dark" || (!k && i === 1)) m.content = bgD;
+        });
       }
-      if (a === "cobalt" || a === "pine" || a === "ink") document.documentElement.dataset.accent = a;
+      if (f === "serif" || f === "mono") document.documentElement.dataset.font = f;
       if (x === "small" || x === "large") document.documentElement.dataset.text = x;
       let lp = "auto";
       const rawLang = localStorage.getItem("collie.lang");
@@ -78,6 +83,18 @@
       document.documentElement.dataset.langPref = lp;
     } catch {}
   </script>
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Collie">
+  <title>Collie</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/quota.css">
+  <link rel="stylesheet" href="/share-card.css">
+  <link rel="stylesheet" href="/custom.css">
 </head>
 <body>
 
@@ -179,7 +196,7 @@
             <span class="conn" id="conn" aria-hidden="true"></span><span id="herdr-status" class="foot-status-lbl"><span class="foot-dev-noun" data-i18n="side.devNoun">设备</span><span class="foot-dev-sep" aria-hidden="true">·</span><span class="foot-dev-cnt" id="herdr-dev-cnt">本机在线</span></span><svg class="foot-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.25 3.75L10.5 8l-4.25 4.25"/></svg>
           </a>
           <div class="sf-acts" role="group" data-i18n-aria="side.footerActsAria" aria-label="额度、狗友与设置">
-            <button type="button" class="icon-btn sf-btn sf-quota-btn" id="nav-quota" aria-controls="quota-popover" aria-expanded="false" data-i18n-title="side.quota" data-i18n-aria="side.quota" title="订阅额度" aria-label="订阅额度">
+            <button type="button" class="icon-btn sf-btn sf-quota-btn" id="nav-quota" aria-controls="quota-popover" aria-expanded="false" data-i18n-title="side.quota" data-i18n-aria="side.quota" title="订阅额度" aria-label="订阅额度" hidden>
               <span class="q-ring-box" aria-hidden="true">
                 <progress class="q-ring is-unknown" id="nav-quota-ring" value="0" max="100" tabindex="-1"></progress>
               </span>
@@ -216,7 +233,7 @@
       </div>
       <div class="sr-foot">
         <div class="sr-sep" aria-hidden="true"></div>
-        <button type="button" class="sr-btn sr-quota-btn" id="rail-quota" aria-controls="quota-popover" aria-expanded="false" data-i18n-title="side.quota" data-i18n-aria="side.quota" title="订阅额度" aria-label="订阅额度">
+        <button type="button" class="sr-btn sr-quota-btn" id="rail-quota" aria-controls="quota-popover" aria-expanded="false" data-i18n-title="side.quota" data-i18n-aria="side.quota" title="订阅额度" aria-label="订阅额度" hidden>
           <span class="q-ring-box" aria-hidden="true">
             <progress class="q-ring is-unknown" id="rail-quota-ring" value="0" max="100" tabindex="-1"></progress>
           </span>
@@ -1175,6 +1192,112 @@
   </div>
 </dialog>
 
+<!-- ───────────── chat message share card dialog ───────────── -->
+<dialog id="share-card-modal" class="sc-sheet" closedby="any" aria-labelledby="sc-modal-title">
+  <header class="sc-head">
+    <div class="sc-head-left">
+      <h2 id="sc-modal-title" data-i18n="share.modalTitle">生成对话分享图</h2>
+      <span class="sc-theme-pill" id="sc-theme-pill"></span>
+    </div>
+    <button type="button" class="icon-btn" id="sc-modal-close" autofocus data-i18n-aria="share.modalCloseAria" data-i18n-title="common.closeEsc" aria-label="关闭分享图弹窗" title="关闭 (Esc)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </header>
+  <div class="sc-body">
+    <aside class="sc-controls" data-i18n-aria="share.modalTitle" aria-label="生成对话分享图">
+      <div class="sc-group">
+        <div class="sc-label"><span data-i18n="share.ctxLabel">上下文范围</span></div>
+        <div class="sc-seg" role="group" data-i18n-aria="share.ctxLabel" aria-label="上下文范围">
+          <button type="button" class="sc-seg-btn is-active" data-sc-ctx="with-q" aria-pressed="true" data-i18n="share.ctxWithQ">含提问</button>
+          <button type="button" class="sc-seg-btn" data-sc-ctx="reply-only" aria-pressed="false" data-i18n="share.ctxReplyOnly">仅回复</button>
+          <button type="button" class="sc-seg-btn" data-sc-ctx="multi" aria-pressed="false" data-i18n="share.ctxMulti">连选多条</button>
+        </div>
+        <div class="sc-multi-box" id="sc-multi-box" hidden>
+          <p class="sc-multi-hint" id="sc-multi-hint"></p>
+          <div class="sc-multi-list" id="sc-multi-list"></div>
+        </div>
+        <label class="sc-toggle">
+          <span class="sc-toggle-txt">
+            <span class="sc-toggle-title" data-i18n="share.optEyebrow">显示话题眉标</span>
+            <span class="sc-toggle-sub" data-i18n="share.optEyebrowSub">便于阅读者快速了解上下文</span>
+          </span>
+          <span class="sc-switch">
+            <input type="checkbox" id="sc-opt-eyebrow" checked>
+            <span class="sc-switch-track"></span>
+          </span>
+        </label>
+      </div>
+      <div class="sc-group">
+        <div class="sc-label"><span data-i18n="share.privacyLabel">隐私保护与打码</span></div>
+        <label class="sc-toggle">
+          <span class="sc-toggle-txt">
+            <span class="sc-toggle-title" data-i18n="share.optHideUser">隐藏提问者与时间</span>
+            <span class="sc-toggle-sub" data-i18n="share.optHideUserSub">匿名展示，隐去时间标识</span>
+          </span>
+          <span class="sc-switch">
+            <input type="checkbox" id="sc-opt-hide-user">
+            <span class="sc-switch-track"></span>
+          </span>
+        </label>
+        <label class="sc-toggle">
+          <span class="sc-toggle-txt">
+            <span class="sc-toggle-title" data-i18n="share.optSanitize">自动脱敏路径与敏感词</span>
+            <span class="sc-toggle-sub" data-i18n="share.optSanitizeSub">遮蔽本地路径、密钥、IP 与环境变量</span>
+          </span>
+          <span class="sc-switch">
+            <input type="checkbox" id="sc-opt-sanitize">
+            <span class="sc-switch-track"></span>
+          </span>
+        </label>
+        <div class="sc-redact-bar">
+          <span id="sc-redact-counter" data-i18n="share.redactIdle">点击卡片任意段落可局部打码</span>
+          <button type="button" class="sc-link-btn" id="sc-redact-reset" disabled data-i18n="share.redactReset">重置</button>
+        </div>
+      </div>
+      <div class="sc-group">
+        <div class="sc-label"><span data-i18n="share.stampLabel">品牌底栏</span></div>
+        <label class="sc-toggle">
+          <span class="sc-toggle-txt">
+            <span class="sc-toggle-title" data-i18n="share.optStamp">展示来源印章与二维码</span>
+            <span class="sc-toggle-sub" data-i18n="share.optStampSub">极细分割线 · 开源仓入口</span>
+          </span>
+          <span class="sc-switch">
+            <input type="checkbox" id="sc-opt-stamp" checked>
+            <span class="sc-switch-track"></span>
+          </span>
+        </label>
+      </div>
+    </aside>
+    <div class="sc-stage">
+      <div class="sc-stage-bar">
+        <span class="sc-stage-tip"><span class="sc-stage-dot" aria-hidden="true"></span><span id="sc-stage-tip-text" data-i18n="share.pngPreviewHint">右键可拷贝图片、长按可保存 · 纯前端本地绘制 2× PNG</span></span>
+      </div>
+      <div class="sc-png-view" id="sc-png-view">
+        <p class="sc-png-notice" id="sc-png-notice" role="status" aria-live="polite" hidden></p>
+        <img class="sc-png-img" id="sc-png-img" alt="Collie 对话分享图预览">
+        <div class="sc-png-meta"><span id="sc-png-meta">—</span></div>
+      </div>
+      <article class="sc-card" id="sc-live-card" data-i18n-aria="share.modalTitle" aria-label="生成对话分享图" hidden></article>
+    </div>
+  </div>
+  <footer class="sc-foot">
+    <div class="sc-foot-left">
+      <button type="button" class="btn ghost small" id="sc-preview-toggle" data-i18n="share.redactModeBtn">局部打码</button>
+    </div>
+    <div class="sc-foot-acts">
+      <button type="button" class="btn small" id="sc-download-btn">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        <span data-i18n="share.downloadBtn">下载 PNG</span>
+      </button>
+      <button type="button" class="btn primary small" id="sc-copy-btn">
+        <svg class="ic-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+        <svg class="ic-ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+        <span id="sc-copy-btn-label" data-i18n="share.copyBtn">复制图片</span>
+      </button>
+    </div>
+  </footer>
+</dialog>
+
 <div class="toasts" id="toasts" popover="manual" role="region" data-i18n-aria="common.notifRegion" aria-label="通知" aria-live="polite" aria-atomic="false"></div>
 
 <!-- #t16637 ultra-light boot watchdog: if /app.js never executes (hub restart
@@ -1285,6 +1408,7 @@
 <script src="/i18n.js"></script>
 <script src="/cache.js"></script>
 <script src="/quota.js"></script>
+<script src="/share-card.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

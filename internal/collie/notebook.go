@@ -1,6 +1,9 @@
 package collie
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"html"
 	"io"
 	"net/http"
@@ -9,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -20,16 +24,34 @@ import (
 // entries (--file or mentioned file paths), and upcoming enabled timers with
 // zero extra state machine.
 
+type notebookTaskWorker struct {
+	Name   string `json:"name"`
+	Label  string `json:"label,omitempty"`
+	Status string `json:"status,omitempty"`
+}
+
+type notebookTaskPhase struct {
+	Text   string `json:"text"`
+	Status string `json:"status"` // done | doing | todo
+}
+
 type notebookTask struct {
-	ID        string    `json:"id"`
-	Title     string    `json:"title"`
-	Note      string    `json:"note,omitempty"`
-	Tone      string    `json:"tone"` // active | attn | idle
-	Worker    string    `json:"worker,omitempty"`
-	EntryID   string    `json:"entry_id,omitempty"`
-	Path      string    `json:"path,omitempty"`
-	FilePath  string    `json:"file_path,omitempty"`
-	UpdatedAt time.Time `json:"updated_at,omitempty"`
+	ID                 string               `json:"id"`
+	Kind               string               `json:"kind,omitempty"` // task | ad_hoc
+	AdHoc              bool                 `json:"ad_hoc,omitempty"`
+	Title              string               `json:"title"`
+	Note               string               `json:"note,omitempty"`
+	Tone               string               `json:"tone"` // active | attn | idle
+	Worker             string               `json:"worker,omitempty"`
+	Workers            []notebookTaskWorker `json:"workers,omitempty"`
+	Phases             []notebookTaskPhase  `json:"phases,omitempty"`
+	ProgressDone       int                  `json:"progress_done,omitempty"`
+	ProgressInProgress int                  `json:"progress_in_progress,omitempty"`
+	ProgressTotal      int                  `json:"progress_total,omitempty"`
+	EntryID            string               `json:"entry_id,omitempty"`
+	Path               string               `json:"path,omitempty"`
+	FilePath           string               `json:"file_path,omitempty"`
+	UpdatedAt          time.Time            `json:"updated_at,omitempty"`
 }
 
 type notebookArtifact struct {
@@ -62,8 +84,8 @@ type notebookView struct {
 var (
 	nbFilePathRe  = regexp.MustCompile(`(?:^|[\s（(【\[「『"'` + "`" + `,:;：；、])((?:~/|/[A-Za-z0-9._-]+/)[A-Za-z0-9._/@+\-\x{4e00}-\x{9fff}]+\.(?:html?|csv|tsv|md|markdown|mdx|pdf|json|ya?ml|txt|svg|png|jpe?g|webp|xlsx|docx|py|go|tsx?|jsx?|sql|sh))(?::\d+(?:-\d+)?)?`)
 	nbHTMLTitleRe = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
-	nbCheckPrefix = regexp.MustCompile(`^\s*(?:[-*+]\s*\[[ xX]\]\s*|[-*+•>]\s*|\d+[.)]\s+)`)
-	nbCheckedLine = regexp.MustCompile(`^\s*[-*+]\s*\[[xX]\]\s*`)
+	nbCheckPrefix = regexp.MustCompile(`^\s*(?:[-*+]\s*` + "`?" + `\[[ xX~/]\]` + "`?" + `\s*|[-*+•>]\s*|\d+[.)]\s+)`)
+	nbCheckedLine = regexp.MustCompile(`^\s*[-*+]\s*` + "`?" + `\[[xX]\]` + "`?" + `\s*`)
 	nbFieldLineRe = regexp.MustCompile(`^\s*(?:\*{1,2}|_{1,2})?([A-Za-z][A-Za-z0-9 _/-]{0,24}|[\p{Han}]{1,8})(?:\*{1,2}|_{1,2})?\s*[:：]\s*(.*)$`)
 	nbWordBoundRe = regexp.MustCompile(`[^\p{L}\p{N}_-]+`)
 )
@@ -119,11 +141,11 @@ func isTaskMetaFieldKey(k string) bool {
 
 func taskFieldRank(k string) int {
 	switch strings.ToLower(strings.TrimSpace(k)) {
-	case "status", "状态", "进展", "当前进展", "进行中", "进度":
+	case "status", "stage", "phase", "current", "状态", "阶段", "当前", "当前阶段", "当前状态", "现状", "进展", "当前进展", "进行中", "进度":
 		return 1
-	case "next", "下一步", "待办", "blocked", "阻塞", "卡点":
+	case "next", "next step", "next steps", "下一步", "下步", "后续", "待办", "待处理", "blocked", "阻塞", "卡点":
 		return 2
-	case "goal", "目标", "摘要", "summary", "说明":
+	case "goal", "objective", "purpose", "目标", "目的", "摘要", "summary", "说明", "背景":
 		return 3
 	case "done", "已完成", "完成":
 		return 4
@@ -131,14 +153,31 @@ func taskFieldRank(k string) int {
 	return 0
 }
 
-func parseTaskMarkdown(stem, raw string) (title, note string) {
-	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+const maxNotebookTaskPhases = 4
+
+type parsedTaskMarkdown struct {
+	Title              string
+	Note               string
+	Phases             []notebookTaskPhase
+	ProgressDone       int
+	ProgressInProgress int
+	ProgressTotal      int
+}
+
+func parseTaskMarkdownDetail(stem, raw string) parsedTaskMarkdown {
+	text := strings.TrimPrefix(raw, "\uFEFF")
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	lines := strings.Split(text, "\n")
 	inFence := false
 	bestRank := 99
 	bestNote := ""
 	pendingRank := 0
+	sectionRank := 0
+	fallbackDoing := ""
 	fallbackUnchecked := ""
 	fallbackAny := ""
+	var out parsedTaskMarkdown
 
 	consider := func(rank int, val string) {
 		val = stripMarkdownInline(val)
@@ -153,7 +192,7 @@ func parseTaskMarkdown(stem, raw string) (title, note string) {
 
 	for _, l := range lines {
 		trimmed := strings.TrimSpace(l)
-		if strings.HasPrefix(trimmed, "```") {
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
 			inFence = !inFence
 			continue
 		}
@@ -162,11 +201,63 @@ func parseTaskMarkdown(stem, raw string) (title, note string) {
 		}
 		if strings.HasPrefix(trimmed, "#") {
 			pendingRank = 0
-			if title == "" {
-				h := stripMarkdownInline(strings.TrimLeft(trimmed, "# "))
-				if h != "" {
-					title = clip(h, 64)
+			h := stripMarkdownInline(strings.TrimLeft(trimmed, "# "))
+			if out.Title == "" && h != "" {
+				out.Title = clip(h, 64)
+				sectionRank = 0
+			} else if h != "" {
+				sectionRank = taskFieldRank(h)
+			} else {
+				sectionRank = 0
+			}
+			continue
+		}
+
+		// Track okr.md-compatible checkboxes (- [x] / - [~] / - [/] / - [ ], incl. backtick-wrapped).
+		if cm := okrCheckLineRe.FindStringSubmatch(l); len(cm) == 3 {
+			pendingRank = 0
+			out.ProgressTotal++
+			mark := strings.ToLower(cm[1])
+			itemText := stripMarkdownInline(cm[2])
+			phaseStatus := "todo"
+			switch mark {
+			case "x":
+				out.ProgressDone++
+				phaseStatus = "done"
+			case "~", "/":
+				out.ProgressInProgress++
+				phaseStatus = "doing"
+				if itemText != "" {
+					if sectionRank > 0 {
+						consider(sectionRank, itemText)
+						sectionRank = 0
+					}
+					if fallbackDoing == "" {
+						fallbackDoing = itemText
+					}
+					if fallbackUnchecked == "" {
+						fallbackUnchecked = itemText
+					}
 				}
+			default:
+				if itemText != "" {
+					if sectionRank > 0 {
+						consider(sectionRank, itemText)
+						sectionRank = 0
+					}
+					if fallbackUnchecked == "" {
+						fallbackUnchecked = itemText
+					}
+				}
+			}
+			if itemText != "" && len(out.Phases) < maxNotebookTaskPhases {
+				out.Phases = append(out.Phases, notebookTaskPhase{
+					Text:   clip(itemText, 72),
+					Status: phaseStatus,
+				})
+			}
+			if itemText != "" && fallbackAny == "" {
+				fallbackAny = itemText
 			}
 			continue
 		}
@@ -202,6 +293,10 @@ func parseTaskMarkdown(stem, raw string) (title, note string) {
 		if clean == "" {
 			continue
 		}
+		if sectionRank > 0 && !isChecked {
+			consider(sectionRank, clean)
+			sectionRank = 0
+		}
 		if !isChecked && fallbackUnchecked == "" {
 			fallbackUnchecked = clean
 		}
@@ -211,22 +306,41 @@ func parseTaskMarkdown(stem, raw string) (title, note string) {
 	}
 
 	if bestNote != "" {
-		note = clip(bestNote, 96)
+		out.Note = clip(bestNote, 140)
+	} else if fallbackDoing != "" {
+		out.Note = clip(fallbackDoing, 140)
 	} else if fallbackUnchecked != "" {
-		note = clip(fallbackUnchecked, 96)
+		out.Note = clip(fallbackUnchecked, 140)
 	} else if fallbackAny != "" {
-		note = clip(fallbackAny, 96)
+		out.Note = clip(fallbackAny, 140)
 	}
 
-	if title == "" {
-		title = strings.ReplaceAll(stem, "-", " ")
-		title = strings.ReplaceAll(title, "_", " ")
-		title = strings.TrimSpace(title)
-		if title == "" {
-			title = stem
+	if out.Title == "" {
+		t := strings.ReplaceAll(stem, "-", " ")
+		t = strings.ReplaceAll(t, "_", " ")
+		t = strings.TrimSpace(t)
+		if t == "" {
+			t = stem
 		}
+		out.Title = t
 	}
-	return title, note
+	return out
+}
+
+func parseTaskMarkdown(stem, raw string) (title, note string) {
+	p := parseTaskMarkdownDetail(stem, raw)
+	return p.Title, p.Note
+}
+
+func notebookWorkerPriority(status string) int {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "blocked", "error":
+		return 0
+	case "working", "starting", "waiting", "retrying":
+		return 1
+	default:
+		return 2
+	}
 }
 
 func peekArtifactTitle(localPath, ext, fallbackName string) string {
@@ -276,6 +390,63 @@ func textMentionsToken(haystack, token string) bool {
 	return false
 }
 
+// memoryTasksDirSig returns a lightweight fingerprint of memory/tasks/*.md
+// combining the visible task file count with a short hash of the latest mtime
+// and per-file (name, mtime, size) metadata so /api/super snapshots notice
+// background task file creations, edits, splits, or removals.
+func memoryTasksDirSig(memDir string) string {
+	if strings.TrimSpace(memDir) == "" {
+		return ""
+	}
+	tasksDir := filepath.Join(memDir, "tasks")
+	entries, err := os.ReadDir(tasksDir)
+	if err != nil || len(entries) == 0 {
+		return ""
+	}
+	h := sha256.New()
+	count := 0
+	var latestMod int64
+	for _, de := range entries {
+		name := de.Name()
+		if de.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".md") || isTasksIndexName(name) {
+			continue
+		}
+		fi, err := de.Info()
+		if err != nil {
+			continue
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			full := filepath.Join(tasksDir, name)
+			if !pathWithinDir(tasksDir, full) {
+				continue
+			}
+			fi, err = os.Stat(full)
+			if err != nil || fi.IsDir() {
+				continue
+			}
+		}
+		count++
+		modNano := fi.ModTime().UnixNano()
+		if modNano > latestMod {
+			latestMod = modNano
+		}
+		_, _ = io.WriteString(h, name)
+		_, _ = io.WriteString(h, "\x00")
+		_, _ = io.WriteString(h, strconv.FormatInt(modNano, 10))
+		_, _ = io.WriteString(h, "\x00")
+		_, _ = io.WriteString(h, strconv.FormatInt(fi.Size(), 10))
+		_, _ = io.WriteString(h, "\n")
+	}
+	if count == 0 {
+		return ""
+	}
+	_, _ = io.WriteString(h, strconv.Itoa(count))
+	_, _ = io.WriteString(h, ":")
+	_, _ = io.WriteString(h, strconv.FormatInt(latestMod, 10))
+	sum := h.Sum(nil)
+	return fmt.Sprintf("%d:%s", count, hex.EncodeToString(sum[:6]))
+}
+
 func (s *Server) superNotebook(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	entries, pending, workers, timers, memDir := s.sup.notebookSnapshot(now)
@@ -284,12 +455,14 @@ func (s *Server) superNotebook(w http.ResponseWriter, r *http.Request) {
 	sort.Slice(workers, func(i, j int) bool { return workers[i].CreatedAt.After(workers[j].CreatedAt) })
 	activeWorkers := make([]*Worker, 0, len(workers))
 	for _, wk := range workers {
-		if !wk.Ended {
-			activeWorkers = append(activeWorkers, wk)
+		if wk == nil || wk.Ended || wk.Stopped || wk.Status == "gone" || wk.Status == "stopped" {
+			continue
 		}
+		activeWorkers = append(activeWorkers, wk)
 	}
 
-	// 1. Tasks from memory/tasks/*.md (newest modified first), falling back to live workers if none.
+	// 1. Tasks from memory/tasks/*.md (newest modified first), supplemented with
+	// any live workers not referenced by an open task card.
 	var taskItems []notebookTask
 	type rawTaskFile struct {
 		path string
@@ -319,27 +492,51 @@ func (s *Server) superNotebook(w http.ResponseWriter, r *http.Request) {
 			return rawTasks[i].path < rawTasks[j].path
 		})
 	}
+	coveredWorkers := make(map[string]bool, len(activeWorkers))
 	for _, rf := range rawTasks {
 		base := filepath.Base(rf.path)
 		stem := strings.TrimSuffix(base, ".md")
-		title, note := parseTaskMarkdown(stem, rf.text)
+		parsed := parseTaskMarkdownDetail(stem, rf.text)
+		title, note := parsed.Title, parsed.Note
 		tone := "idle"
 		matchedWorker := ""
 		matchedEntry := ""
+		var taskWorkers []string
+		var taskWorkerObjs []notebookTaskWorker
 		for _, wk := range activeWorkers {
-			if textMentionsToken(rf.text, wk.Name) {
-				matchedWorker = wk.Name
-				if wk.Status == "blocked" {
+			if textMentionsToken(rf.text, wk.Name) || textMentionsToken(stem, wk.Name) {
+				coveredWorkers[wk.Name] = true
+				taskWorkers = append(taskWorkers, wk.Name)
+				taskWorkerObjs = append(taskWorkerObjs, notebookTaskWorker{
+					Name:   wk.Name,
+					Label:  clip(stripMarkdownInline(oneLine(wk.Label)), 48),
+					Status: wk.Status,
+				})
+				isUrgentWorker := wk.Status == "blocked" || wk.Status == "error"
+				if matchedWorker == "" || (tone != "attn" && isUrgentWorker) {
+					matchedWorker = wk.Name
+				}
+				if isUrgentWorker {
 					tone = "attn"
 				} else if tone != "attn" {
 					tone = "active"
 				}
-				break
 			}
 		}
+		if len(taskWorkerObjs) > 1 {
+			sort.SliceStable(taskWorkerObjs, func(i, j int) bool {
+				return notebookWorkerPriority(taskWorkerObjs[i].Status) < notebookWorkerPriority(taskWorkerObjs[j].Status)
+			})
+		}
 		for _, p := range pending {
-			if (matchedWorker != "" && strings.Contains(p.Summary, matchedWorker)) ||
-				(title != "" && len([]rune(title)) >= 3 && strings.Contains(p.Summary, title)) {
+			hitWorker := false
+			for _, wn := range taskWorkers {
+				if strings.Contains(p.Summary, wn) {
+					hitWorker = true
+					break
+				}
+			}
+			if hitWorker || (title != "" && len([]rune(title)) >= 3 && strings.Contains(p.Summary, title)) {
 				tone = "attn"
 				matchedEntry = p.ID
 				break
@@ -350,45 +547,67 @@ func (s *Server) superNotebook(w http.ResponseWriter, r *http.Request) {
 			taskFilePath = abs
 		}
 		taskItems = append(taskItems, notebookTask{
-			ID:        stem,
-			Title:     title,
-			Note:      note,
-			Tone:      tone,
-			Worker:    matchedWorker,
-			EntryID:   matchedEntry,
-			Path:      "tasks/" + base,
-			FilePath:  s.tilde(filepath.ToSlash(taskFilePath)),
-			UpdatedAt: rf.mod,
+			ID:                 stem,
+			Kind:               "task",
+			Title:              title,
+			Note:               note,
+			Tone:               tone,
+			Worker:             matchedWorker,
+			Workers:            taskWorkerObjs,
+			Phases:             parsed.Phases,
+			ProgressDone:       parsed.ProgressDone,
+			ProgressInProgress: parsed.ProgressInProgress,
+			ProgressTotal:      parsed.ProgressTotal,
+			EntryID:            matchedEntry,
+			Path:               "tasks/" + base,
+			FilePath:           s.tilde(filepath.ToSlash(taskFilePath)),
+			UpdatedAt:          rf.mod,
 		})
 	}
-	if len(taskItems) == 0 {
-		for _, wk := range activeWorkers {
-			title := strings.TrimSpace(wk.Name)
-			if g := strings.TrimSpace(oneLine(wk.Task)); g != "" {
-				title = clip(stripMarkdownInline(g), 56)
-			}
-			note := strings.TrimSpace(oneLine(wk.Note))
-			if note == "" {
-				note = strings.TrimSpace(oneLine(wk.LastReport))
-			}
-			if note == "" && title != wk.Name {
-				note = wk.Name
-			}
-			tone := "active"
-			if wk.Status == "blocked" {
-				tone = "attn"
-			} else if wk.Status == "idle" || wk.Status == "waiting" {
-				tone = "idle"
-			}
-			taskItems = append(taskItems, notebookTask{
-				ID:        "w:" + wk.Name,
-				Title:     title,
-				Note:      clip(stripMarkdownInline(note), 96),
-				Tone:      tone,
-				Worker:    wk.Name,
-				UpdatedAt: wk.CreatedAt,
-			})
+	for _, wk := range activeWorkers {
+		if coveredWorkers[wk.Name] {
+			continue
 		}
+		title := strings.TrimSpace(wk.Name)
+		if l := strings.TrimSpace(oneLine(wk.Label)); l != "" {
+			title = clip(stripMarkdownInline(l), 56)
+		} else if g := strings.TrimSpace(oneLine(wk.Task)); g != "" {
+			title = clip(stripMarkdownInline(g), 56)
+		}
+		note := strings.TrimSpace(oneLine(wk.Note))
+		if note == "" {
+			note = strings.TrimSpace(oneLine(wk.LastReport))
+		}
+		if note == "" && title != wk.Name {
+			note = wk.Name
+		}
+		tone := "active"
+		switch wk.Status {
+		case "blocked", "error":
+			tone = "attn"
+		case "idle", "waiting", "done":
+			tone = "idle"
+		}
+		matchedEntry := ""
+		for _, p := range pending {
+			if strings.Contains(p.Summary, wk.Name) {
+				tone = "attn"
+				matchedEntry = p.ID
+				break
+			}
+		}
+		taskItems = append(taskItems, notebookTask{
+			ID:        "w:" + wk.Name,
+			Kind:      "ad_hoc",
+			AdHoc:     true,
+			Title:     title,
+			Note:      clip(stripMarkdownInline(note), 140),
+			Tone:      tone,
+			Worker:    wk.Name,
+			Workers:   []notebookTaskWorker{{Name: wk.Name, Label: clip(stripMarkdownInline(oneLine(wk.Label)), 48), Status: wk.Status}},
+			EntryID:   matchedEntry,
+			UpdatedAt: wk.CreatedAt,
+		})
 	}
 	if taskItems == nil {
 		taskItems = []notebookTask{}

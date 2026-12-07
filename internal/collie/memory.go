@@ -1,9 +1,12 @@
 package collie
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -944,6 +947,744 @@ func (sp *Super) auditMemoryBudget() memoryBudgetReport {
 			return rep.Oversized[i].Bytes > rep.Oversized[j].Bytes
 		}
 		return rep.Oversized[i].Path < rep.Oversized[j].Path
+	})
+	return rep
+}
+
+const (
+	noteAuditWindowDays    = 30
+	noteAuditMaxColdListed = 30
+	noteAuditFlushWindow   = 32
+	noteAuditHeaderLines   = 256
+)
+
+var (
+	noteAuditMaxFiles      = 300
+	noteAuditMaxFileBytes  = int64(32 << 20)  // 32 MiB per transcript file
+	noteAuditMaxTotalBytes = int64(128 << 20) // 128 MiB across one audit pass
+	noteAuditMaxLineBytes  = 2 << 20          // 2 MiB max single JSONL line buffered
+	noteAuditMaxDuration   = 5 * time.Second  // hard wall-clock budget for one audit
+)
+
+type noteReadStat struct {
+	Name     string
+	RelPath  string
+	Bytes    int64
+	ModTime  time.Time
+	Reads    int
+	Sessions int
+	LastRead time.Time
+}
+
+type noteReadAuditReport struct {
+	WindowDays      int
+	ScannedSessions int
+	SkippedSessions int
+	Truncated       bool
+	TotalNotes      int
+	ReadNotes       int
+	Stats           []noteReadStat
+	ColdNotes       []noteReadStat
+}
+
+func (r noteReadAuditReport) formatDreamSection() string {
+	if r.TotalNotes == 0 {
+		return ""
+	}
+	window := r.WindowDays
+	if window <= 0 {
+		window = noteAuditWindowDays
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "## %d-day note read audit (memory/notes/*.md)\n\n", window)
+	if r.ScannedSessions == 0 {
+		fmt.Fprintf(&b, "Audited 0 non-dream session transcripts in the last %d days (no readable session logs found); skipping cold-note archive suggestions.\n", window)
+		return b.String()
+	}
+	truncNote := ""
+	if r.Truncated {
+		truncNote = " (scan capped for latency/memory)"
+	}
+	if len(r.ColdNotes) == 0 {
+		fmt.Fprintf(&b, "Scanned %d non-dream session(s) in the last %d days%s across %d active topic note(s): all %d read/referenced at least once, 0 cold notes.\n",
+			r.ScannedSessions, window, truncNote, r.TotalNotes, r.ReadNotes)
+		return b.String()
+	}
+	fmt.Fprintf(&b, "Scanned %d non-dream session(s) in the last %d days%s across %d active topic note(s): %d read/referenced, %d cold (0 reads).\n\n",
+		r.ScannedSessions, window, truncNote, r.TotalNotes, r.ReadNotes, len(r.ColdNotes))
+	fmt.Fprintf(&b, "### Cold notes (0 reads in last %d days — prioritize archiving/merging/retiring stale ones over size-only cuts)\n\n", window)
+	limit := len(r.ColdNotes)
+	if limit > noteAuditMaxColdListed {
+		limit = noteAuditMaxColdListed
+	}
+	for i := 0; i < limit; i++ {
+		n := r.ColdNotes[i]
+		updated := "unknown"
+		if !n.ModTime.IsZero() {
+			updated = n.ModTime.Format("2006-01-02")
+		}
+		fmt.Fprintf(&b, "- %s (%s, updated %s)\n", n.RelPath, formatMemoryKB(n.Bytes), updated)
+	}
+	if extra := len(r.ColdNotes) - limit; extra > 0 {
+		fmt.Fprintf(&b, "- … (+%d more cold notes)\n", extra)
+	}
+	return b.String()
+}
+
+type noteAuditTranscript struct {
+	Path   string
+	Format string
+	At     time.Time
+}
+
+type noteScanResult struct {
+	hits         map[string]int
+	lastRead     map[string]time.Time
+	bytesRead    int64
+	valid        bool
+	skippedDream bool
+	allOld       bool
+	truncated    bool
+}
+
+func listTopLevelTopicNotes(memDir string) []noteReadStat {
+	notesDir := filepath.Join(memDir, "notes")
+	entries, err := os.ReadDir(notesDir)
+	if err != nil {
+		return nil
+	}
+	var out []noteReadStat
+	for _, de := range entries {
+		name := de.Name()
+		if de.IsDir() || strings.HasPrefix(name, ".") || strings.EqualFold(name, "index.md") {
+			continue
+		}
+		if !strings.HasSuffix(strings.ToLower(name), ".md") {
+			continue
+		}
+		fi, err := de.Info()
+		if err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		out = append(out, noteReadStat{
+			Name:    name,
+			RelPath: "notes/" + name,
+			Bytes:   fi.Size(),
+			ModTime: fi.ModTime(),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func isDreamSessionUserPrompt(text string) bool {
+	low := strings.ToLower(strings.TrimSpace(text))
+	if low == "" {
+		return false
+	}
+	return strings.HasPrefix(low, "scheduled offline memory-maintenance session") ||
+		strings.Contains(low, "act solely as collie's offline memory keeper")
+}
+
+func stripHubNoteAuditPreamble(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "[collie] Handover.") {
+		return ""
+	}
+	if !strings.HasPrefix(trimmed, "[collie] Session start.") {
+		return text
+	}
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	inPals := false
+	for _, l := range lines {
+		tl := strings.TrimSpace(l)
+		if inPals {
+			if strings.HasPrefix(tl, "- ") {
+				continue
+			}
+			inPals = false
+		}
+		switch {
+		case strings.HasPrefix(tl, "[collie] Session start."),
+			strings.HasPrefix(tl, "Previous session was rotated lightly"),
+			strings.HasPrefix(tl, "Also read "),
+			strings.HasPrefix(tl, "The up-front files ("),
+			strings.HasPrefix(tl, "Oversized memory files:"):
+			continue
+		case strings.HasPrefix(tl, "Active pals ("):
+			inPals = true
+			continue
+		}
+		out = append(out, l)
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+func containsASCIIFold(b []byte, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return true
+	}
+	if len(b) < n {
+		return false
+	}
+	first := lowerNeedle[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	limit := len(b) - n
+	for i := 0; i <= limit; i++ {
+		c := b[i]
+		if c != first && c != firstUpper {
+			continue
+		}
+		if hasPrefixASCIIFold(b[i:], lowerNeedle) {
+			return true
+		}
+	}
+	return false
+}
+
+func lineMayReferenceNote(b []byte) bool {
+	return containsASCIIFold(b, "notes") && containsASCIIFold(b, ".md")
+}
+
+func isNoteBoundaryWordByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+func isNoteHardStopByte(c byte) bool {
+	switch c {
+	case '/', '\\', '\n', '\r', '\t', '"', '\'', '`', '(', ')', '[', ']', '{', '}', '<', '>', ',', ';', '|', '#', '?':
+		return true
+	}
+	return false
+}
+
+// extractNoteRefs scans text for references to top-level notes/<topic>.md files
+// present in known (lowercase basename -> canonical basename), ignoring archive
+// subpaths (notes/archive/...), unrelated prefixes (footnotes/...), and suffix
+// extensions (.md.bak).
+func extractNoteRefs(text string, known map[string]string, emit func(base string)) {
+	if len(known) == 0 || len(text) < len("notes/a.md") {
+		return
+	}
+	const prefixLen = len("notes/")
+	const maxSegBytes = 256
+	for i := 0; i+prefixLen < len(text); i++ {
+		c := text[i]
+		if c != 'n' && c != 'N' {
+			continue
+		}
+		if i > 0 && isNoteBoundaryWordByte(text[i-1]) {
+			continue
+		}
+		if !strings.EqualFold(text[i:i+5], "notes") {
+			continue
+		}
+		sep := text[i+5]
+		if sep != '/' && sep != '\\' {
+			continue
+		}
+		start := i + prefixLen
+		limit := start + maxSegBytes
+		if limit > len(text) {
+			limit = len(text)
+		}
+		for j := start; j < limit; j++ {
+			b := text[j]
+			if isNoteHardStopByte(b) {
+				break
+			}
+			if b == '.' && j+3 <= limit && (text[j+1] == 'm' || text[j+1] == 'M') && (text[j+2] == 'd' || text[j+2] == 'D') {
+				end := j + 3
+				validRight := true
+				if end < len(text) {
+					next := text[end]
+					if isNoteBoundaryWordByte(next) {
+						validRight = false
+					} else if next == '.' && end+1 < len(text) && isNoteBoundaryWordByte(text[end+1]) {
+						validRight = false
+					}
+				}
+				if validRight {
+					cand := strings.TrimSpace(text[start:end])
+					if base, ok := known[strings.ToLower(cand)]; ok {
+						emit(base)
+						i = end - 1
+						break
+					}
+				}
+			}
+		}
+	}
+}
+
+func readBoundedJSONLLine(br *bufio.Reader, maxBytes int) (line []byte, totalRead int, oversized bool, eof bool) {
+	var buf []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		totalRead += len(frag)
+		if !oversized {
+			if maxBytes > 0 && len(buf)+len(frag) > maxBytes {
+				oversized = true
+				buf = nil
+			} else if err == nil && len(buf) == 0 {
+				return frag, totalRead, false, false
+			} else {
+				buf = append(buf, frag...)
+			}
+		}
+		if err == nil {
+			return buf, totalRead, oversized, false
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return buf, totalRead, oversized, true
+		}
+		return buf, totalRead, oversized, true
+	}
+}
+
+func scanTranscriptNoteReads(cand noteAuditTranscript, cutoff time.Time, known map[string]string, maxFileBytes int64, maxLineBytes int, deadline time.Time) noteScanResult {
+	var res noteScanResult
+	f, err := os.Open(cand.Path)
+	if err != nil {
+		return res
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
+		return res
+	}
+
+	tr := newTranscript(cand.Path, cand.Format)
+	br := bufio.NewReaderSize(f, 64<<10)
+	isACP := isACPFormat(cand.Format)
+	cutoffMs := cutoff.UnixMilli()
+
+	var (
+		checkedDreamHeader      bool
+		hasTimestampedMsg       bool
+		hasRecentTimestampedMsg bool
+		skippedByPrefilter      bool
+		lineNum                 int
+	)
+
+	inspectMsg := func(m *Message) bool {
+		if m == nil {
+			return false
+		}
+		res.valid = true
+		if !checkedDreamHeader && m.Kind == "user" {
+			checkedDreamHeader = true
+			if isDreamSessionUserPrompt(m.Text) {
+				return true
+			}
+		}
+		msgAt := cand.At
+		if m.StartedAt > 0 {
+			hasTimestampedMsg = true
+			if m.StartedAt < cutoffMs {
+				return false
+			}
+			hasRecentTimestampedMsg = true
+			msgAt = time.UnixMilli(m.StartedAt)
+		}
+		var seenInMsg map[string]bool
+		record := func(base string) {
+			if seenInMsg == nil {
+				seenInMsg = map[string]bool{}
+			}
+			if seenInMsg[base] {
+				return
+			}
+			seenInMsg[base] = true
+			if res.hits == nil {
+				res.hits = map[string]int{}
+				res.lastRead = map[string]time.Time{}
+			}
+			res.hits[base]++
+			if msgAt.After(res.lastRead[base]) {
+				res.lastRead[base] = msgAt
+			}
+		}
+		switch m.Kind {
+		case "tool":
+			// Writing/editing a note is not a read; never scan m.Output (e.g. Read(notes/index.md)) or m.Diff.
+			if m.Category == "edit" {
+				return false
+			}
+			extractNoteRefs(m.Input, known, record)
+			extractNoteRefs(m.Detail, known, record)
+			extractNoteRefs(m.Summary, known, record)
+			if m.Subagent != nil {
+				extractNoteRefs(m.Subagent.Prompt, known, record)
+			}
+		case "assistant":
+			extractNoteRefs(m.Text, known, record)
+		case "user":
+			if clean := stripHubNoteAuditPreamble(m.Text); clean != "" {
+				extractNoteRefs(clean, known, record)
+			}
+		}
+		return false
+	}
+
+	const tailKeep = 4
+	flushMsgs := func(drainAll bool) bool {
+		keep := tailKeep
+		if drainAll {
+			keep = 0
+		}
+		n := len(tr.msgs)
+		if n <= keep {
+			return false
+		}
+		cut := n - keep
+		for i := 0; i < cut; i++ {
+			if inspectMsg(tr.msgs[i]) {
+				return true
+			}
+		}
+		if cut == n {
+			tr.msgs = tr.msgs[:0]
+		} else {
+			rem := copy(tr.msgs, tr.msgs[cut:])
+			for i := rem; i < n; i++ {
+				tr.msgs[i] = nil
+			}
+			tr.msgs = tr.msgs[:rem]
+		}
+		if len(tr.tools) > 64 {
+			keepTools := make(map[string]*Message, len(tr.msgs))
+			for _, m := range tr.msgs {
+				if m != nil && strings.HasPrefix(m.StepID, "tool:") {
+					keepTools[strings.TrimPrefix(m.StepID, "tool:")] = m
+				}
+			}
+			tr.tools = keepTools
+		}
+		if len(tr.pending) > 64 {
+			tr.pending = append([]*Message(nil), tr.pending[len(tr.pending)-16:]...)
+		}
+		return false
+	}
+
+	for {
+		if !deadline.IsZero() && (lineNum&0x3f) == 0 && time.Now().After(deadline) {
+			res.truncated = true
+			break
+		}
+		if maxFileBytes > 0 && res.bytesRead >= maxFileBytes {
+			res.truncated = true
+			break
+		}
+		line, n, oversized, eof := readBoundedJSONLLine(br, maxLineBytes)
+		res.bytesRead += int64(n)
+		lineNum++
+		if oversized {
+			if eof {
+				break
+			}
+			continue
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			if eof {
+				break
+			}
+			continue
+		}
+		needParse := isACP || (!checkedDreamHeader && lineNum <= noteAuditHeaderLines) || lineMayReferenceNote(trimmed)
+		if !needParse {
+			skippedByPrefilter = true
+		} else {
+			tr.lineAt = res.bytesRead - int64(n)
+			if tr.line(trimmed) {
+				res.valid = true
+				if !checkedDreamHeader && !isACP {
+					for _, m := range tr.msgs {
+						if m != nil && m.Kind == "user" {
+							checkedDreamHeader = true
+							if isDreamSessionUserPrompt(m.Text) {
+								res.skippedDream = true
+								return res
+							}
+							break
+						}
+					}
+				}
+				if len(tr.msgs) >= noteAuditFlushWindow {
+					if flushMsgs(false) {
+						res.skippedDream = true
+						return res
+					}
+				}
+			}
+		}
+		if eof {
+			break
+		}
+	}
+	if flushMsgs(true) {
+		res.skippedDream = true
+		return res
+	}
+	if hasTimestampedMsg && !hasRecentTimestampedMsg && !skippedByPrefilter {
+		res.allOld = true
+	}
+	return res
+}
+
+func (sp *Super) collectNoteAuditTranscripts(cutoff time.Time) ([]noteAuditTranscript, bool) {
+	if sp == nil || sp.dir == "" {
+		return nil, false
+	}
+	seen := map[string]bool{}
+	excluded := map[string]bool{}
+	var cands []noteAuditTranscript
+
+	markExcluded := func(p, format string) {
+		if p == "" {
+			return
+		}
+		excluded[filepath.Clean(p)] = true
+		if rp := resolveTranscriptPath(p, format); rp != "" {
+			excluded[filepath.Clean(rp)] = true
+		}
+	}
+	addCand := func(p, format string, at time.Time) {
+		if p == "" {
+			return
+		}
+		cp := filepath.Clean(p)
+		rp := filepath.Clean(resolveTranscriptPath(cp, format))
+		if excluded[cp] || excluded[rp] || seen[rp] {
+			return
+		}
+		seen[rp] = true
+		cands = append(cands, noteAuditTranscript{Path: rp, Format: format, At: at})
+	}
+
+	// 1) Ended local sessions recorded in history (router + local workers; excludes dream).
+	if sp.s != nil {
+		history.Lock()
+		sp.s.loadHistory()
+		ended := append([]*Ended(nil), history.list...)
+		history.Unlock()
+		sort.SliceStable(ended, func(i, j int) bool {
+			if ended[i] == nil || ended[j] == nil {
+				return ended[i] != nil
+			}
+			return ended[i].Ended.After(ended[j].Ended)
+		})
+		for _, h := range ended {
+			if h == nil || h.Session == "" || h.Machine != "" {
+				continue
+			}
+			p, format := sp.s.findTranscript(h.Kind, "id", h.Session, "", h.Cwd)
+			if p == "" && !strings.ContainsAny(h.Session, "/*?[") {
+				k := sp.s.resolveTranscriptKind(h.Kind)
+				if k != "" && k != "claude" && k != "codex" && k != "agy" {
+					if cand := filepath.Join(sp.dir, "transcripts", k, h.Session+".jsonl"); isFile(cand) {
+						p = cand
+						format = "acp"
+						if k == windowsCodexKind {
+							format = "codex"
+						}
+					}
+				}
+			}
+			if p == "" {
+				continue
+			}
+			if h.Name == dreamName || h.Label == dreamLabel || h.Ended.Before(cutoff) {
+				markExcluded(p, format)
+				continue
+			}
+			addCand(p, format, h.Ended)
+		}
+	}
+
+	// 2) Live transcripts currently tracked by the hub (excluding dream).
+	sp.mu.Lock()
+	var liveTracked []struct{ path, format string }
+	for key, tr := range sp.transcripts {
+		if tr == nil || tr.path == "" || strings.Contains(key, dreamName) {
+			continue
+		}
+		liveTracked = append(liveTracked, struct{ path, format string }{tr.path, tr.format})
+	}
+	sp.mu.Unlock()
+	for _, lt := range liveTracked {
+		if fi, err := os.Stat(lt.path); err == nil && fi.Mode().IsRegular() && !fi.ModTime().Before(cutoff) {
+			addCand(lt.path, lt.format, fi.ModTime())
+		}
+	}
+
+	// 3) Bridge transcripts directly under sp.dir/transcripts/<kind>/*.jsonl.
+	if kindDirs, err := os.ReadDir(filepath.Join(sp.dir, "transcripts")); err == nil {
+		for _, kd := range kindDirs {
+			if !kd.IsDir() {
+				continue
+			}
+			kind := kd.Name()
+			format := "acp"
+			if kind == windowsCodexKind {
+				format = "codex"
+			}
+			kdir := filepath.Join(sp.dir, "transcripts", kind)
+			files, err := os.ReadDir(kdir)
+			if err != nil {
+				continue
+			}
+			for _, f := range files {
+				if f.IsDir() || !strings.HasSuffix(f.Name(), ".jsonl") {
+					continue
+				}
+				fi, err := f.Info()
+				if err != nil || !fi.Mode().IsRegular() || fi.ModTime().Before(cutoff) {
+					continue
+				}
+				addCand(filepath.Join(kdir, f.Name()), format, fi.ModTime())
+			}
+		}
+	}
+
+	// 4) Router's own Claude project JSONLs on disk (covers sessions older than history's ring cap).
+	if sp.s != nil {
+		for _, projDir := range claudeProjectDirs(sp.s.claudeConfigDir(), sp.routerDir()) {
+			files, err := os.ReadDir(projDir)
+			if err != nil {
+				continue
+			}
+			for _, f := range files {
+				if f.IsDir() || !isClaudeCandidateFile(f.Name()) {
+					continue
+				}
+				fi, err := f.Info()
+				if err != nil || !fi.Mode().IsRegular() || fi.ModTime().Before(cutoff) {
+					continue
+				}
+				addCand(filepath.Join(projDir, f.Name()), "claude", fi.ModTime())
+			}
+		}
+	}
+
+	sort.Slice(cands, func(i, j int) bool {
+		if !cands[i].At.Equal(cands[j].At) {
+			return cands[i].At.After(cands[j].At)
+		}
+		return cands[i].Path < cands[j].Path
+	})
+	truncated := false
+	if noteAuditMaxFiles > 0 && len(cands) > noteAuditMaxFiles {
+		cands = cands[:noteAuditMaxFiles]
+		truncated = true
+	}
+	return cands, truncated
+}
+
+// auditNoteReadRates streams native JSONL transcripts from the last 30 days to
+// count actual Read/reference hits for each top-level memory/notes/<topic>.md
+// file, identifying unread cold notes while enforcing strict memory and time bounds.
+func (sp *Super) auditNoteReadRates(now time.Time) noteReadAuditReport {
+	rep := noteReadAuditReport{WindowDays: noteAuditWindowDays}
+	if sp == nil || sp.dir == "" {
+		return rep
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	notes := listTopLevelTopicNotes(sp.memDir())
+	rep.TotalNotes = len(notes)
+	if len(notes) == 0 {
+		return rep
+	}
+
+	known := make(map[string]string, len(notes))
+	idxByName := make(map[string]int, len(notes))
+	for i, n := range notes {
+		known[strings.ToLower(n.Name)] = n.Name
+		idxByName[n.Name] = i
+	}
+
+	cutoff := now.AddDate(0, 0, -noteAuditWindowDays)
+	cands, listTruncated := sp.collectNoteAuditTranscripts(cutoff)
+	rep.Truncated = listTruncated
+
+	var deadline time.Time
+	if noteAuditMaxDuration > 0 {
+		deadline = time.Now().Add(noteAuditMaxDuration)
+	}
+	var totalBytes int64
+	for _, cand := range cands {
+		if !deadline.IsZero() && time.Now().After(deadline) {
+			rep.Truncated = true
+			break
+		}
+		if noteAuditMaxTotalBytes > 0 && totalBytes >= noteAuditMaxTotalBytes {
+			rep.Truncated = true
+			break
+		}
+		fileBudget := noteAuditMaxFileBytes
+		if noteAuditMaxTotalBytes > 0 {
+			rem := noteAuditMaxTotalBytes - totalBytes
+			if fileBudget <= 0 || rem < fileBudget {
+				fileBudget = rem
+			}
+		}
+		scan := scanTranscriptNoteReads(cand, cutoff, known, fileBudget, noteAuditMaxLineBytes, deadline)
+		totalBytes += scan.bytesRead
+		if scan.truncated {
+			rep.Truncated = true
+		}
+		if scan.skippedDream || scan.allOld {
+			continue
+		}
+		if !scan.valid {
+			rep.SkippedSessions++
+			continue
+		}
+		rep.ScannedSessions++
+		for base, count := range scan.hits {
+			idx, ok := idxByName[base]
+			if !ok {
+				continue
+			}
+			notes[idx].Reads += count
+			notes[idx].Sessions++
+			if lr := scan.lastRead[base]; lr.After(notes[idx].LastRead) {
+				notes[idx].LastRead = lr
+			}
+		}
+	}
+
+	rep.Stats = notes
+	for _, n := range notes {
+		if n.Reads > 0 {
+			rep.ReadNotes++
+		} else {
+			rep.ColdNotes = append(rep.ColdNotes, n)
+		}
+	}
+	// Oldest modified cold notes first (then largest, then alphabetical).
+	sort.Slice(rep.ColdNotes, func(i, j int) bool {
+		if !rep.ColdNotes[i].ModTime.Equal(rep.ColdNotes[j].ModTime) {
+			return rep.ColdNotes[i].ModTime.Before(rep.ColdNotes[j].ModTime)
+		}
+		if rep.ColdNotes[i].Bytes != rep.ColdNotes[j].Bytes {
+			return rep.ColdNotes[i].Bytes > rep.ColdNotes[j].Bytes
+		}
+		return rep.ColdNotes[i].Name < rep.ColdNotes[j].Name
 	})
 	return rep
 }

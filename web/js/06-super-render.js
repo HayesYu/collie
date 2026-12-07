@@ -19,12 +19,16 @@
       }
       const syncSilentAckPaw = (wrapEl) => {
         if (!wrapEl) return;
-        const curPaw = wrapEl.querySelector?.(".ack-paw");
+        const curPaw = wrapEl.querySelector?.(".ack-paw, .react-svg");
         if (isSilentAckFlash) {
-          if (!curPaw) {
-            const pawNode = parseSuperNode(ICON_SILENT_PAW);
+          const wantIconHtml = busyInfo.iconHtml || ICON_SILENT_PAW;
+          const wantKind = busyInfo.reactKind || "ack";
+          if (!curPaw || curPaw.dataset?.wkReact !== wantKind) {
+            if (curPaw && curPaw.parentNode === wrapEl) wrapEl.removeChild(curPaw);
+            const pawNode = parseSuperNode(wantIconHtml);
             const textNode = wrapEl.querySelector?.(".wk-t");
             if (pawNode) {
+              if (pawNode.dataset) pawNode.dataset.wkReact = wantKind;
               if (textNode && textNode.parentNode === wrapEl) wrapEl.insertBefore(pawNode, textNode);
               else wrapEl.insertBefore(pawNode, wrapEl.firstElementChild || null);
             }
@@ -84,7 +88,8 @@
           }
         } else {
           wk._swapTargetText = "";
-          wk.innerHTML = `<span class="avatar">${collieAvatarImgHTML()}</span><span class="wk-wrap">${isSilentAckFlash ? ICON_SILENT_PAW : ""}<span class="wk-t">${esc(busy)}</span></span>`;
+          const flashIconHtml = isSilentAckFlash ? (busyInfo.iconHtml || ICON_SILENT_PAW) : "";
+          wk.innerHTML = `<span class="avatar">${collieAvatarImgHTML()}</span><span class="wk-wrap">${flashIconHtml}<span class="wk-t">${esc(busy)}</span></span>`;
         }
       }
       if (!ctx.wasWorking) {
@@ -474,8 +479,9 @@
     const ms = resolveEntryMicroState(e, st.msgCtx);
     const msSig = msgStateSlotSig(ms);
     const isSilentAck = ms?.kind === "silent_ack";
-    const isMsgState = !!ms && ms.kind !== "silent_ack";
-    const replyJump = !ms && e.id && st.crossFloorReplies ? (st.crossFloorReplies.get(e.id) || null) : null;
+    const hasReaction = !!(ms && (ms.kind === "reaction" || (ms.kind === "silent_ack" && Array.isArray(ms.reactions) && ms.reactions.some((r) => !r.implicitSilentAck))));
+    const isMsgState = !!ms && ms.kind !== "silent_ack" && ms.kind !== "reaction";
+    const replyJump = (!ms || ms.kind === "reaction") && e.id && st.crossFloorReplies ? (st.crossFloorReplies.get(e.id) || null) : null;
     const rjSig = replyJumpSig(replyJump);
     const msgSig = `u:${curLang()}:${srcSig}|${inPlaceHtml}${vidVerSig}|${e.text || ""}`;
     const sig = `u|${e.id || ""}|${at}|${isPinned ? 1 : 0}|ms:${msSig}|rj:${rjSig}|${eRoot}|${st.curDayStamp}|q:${qSig}|${msgSig}`;
@@ -493,6 +499,7 @@
       entryId: e.id || "",
       pinned: isPinned,
       silentAck: isSilentAck,
+      hasReaction,
       msgState: ms,
       replyJump,
       rootId: eRoot,
@@ -509,14 +516,15 @@
         const quoteCls = quoteHtml ? " has-quote" : "";
         const pinCls = isPinned ? " is-pinned" : "";
         const ackCls = isSilentAck ? " has-silent-ack" : "";
+        const reactCls = hasReaction ? " has-reaction" : "";
         const msCls = isMsgState ? " has-msg-state" : "";
-        const cornerPawHtml = ms ? renderUserLeftPawSlotHtml(ms, { entering: isSilentAck && isSilentAckEntering(e.id || "") }) : "";
+        const cornerPawHtml = ms ? renderUserLeftPawSlotHtml(ms, { entering: (isSilentAck || hasReaction) && isSilentAckEntering(e.id || "") }) : "";
         const belowBarHtml = ms ? renderUserBelowStateBarHtml(ms) : "";
         const replyJumpHtml = replyJump ? renderUserReplyJumpHtml(replyJump) : "";
         if (mediaHtml && !parts.hasBubbleContent) {
-          return `<div class="mine is-media-only${quoteCls}${pinCls}${ackCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}<div class="mine-bubble-row"><div class="msg user is-media-only" ${idTitleAttrs}>${mediaHtml}</div>${cornerPawHtml}</div>${belowBarHtml}${replyJumpHtml}${inPlaceHtml}${renderFoot()}</div>`;
+          return `<div class="mine is-media-only${quoteCls}${pinCls}${ackCls}${reactCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}<div class="mine-bubble-row"><div class="msg user is-media-only" ${idTitleAttrs}>${mediaHtml}</div>${cornerPawHtml}</div>${belowBarHtml}${replyJumpHtml}${inPlaceHtml}${renderFoot()}</div>`;
         }
-        return `<div class="mine${mediaHtml ? " has-media" : ""}${quoteCls}${pinCls}${ackCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}${mediaHtml}<div class="mine-bubble-row">${renderUserMsgBubbleHtml(parts, idTitleAttrs, e.id || eKey)}${cornerPawHtml}</div>${belowBarHtml}${replyJumpHtml}${inPlaceHtml}${renderFoot()}</div>`;
+        return `<div class="mine${mediaHtml ? " has-media" : ""}${quoteCls}${pinCls}${ackCls}${reactCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}${mediaHtml}<div class="mine-bubble-row">${renderUserMsgBubbleHtml(parts, idTitleAttrs, e.id || eKey)}${cornerPawHtml}</div>${belowBarHtml}${replyJumpHtml}${inPlaceHtml}${renderFoot()}</div>`;
       },
     };
   }

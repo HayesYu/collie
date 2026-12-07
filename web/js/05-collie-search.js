@@ -842,7 +842,8 @@
     const prevPinned = !!el.classList?.contains("is-pinned");
     const ms = item.msgState !== undefined ? item.msgState : (item.silentAck ? { kind: "silent_ack", entryId: item.entryId || "", reason: "", busy: false } : null);
     const wantSilentAck = ms?.kind === "silent_ack";
-    const wantMsgState = !!ms && ms.kind !== "silent_ack";
+    const wantReaction = !!(item.hasReaction || (ms && (ms.kind === "reaction" || (ms.kind === "silent_ack" && Array.isArray(ms.reactions) && ms.reactions.some((r) => !r.implicitSilentAck)))));
+    const wantMsgState = !!ms && ms.kind !== "silent_ack" && ms.kind !== "reaction";
     const curBar = el.querySelector?.(":scope > .mine-state-bar") || null;
     const curJump = el.querySelector?.(":scope > .mine-reply-jump") || null;
     const prevBelowBar = !!curBar;
@@ -856,7 +857,7 @@
     const quoteChanged = item.quoteSig !== undefined && el._collieQuoteSig !== item.quoteSig;
     const structuralLayoutDelta = prevPinned !== !!item.pinned || prevHasQuote !== hasQuote || prevBelowBar !== wantBelowBar || prevReplyJump !== wantReplyJump;
     if (structuralLayoutDelta && typeof onBeforeMutate === "function") onBeforeMutate();
-    const nextCls = `mine${hasMedia ? " has-media" : ""}${hasQuote ? " has-quote" : ""}${isMediaOnly ? " is-media-only" : ""}${item.pinned ? " is-pinned" : ""}${wantSilentAck ? " has-silent-ack" : ""}${wantMsgState ? " has-msg-state" : ""}`;
+    const nextCls = `mine${hasMedia ? " has-media" : ""}${hasQuote ? " has-quote" : ""}${isMediaOnly ? " is-media-only" : ""}${item.pinned ? " is-pinned" : ""}${wantSilentAck ? " has-silent-ack" : ""}${wantReaction ? " has-reaction" : ""}${wantMsgState ? " has-msg-state" : ""}`;
     if (el.className !== nextCls) el.className = nextCls;
     if (item.rootId) el.dataset.threadRoot = item.rootId;
     else delete el.dataset.threadRoot;
@@ -2624,8 +2625,24 @@
       if (superBusyHideTimer) { clearTimeout(superBusyHideTimer); superBusyHideTimer = 0; }
       superWorkingTurnActive = false;
       stopSuperWorkingRotate();
+      let flashText = tx("collie.silentAck.noted", "已记下");
+      let flashIconHtml = ICON_SILENT_PAW;
+      let flashReactKind = "ack";
+      const saIds = Array.isArray(r?.silent_ack?.entries) ? r.silent_ack.entries : [];
+      if (saIds.length && Array.isArray(allEntries)) {
+        const lastAckId = String(saIds[saIds.length - 1] || "");
+        const ackEntry = lastAckId ? allEntries.find((x) => x && x.id === lastAckId) : null;
+        const explicitCollie = ackEntry ? normalizeEntryReactions(ackEntry).find((x) => x.by === "collie") : null;
+        if (explicitCollie) {
+          flashReactKind = explicitCollie.kind;
+          flashIconHtml = reactionIconHtml(explicitCollie.kind);
+          flashText = explicitCollie.note || reactionShortLabel(explicitCollie.kind);
+        }
+      }
       superBusyShown = {
-        text: tx("collie.silentAck.noted", "已记下"),
+        text: flashText,
+        iconHtml: flashIconHtml,
+        reactKind: flashReactKind,
         cls: "working-row say is-ack-flash",
         rotating: false,
         phase: "silent-ack",

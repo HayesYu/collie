@@ -2567,6 +2567,9 @@ html.is-idle .working-row .wk-t {
 #v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw:not([data-closing])) > .msg-acts {
   padding-right: 34px;
 }
+#v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw.has-multi-reaction:not([data-closing])) > .msg-acts {
+  padding-right: 54px;
+}
 #v-collie .mine .msg-acts .t { margin: 0 10px 0 0; }
 #v-collie .mine:hover .msg-acts, #v-collie .mine .msg.show-time + .msg-acts, #v-collie .mine .msg-acts:focus-within { opacity: 1; visibility: visible; pointer-events: auto; }
 #v-collie .mine .msg.show-time ~ .msg-acts, #v-collie .mine:has(.msg.show-time) > .msg-acts { opacity: 1; visibility: visible; pointer-events: auto; }
@@ -11228,12 +11231,22 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
   flex: none;
   display: block;
 }
+.working-row.say.is-ack-flash .react-svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  color: var(--fg-2);
+  flex: none;
+  display: block;
+}
 .working-row.say.is-ack-leaving {
   opacity: 0;
   pointer-events: none;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .working-row.say.is-ack-flash .ack-paw {
+  .working-row.say.is-ack-flash .ack-paw,
+  .working-row.say.is-ack-flash .react-svg {
     animation: cm-ack-pop 220ms ease backwards;
   }
   .working-row.say.is-ack-leaving {
@@ -11276,6 +11289,7 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
 }
 @media (prefers-reduced-motion: reduce) {
   .working-row.say.is-ack-flash .ack-paw,
+  .working-row.say.is-ack-flash .react-svg,
   .working-row.say.is-ack-leaving {
     animation: none;
     transition: none;
@@ -11283,7 +11297,8 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
 }
 @media (forced-colors: active) {
   .working-row.say.is-ack-flash .wk-t,
-  .working-row.say.is-ack-flash .ack-paw { color: CanvasText; background: none; }
+  .working-row.say.is-ack-flash .ack-paw,
+  .working-row.say.is-ack-flash .react-svg { color: CanvasText; background: none; }
 }
 
 /* markdown tables */
@@ -16636,6 +16651,7 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
 /* User bubble bottom-right absolute paw (0px flow height) & topic drawer inline paw */
 .silent-ack-slot.is-corner-paw {
   --paw-rest-op: .38;
+  --react-rest-op: .52;
   position: absolute;
   top: calc(100% + 8px);
   right: 4px;
@@ -16649,8 +16665,16 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   margin: 0;
   padding: 0;
 }
+.silent-ack-slot.is-corner-paw.has-reaction {
+  top: calc(100% + 7px);
+  width: auto;
+  min-width: 14px;
+  height: 14px;
+  gap: 6px;
+}
 .silent-ack-slot.is-td-inline {
   --paw-rest-op: .38;
+  --react-rest-op: .52;
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -16663,17 +16687,26 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   margin: 0;
   padding: 0;
 }
+.silent-ack-slot.is-td-inline.has-reaction {
+  width: auto;
+  min-width: 14px;
+  height: 14px;
+  gap: 5px;
+}
 :root[data-theme="dark"] .silent-ack-slot {
   --paw-rest-op: .42;
+  --react-rest-op: .58;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .silent-ack-slot {
     --paw-rest-op: .42;
+    --react-rest-op: .58;
   }
 }
 @media (prefers-contrast: more) {
   .silent-ack-slot {
     --paw-rest-op: .68;
+    --react-rest-op: .80;
   }
 }
 .silent-ack-slot:is(.is-corner-paw, .is-td-inline)[data-closing] {
@@ -16758,6 +16791,49 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
 .silent-ack-slot.is-td-inline .silent-ack .ack-paw {
   width: 12px;
   height: 12px;
+}
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .silent-ack.react-stamp {
+  -webkit-appearance: none;
+  appearance: none;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  opacity: var(--react-rest-op, .52);
+}
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack.is-react-ack {
+  width: 12px;
+  height: 12px;
+  opacity: var(--paw-rest-op, .38);
+}
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack:hover,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack:focus-visible,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack.is-revealed,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction:hover .silent-ack,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction:focus-within .silent-ack,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction.is-revealed .silent-ack {
+  opacity: .84;
+  color: var(--fg);
+}
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack.is-react-ack:hover,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack.is-react-ack:focus-visible,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack.is-react-ack.is-revealed,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction:hover .silent-ack.is-react-ack,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction:focus-within .silent-ack.is-react-ack,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction.is-revealed .silent-ack.is-react-ack {
+  opacity: .72;
+  color: var(--fg-2);
+}
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .silent-ack .react-svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  flex: none;
+  display: block;
 }
 .silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop {
   position: absolute;
@@ -16861,6 +16937,9 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
 }
 #v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw:not([data-closing])) > .mine-state-bar {
   padding-right: 20px;
+}
+#v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw.has-multi-reaction:not([data-closing])) > .mine-state-bar {
+  padding-right: 40px;
 }
 .td-content > .mine-state-bar {
   margin-top: 4px;
@@ -17053,7 +17132,7 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   from { opacity: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .silent-ack, .silent-ack .ack-paw, .silent-ack .ack-reveal-txt,
+  .silent-ack, .silent-ack .ack-paw, .silent-ack .react-svg, .silent-ack .ack-reveal-txt,
   .silent-ack-slot .ack-ask-wrap,
   .silent-ack-slot:is(.is-corner-paw, .is-td-inline),
   .msg-state .ms-paw,
@@ -17084,6 +17163,7 @@ html.is-idle .inplace-receipt .rr-ico {
   .msg-state.is-missed { color: Highlight; }
   .msg-state .ms-paw,
   .silent-ack .ack-paw { fill: CanvasText; opacity: 1; }
+  .silent-ack .react-svg { stroke: CanvasText; opacity: 1; }
   .silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop {
     background: Canvas;
     color: CanvasText;

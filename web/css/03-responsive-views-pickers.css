@@ -2528,12 +2528,22 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
   flex: none;
   display: block;
 }
+.working-row.say.is-ack-flash .react-svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  color: var(--fg-2);
+  flex: none;
+  display: block;
+}
 .working-row.say.is-ack-leaving {
   opacity: 0;
   pointer-events: none;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .working-row.say.is-ack-flash .ack-paw {
+  .working-row.say.is-ack-flash .ack-paw,
+  .working-row.say.is-ack-flash .react-svg {
     animation: cm-ack-pop 220ms ease backwards;
   }
   .working-row.say.is-ack-leaving {
@@ -2576,6 +2586,7 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
 }
 @media (prefers-reduced-motion: reduce) {
   .working-row.say.is-ack-flash .ack-paw,
+  .working-row.say.is-ack-flash .react-svg,
   .working-row.say.is-ack-leaving {
     animation: none;
     transition: none;
@@ -2583,7 +2594,8 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
 }
 @media (forced-colors: active) {
   .working-row.say.is-ack-flash .wk-t,
-  .working-row.say.is-ack-flash .ack-paw { color: CanvasText; background: none; }
+  .working-row.say.is-ack-flash .ack-paw,
+  .working-row.say.is-ack-flash .react-svg { color: CanvasText; background: none; }
 }
 
 /* markdown tables */

@@ -10839,6 +10839,91 @@
   const ICON_SILENT_PAW = `<svg class="ack-paw" viewBox="0 0 24 24" aria-hidden="true">${PAW_SVG_INNER}</svg>`;
   const ICON_MSG_PAW = `<svg class="ms-paw" viewBox="0 0 24 24" aria-hidden="true">${PAW_SVG_INNER}</svg>`;
   const ICON_MSG_PAW_BREATH = `<svg class="ms-paw is-breathing" viewBox="0 0 24 24" aria-hidden="true">${PAW_SVG_INNER}</svg>`;
+  // Scheme B Border Collie hand-drawn monochrome line-art SVGs (14px simplified
+  // erect ears & sparkle, pure currentColor, zero OS native emoji).
+  // "ack" unifies directly onto Collie's signature monochrome paw (ICON_SILENT_PAW).
+  const REACTION_SVG = {
+    watching: `<svg class="react-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.4 10.9 2.15 6.25C2.7 4.2 3.85 3.2 5.05 2.95l1.2 6.05c1.1-.45 2.4-.45 3.5 0l1.2-6.05c1.2.25 2.35 1.25 2.9 3.3L12.6 10.9"/><circle cx="6.2" cy="12" r=".95" fill="currentColor" stroke="none"/><circle cx="9.8" cy="12" r=".95" fill="currentColor" stroke="none"/></svg>`,
+    ack: ICON_SILENT_PAW,
+    noted: `<svg class="react-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.35 8.85 5.4 11.9 12.75 4.35"/><path d="M9.4 4.35h3.35V7.7"/></svg>`,
+    approved: `<svg class="react-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.75 13.15c.6-2.95 2.25-5.05 5.1-6.45.8-.4 1.3-.95 1.6-1.7"/><path d="M11.6 2.15v3.7M9.75 4h3.7"/></svg>`,
+  };
+  function normalizeReactionKind(raw) {
+    const k = String(raw || "").trim().toLowerCase();
+    if (k === "watching" || k === "eyes" || k === "look" || k === "looking" || k === "listening") return "watching";
+    if (k === "ack" || k === "paw" || k === "ok" || k === "got_it" || k === "got-it" || k === "received" || k === "on_it" || k === "on-it") return "ack";
+    if (k === "noted" || k === "done" || k === "check" || k === "check_mark" || k === "forwarded" || k === "relayed") return "noted";
+    if (k === "approved" || k === "nod" || k === "spark" || k === "sparkle" || k === "agree" || k === "lgtm") return "approved";
+    return "";
+  }
+  function normalizeEntryReactions(entry) {
+    if (!entry || !Array.isArray(entry.reactions) || !entry.reactions.length) return [];
+    const byMap = new Map();
+    for (const r of entry.reactions) {
+      if (!r || typeof r !== "object") continue;
+      const kind = normalizeReactionKind(r.kind);
+      if (!kind) continue;
+      const by = String(r.by || "").trim().toLowerCase() === "you" ? "you" : "collie";
+      const note = typeof r.note === "string" ? r.note.replace(/\s+/g, " ").trim() : "";
+      byMap.set(by, { kind, by, note, implicitSilentAck: false });
+    }
+    const out = [];
+    if (byMap.has("collie")) out.push(byMap.get("collie"));
+    if (byMap.has("you")) out.push(byMap.get("you"));
+    return out;
+  }
+  function resolveUnifiedEntryReactions(entry, opts = null) {
+    const out = normalizeEntryReactions(entry);
+    const silentAck = !!(entry?.silent_ack && !opts?.suppressSilentAck);
+    if (silentAck) {
+      const collieIdx = out.findIndex((r) => r.by === "collie");
+      if (collieIdx >= 0) {
+        out[collieIdx] = { ...out[collieIdx], canAskReply: true };
+      } else {
+        out.unshift({ kind: "ack", by: "collie", note: "", implicitSilentAck: true, canAskReply: true });
+      }
+    }
+    return out;
+  }
+  function reactionIconHtml(kind) {
+    return REACTION_SVG[normalizeReactionKind(kind)] || ICON_SILENT_PAW;
+  }
+  function reactionShortLabel(kind) {
+    const k = normalizeReactionKind(kind);
+    if (k === "watching") return tx("collie.react.watching", "在看");
+    if (k === "noted") return tx("collie.react.noted", "已转达");
+    if (k === "approved") return tx("collie.react.approved", "拍板收到");
+    return tx("collie.react.ack", "收到");
+  }
+  function reactionDefaultLabel(kind) {
+    const k = normalizeReactionKind(kind);
+    if (k === "watching") return tx("collie.react.watchingDefault", "在看 · 排查中");
+    if (k === "noted") return tx("collie.react.notedDefault", "已记下 · 已转达");
+    if (k === "approved") return tx("collie.react.approvedDefault", "赞同 · 拍板收到");
+    return tx("collie.react.ackDefault", "收到 · 已接手");
+  }
+  function reactionAriaBase(kind) {
+    const k = normalizeReactionKind(kind);
+    if (k === "watching") return tx("collie.react.watchingAria", "Collie 正在看这条消息");
+    if (k === "noted") return tx("collie.react.notedAria", "Collie 已记下并转达");
+    if (k === "approved") return tx("collie.react.approvedAria", "Collie 表示赞同");
+    return tx("collie.react.ackAria", "Collie 已收到");
+  }
+  function reactionDisplayCopy(r) {
+    if (!r || r.implicitSilentAck) {
+      const noted = tx("collie.silentAck.noted", "已记下");
+      const aria = tx("collie.silentAck.aria", "Collie 已静默记下");
+      return { text: noted, title: noted, aria };
+    }
+    const text = r.note || reactionDefaultLabel(r.kind);
+    const baseAria = reactionAriaBase(r.kind);
+    const aria = r.note ? `${baseAria}：${r.note}` : baseAria;
+    return { text, title: text, aria };
+  }
+  function reactionsSig(reactions) {
+    if (!Array.isArray(reactions) || !reactions.length) return "";
+    return reactions.map((r) => `${r.kind}:${r.by}:${r.implicitSilentAck ? 1 : 0}:${r.canAskReply ? 1 : 0}:${r.note || ""}`).join("|");
+  }
   function renderSilentAckSlotHtml(entryId = "", opts = null) {
     const noted = tx("collie.silentAck.noted", "已记下");
     const aria = tx("collie.silentAck.aria", "Collie 已静默记下");
@@ -10937,29 +11022,43 @@
         };
       }
     }
-    if (entry.silent_ack && !opts?.suppressSilentAck) {
+    const reactions = resolveUnifiedEntryReactions(entry, opts);
+    if (reactions.length > 0) {
+      if (entry.silent_ack && !opts?.suppressSilentAck) {
+        return {
+          kind: "silent_ack",
+          entryId: id,
+          reason: "",
+          busy: msgActionInFlight.has("ask:" + id),
+          reactions,
+        };
+      }
       return {
-        kind: "silent_ack",
+        kind: "reaction",
         entryId: id,
         reason: "",
-        busy: msgActionInFlight.has("ask:" + id),
+        busy: false,
+        reactions,
       };
     }
     return null;
   }
   function msgStateSlotSig(ms) {
     if (!ms) return "";
-    return `${curLang()}:${ms.kind}:${ms.entryId || ""}:${ms.reason || ""}:${ms.busy ? 1 : 0}`;
+    const rSig = reactionsSig(ms.reactions);
+    return `${curLang()}:${ms.kind}:${ms.entryId || ""}:${ms.reason || ""}:${ms.busy ? 1 : 0}${rSig ? ":" + rSig : ""}`;
   }
   function userHasLeftPaw(ms) {
-    return !!(ms && (ms.kind === "queued" || ms.kind === "processing" || ms.kind === "silent_ack"));
+    return !!(ms && (ms.kind === "queued" || ms.kind === "processing" || ms.kind === "silent_ack" || ms.kind === "reaction"));
   }
   function userHasBelowStateBar(ms) {
     return !!(ms && (ms.kind === "missed" || (ms.kind === "queued" && ms.reason === "paused")));
   }
   function userLeftPawSig(ms) {
     if (!userHasLeftPaw(ms)) return "";
-    if (ms.kind === "silent_ack") return `${curLang()}:silent_ack:${ms.entryId || ""}:${ms.busy ? 1 : 0}`;
+    if (ms.kind === "silent_ack" || ms.kind === "reaction") {
+      return `${curLang()}:${ms.kind}:${ms.entryId || ""}:${ms.busy ? 1 : 0}:${reactionsSig(ms.reactions)}`;
+    }
     return `${curLang()}:${ms.kind}:${ms.reason || ""}`;
   }
   function userBelowBarSig(ms) {
@@ -11033,17 +11132,35 @@
     if (!userHasLeftPaw(ms)) return "";
     const varCls = opts?.variant === "drawer" ? "is-td-inline" : "is-corner-paw";
     const id = ms.entryId || "";
-    if (ms.kind === "silent_ack") {
-      const noted = tx("collie.silentAck.noted", "已记下");
-      const aria = tx("collie.silentAck.aria", "Collie 已静默记下");
+    if (ms.kind === "silent_ack" || ms.kind === "reaction") {
+      const reactions = Array.isArray(ms.reactions) && ms.reactions.length
+        ? ms.reactions
+        : (ms.kind === "silent_ack" ? [{ kind: "ack", by: "collie", note: "", implicitSilentAck: true, canAskReply: true }] : []);
+      if (!reactions.length) return "";
+      const isPureImplicit = reactions.length === 1 && !!reactions[0].implicitSilentAck;
+      const hasAskReply = ms.kind === "silent_ack" && !!id;
       const enterAttr = opts?.entering ? ' data-ack-enter="1"' : "";
       const idAttr = id ? ` data-silent-ack="${esc(id)}"` : "";
       const askLbl = ms.busy ? tx("collie.silentAck.asking", "已提醒…") : tx("collie.silentAck.askReply", "让它回一句");
-      const askHtml = id
+      const askHtml = hasAskReply
         ? `<span class="ms-sep ack-ask-sep" aria-hidden="true">·</span><button type="button" class="ms-act ack-ask-btn" data-msg-ask-reply="${esc(id)}" tabindex="-1"${ms.busy ? " disabled" : ""}>${esc(askLbl)}</button>`
         : "";
-      const popHtml = `<span class="mine-ack-pop" role="group" aria-label="${esc(aria)}"><span class="ack-reveal-txt">${esc(noted)}</span>${askHtml}</span>`;
-      return `<div class="silent-ack-slot ${varCls}${id ? " has-ask-reply" : ""}" data-msg-state="silent_ack"><button type="button" class="silent-ack"${idAttr}${enterAttr} title="${esc(noted)}" aria-label="${esc(aria)}" aria-expanded="false">${ICON_SILENT_PAW}</button>${popHtml}</div>`;
+      if (isPureImplicit) {
+        const copy = reactionDisplayCopy(reactions[0]);
+        const popHtml = `<span class="mine-ack-pop" role="group" aria-label="${esc(copy.aria)}"><span class="ack-reveal-txt">${esc(copy.text)}</span>${askHtml}</span>`;
+        return `<div class="silent-ack-slot ${varCls}${hasAskReply ? " has-ask-reply" : ""}" data-msg-state="silent_ack" data-reaction="ack"><button type="button" class="silent-ack react-stamp is-react-ack"${idAttr}${enterAttr} data-reaction="ack" data-reaction-by="collie" title="${esc(copy.title)}" aria-label="${esc(copy.aria)}" aria-expanded="false">${ICON_SILENT_PAW}</button>${popHtml}</div>`;
+      }
+      const primary = reactions[0];
+      const copies = reactions.map((r) => reactionDisplayCopy(r));
+      const popText = copies.map((c) => c.text).join(" · ");
+      const popAria = copies.map((c) => c.aria).join(" · ");
+      const multiCls = reactions.length > 1 ? " has-multi-reaction" : "";
+      const btnsHtml = reactions.map((r, i) => {
+        const c = copies[i];
+        return `<button type="button" class="silent-ack react-stamp is-react-${esc(r.kind)}"${idAttr}${enterAttr} data-reaction="${esc(r.kind)}" data-reaction-by="${esc(r.by)}" title="${esc(c.title)}" aria-label="${esc(c.aria)}" aria-expanded="false">${reactionIconHtml(r.kind)}</button>`;
+      }).join("");
+      const popHtml = `<span class="mine-ack-pop" role="group" aria-label="${esc(popAria)}"><span class="ack-reveal-txt">${esc(popText)}</span>${askHtml}</span>`;
+      return `<div class="silent-ack-slot ${varCls} has-reaction${multiCls}${hasAskReply ? " has-ask-reply" : ""}" data-msg-state="${esc(ms.kind)}" data-reaction="${esc(primary.kind)}">${btnsHtml}${popHtml}</div>`;
     }
     if (ms.kind === "queued") {
       const reason = ms.reason || "";
@@ -11118,20 +11235,35 @@
         curSlot.removeAttribute?.("data-closing");
         curSlot.removeAttribute?.("aria-hidden");
       }
-      if (ms.kind === "silent_ack") {
-        const ackBtn = curSlot.querySelector?.(".silent-ack");
+      if (ms.kind === "silent_ack" || ms.kind === "reaction") {
+        const reactions = Array.isArray(ms.reactions) && ms.reactions.length
+          ? ms.reactions
+          : (ms.kind === "silent_ack" ? [{ kind: "ack", by: "collie", note: "", implicitSilentAck: true, canAskReply: true }] : []);
+        const isPureImplicit = reactions.length === 1 && !!reactions[0].implicitSilentAck;
+        const wantHasReaction = !isPureImplicit;
+        const curHasReaction = !!curSlot.classList?.contains?.("has-reaction");
+        const curBtns = curSlot.querySelectorAll?.("button.silent-ack") || [];
+        const sameShape = curHasReaction === wantHasReaction
+          && curBtns.length === reactions.length
+          && curSlot.dataset?.msgState === ms.kind
+          && reactions.every((r, i) => (curBtns[i]?.dataset?.reaction || "ack") === r.kind && (curBtns[i]?.dataset?.reactionBy || "collie") === r.by);
         const pop = curSlot.querySelector?.(".mine-ack-pop");
-        if (ackBtn && pop) {
-          if (ms.entryId && ackBtn.dataset) ackBtn.dataset.silentAck = ms.entryId;
-          const noted = tx("collie.silentAck.noted", "已记下");
-          const aria = tx("collie.silentAck.aria", "Collie 已静默记下");
-          if (ackBtn.title !== noted) ackBtn.title = noted;
-          if (ackBtn.getAttribute?.("aria-label") !== aria) ackBtn.setAttribute?.("aria-label", aria);
-          if (pop.getAttribute?.("aria-label") !== aria) pop.setAttribute?.("aria-label", aria);
+        if (sameShape && pop) {
+          const copies = reactions.map((r) => reactionDisplayCopy(r));
+          for (let i = 0; i < reactions.length; i++) {
+            const btn = curBtns[i], c = copies[i];
+            if (ms.entryId && btn.dataset) btn.dataset.silentAck = ms.entryId;
+            if (btn.title !== c.title) btn.title = c.title;
+            if (btn.getAttribute?.("aria-label") !== c.aria) btn.setAttribute?.("aria-label", c.aria);
+          }
+          const popText = copies.map((c) => c.text).join(" · ");
+          const popAria = copies.map((c) => c.aria).join(" · ");
+          if (pop.getAttribute?.("aria-label") !== popAria) pop.setAttribute?.("aria-label", popAria);
           const txt = pop.querySelector?.(".ack-reveal-txt");
-          if (txt && txt.textContent !== noted) txt.textContent = noted;
+          if (txt && txt.textContent !== popText) txt.textContent = popText;
+          const wantAsk = ms.kind === "silent_ack" && !!ms.entryId;
           const askBtn = pop.querySelector?.(".ack-ask-btn");
-          if (askBtn && ms.entryId) {
+          if (wantAsk && askBtn) {
             if (askBtn.dataset) askBtn.dataset.msgAskReply = ms.entryId;
             const askLbl = ms.busy ? tx("collie.silentAck.asking", "已提醒…") : tx("collie.silentAck.askReply", "让它回一句");
             if (askBtn.textContent !== askLbl) askBtn.textContent = askLbl;
@@ -11139,7 +11271,7 @@
             curSlot._msSig = nextSig;
             return { layoutChanged: false };
           }
-          if (!ms.entryId && !askBtn) {
+          if (!wantAsk && !askBtn) {
             curSlot._msSig = nextSig;
             return { layoutChanged: false };
           }
@@ -11173,14 +11305,14 @@
     }
     const hadCurSlot = !!(curSlot && curSlot.parentNode === hostEl);
     let prevPawOpacity = "";
-    if (hadCurSlot && (ms.kind === "silent_ack" || ms.kind === "queued") && !prefersReducedMotion() && !document.hidden && typeof getComputedStyle === "function") {
+    if (hadCurSlot && (ms.kind === "silent_ack" || ms.kind === "reaction" || ms.kind === "queued") && !prefersReducedMotion() && !document.hidden && typeof getComputedStyle === "function") {
       const prevVisual = curSlot.querySelector?.("svg.ms-paw") || curSlot.querySelector?.(".silent-ack");
       if (prevVisual) {
         const op = parseFloat(getComputedStyle(prevVisual)?.opacity);
         if (Number.isFinite(op)) prevPawOpacity = String(op);
       }
     }
-    const entering = !hadCurSlot && ms.kind === "silent_ack" && typeof isSilentAckEntering === "function" && isSilentAckEntering(ms.entryId || "");
+    const entering = !hadCurSlot && (ms.kind === "silent_ack" || ms.kind === "reaction") && typeof isSilentAckEntering === "function" && isSilentAckEntering(ms.entryId || "");
     const nextEl = parseSuperNode(renderUserLeftPawSlotHtml(ms, { entering, variant: opts?.variant }));
     if (!nextEl) return { layoutChanged: false };
     if (!hadCurSlot && !entering) nextEl.setAttribute?.("data-paw-enter", "1");
@@ -11188,7 +11320,7 @@
     if (hadCurSlot) {
       hostEl.replaceChild(nextEl, curSlot);
       if (prevPawOpacity) {
-        const nextVisual = ms.kind === "silent_ack"
+        const nextVisual = (ms.kind === "silent_ack" || ms.kind === "reaction")
           ? nextEl.querySelector?.(".silent-ack")
           : nextEl.querySelector?.("svg.ms-paw");
         if (nextVisual && nextVisual.style) {
@@ -12638,6 +12770,14 @@
       if (e.claps) h = Math.imul(h ^ (((Number(e.claps) || 0) * 2654435761) >>> 0), 16777619);
       if (e.downvoted) h = Math.imul(h ^ 61, 16777619);
       if (e.silent_ack) h = Math.imul(h ^ 67, 16777619);
+      if (Array.isArray(e.reactions) && e.reactions.length) {
+        h = Math.imul(h ^ 71, 16777619);
+        for (let ri = 0; ri < e.reactions.length; ri++) {
+          const rx = e.reactions[ri];
+          if (!rx || typeof rx !== "object") continue;
+          h = fnvHashStr(h, `${rx.kind || ""}:${rx.by || ""}:${rx.note || ""}`);
+        }
+      }
       if (e.pick) {
         h = fnvHashStr(h, e.pick.state || "");
         h = fnvHashStr(h, e.pick.text || "");
@@ -15926,7 +16066,8 @@
     const prevPinned = !!el.classList?.contains("is-pinned");
     const ms = item.msgState !== undefined ? item.msgState : (item.silentAck ? { kind: "silent_ack", entryId: item.entryId || "", reason: "", busy: false } : null);
     const wantSilentAck = ms?.kind === "silent_ack";
-    const wantMsgState = !!ms && ms.kind !== "silent_ack";
+    const wantReaction = !!(item.hasReaction || (ms && (ms.kind === "reaction" || (ms.kind === "silent_ack" && Array.isArray(ms.reactions) && ms.reactions.some((r) => !r.implicitSilentAck)))));
+    const wantMsgState = !!ms && ms.kind !== "silent_ack" && ms.kind !== "reaction";
     const curBar = el.querySelector?.(":scope > .mine-state-bar") || null;
     const curJump = el.querySelector?.(":scope > .mine-reply-jump") || null;
     const prevBelowBar = !!curBar;
@@ -15940,7 +16081,7 @@
     const quoteChanged = item.quoteSig !== undefined && el._collieQuoteSig !== item.quoteSig;
     const structuralLayoutDelta = prevPinned !== !!item.pinned || prevHasQuote !== hasQuote || prevBelowBar !== wantBelowBar || prevReplyJump !== wantReplyJump;
     if (structuralLayoutDelta && typeof onBeforeMutate === "function") onBeforeMutate();
-    const nextCls = `mine${hasMedia ? " has-media" : ""}${hasQuote ? " has-quote" : ""}${isMediaOnly ? " is-media-only" : ""}${item.pinned ? " is-pinned" : ""}${wantSilentAck ? " has-silent-ack" : ""}${wantMsgState ? " has-msg-state" : ""}`;
+    const nextCls = `mine${hasMedia ? " has-media" : ""}${hasQuote ? " has-quote" : ""}${isMediaOnly ? " is-media-only" : ""}${item.pinned ? " is-pinned" : ""}${wantSilentAck ? " has-silent-ack" : ""}${wantReaction ? " has-reaction" : ""}${wantMsgState ? " has-msg-state" : ""}`;
     if (el.className !== nextCls) el.className = nextCls;
     if (item.rootId) el.dataset.threadRoot = item.rootId;
     else delete el.dataset.threadRoot;
@@ -17708,8 +17849,24 @@
       if (superBusyHideTimer) { clearTimeout(superBusyHideTimer); superBusyHideTimer = 0; }
       superWorkingTurnActive = false;
       stopSuperWorkingRotate();
+      let flashText = tx("collie.silentAck.noted", "已记下");
+      let flashIconHtml = ICON_SILENT_PAW;
+      let flashReactKind = "ack";
+      const saIds = Array.isArray(r?.silent_ack?.entries) ? r.silent_ack.entries : [];
+      if (saIds.length && Array.isArray(allEntries)) {
+        const lastAckId = String(saIds[saIds.length - 1] || "");
+        const ackEntry = lastAckId ? allEntries.find((x) => x && x.id === lastAckId) : null;
+        const explicitCollie = ackEntry ? normalizeEntryReactions(ackEntry).find((x) => x.by === "collie") : null;
+        if (explicitCollie) {
+          flashReactKind = explicitCollie.kind;
+          flashIconHtml = reactionIconHtml(explicitCollie.kind);
+          flashText = explicitCollie.note || reactionShortLabel(explicitCollie.kind);
+        }
+      }
       superBusyShown = {
-        text: tx("collie.silentAck.noted", "已记下"),
+        text: flashText,
+        iconHtml: flashIconHtml,
+        reactKind: flashReactKind,
         cls: "working-row say is-ack-flash",
         rotating: false,
         phase: "silent-ack",
@@ -18938,12 +19095,16 @@
       }
       const syncSilentAckPaw = (wrapEl) => {
         if (!wrapEl) return;
-        const curPaw = wrapEl.querySelector?.(".ack-paw");
+        const curPaw = wrapEl.querySelector?.(".ack-paw, .react-svg");
         if (isSilentAckFlash) {
-          if (!curPaw) {
-            const pawNode = parseSuperNode(ICON_SILENT_PAW);
+          const wantIconHtml = busyInfo.iconHtml || ICON_SILENT_PAW;
+          const wantKind = busyInfo.reactKind || "ack";
+          if (!curPaw || curPaw.dataset?.wkReact !== wantKind) {
+            if (curPaw && curPaw.parentNode === wrapEl) wrapEl.removeChild(curPaw);
+            const pawNode = parseSuperNode(wantIconHtml);
             const textNode = wrapEl.querySelector?.(".wk-t");
             if (pawNode) {
+              if (pawNode.dataset) pawNode.dataset.wkReact = wantKind;
               if (textNode && textNode.parentNode === wrapEl) wrapEl.insertBefore(pawNode, textNode);
               else wrapEl.insertBefore(pawNode, wrapEl.firstElementChild || null);
             }
@@ -19003,7 +19164,8 @@
           }
         } else {
           wk._swapTargetText = "";
-          wk.innerHTML = `<span class="avatar">${collieAvatarImgHTML()}</span><span class="wk-wrap">${isSilentAckFlash ? ICON_SILENT_PAW : ""}<span class="wk-t">${esc(busy)}</span></span>`;
+          const flashIconHtml = isSilentAckFlash ? (busyInfo.iconHtml || ICON_SILENT_PAW) : "";
+          wk.innerHTML = `<span class="avatar">${collieAvatarImgHTML()}</span><span class="wk-wrap">${flashIconHtml}<span class="wk-t">${esc(busy)}</span></span>`;
         }
       }
       if (!ctx.wasWorking) {
@@ -19393,8 +19555,9 @@
     const ms = resolveEntryMicroState(e, st.msgCtx);
     const msSig = msgStateSlotSig(ms);
     const isSilentAck = ms?.kind === "silent_ack";
-    const isMsgState = !!ms && ms.kind !== "silent_ack";
-    const replyJump = !ms && e.id && st.crossFloorReplies ? (st.crossFloorReplies.get(e.id) || null) : null;
+    const hasReaction = !!(ms && (ms.kind === "reaction" || (ms.kind === "silent_ack" && Array.isArray(ms.reactions) && ms.reactions.some((r) => !r.implicitSilentAck))));
+    const isMsgState = !!ms && ms.kind !== "silent_ack" && ms.kind !== "reaction";
+    const replyJump = (!ms || ms.kind === "reaction") && e.id && st.crossFloorReplies ? (st.crossFloorReplies.get(e.id) || null) : null;
     const rjSig = replyJumpSig(replyJump);
     const msgSig = `u:${curLang()}:${srcSig}|${inPlaceHtml}${vidVerSig}|${e.text || ""}`;
     const sig = `u|${e.id || ""}|${at}|${isPinned ? 1 : 0}|ms:${msSig}|rj:${rjSig}|${eRoot}|${st.curDayStamp}|q:${qSig}|${msgSig}`;
@@ -19412,6 +19575,7 @@
       entryId: e.id || "",
       pinned: isPinned,
       silentAck: isSilentAck,
+      hasReaction,
       msgState: ms,
       replyJump,
       rootId: eRoot,
@@ -19428,14 +19592,15 @@
         const quoteCls = quoteHtml ? " has-quote" : "";
         const pinCls = isPinned ? " is-pinned" : "";
         const ackCls = isSilentAck ? " has-silent-ack" : "";
+        const reactCls = hasReaction ? " has-reaction" : "";
         const msCls = isMsgState ? " has-msg-state" : "";
-        const cornerPawHtml = ms ? renderUserLeftPawSlotHtml(ms, { entering: isSilentAck && isSilentAckEntering(e.id || "") }) : "";
+        const cornerPawHtml = ms ? renderUserLeftPawSlotHtml(ms, { entering: (isSilentAck || hasReaction) && isSilentAckEntering(e.id || "") }) : "";
         const belowBarHtml = ms ? renderUserBelowStateBarHtml(ms) : "";
         const replyJumpHtml = replyJump ? renderUserReplyJumpHtml(replyJump) : "";
         if (mediaHtml && !parts.hasBubbleContent) {
-          return `<div class="mine is-media-only${quoteCls}${pinCls}${ackCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}<div class="mine-bubble-row"><div class="msg user is-media-only" ${idTitleAttrs}>${mediaHtml}</div>${cornerPawHtml}</div>${belowBarHtml}${replyJumpHtml}${inPlaceHtml}${renderFoot()}</div>`;
+          return `<div class="mine is-media-only${quoteCls}${pinCls}${ackCls}${reactCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}<div class="mine-bubble-row"><div class="msg user is-media-only" ${idTitleAttrs}>${mediaHtml}</div>${cornerPawHtml}</div>${belowBarHtml}${replyJumpHtml}${inPlaceHtml}${renderFoot()}</div>`;
         }
-        return `<div class="mine${mediaHtml ? " has-media" : ""}${quoteCls}${pinCls}${ackCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}${mediaHtml}<div class="mine-bubble-row">${renderUserMsgBubbleHtml(parts, idTitleAttrs, e.id || eKey)}${cornerPawHtml}</div>${belowBarHtml}${replyJumpHtml}${inPlaceHtml}${renderFoot()}</div>`;
+        return `<div class="mine${mediaHtml ? " has-media" : ""}${quoteCls}${pinCls}${ackCls}${reactCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}${mediaHtml}<div class="mine-bubble-row">${renderUserMsgBubbleHtml(parts, idTitleAttrs, e.id || eKey)}${cornerPawHtml}</div>${belowBarHtml}${replyJumpHtml}${inPlaceHtml}${renderFoot()}</div>`;
       },
     };
   }
@@ -21945,12 +22110,13 @@
     }
   });
   function collapseOpenSilentAcks(exceptBtn = null) {
+    const keepSlot = exceptBtn?.closest?.(".silent-ack-slot") || null;
     for (const openAck of document.querySelectorAll?.("button.silent-ack.is-revealed") || []) {
       if (openAck === exceptBtn) continue;
       openAck.classList.remove("is-revealed");
       openAck.setAttribute?.("aria-expanded", "false");
       const slot = openAck.closest?.(".silent-ack-slot");
-      if (slot) {
+      if (slot && slot !== keepSlot) {
         slot.classList.remove("is-revealed");
         const askBtn = slot.querySelector?.(".ack-ask-btn");
         if (askBtn) askBtn.setAttribute?.("tabindex", "-1");
@@ -22115,7 +22281,7 @@
     }
   });
   document.addEventListener("pointerover", (ev) => {
-    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-td-inline.has-ask-reply");
+    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-corner-paw.has-reaction, .silent-ack-slot.is-td-inline.has-ask-reply, .silent-ack-slot.is-td-inline.has-reaction");
     if (!slot) return;
     slot.classList?.remove?.("is-dismissed-hover");
     alignMineAckPop(slot);
@@ -22127,7 +22293,7 @@
     slot.classList?.remove?.("is-dismissed-hover");
   });
   document.addEventListener("focusin", (ev) => {
-    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-td-inline.has-ask-reply");
+    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-corner-paw.has-reaction, .silent-ack-slot.is-td-inline.has-ask-reply, .silent-ack-slot.is-td-inline.has-reaction");
     if (slot) alignMineAckPop(slot);
   });
   document.addEventListener("keydown", (ev) => {
@@ -58615,7 +58781,9 @@
       const curBar = contentEl.querySelector?.(":scope > .mine-state-bar");
       patchUserBelowStateBarInPlace(contentEl, curBar, item.msgState, null);
       el.classList?.toggle?.("has-silent-ack", item.msgState?.kind === "silent_ack");
-      el.classList?.toggle?.("has-msg-state", !!item.msgState && item.msgState.kind !== "silent_ack");
+      const tdHasReact = !!(item.msgState && (item.msgState.kind === "reaction" || (item.msgState.kind === "silent_ack" && Array.isArray(item.msgState.reactions) && item.msgState.reactions.some((r) => !r.implicitSilentAck))));
+      el.classList?.toggle?.("has-reaction", tdHasReact);
+      el.classList?.toggle?.("has-msg-state", !!item.msgState && item.msgState.kind !== "silent_ack" && item.msgState.kind !== "reaction");
     }
     el._tdKey = item.key;
     el._tdSig = item.sig;
@@ -59049,14 +59217,15 @@
             const srcBadgeHtml = renderSourceBadgeHtml(m, "td-src-badge");
             const attachedWorkersHtml = m.role === "collie" ? renderAttachedWorkersHtml(attachedWorkers) : "";
             const optsHtml = m.role === "collie" ? renderOpts() : "";
-            const tdUserPawHtml = tdUserMs ? renderUserLeftPawSlotHtml(tdUserMs, { entering: tdUserMs.kind === "silent_ack" && isSilentAckEntering(m.id || ""), variant: "drawer" }) : "";
+            const tdUserPawHtml = tdUserMs ? renderUserLeftPawSlotHtml(tdUserMs, { entering: (tdUserMs.kind === "silent_ack" || tdUserMs.kind === "reaction") && isSilentAckEntering(m.id || ""), variant: "drawer" }) : "";
             const tdUserBarHtml = tdUserMs ? renderUserBelowStateBarHtml(tdUserMs) : "";
             const tdAckCls = tdUserMs?.kind === "silent_ack" ? " has-silent-ack" : "";
-            const tdMsCls = tdUserMs && tdUserMs.kind !== "silent_ack" ? " has-msg-state" : "";
+            const tdReactCls = tdUserMs && (tdUserMs.kind === "reaction" || (tdUserMs.kind === "silent_ack" && Array.isArray(tdUserMs.reactions) && tdUserMs.reactions.some((r) => !r.implicitSilentAck))) ? " has-reaction" : "";
+            const tdMsCls = tdUserMs && tdUserMs.kind !== "silent_ack" && tdUserMs.kind !== "reaction" ? " has-msg-state" : "";
             const bodyHtml = m.role === "user"
               ? `<div class="td-text td-user-text">${rootQuoteHtml}${userText(m.text)}</div>`
               : `<div class="td-text msg assistant">${rootQuoteHtml}${renderCollieBody(m.text, m.files, m.tone === "peer-note")}${artifactsHtml}${attachedWorkersHtml}${optsHtml}</div>`;
-            return `<article class="td-node${isBranch ? " is-branch" : ""}${tdAckCls}${tdMsCls}" data-td-id="${esc(k)}" data-entry-id="${esc(m.id || "")}">
+            return `<article class="td-node${isBranch ? " is-branch" : ""}${tdAckCls}${tdReactCls}${tdMsCls}" data-td-id="${esc(k)}" data-entry-id="${esc(m.id || "")}">
           ${branchBreakHtml}
           <div class="td-rail">${avHtml}</div>
           <div class="td-content">

@@ -615,7 +615,20 @@ for (const [label, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoC
 
   assert.ok(css.includes("-webkit-appearance: none;") && css.includes("-webkit-tap-highlight-color: transparent;"), label + " must apply WebKit/Safari first-class button reset");
   assert.ok(css.includes(".silent-ack-slot.is-corner-paw.has-multi-reaction:not([data-closing])) > .msg-acts {\n  padding-right: 54px;"), label + " multi-reaction slot must yield 54px right padding for .msg-acts");
+  assert.ok(css.includes(".silent-ack-slot.is-corner-paw:not([data-closing])) > .msg-acts::after {\n  content: \"\";\n  width: 1px;\n  height: 10px;"), label + " hover action bar must render subtle 1px x 10px vertical divider separating actions from reaction stamp");
   assert.ok(css.includes(".silent-ack .react-svg { color: CanvasText; stroke: CanvasText; opacity: 1; }"), label + " forced-colors must keep .react-svg stroke and fill dots visible in CanvasText");
+
+  // High-contrast inverted tooltip positioned cleanly below icon with zero border collision + semantic accent colors.
+  const popIdx = css.indexOf(".silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop,\n.silent-ack-slot.is-receipt-react .mine-ack-pop {");
+  assert.ok(popIdx >= 0, label + " must style unified high-contrast .mine-ack-pop across corner, drawer, and receipt slots");
+  const popBlk = css.slice(popIdx, css.indexOf("}", popIdx) + 1);
+  assert.ok(popBlk.includes("top: calc(100% + 7px);") && popBlk.includes("border: 0;") && popBlk.includes("color: var(--bg);"), label + " .mine-ack-pop must open cleanly below icon with borderless high-contrast inverted surface");
+  assert.ok(!popBlk.includes("border: 1px solid var(--line-2)"), label + " .mine-ack-pop must not draw gray border that collides with bubble edge");
+  assert.ok(css.includes(".silent-ack-slot.is-corner-paw .mine-ack-pop {\n  top: calc(100% + 8px);"), label + " corner-paw .mine-ack-pop must keep 8px clearance below icon");
+  assert.ok(css.includes(".silent-ack-slot.is-corner-paw .mine-ack-pop.is-pop-above {\n  top: auto;\n  bottom: calc(100% + 14px);"), label + " upward fallback on corner-paw must clear bubble bottom border");
+  assert.ok(css.includes(".silent-ack-slot.is-receipt-react {"), label + " must style .silent-ack-slot.is-receipt-react beside receipt capsules");
+  assert.ok(css.includes(".inplace-receipt-row {"), label + " must style .inplace-receipt-row flex wrapper for reacted in-place receipts");
+  assert.ok(css.includes(".silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack.is-react-approved,\n.silent-ack-slot.is-receipt-react.has-reaction .silent-ack.is-react-approved {\n  color: var(--ok-muted);"), label + " approved reaction must use distinct semantic accent color");
 }
 
 // ─── 2. Behavioral Node VM Regression Suite ───
@@ -867,15 +880,15 @@ function createEnv() {
       contains(other) { let cur = other; while (cur) { if (cur === el) return true; cur = cur.parentElement; } return false; },
       querySelector(sel) {
         if (sel.startsWith(":scope >")) {
-          const sub = sel.slice(":scope >".length).trim();
-          return el.children.find((ch) => matchesSimple(ch, sub)) || null;
+          const subs = sel.split(",").map((p) => p.trim().replace(/^:scope\s*>\s*/, "")).filter(Boolean);
+          return el.children.find((ch) => subs.some((s) => matchesSimple(ch, s))) || null;
         }
         return walk(el, (n) => matchesSimple(n, sel));
       },
       querySelectorAll(sel) {
         if (sel.startsWith(":scope >")) {
-          const sub = sel.slice(":scope >".length).trim();
-          return el.children.filter((ch) => matchesSimple(ch, sub));
+          const subs = sel.split(",").map((p) => p.trim().replace(/^:scope\s*>\s*/, "")).filter(Boolean);
+          return el.children.filter((ch) => subs.some((s) => matchesSimple(ch, s)));
         }
         return collect(el, (n) => matchesSimple(n, sel));
       },
@@ -1192,6 +1205,143 @@ function createEnv() {
   assert.equal(tdSlot.getAttribute("data-reaction"), "watching");
   assert.equal(tdSlot.querySelectorAll("button.silent-ack").length, 1, "topic drawer renders single unified stamp");
   assert.equal(tdSlot.querySelector(".ack-reveal-txt").textContent, "正在排查");
+}
+
+// Case 6: Collapsed receipts ("已选：..." decision pick, in-place custom decision reply, and "已回复：..." quoted reply) render trailing .is-receipt-react stamps with tap/Escape popover and live in-place patching.
+{
+  const E = createEnv();
+  E.T.setView("collie");
+  const box = E.getEl("#super-thread");
+
+  const decPicked = {
+    id: "d1", role: "collie", text: "是否立即执行方案 A？",
+    options: ["立即执行", "稍后再说"],
+    pick: { state: "picked", text: "立即执行", at: "2026-12-08T00:25:00Z" },
+    reactions: [{ kind: "approved", by: "collie", note: "已拍板开干" }],
+    at: "2026-12-08T00:24:00Z",
+  };
+  const decCustom = {
+    id: "d2", role: "collie", text: "配色要哪一版？",
+    options: ["墨黑", "深灰"],
+    pick: { state: "custom", text: "反色高对比更稳", in_place: true, at: "2026-12-08T00:26:00Z" },
+    at: "2026-12-08T00:25:30Z",
+  };
+  const decCustomReply = {
+    id: "u_d2", role: "user", text: "反色高对比更稳",
+    in_place: true,
+    re: { entry: "d2", who: "Collie", text: decCustom.text },
+    reactions: [{ kind: "watching", by: "collie", note: "正在按反色微浮标打磨" }],
+    at: "2026-12-08T00:26:00Z",
+  };
+  const plainCollie = {
+    id: "c1", role: "collie", text: "这是普通汇报。", at: "2026-12-08T00:26:30Z",
+  };
+  const inPlaceQuoted = {
+    id: "u_c1", role: "user", text: "这个》",
+    in_place: true,
+    re: { entry: "c1", who: "Collie", text: plainCollie.text },
+    reactions: [{ kind: "watching", by: "collie", note: "看到了，正在补回执胶囊表态" }],
+    at: "2026-12-08T00:26:45Z",
+  };
+  const plainUser = {
+    id: "u1", role: "user", text: "主会话里我的消息", at: "2026-12-08T00:27:00Z",
+  };
+  const inPlaceOnUser = {
+    id: "u_u1", role: "user", text: "顺手补一条",
+    in_place: true,
+    re: { entry: "u1", who: "你", text: plainUser.text },
+    reactions: [{ kind: "ack", by: "collie", note: "收到补充" }],
+    at: "2026-12-08T00:27:10Z",
+  };
+
+  E.T.applyLiveSuper({
+    router: { alive: true, status: "idle" },
+    entries: [decPicked, decCustom, decCustomReply, plainCollie, inPlaceQuoted, plainUser, inPlaceOnUser],
+    workers: [], pending: [], pinned: [],
+  });
+
+  // 6a) Decision picked ("已选：立即执行") renders .reply-receipt-wrap.has-reaction + trailing .is-receipt-react
+  const d1Msg = box.querySelector('.msg.assistant[data-id="d1"]');
+  const d1Wrap = d1Msg?.querySelector(".reply-receipt-wrap.has-reaction");
+  const d1Details = d1Wrap?.querySelector("details.reply-receipt");
+  const d1Slot = d1Wrap?.querySelector(".silent-ack-slot.is-receipt-react.has-reaction");
+  assert.ok(d1Wrap && d1Details && d1Slot, "picked decision card with reaction wraps details + trailing .is-receipt-react slot");
+  assert.equal(d1Slot.getAttribute("data-reaction"), "approved");
+  assert.equal(d1Slot.querySelector(".ack-reveal-txt")?.textContent, "已拍板开干");
+  assert.equal(d1Details.querySelectorAll(".rr-ico").length, 1, "original green leading paw inside summary stays intact");
+  assert.equal(d1Slot.querySelector("button.silent-ack")?.getAttribute("title"), null, "explicit reaction omits native title to avoid duplicate tooltip");
+
+  // Tap reveals popover, Escape dismisses cleanly
+  const d1Btn = d1Slot.querySelector("button.silent-ack");
+  E.clickEl(d1Btn);
+  assert.equal(d1Slot.classList.contains("is-revealed"), true, "tapping receipt reaction reveals popover");
+  assert.equal(d1Btn.getAttribute("aria-expanded"), "true");
+  E.keydown("Escape");
+  assert.equal(d1Slot.classList.contains("is-revealed"), false, "Escape dismisses receipt reaction popover");
+  assert.equal(d1Btn.getAttribute("aria-expanded"), "false");
+
+  // 6b) Decision in-place custom reply pulls reaction from hidden user entry u_d2 onto d2 receipt capsule!
+  const d2Wrap = box.querySelector('.msg.assistant[data-id="d2"] .reply-receipt-wrap.has-reaction');
+  const d2Slot = d2Wrap?.querySelector(".silent-ack-slot.is-receipt-react.has-reaction");
+  assert.ok(d2Slot, "in-place custom decision receipt surfaces reaction from hidden user entry");
+  assert.equal(d2Slot.getAttribute("data-reaction"), "watching");
+  assert.equal(d2Slot.querySelector(".ack-reveal-txt")?.textContent, "正在按反色微浮标打磨");
+
+  // 6c) Collapsed quoted reply ("已回复：这个》") renders .inplace-receipt-row.has-reaction with sibling .is-receipt-react (ZERO nested button inside button.inplace-receipt!)
+  const c1Msg = box.querySelector('.msg.assistant[data-id="c1"]');
+  const c1Row = c1Msg?.querySelector(".inplace-receipts > .inplace-receipt-row.has-reaction");
+  const c1Btn = c1Row?.querySelector("button.inplace-receipt[data-focus-msg='u_c1']");
+  const c1Slot = c1Row?.querySelector(".silent-ack-slot.is-receipt-react.has-reaction");
+  assert.ok(c1Row && c1Btn && c1Slot, "reacted in-place quoted reply wraps button + sibling .is-receipt-react slot");
+  assert.equal(c1Btn.querySelector("button"), null, "button.inplace-receipt must never contain nested button");
+  assert.equal(c1Slot.getAttribute("data-reaction"), "watching");
+  assert.equal(c1Slot.querySelector(".ack-reveal-txt")?.textContent, "看到了，正在补回执胶囊表态");
+
+  // 6d) Collapsed quoted reply under user message (.mine) also renders .inplace-receipt-row.has-reaction
+  const u1Mine = box.querySelector('.msg.user[data-id="u1"]')?.closest(".mine");
+  const u1Row = u1Mine?.querySelector(".inplace-receipts > .inplace-receipt-row.has-reaction");
+  const u1Slot = u1Row?.querySelector(".silent-ack-slot.is-receipt-react.has-reaction");
+  assert.ok(u1Row && u1Slot, "user-anchored in-place receipt renders trailing reaction");
+  assert.equal(u1Slot.getAttribute("data-reaction"), "ack");
+  assert.equal(u1Slot.querySelector(".ack-reveal-txt")?.textContent, "收到补充");
+
+  // 6e) Live SSE update on d1 (approved -> watching) and u_c1 (watching -> approved) patches cleanly in-place preserving <details> and button.inplace-receipt nodes!
+  d1Details.open = true;
+  E.T.applyLiveSuper({
+    router: { alive: true, status: "idle" },
+    entries: [
+      { ...decPicked, reactions: [{ kind: "watching", by: "collie", note: "跟进中" }] },
+      decCustom, decCustomReply, plainCollie,
+      { ...inPlaceQuoted, reactions: [{ kind: "approved", by: "collie", note: "已搞定" }] },
+      plainUser, inPlaceOnUser,
+    ],
+    workers: [], pending: [], pinned: [],
+  });
+  const d1DetailsAfter = box.querySelector('.msg.assistant[data-id="d1"] details.reply-receipt');
+  assert.equal(d1DetailsAfter, d1Details, "live reaction switch on decision receipt preserves exact <details> node");
+  assert.equal(d1DetailsAfter.open, true, "live reaction switch preserves <details open> state");
+  assert.equal(box.querySelector('.msg.assistant[data-id="d1"] .silent-ack-slot.is-receipt-react')?.getAttribute("data-reaction"), "watching");
+  assert.equal(box.querySelector('.msg.assistant[data-id="d1"] .silent-ack-slot.is-receipt-react .ack-reveal-txt')?.textContent, "跟进中");
+  const c1BtnAfter = box.querySelector('.msg.assistant[data-id="c1"] button.inplace-receipt[data-focus-msg="u_c1"]');
+  assert.equal(c1BtnAfter, c1Btn, "live reaction switch on in-place receipt preserves exact button.inplace-receipt node");
+  assert.equal(box.querySelector('.msg.assistant[data-id="c1"] .silent-ack-slot.is-receipt-react')?.getAttribute("data-reaction"), "approved");
+  assert.equal(box.querySelector('.msg.assistant[data-id="c1"] .silent-ack-slot.is-receipt-react .ack-reveal-txt')?.textContent, "已搞定");
+
+  // 6f) Clearing reaction restores bare details.reply-receipt (with open preserved!) and bare button.inplace-receipt
+  E.T.applyLiveSuper({
+    router: { alive: true, status: "idle" },
+    entries: [
+      { ...decPicked, reactions: [] },
+      decCustom, decCustomReply, plainCollie,
+      { ...inPlaceQuoted, reactions: [] },
+      plainUser, inPlaceOnUser,
+    ],
+    workers: [], pending: [], pinned: [],
+  });
+  assert.equal(box.querySelector('.msg.assistant[data-id="d1"] .reply-receipt-wrap'), null, "cleared decision reaction unwraps back to bare details.reply-receipt");
+  assert.equal(box.querySelector('.msg.assistant[data-id="d1"] details.reply-receipt')?.open, true, "unwrapping preserves details.open");
+  assert.equal(box.querySelector('.msg.assistant[data-id="c1"] .inplace-receipt-row'), null, "cleared in-place reaction unwraps back to bare button.inplace-receipt");
+  assert.ok(box.querySelector('.msg.assistant[data-id="c1"] .inplace-receipts > button.inplace-receipt[data-focus-msg="u_c1"]'), "bare button.inplace-receipt remains intact");
 }
 
 console.log("ALL_REACTION_VM_TESTS_OK");

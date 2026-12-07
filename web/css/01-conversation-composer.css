@@ -503,6 +503,16 @@
 #v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw.has-multi-reaction:not([data-closing])) > .msg-acts {
   padding-right: 54px;
 }
+#v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw:not([data-closing])) > .msg-acts::after {
+  content: "";
+  width: 1px;
+  height: 10px;
+  margin: 0;
+  background: var(--line-2);
+  opacity: .72;
+  flex: none;
+  pointer-events: none;
+}
 #v-collie .mine .msg-acts .t { margin: 0 10px 0 0; }
 #v-collie .mine:hover .msg-acts, #v-collie .mine .msg.show-time + .msg-acts, #v-collie .mine .msg-acts:focus-within { opacity: 1; visibility: visible; pointer-events: auto; }
 #v-collie .mine .msg.show-time ~ .msg-acts, #v-collie .mine:has(.msg.show-time) > .msg-acts { opacity: 1; visibility: visible; pointer-events: auto; }

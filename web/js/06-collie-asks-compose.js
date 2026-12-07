@@ -776,6 +776,7 @@
       ackBtn.setAttribute?.("aria-expanded", on ? "true" : "false");
       const slot = ackBtn.closest?.(".silent-ack-slot");
       if (slot) {
+        slot.classList.remove("is-dismissed-hover", "is-dismissed-focus");
         slot.classList.toggle("is-revealed", on);
         const slotAsk = slot.querySelector?.(".ack-ask-btn");
         if (slotAsk) slotAsk.setAttribute?.("tabindex", on ? "0" : "-1");
@@ -808,9 +809,11 @@
     }
   });
   document.addEventListener("pointerover", (ev) => {
-    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-corner-paw.has-reaction, .silent-ack-slot.is-td-inline.has-ask-reply, .silent-ack-slot.is-td-inline.has-reaction");
+    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-corner-paw.has-reaction, .silent-ack-slot.is-td-inline.has-ask-reply, .silent-ack-slot.is-td-inline.has-reaction, .silent-ack-slot.is-receipt-react.has-reaction");
     if (!slot) return;
-    slot.classList?.remove?.("is-dismissed-hover");
+    if (!ev.relatedTarget || typeof slot.contains !== "function" || !slot.contains(ev.relatedTarget)) {
+      slot.classList?.remove?.("is-dismissed-hover");
+    }
     alignMineAckPop(slot);
   });
   document.addEventListener("pointerout", (ev) => {
@@ -820,16 +823,26 @@
     slot.classList?.remove?.("is-dismissed-hover");
   });
   document.addEventListener("focusin", (ev) => {
-    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-corner-paw.has-reaction, .silent-ack-slot.is-td-inline.has-ask-reply, .silent-ack-slot.is-td-inline.has-reaction");
-    if (slot) alignMineAckPop(slot);
+    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-corner-paw.has-reaction, .silent-ack-slot.is-td-inline.has-ask-reply, .silent-ack-slot.is-td-inline.has-reaction, .silent-ack-slot.is-receipt-react.has-reaction");
+    if (!slot) return;
+    slot.classList?.remove?.("is-dismissed-focus");
+    alignMineAckPop(slot);
+  });
+  document.addEventListener("focusout", (ev) => {
+    const slot = ev.target?.closest?.(".silent-ack-slot.is-dismissed-focus");
+    if (!slot) return;
+    if (ev.relatedTarget && typeof slot.contains === "function" && slot.contains(ev.relatedTarget)) return;
+    slot.classList?.remove?.("is-dismissed-focus");
   });
   document.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape" || ev.isComposing || ev.keyCode === 229) return;
     const openAcks = document.querySelectorAll?.("button.silent-ack.is-revealed") || [];
     if (openAcks.length) collapseOpenSilentAcks();
-    for (const hovered of document.querySelectorAll?.(".silent-ack-slot.is-corner-paw:hover, .silent-ack-slot.is-td-inline:hover") || []) {
+    for (const hovered of document.querySelectorAll?.(".silent-ack-slot.is-corner-paw:hover, .silent-ack-slot.is-td-inline:hover, .silent-ack-slot.is-receipt-react:hover") || []) {
       hovered.classList?.add?.("is-dismissed-hover");
     }
+    const focusedSlot = document.activeElement?.closest?.(".silent-ack-slot.is-corner-paw, .silent-ack-slot.is-td-inline, .silent-ack-slot.is-receipt-react");
+    if (focusedSlot) focusedSlot.classList?.add?.("is-dismissed-focus");
   });
 
   const newClientMsgID = () => (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")

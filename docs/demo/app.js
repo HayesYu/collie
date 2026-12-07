@@ -10558,11 +10558,17 @@
   }
   function patchInPlaceReceiptsInPlace(oldWrap, newWrap) {
     if (!oldWrap || !newWrap) return false;
-    const oBtns = oldWrap.querySelectorAll?.(".inplace-receipt") || [];
-    const nBtns = newWrap.querySelectorAll?.(".inplace-receipt") || [];
-    if (!oBtns.length || oBtns.length !== nBtns.length) return false;
-    for (let i = 0; i < oBtns.length; i++) {
-      const ob = oBtns[i], nb = nBtns[i];
+    const oKids = [...(oldWrap.children || [])];
+    const nKids = [...(newWrap.children || [])];
+    if (!oKids.length || oKids.length !== nKids.length) return false;
+    const getBtn = (el) => el?.classList?.contains?.("inplace-receipt") ? el : (el?.querySelector?.(":scope > .inplace-receipt") || null);
+    for (let i = 0; i < oKids.length; i++) {
+      const ok = oKids[i], nk = nKids[i];
+      const oIsRow = !!ok?.classList?.contains?.("inplace-receipt-row");
+      const nIsRow = !!nk?.classList?.contains?.("inplace-receipt-row");
+      if (oIsRow !== nIsRow) return false;
+      const ob = getBtn(ok), nb = getBtn(nk);
+      if (!ob || !nb) return false;
       if ((ob.dataset?.focusMsg || "") !== (nb.dataset?.focusMsg || "")) return false;
       if ((ob.querySelector?.(".ir-val")?.textContent || "") !== (nb.querySelector?.(".ir-val")?.textContent || "")) return false;
       const ol = ob.querySelector?.(".ir-lbl"), nl = nb.querySelector?.(".ir-lbl");
@@ -10572,8 +10578,9 @@
       const oc = ob.querySelector?.(".ir-chev"), nc = nb.querySelector?.(".ir-chev");
       if (!!oc !== !!nc) return false;
     }
-    for (let i = 0; i < oBtns.length; i++) {
-      const ob = oBtns[i], nb = nBtns[i];
+    for (let i = 0; i < oKids.length; i++) {
+      const ok = oKids[i], nk = nKids[i];
+      const ob = getBtn(ok), nb = getBtn(nk);
       for (const cls of ["is-sending", "is-processing", "is-retrying", "is-queued"]) {
         ob.classList?.toggle?.(cls, !!nb.classList?.contains?.(cls));
       }
@@ -10586,8 +10593,59 @@
       if (ol && nl && ol.textContent !== nl.textContent) ol.textContent = nl.textContent;
       const ot = ob.querySelector?.(".ir-time"), nt = nb.querySelector?.(".ir-time");
       if (ot && nt && ot.textContent !== nt.textContent) ot.textContent = nt.textContent;
+      if (ok.classList?.contains?.("inplace-receipt-row")) {
+        const oSlot = ok.querySelector?.(":scope > .silent-ack-slot");
+        const nSlot = nk.querySelector?.(":scope > .silent-ack-slot");
+        if (oSlot && nSlot) {
+          patchReceiptReactionSlotEl(ok, oSlot, nSlot);
+        } else if (nSlot && !oSlot) {
+          ok.appendChild(nSlot);
+        } else if (oSlot && !nSlot && oSlot.parentNode === ok) {
+          ok.removeChild(oSlot);
+        }
+      }
     }
     return true;
+  }
+  function patchReceiptReactionSlotEl(hostEl, oldSlot, newSlot) {
+    if (!hostEl || !oldSlot || !newSlot) return false;
+    const oBtns = [...(oldSlot.querySelectorAll?.("button.silent-ack") || [])];
+    const nBtns = [...(newSlot.querySelectorAll?.("button.silent-ack") || [])];
+    const oPop = oldSlot.querySelector?.(".mine-ack-pop");
+    const nPop = newSlot.querySelector?.(".mine-ack-pop");
+    const oAsk = oPop?.querySelector?.(".ack-ask-btn") || null;
+    const nAsk = nPop?.querySelector?.(".ack-ask-btn") || null;
+    const sameShape = oBtns.length > 0 && oBtns.length === nBtns.length
+      && !!oPop && !!nPop && (!!oAsk === !!nAsk)
+      && (oldSlot.dataset?.msgState || "") === (newSlot.dataset?.msgState || "")
+      && oBtns.every((b, idx) => (b.dataset?.reaction || "ack") === (nBtns[idx].dataset?.reaction || "ack")
+        && (b.dataset?.reactionBy || "collie") === (nBtns[idx].dataset?.reactionBy || "collie"));
+    if (sameShape) {
+      for (let idx = 0; idx < oBtns.length; idx++) {
+        const ob = oBtns[idx], nb = nBtns[idx];
+        if (ob.title !== nb.title) ob.title = nb.title;
+        const ar = nb.getAttribute?.("aria-label");
+        if (ar != null && ob.getAttribute?.("aria-label") !== ar) ob.setAttribute?.("aria-label", ar);
+        if (nb.dataset?.silentAck && ob.dataset) ob.dataset.silentAck = nb.dataset.silentAck;
+      }
+      const pAr = nPop.getAttribute?.("aria-label");
+      if (pAr != null && oPop.getAttribute?.("aria-label") !== pAr) oPop.setAttribute?.("aria-label", pAr);
+      const pRole = nPop.getAttribute?.("role");
+      if (pRole && oPop.getAttribute?.("role") !== pRole) oPop.setAttribute?.("role", pRole);
+      const ot = oPop.querySelector?.(".ack-reveal-txt"), nt = nPop.querySelector?.(".ack-reveal-txt");
+      if (ot && nt && ot.textContent !== nt.textContent) ot.textContent = nt.textContent;
+      if (oAsk && nAsk) {
+        if (oAsk.textContent !== nAsk.textContent) oAsk.textContent = nAsk.textContent;
+        oAsk.disabled = !!nAsk.disabled;
+        if (nAsk.dataset?.msgAskReply && oAsk.dataset) oAsk.dataset.msgAskReply = nAsk.dataset.msgAskReply;
+      }
+      return false;
+    }
+    if (oldSlot.parentNode === hostEl) {
+      hostEl.replaceChild(newSlot, oldSlot);
+      return true;
+    }
+    return false;
   }
   function hideInlineAck(btn) {
     if (!btn || btn.hidden || btn.hasAttribute?.("data-closing")) return;
@@ -10667,39 +10725,58 @@
       const newInner = newOpts.querySelector?.(":scope > .reply-receipt") || newOpts.querySelector?.(".reply-receipt");
       const innerRes = oldInner && newInner ? patchReplyReceiptInPlace(oldInner, newInner) : null;
       if (!innerRes) return null;
-      const oldSlot = oldOpts.querySelector?.(":scope > .silent-ack-slot");
-      const newSlot = newOpts.querySelector?.(":scope > .silent-ack-slot");
       oldOpts.classList?.toggle?.("has-silent-ack", !!newOpts.classList?.contains?.("has-silent-ack"));
+      oldOpts.classList?.toggle?.("has-reaction", !!newOpts.classList?.contains?.("has-reaction"));
       oldOpts.classList?.toggle?.("has-msg-state", !!newOpts.classList?.contains?.("has-msg-state"));
-      if (newSlot && !oldSlot) {
-        oldOpts.appendChild(newSlot);
-        return { layoutChanged: true };
+      let layoutChanged = !!innerRes.layoutChanged;
+      const findDirectSlot = (parent, isReact) => {
+        for (const ch of parent?.children || []) {
+          if (!ch?.classList?.contains?.("silent-ack-slot")) continue;
+          if (!!ch.classList.contains("is-receipt-react") === isReact) return ch;
+        }
+        return null;
+      };
+      const oldReact = findDirectSlot(oldOpts, true);
+      const newReact = findDirectSlot(newOpts, true);
+      const oldState = findDirectSlot(oldOpts, false);
+      const newState = findDirectSlot(newOpts, false);
+      if (newReact && !oldReact) {
+        if (oldState && oldState.parentNode === oldOpts) oldOpts.insertBefore(newReact, oldState);
+        else oldOpts.appendChild(newReact);
+        layoutChanged = true;
+      } else if (!newReact && oldReact && oldReact.parentNode === oldOpts) {
+        oldOpts.removeChild(oldReact);
+        layoutChanged = true;
+      } else if (newReact && oldReact) {
+        patchReceiptReactionSlotEl(oldOpts, oldReact, newReact);
       }
-      if (!newSlot && oldSlot && oldSlot.parentNode === oldOpts) {
-        oldOpts.removeChild(oldSlot);
-        return { layoutChanged: true };
-      }
-      if (newSlot && oldSlot) {
-        const ob = oldSlot.querySelector?.(".silent-ack"), nb = newSlot.querySelector?.(".silent-ack");
+      if (newState && !oldState) {
+        oldOpts.appendChild(newState);
+        layoutChanged = true;
+      } else if (!newState && oldState && oldState.parentNode === oldOpts) {
+        oldOpts.removeChild(oldState);
+        layoutChanged = true;
+      } else if (newState && oldState) {
+        const ob = oldState.querySelector?.(".silent-ack"), nb = newState.querySelector?.(".silent-ack");
         if (ob && nb) {
           if (ob.title !== nb.title) ob.title = nb.title;
           const ar = nb.getAttribute?.("aria-label");
           if (ar != null && ob.getAttribute?.("aria-label") !== ar) ob.setAttribute?.("aria-label", ar);
           const ot = ob.querySelector?.(".ack-reveal-txt"), nt = nb.querySelector?.(".ack-reveal-txt");
           if (ot && nt && ot.textContent !== nt.textContent) ot.textContent = nt.textContent;
-          const oa = oldSlot.querySelector?.(".ack-ask-btn"), na = newSlot.querySelector?.(".ack-ask-btn");
+          const oa = oldState.querySelector?.(".ack-ask-btn"), na = newState.querySelector?.(".ack-ask-btn");
           if (oa && na) {
             if (oa.textContent !== na.textContent) oa.textContent = na.textContent;
             oa.disabled = !!na.disabled;
             if (na.dataset?.msgAskReply && oa.dataset) oa.dataset.msgAskReply = na.dataset.msgAskReply;
           } else if (na && !oa) {
-            oldOpts.replaceChild(newSlot, oldSlot);
+            oldOpts.replaceChild(newState, oldState);
           }
-        } else if (oldSlot.outerHTML !== newSlot.outerHTML) {
-          oldOpts.replaceChild(newSlot, oldSlot);
+        } else if (oldState.outerHTML !== newState.outerHTML) {
+          oldOpts.replaceChild(newState, oldState);
         }
       }
-      return innerRes;
+      return { layoutChanged };
     }
     if (oldOpts?.classList?.contains?.("reply-receipt") && newOpts?.classList?.contains?.("reply-receipt-wrap")) {
       const newInner = newOpts.querySelector?.(":scope > .reply-receipt") || newOpts.querySelector?.(".reply-receipt");
@@ -11072,21 +11149,108 @@
     if (!slot || typeof slot.querySelector !== "function" || typeof slot.getBoundingClientRect !== "function") return;
     const pop = slot.querySelector(".mine-ack-pop");
     if (!pop || !pop.classList) return;
-    if (slot.classList?.contains?.("is-td-inline")) {
-      const box = slot.closest?.("#td-body") || slot.closest?.("#thread-drawer") || null;
-      const sr = slot.getBoundingClientRect();
-      const br = box && typeof box.getBoundingClientRect === "function" ? box.getBoundingClientRect() : { left: 0, right: window.innerWidth || 1024 };
-      const popW = Math.max(pop.offsetWidth || 0, 148);
-      const flipRight = (sr.left + popW) > (br.right - 8) && (sr.right - popW) >= (br.left + 8);
-      pop.classList.toggle("is-align-right", flipRight);
-      return;
-    }
-    const sc = slot.closest?.("#super-thread")?.parentElement || slot.closest?.("#v-collie") || null;
+    pop.style?.removeProperty?.("--ack-pop-shift");
+    const inDrawer = !!slot.classList?.contains?.("is-td-inline") || !!slot.closest?.("#thread-drawer");
+    const box = inDrawer
+      ? (slot.closest?.("#td-body") || slot.closest?.("#thread-drawer") || null)
+      : (slot.closest?.("#super-thread")?.parentElement || slot.closest?.("#v-collie") || null);
     const sr = slot.getBoundingClientRect();
-    const br = sc && typeof sc.getBoundingClientRect === "function" ? sc.getBoundingClientRect() : { left: 0, right: window.innerWidth || 1024 };
-    const popW = Math.max(pop.offsetWidth || 0, 148);
-    const needLeftAnchor = (sr.right - popW) < (br.left + 10);
-    pop.classList.toggle("is-align-left", needLeftAnchor);
+    const rawBr = box && typeof box.getBoundingClientRect === "function"
+      ? box.getBoundingClientRect()
+      : { left: 0, right: window.innerWidth || 1024, top: 0, bottom: window.innerHeight || 768 };
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const brLeft = Math.max(0, Number.isFinite(rawBr.left) ? rawBr.left : 0);
+    const brRight = Math.min(vw, Number.isFinite(rawBr.right) && rawBr.right > 0 ? rawBr.right : vw);
+    const brTop = Math.max(0, Number.isFinite(rawBr.top) ? rawBr.top : 0);
+    const brBottom = Math.min(vh, Number.isFinite(rawBr.bottom) && rawBr.bottom > 0 ? rawBr.bottom : vh);
+    const pad = 8;
+    const availW = Math.max(120, brRight - brLeft - pad * 2);
+    const popW = Math.min(Math.max(pop.offsetWidth || 0, 148), availW);
+    const popH = Math.max(pop.offsetHeight || 0, 28);
+    const spaceBelow = brBottom - sr.bottom;
+    const spaceAbove = sr.top - brTop;
+    const needAbove = Number.isFinite(sr.bottom) && (spaceBelow < popH + 12) && (spaceAbove > spaceBelow);
+    pop.classList.toggle("is-pop-above", !!needAbove);
+    const defaultRight = !!slot.classList?.contains?.("is-corner-paw")
+      || (!!slot.classList?.contains?.("is-receipt-react") && !!slot.closest?.(".mine > .inplace-receipts"));
+    let popL, popR;
+    if (defaultRight) {
+      const needLeftAnchor = (sr.right - popW) < (brLeft + pad) && (sr.left + popW) <= (brRight - pad);
+      pop.classList.toggle("is-align-left", needLeftAnchor);
+      pop.classList.remove("is-align-right");
+      popL = needLeftAnchor ? (sr.left - 4) : (sr.right + 2 - popW);
+      popR = popL + popW;
+    } else {
+      const flipRight = (sr.left + popW) > (brRight - pad) && (sr.right - popW) >= (brLeft + pad);
+      pop.classList.toggle("is-align-right", flipRight);
+      pop.classList.remove("is-align-left");
+      popL = flipRight ? (sr.right + 4 - popW) : (sr.left - 4);
+      popR = popL + popW;
+    }
+    let shift = 0;
+    if (popR > brRight - pad) shift = (brRight - pad) - popR;
+    if (popL + shift < brLeft + pad) shift = (brLeft + pad) - popL;
+    if (Math.abs(shift) >= 1) {
+      pop.style?.setProperty?.("--ack-pop-shift", `${Math.round(shift)}px`);
+    }
+  }
+  function renderReceiptReactionSlotHtml(entryId, reactions, opts = null) {
+    if (!Array.isArray(reactions) || !reactions.length) return "";
+    const id = entryId || "";
+    const primary = reactions[0];
+    const hasAskReply = !!(opts?.silentAck && id);
+    const idAttr = id ? ` data-silent-ack="${esc(id)}"` : "";
+    const askLbl = opts?.busy ? tx("collie.silentAck.asking", "已提醒…") : tx("collie.silentAck.askReply", "让它回一句");
+    const askHtml = hasAskReply
+      ? `<span class="ms-sep ack-ask-sep" aria-hidden="true">·</span><button type="button" class="ms-act ack-ask-btn" data-msg-ask-reply="${esc(id)}" tabindex="-1"${opts?.busy ? " disabled" : ""}>${esc(askLbl)}</button>`
+      : "";
+    const copies = reactions.map((r) => reactionDisplayCopy(r));
+    const popText = copies.map((c) => c.text).join(" · ");
+    const popAria = copies.map((c) => c.aria).join(" · ");
+    const multiCls = reactions.length > 1 ? " has-multi-reaction" : "";
+    const btnsHtml = reactions.map((r, i) => {
+      const c = copies[i];
+      return `<button type="button" class="silent-ack react-stamp is-react-${esc(r.kind)}"${idAttr} data-reaction="${esc(r.kind)}" data-reaction-by="${esc(r.by)}" aria-label="${esc(c.aria)}" aria-expanded="false">${reactionIconHtml(r.kind)}</button>`;
+    }).join("");
+    const popRole = hasAskReply ? "group" : "tooltip";
+    const popHtml = `<span class="mine-ack-pop" role="${popRole}" aria-label="${esc(popAria)}"><span class="ack-reveal-txt">${esc(popText)}</span>${askHtml}</span>`;
+    return `<div class="silent-ack-slot is-receipt-react has-reaction${multiCls}${hasAskReply ? " has-ask-reply" : ""}" data-msg-state="${hasAskReply ? "silent_ack" : "reaction"}" data-reaction="${esc(primary.kind)}">${btnsHtml}${popHtml}</div>`;
+  }
+  function resolveDecisionReceiptReactions(e, res, allEntries, opts = null) {
+    if (!e || !e.id || !res) return null;
+    if (res.state === "dismissed" || res.state === "superseded") return null;
+    let matchedReply = null;
+    if (res.state === "custom" && res.inPlace && !opts?.inDrawer) {
+      const pickNorm = receiptSummaryText(res.text || "");
+      const ipList = Array.isArray(opts?.inPlaceReplies) ? opts.inPlaceReplies : null;
+      if (ipList && ipList.length) {
+        matchedReply = ipList.find((r) => r && (!pickNorm || receiptSummaryText(r.text) === pickNorm)) || null;
+      }
+      if (!matchedReply && Array.isArray(allEntries)) {
+        const cand = getEntryGraph(allEntries).replyByTarget.get(e.id);
+        if (cand && cand.in_place && (!pickNorm || receiptSummaryText(cand.text) === pickNorm)) {
+          matchedReply = cand;
+        }
+      }
+    }
+    const byMap = new Map();
+    for (const r of normalizeEntryReactions(e)) byMap.set(r.by, r);
+    if (matchedReply) {
+      for (const r of normalizeEntryReactions(matchedReply)) byMap.set(r.by, r);
+    }
+    const out = [];
+    if (byMap.has("collie")) out.push(byMap.get("collie"));
+    if (byMap.has("you")) out.push(byMap.get("you"));
+    if (!out.length) return null;
+    const entryId = matchedReply?.id || e.id;
+    const silentAck = !!(matchedReply?.silent_ack || e.silent_ack);
+    return {
+      entryId,
+      reactions: out,
+      silentAck,
+      busy: msgActionInFlight.has("ask:" + entryId),
+    };
   }
   function resolveReceiptMicroState(entry, ctx) {
     if (!entry || !entry.id) return null;
@@ -11153,9 +11317,10 @@
       const multiCls = reactions.length > 1 ? " has-multi-reaction" : "";
       const btnsHtml = reactions.map((r, i) => {
         const c = copies[i];
-        return `<button type="button" class="silent-ack react-stamp is-react-${esc(r.kind)}"${idAttr}${enterAttr} data-reaction="${esc(r.kind)}" data-reaction-by="${esc(r.by)}" title="${esc(c.title)}" aria-label="${esc(c.aria)}" aria-expanded="false">${reactionIconHtml(r.kind)}</button>`;
+        return `<button type="button" class="silent-ack react-stamp is-react-${esc(r.kind)}"${idAttr}${enterAttr} data-reaction="${esc(r.kind)}" data-reaction-by="${esc(r.by)}" aria-label="${esc(c.aria)}" aria-expanded="false">${reactionIconHtml(r.kind)}</button>`;
       }).join("");
-      const popHtml = `<span class="mine-ack-pop" role="group" aria-label="${esc(popAria)}"><span class="ack-reveal-txt">${esc(popText)}</span>${askHtml}</span>`;
+      const popRole = hasAskReply ? "group" : "tooltip";
+      const popHtml = `<span class="mine-ack-pop" role="${popRole}" aria-label="${esc(popAria)}"><span class="ack-reveal-txt">${esc(popText)}</span>${askHtml}</span>`;
       return `<div class="silent-ack-slot ${varCls} has-reaction${multiCls}${hasAskReply ? " has-ask-reply" : ""}" data-msg-state="${esc(ms.kind)}" data-reaction="${esc(primary.kind)}">${btnsHtml}${popHtml}</div>`;
     }
     if (ms.kind === "queued") {
@@ -11249,7 +11414,11 @@
           for (let i = 0; i < reactions.length; i++) {
             const btn = curBtns[i], c = copies[i];
             if (ms.entryId && btn.dataset) btn.dataset.silentAck = ms.entryId;
-            if (btn.title !== c.title) btn.title = c.title;
+            if (isPureImplicit) {
+              if (btn.title !== c.title) btn.title = c.title;
+            } else if (btn.hasAttribute?.("title")) {
+              btn.removeAttribute("title");
+            }
             if (btn.getAttribute?.("aria-label") !== c.aria) btn.setAttribute?.("aria-label", c.aria);
           }
           const popText = copies.map((c) => c.text).join(" · ");
@@ -11701,7 +11870,9 @@
         const allowSlot = res.state !== "dismissed" && res.state !== "superseded";
         const slotMs = allowSlot ? resolveReceiptMicroState(e, opts?.msgCtx || null) : null;
         const slotSig = msgStateSlotSig(slotMs);
-        return `rec|${curLang()}|${e.id}|${res.state}|${res.text || ""}|${atStr}|${res.sending ? 1 : 0}|${res.inPlace ? 1 : 0}|${e.pick?.by || ""}|ms:${slotSig}|${optList.join("\x1e")}`;
+        const rxInfo = allowSlot ? resolveDecisionReceiptReactions(e, res, allEntries, opts) : null;
+        const rxSig = rxInfo ? `${rxInfo.entryId}:${rxInfo.silentAck ? 1 : 0}:${rxInfo.busy ? 1 : 0}:${reactionsSig(rxInfo.reactions)}` : "";
+        return `rec|${curLang()}|${e.id}|${res.state}|${res.text || ""}|${atStr}|${res.sending ? 1 : 0}|${res.inPlace ? 1 : 0}|${e.pick?.by || ""}|ms:${slotSig}|rx:${rxSig}|${optList.join("\x1e")}`;
       }
       return "";
     }
@@ -11785,8 +11956,11 @@
           : slotMs?.kind === "queued" ? userQueuedStateLabel(slotMs.reason || "") : "";
         const sumTitleAttr = sumTitle ? ` title="${esc(sumTitle)}"` : "";
         const receiptHtml = `<details class="reply-receipt${stateClass}${msClass}${res.sending ? " is-sending" : ""}" data-entry="${esc(e.id)}"${msAttrs}${justSettled ? ' data-just-settled="1"' : ""}><summary${sumTitleAttr}>${ICON_RECEIPT_PAW}${lblHtml}${valHtml}${atStr ? `<span class="rr-time">· ${esc(atStr)}</span>` : ""}${gotoHtml}</summary><div class="rr-body">${noteHtml}<div class="rr-body-cap">${esc(tx("collie.origOptions", "原候选选项"))}</div><div class="rr-orig-list">${origHtml}</div></div></details>`;
-        if (receiptHasActionSlot(slotMs)) {
-          return `<div class="reply-receipt-wrap has-msg-state" data-entry="${esc(e.id)}">${receiptHtml}${renderReceiptActionSlotHtml(slotMs)}</div>`;
+        const rxInfo = allowSlot ? resolveDecisionReceiptReactions(e, res, allEntries, opts) : null;
+        const reactSlotHtml = rxInfo ? renderReceiptReactionSlotHtml(rxInfo.entryId, rxInfo.reactions, { silentAck: rxInfo.silentAck, busy: rxInfo.busy }) : "";
+        const actionSlotHtml = receiptHasActionSlot(slotMs) ? renderReceiptActionSlotHtml(slotMs) : "";
+        if (reactSlotHtml || actionSlotHtml) {
+          return `<div class="reply-receipt-wrap${reactSlotHtml ? " has-reaction" : ""}${actionSlotHtml ? " has-msg-state" : ""}" data-entry="${esc(e.id)}">${receiptHtml}${reactSlotHtml}${actionSlotHtml}</div>`;
         }
         return receiptHtml;
       }
@@ -11813,7 +11987,9 @@
           || pendingSays.some((m) => userReplyResolvesEntry(m, e, allEntries))
         ));
       const doneLbl = isReplied ? tx("collie.receiptReplied", "已文字回复") : tx("collie.handledBtn", "已处理");
-      return `<div class="reply-opts reply-check is-done${isReplied ? " is-replied" : ""}" data-entry="${esc(e.id)}"><span class="reply-ack-done">${ICON_ACK_DONE}<span>${esc(doneLbl)}</span></span></div>`;
+      const checkRx = normalizeEntryReactions(e);
+      const checkRxHtml = checkRx.length ? renderReceiptReactionSlotHtml(e.id, checkRx, { silentAck: !!e.silent_ack, busy: msgActionInFlight.has("ask:" + e.id) }) : "";
+      return `<div class="reply-opts reply-check is-done${isReplied ? " is-replied" : ""}${checkRxHtml ? " has-reaction" : ""}" data-entry="${esc(e.id)}"><span class="reply-ack-done">${ICON_ACK_DONE}<span>${esc(doneLbl)}</span></span>${checkRxHtml}</div>`;
     }
     return "";
   }
@@ -19399,7 +19575,13 @@
       const rStateAttr = (rState === "processing" || rState === "queued")
         ? ` data-msg-state="${esc(rState)}"${rReason ? ` data-msg-reason="${esc(rReason)}"` : ""}`
         : "";
-      return `<button type="button" class="inplace-receipt${r.pending ? " is-sending" : ""}${rProcCls}"${rStateAttr} data-open-thread="${esc(replyRoot)}" data-focus-msg="${esc(rk)}" title="${esc(full)}">${ICON_RECEIPT_PAW}<span class="ir-lbl">${esc(lbl)}</span><span class="ir-val">${esc(sum)}</span>${atStr ? `<span class="ir-time">· ${esc(atStr)}</span>` : ""}<span class="ir-chev" aria-hidden="true">${ICON_RE_CHEV}</span></button>`;
+      const btnHtml = `<button type="button" class="inplace-receipt${r.pending ? " is-sending" : ""}${rProcCls}"${rStateAttr} data-open-thread="${esc(replyRoot)}" data-focus-msg="${esc(rk)}" title="${esc(full)}">${ICON_RECEIPT_PAW}<span class="ir-lbl">${esc(lbl)}</span><span class="ir-val">${esc(sum)}</span>${atStr ? `<span class="ir-time">· ${esc(atStr)}</span>` : ""}<span class="ir-chev" aria-hidden="true">${ICON_RE_CHEV}</span></button>`;
+      const rxList = normalizeEntryReactions(r);
+      if (rxList.length > 0) {
+        const rxHtml = renderReceiptReactionSlotHtml(r.id || rk, rxList, { silentAck: !!r.silent_ack, busy: msgActionInFlight.has("ask:" + (r.id || "")) });
+        return `<div class="inplace-receipt-row has-reaction" data-focus-msg="${esc(rk)}">${btnHtml}${rxHtml}</div>`;
+      }
+      return btnHtml;
     }).join("")}</div>`;
   }
 
@@ -19875,7 +20057,8 @@
     const copyOpenUsed = !!(copyOpenTarget && isCopyOpenUsed(e.id));
     const hasCoCheck = !!(copyOpenTarget && isPureCheckEntry(e));
     const actsCopyOpenTarget = hasCoCheck ? null : copyOpenTarget;
-    const optsArg = hasCoCheck ? { copyOpenTarget, msgCtx } : { msgCtx };
+    const inPlaceReplies = e?.id ? (inPlaceByTarget.get(e.id) || null) : null;
+    const optsArg = hasCoCheck ? { copyOpenTarget, msgCtx, inPlaceReplies } : { msgCtx, inPlaceReplies };
     const optsSig = hasDecisionCard ? replyOptsSig(e, ei, allEntries, actionPendIds, optsArg) : "";
     const renderOpts = () => (hasDecisionCard ? replyOptsMarkup(e, ei, allEntries, actionPendIds, optsArg) : "");
     const attachedWorkers = resolveAttachedWorkerInfos(attachedSpawnsByCollie?.get(eKey), workerByNameMap);
@@ -22245,6 +22428,7 @@
       ackBtn.setAttribute?.("aria-expanded", on ? "true" : "false");
       const slot = ackBtn.closest?.(".silent-ack-slot");
       if (slot) {
+        slot.classList.remove("is-dismissed-hover", "is-dismissed-focus");
         slot.classList.toggle("is-revealed", on);
         const slotAsk = slot.querySelector?.(".ack-ask-btn");
         if (slotAsk) slotAsk.setAttribute?.("tabindex", on ? "0" : "-1");
@@ -22277,9 +22461,11 @@
     }
   });
   document.addEventListener("pointerover", (ev) => {
-    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-corner-paw.has-reaction, .silent-ack-slot.is-td-inline.has-ask-reply, .silent-ack-slot.is-td-inline.has-reaction");
+    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-corner-paw.has-reaction, .silent-ack-slot.is-td-inline.has-ask-reply, .silent-ack-slot.is-td-inline.has-reaction, .silent-ack-slot.is-receipt-react.has-reaction");
     if (!slot) return;
-    slot.classList?.remove?.("is-dismissed-hover");
+    if (!ev.relatedTarget || typeof slot.contains !== "function" || !slot.contains(ev.relatedTarget)) {
+      slot.classList?.remove?.("is-dismissed-hover");
+    }
     alignMineAckPop(slot);
   });
   document.addEventListener("pointerout", (ev) => {
@@ -22289,16 +22475,26 @@
     slot.classList?.remove?.("is-dismissed-hover");
   });
   document.addEventListener("focusin", (ev) => {
-    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-corner-paw.has-reaction, .silent-ack-slot.is-td-inline.has-ask-reply, .silent-ack-slot.is-td-inline.has-reaction");
-    if (slot) alignMineAckPop(slot);
+    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-corner-paw.has-reaction, .silent-ack-slot.is-td-inline.has-ask-reply, .silent-ack-slot.is-td-inline.has-reaction, .silent-ack-slot.is-receipt-react.has-reaction");
+    if (!slot) return;
+    slot.classList?.remove?.("is-dismissed-focus");
+    alignMineAckPop(slot);
+  });
+  document.addEventListener("focusout", (ev) => {
+    const slot = ev.target?.closest?.(".silent-ack-slot.is-dismissed-focus");
+    if (!slot) return;
+    if (ev.relatedTarget && typeof slot.contains === "function" && slot.contains(ev.relatedTarget)) return;
+    slot.classList?.remove?.("is-dismissed-focus");
   });
   document.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape" || ev.isComposing || ev.keyCode === 229) return;
     const openAcks = document.querySelectorAll?.("button.silent-ack.is-revealed") || [];
     if (openAcks.length) collapseOpenSilentAcks();
-    for (const hovered of document.querySelectorAll?.(".silent-ack-slot.is-corner-paw:hover, .silent-ack-slot.is-td-inline:hover") || []) {
+    for (const hovered of document.querySelectorAll?.(".silent-ack-slot.is-corner-paw:hover, .silent-ack-slot.is-td-inline:hover, .silent-ack-slot.is-receipt-react:hover") || []) {
       hovered.classList?.add?.("is-dismissed-hover");
     }
+    const focusedSlot = document.activeElement?.closest?.(".silent-ack-slot.is-corner-paw, .silent-ack-slot.is-td-inline, .silent-ack-slot.is-receipt-react");
+    if (focusedSlot) focusedSlot.classList?.add?.("is-dismissed-focus");
   });
 
   const newClientMsgID = () => (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")

@@ -4,6 +4,47 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.4.5 (2026-12-08)
+
+### Highlights
+
+- **Monochrome Hand-Drawn Light Reactions & Zero-Overlap Layout (`internal/collie/{reactions.go,reactions_test.go,cli.go,store.go,db.go,superapi.go,superapi_messages.go}`, `web/{cache.js,i18n.js,css/{01-conversation-composer.css,03-responsive-views-pickers.css,06-rich-rendering-motion.css},js/{04b-collie-chat-receipts.js,04c-collie-chat-threads.js,06-super-render.js,17-thread-drawer.js},left_paw_cross_floor_jump_test.go}`, `docs/demo/`)**:
+  - Added 3 orthogonal monochrome hand-drawn light reactions (`ack`, `watching`, `approved`) unified with the silent-ack paw across backend (`POST /api/super/react`, `POST /api/chat/react`, `collie react`), SQLite persistence (transparently degrading legacy `noted` records onto `ack` on read/render), and Web UI.
+  - Sharpened 14px SVG optics with semantic stamp colors (`--ok-muted` for `approved`, `--accent` for `watching`/`ack`), separated bubble hover actions from trailing reaction stamps with a 1px hairline divider, rendered reaction stamps alongside collapsed `Picked` (`reply-receipt`) and `Replied` (`inplace-receipt`) capsules, positioned `.mine-ack-pop` inline on the same row with an opaque light-paper / dark-graphite surface and click-through dismissal, and grouped cross-floor reply jumps (`a.mine-reply-jump`) with reaction stamps in a single right-aligned flex row (`.mine-reply-row`) for zero overlap.
+- **Lightweight `collie search` CLI & History Lookup Guidance (`internal/collie/{cli.go,cli_search_test.go,super_router.go}`, `README.md`, `README.zh-CN.md`)**:
+  - Added `collie search <query>` backed by the unified FTS5 index (`GET /api/super/search`) across chat entries, workers, topics, memory notes/dreams, and workspace files, supporting `--scope`, `--limit`, `--thread`, `--cursor`, and `--json` with compact single-line output, updated top-level `--help` and README references, and concise `ROUTER.md` history-lookup guidance with a live-repo fact boundary.
+- **Multi-Turn Continuity, Quality-First Session Rotation & Context Limit Relaxation (`internal/collie/{handover.go,memory.go,super_router.go,super_delivery.go,super_outbox.go,super_quotes.go,router_fallback.go,superapi_settings.go,superapi_chat.go,superapi_workers.go,store.go,models.go}`, `web/{i18n.js,js/10-inbox-timers-settings.js}`, `tools/router-ablation/`, `docs/demo/`)**:
+  - Restored multi-turn continuity by recording the last 10 bidirectional Human+Collie turns (550-rune multi-line preservation with SQLite fallback) in `memory/messages.md`, protecting active human windows (30m) and unresolved approval / `--opt` cards from silent rotation, and injecting a deterministic `<=3 KB` bidirectional conversation snapshot into `sessionStart()` on unflushed rotation.
+  - Adopted a quality-first rotation policy across all engines: raised lightweight idle rotation floors to `>= 3h` idle and `>= 150K` tokens (clamping short/medium cache TTLs up to 3h while honoring explicit `>3h` TTLs), raised default `Settings.rotate_pct` from `60%` to `75%` when unset (`0`, preserving explicit overrides), and raised the `routerRotateMaxTokens` cap from `150K` to `250K` (`min(RotatePct%, 250K, autoCompactWindow)`).
+  - Removed divergent engine-layer router hard-locks (cleaning up stale legacy guard files while preserving server-side `--confirm` approval tokens), refined `ROUTER.md` with 6 product collaboration ablation cases (`C21`–`C26`), raised inline spill limits to `2800` runes for human chat and substantive worker reports (keeping webhooks/timers/candidates at `700`), relaxed reply-to quote clipping to `800` true runes (`500` for silent option picks), added SQLite fallback and chat entry ID (`e<id>`) lookup to `Show()`, and preserved compatible `RouterEffort` across fallback, quota recovery, manual engine switch, and settings evaluation.
+- **Force Router Engine Switch While Busy (`internal/collie/{engine_switch.go,engine_switch_test.go,engine_switch_contract_test.go}`, `web/{i18n.js,js/03-collie-header.js}`, `docs/demo/`)**:
+  - Added optional `force: true` on `POST /api/super/router/engine` so users can escape a busy or stuck primary router (`409 router_busy`) via direct `RestartRouter` (`mode: "restart"`), skipping memory handover while persisting the newly chosen engine and keeping `confirm_required`, `handover_in_progress`, and `hub_updating` strictly enforced.
+  - Progressively upgraded the inline engine-switch confirmation card in the header popover on `409 router_busy` with a direct-restart note and `"Force switch now"` action without changing the normal-state popover.
+- **Neutral Unread Cue for Completed Notebook Topics (`web/{i18n.js,css/03-responsive-views-pickers.css,js/17-thread-drawer.js}`, `internal/collie/topic_unread_dot_test.go`, `docs/demo/`)**:
+  - Rendered a calm, frameless neutral `.th-pop-cue.is-unread` text label ("Unread" / "未读") in the existing right-hand slot of completed unread notebook topics while preserving the two-section layout, 5-tier ordering, zero row-height growth, and dot-only indicators for in-progress topics.
+- **Topics Snapshot Caching, Frontend Dead-Code Cleanup, Quota Attribution & `--check` Prompt Tightening (`internal/collie/{super_topics.go,super_topics_cache_test.go,super_outbox.go,superapi.go,quota_pool_match.go,worker_error.go,super_router.go,router_quota_fallback_test.go}`, `web/{js/*,css/*,quota.css}`, `docs/demo/`)**:
+  - Cached immutable `[]SuperTopicView` snapshots on `Super` with a verifiable input fingerprint and exact 24h recency bounds (`[validAfter, validUntil]`) while reusing `pendingWithIndexLocked` entry lookup maps across `pinnedWithIndexLocked` and `superTopicsWithIndexLocked`, cutting `BenchmarkSuperStateWithLive` `ViewOnly` latency by ~81.7% and allocations by ~87.9%.
+  - Removed 30 zero-reference JS declarations and dead CSS rules across `web/js/*.js`, `web/css/*.css`, and `web/quota.css` (trimming ~2.8 KB gzip from the first-screen bundle).
+  - Hardened quota exhaustion detection (`quota_pool_match.go`, `routerScreenError`, `isAgentErrLine`, `hardQuotaLineMatches`) with clause-level model+exhaustion attribution, post-reply screen anchoring, and English negation/remaining-capacity vetoes to eliminate false positives, tightened `ROUTER.md` `--check` criteria to genuine off-chat wrap-ups, and isolated package-global `history` in worker-error test helpers.
+
+### Client / API Changes
+
+- **Lightweight Monochrome Reactions (`POST /api/super/react`, `POST /api/chat/react`, `GET /api/super`, SSE `super`, `GET /api/super/earlier`, `collie react`) — additive, backward compatible**:
+  - Added `POST /api/super/react` and alias `POST /api/chat/react` accepting `{entry_id | id | re, kind, note?, by?, toggle?, off? | remove?}` where `kind` is `"ack" | "watching" | "approved"` (plus aliases such as `paw`, `ok`, `eyes`, `lgtm`), `by` is `"collie"` (default) or `"you"`, and optional `note` is capped at 80 runes; returns `200 {ok: true, entry_id, reactions, silent_ack, changed}` (`400` on invalid kind/actor/target, `404` if missing, `409` if `by="collie"` while dreaming). Legacy stored/cached `"noted"` records degrade transparently to `"ack"` on read and render.
+  - `Entry` adds optional `reactions` (`[]EntryReaction`: `{kind, by?, note?, at?}`), unified with `silent_ack`.
+  - CLI adds `collie react [--re ID] <ack|watching|approved> [note] [--note "..."] [--by collie|you] [--toggle] [--off]`.
+- **Force Router Engine Switch While Busy (`POST /api/super/router/engine`) — additive, backward compatible**:
+  - `POST /api/super/router/engine` accepts optional boolean `force` (`force: true` bypasses `409 router_busy` and switches directly via `mode: "restart"`, skipping memory handover while persisting the selected engine and still enforcing `confirm_required`, `handover_in_progress`, and `hub_updating`).
+- **Chat Entry Inspection & SQLite Fallback (`GET /api/super/show/{id}`, `collie show`) — additive, backward compatible**:
+  - `GET /api/super/show/{id}` and `collie show` now also accept chat entry IDs (`e<id>`, optional `#` prefix) and fall back to SQLite for trimmed triggers (`t<id>`) and entries; trigger output includes optional `entry: <entry_id>`.
+- **Lightweight Search CLI (`collie search`) — additive, backward compatible**:
+  - Added `collie search <query> [--scope all|chat|worker|topic|memory|file] [--limit N] [--thread ID] [--cursor C] [--json]` backed by `GET /api/super/search` (defaults `--scope` to `chat` when `--thread` is specified).
+- **Quality-First Default Auto-Rotation Threshold (`GET/POST /api/super/settings`) — behavior update, backward compatible**:
+  - Unset `Settings.rotate_pct` (`0`) now defaults to `75%` (previously `60%`) with a `250K` token ceiling (previously `150K`); explicit `rotate_pct` values (including `-1`) are preserved unchanged.
+- **Breaking changes**: None.
+
+---
+
 ## v0.4.4 (2026-12-07)
 
 ### Highlights

@@ -262,6 +262,16 @@ func newWorkerErrTestEnv(t *testing.T, panes []workerErrMockPane) (*Server, *Sup
 	s.sup = sp
 	t.Cleanup(func() {
 		sp.cancelAllWorkerRetries()
+		history.Lock()
+		kept := make([]*Ended, 0, len(history.list))
+		for _, e := range history.list {
+			if e != nil && strings.HasPrefix(e.Cwd, home) {
+				continue
+			}
+			kept = append(kept, e)
+		}
+		history.list = kept
+		history.Unlock()
 	})
 	return s, sp, mock
 }

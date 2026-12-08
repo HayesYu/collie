@@ -602,33 +602,39 @@ func TestRouterContextWindowLiveProxyProcessEnvAndSettings(t *testing.T) {
 func TestRouterContextWindowHandoverThresholds(t *testing.T) {
 	t.Parallel()
 
-	// 1) 512K window with 409.6K auto-compact and default 60% rotate threshold:
-	// 120K tokens is only 23% (must NOT rotate prematurely as it did under the buggy 200K fallback);
-	// 150K tokens hits the 150K absolute safety cap and triggers handover cleanly.
-	if ok, _ := shouldRotateForSize(ctxUsage{Used: 120000, Window: 512000, AutoCompactWindow: 409600}, 60); ok {
-		t.Fatal("120K / 512K must not rotate under 60% / 150K cap")
+	// 1) 512K window with 409.6K auto-compact and default 75% rotate threshold:
+	// 120K / 150K / 249999 tokens must NOT rotate prematurely;
+	// 250K tokens hits the 250K absolute cap and triggers handover cleanly.
+	if ok, _ := shouldRotateForSize(ctxUsage{Used: 120000, Window: 512000, AutoCompactWindow: 409600}, defaultRotatePct); ok {
+		t.Fatal("120K / 512K must not rotate under 75% / 250K cap")
 	}
-	if ok, _ := shouldRotateForSize(ctxUsage{Used: 149999, Window: 512000, AutoCompactWindow: 409600}, 60); ok {
-		t.Fatal("149999 / 512K must not rotate before 150K cap")
+	if ok, _ := shouldRotateForSize(ctxUsage{Used: 150000, Window: 512000, AutoCompactWindow: 409600}, defaultRotatePct); ok {
+		t.Fatal("150K / 512K must not rotate under 75% / 250K cap")
 	}
-	if ok, why := shouldRotateForSize(ctxUsage{Used: 150000, Window: 512000, AutoCompactWindow: 409600}, 60); !ok || why != "tokens" {
-		t.Fatalf("150000 / 512K = (%v, %q), want (true, tokens)", ok, why)
+	if ok, _ := shouldRotateForSize(ctxUsage{Used: 249999, Window: 512000, AutoCompactWindow: 409600}, defaultRotatePct); ok {
+		t.Fatal("249999 / 512K must not rotate before 250K cap")
+	}
+	if ok, why := shouldRotateForSize(ctxUsage{Used: 250000, Window: 512000, AutoCompactWindow: 409600}, defaultRotatePct); !ok || why != "tokens" {
+		t.Fatalf("250000 / 512K = (%v, %q), want (true, tokens)", ok, why)
 	}
 
-	// 2) AutoCompactWindow below 150K tightens token cap so Collie hands over before auto-compact fires.
-	if ok, _ := shouldRotateForSize(ctxUsage{Used: 99999, Window: 200000, AutoCompactWindow: 100000}, 60); ok {
+	// 2) AutoCompactWindow below 250K tightens token cap so Collie hands over before auto-compact fires.
+	if ok, _ := shouldRotateForSize(ctxUsage{Used: 99999, Window: 200000, AutoCompactWindow: 100000}, defaultRotatePct); ok {
 		t.Fatal("99999 / 200K (autoCompact=100K) must not rotate early")
 	}
-	if ok, why := shouldRotateForSize(ctxUsage{Used: 100000, Window: 200000, AutoCompactWindow: 100000}, 60); !ok || why != "tokens" {
+	if ok, why := shouldRotateForSize(ctxUsage{Used: 100000, Window: 200000, AutoCompactWindow: 100000}, defaultRotatePct); !ok || why != "tokens" {
 		t.Fatalf("100000 / 200K (autoCompact=100K) = (%v, %q), want (true, tokens)", ok, why)
+	}
+	if ok, why := shouldRotateForSize(ctxUsage{Used: 200000, Window: 512000, AutoCompactWindow: 200000}, defaultRotatePct); !ok || why != "tokens" {
+		t.Fatalf("200000 / 512K (autoCompact=200K) = (%v, %q), want (true, tokens)", ok, why)
 	}
 
 	// 3) rotatePct <= 0 disables automatic handover completely.
-	if ok, _ := shouldRotateForSize(ctxUsage{Used: 200000, Window: 512000, AutoCompactWindow: 100000}, 0); ok {
+	if ok, _ := shouldRotateForSize(ctxUsage{Used: 300000, Window: 512000, AutoCompactWindow: 100000}, 0); ok {
 		t.Fatal("rotatePct=0 must disable automatic handover")
 	}
 
-	// 4) End-to-end checkHandoverAt with 512K proxy plugin: no prompt at 120K, triggers at 150K.
+	// 4) End-to-end checkHandoverAt with 512K proxy plugin: no prompt at 152K, triggers at 252K.
 	srv, sp := newHandoverTestSuper(t)
 	srv.dataDir = sp.dir
 	wrapper := filepath.Join(sp.dir, "launch-512k")
@@ -666,7 +672,7 @@ func TestRouterContextWindowHandoverThresholds(t *testing.T) {
 		return map[string]any{}, nil
 	})
 	sp.st.Settings.RouterKind = "proxy-512k"
-	sp.st.Settings.RotatePct = 60
+	sp.st.Settings.RotatePct = 0 // default 75% / 250K cap
 	sp.setRouterLaunch(routerLaunchOf(sp.st.Settings))
 	now := time.Now()
 	sp.routerLaunchAt = now.Add(-10 * time.Minute)
@@ -676,18 +682,18 @@ func TestRouterContextWindowHandoverThresholds(t *testing.T) {
 		routerName: {Pane: "w10:p1", Kind: "claude", Status: "idle", Session: sessID},
 	}
 
-	// 120K used -> 23% of 512K, below 150K cap -> NO handover.
-	writeTestClaudeTranscriptUsage(t, srv.home, sp.routerDir(), sessID, 1000, 118000, 1000)
+	// 152K used -> 29% of 512K, below 250K cap -> NO handover.
+	writeTestClaudeTranscriptUsage(t, srv.home, sp.routerDir(), sessID, 1000, 150000, 1000)
 	sp.checkHandoverAt(context.Background(), live, false, now)
 	if prompted.Load() != 0 || sp.handover != nil {
-		t.Fatalf("120K/512K unexpectedly triggered handover: prompted=%d handover=%+v usage=%+v", prompted.Load(), sp.handover, sp.routerUsage)
+		t.Fatalf("152K/512K unexpectedly triggered handover: prompted=%d handover=%+v usage=%+v", prompted.Load(), sp.handover, sp.routerUsage)
 	}
-	if sp.routerUsage.Window != 512000 || sp.routerUsage.Pct() != 23 {
-		t.Fatalf("120K/512K usage = %+v (pct=%d), want Window=512000 Pct=23", sp.routerUsage, sp.routerUsage.Pct())
+	if sp.routerUsage.Window != 512000 || sp.routerUsage.Pct() != 29 {
+		t.Fatalf("152K/512K usage = %+v (pct=%d), want Window=512000 Pct=29", sp.routerUsage, sp.routerUsage.Pct())
 	}
 
-	// 152K used -> 29% of 512K, >= 150K safety cap -> triggers handover cleanly!
-	writeTestClaudeTranscriptUsage(t, srv.home, sp.routerDir(), sessID, 1000, 150000, 1000)
+	// 252K used -> 49% of 512K, >= 250K safety cap -> triggers handover cleanly!
+	writeTestClaudeTranscriptUsage(t, srv.home, sp.routerDir(), sessID, 1000, 250000, 1000)
 	// Bump file mtime so usageCache refreshes immediately even within the same filesystem tick.
 	slug := strings.NewReplacer("/", "-", "_", "-").Replace(sp.routerDir())
 	trPath := filepath.Join(srv.home, ".claude", "projects", slug, sessID+".jsonl")
@@ -696,13 +702,13 @@ func TestRouterContextWindowHandoverThresholds(t *testing.T) {
 
 	sp.checkHandoverAt(context.Background(), live, false, now.Add(5*time.Second))
 	if prompted.Load() != 1 || sp.handover == nil {
-		t.Fatalf("152K/512K failed to trigger 150K-cap handover: prompted=%d handover=%+v usage=%+v", prompted.Load(), sp.handover, sp.routerUsage)
+		t.Fatalf("252K/512K failed to trigger 250K-cap handover: prompted=%d handover=%+v usage=%+v", prompted.Load(), sp.handover, sp.routerUsage)
 	}
 	promptMu.Lock()
 	gotPrompt := lastPrompt
 	promptMu.Unlock()
-	if !strings.Contains(gotPrompt, "29% full (about 152K tokens)") {
-		t.Fatalf("handover prompt = %q, want 29%% full (about 152K tokens)", gotPrompt)
+	if !strings.Contains(gotPrompt, "49% full (about 252K tokens)") {
+		t.Fatalf("handover prompt = %q, want 49%% full (about 252K tokens)", gotPrompt)
 	}
 }
 

@@ -729,7 +729,7 @@ type Settings struct {
 	ReplyWords int  `json:"reply_words,omitempty"`
 	Paused     bool `json:"paused,omitempty"`
 	// Collie starts itself in a fresh session (memory.md carries over) once its
-	// context is this full: 0 means the default (60), -1 never.
+	// context is this full: 0 means the default (75), -1 never.
 	RotatePct int `json:"rotate_pct,omitempty"`
 	// When Collie dreams (reviews recent sessions and tidies its memory):
 	// "HH:MM" each night, "" for 04:00, "off" never.

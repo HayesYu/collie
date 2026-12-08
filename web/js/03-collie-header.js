@@ -803,7 +803,7 @@
       ? tx("collie.head.modelAuto", "空闲后自动生效")
       : tx("collie.head.modelInstant", "即时生效");
     const rotateHint = rotate > 0
-      ? tx("collie.head.autoRotate", "自动交接 {pct}%（上限 150k）", { pct: rotate })
+      ? tx("collie.head.autoRotate", "自动交接 {pct}%（上限 250k）", { pct: rotate })
       : tx("collie.head.autoRotateOff", "自动交接已关");
     let desc;
     if (doneNow) {

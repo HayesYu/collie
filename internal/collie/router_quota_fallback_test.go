@@ -1,12 +1,15 @@
 package collie
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1415,6 +1418,8 @@ func TestRouterQuotaCrossPoolGuardAndPendingConfig(t *testing.T) {
 		for _, screen := range []string{
 			"reply with collie reply if needed.\nThird-party quota reached. Please switch to Gemini models.\n❯ \n",
 			"reply with collie reply if needed.\nError: Claude quota limit reached. Resets in 2h.\n❯ \n",
+			"reply with collie reply if needed.\nError: Claude quota reached; Gemini remains available.\n❯ \n",
+			"reply with collie reply if needed.\nThird-party quota reached, using Gemini\n❯ \n",
 		} {
 			_, sp, _, _ := newQuotaFallbackTestEnv(t, screen)
 			t.Cleanup(sp.cancelRouterRetry)
@@ -1497,6 +1502,45 @@ func TestRouterQuotaCrossPoolGuardAndPendingConfig(t *testing.T) {
 		if !sp.confirmRouterQuotaErrorMatchesActivePool("antigravity", "gemini-4-neon-medium", "Gemini quota reached. Resets in 2h.") {
 			t.Fatal("explicit error naming active Gemini pool must still be confirmed")
 		}
+		// Clause-level attribution: availability / fallback / usage mentions of Gemini
+		// must NOT implicate active Gemini when another pool (or generic clause) is blamed.
+		for _, msg := range []string{
+			"Claude quota reached; Gemini remains available.",
+			"Third-party quota reached, using Gemini",
+			"Third-party quota reached; Gemini has 85% quota remaining.",
+			"Claude quota exceeded; fallback to Gemini.",
+			"Claude 额度已用完；Gemini 仍可用",
+			"Usage limit reached; Gemini remains available.",
+		} {
+			if sp.confirmRouterQuotaErrorMatchesActivePool("antigravity", "gemini-4-neon-medium", msg) {
+				t.Fatalf("healthy active Gemini must NOT match cross-pool/availability message (with snapshot): %q", msg)
+			}
+		}
+		// Even without any cached quota snapshot, explicit other-pool exhaustion +
+		// non-exhaustion mention of the active family must return false, while an
+		// active-clause exhaustion still returns true.
+		noSnapCases := []struct {
+			kind  string
+			model string
+			msg   string
+			want  bool
+		}{
+			{"antigravity", "gemini-4-neon-medium", "Gemini quota reached. Resets in 2h.", true},
+			{"antigravity", "gemini-4-neon-medium", "Gemini 额度已满，预计 2小时 后重置", true},
+			{"antigravity", "gemini-4-neon-medium", "Claude quota reached; Gemini remains available.", false},
+			{"antigravity", "gemini-4-neon-medium", "Third-party quota reached, using Gemini", false},
+			{"antigravity", "gemini-4-neon-medium", "Claude 额度已用完；Gemini 仍可用", false},
+			{"antigravity", "claude-opus-4-6-thinking", "Third-party quota reached, using Gemini", true},
+			{"antigravity", "claude-opus-4-6-thinking", "Claude quota reached; Gemini remains available.", true},
+			{"antigravity", "claude-opus-4-6-thinking", "Gemini quota reached; Claude remains available.", false},
+			{"codex", "gpt-5.4", "Codex Spark quota reached; GPT-5.4 remains available.", false},
+			{"codex", "gpt-5.4", "GPT-5.4 quota reached. Resets in 2h.", true},
+		}
+		for _, tc := range noSnapCases {
+			if got := quotaErrorMatchesActivePool(QuotaSnapshot{}, false, tc.kind, tc.model, tc.msg, time.Now()); got != tc.want {
+				t.Fatalf("quotaErrorMatchesActivePool(no-snap, %s/%s, %q) = %v, want %v", tc.kind, tc.model, tc.msg, got, tc.want)
+			}
+		}
 		// When snapshot is stale, do NOT suppress generic quota error.
 		seedTestQuotaSnapshot(srv, sp.dir, QuotaSnapshot{
 			UpdatedAt: time.Now().Add(-20 * time.Minute).UTC().Format(time.RFC3339),
@@ -1556,6 +1600,82 @@ func TestRouterQuotaCrossPoolGuardAndPendingConfig(t *testing.T) {
 			t.Fatalf("healthy pending gemini-4-neon-medium should remain available as Slot 1, got %+v", card.SwitchOptions)
 		}
 	})
+	t.Run("normal router analysis prose mentioning weekly limit or available Gemini never triggers routerScreenError or quota fallback", func(t *testing.T) {
+		for _, screen := range []string{
+			"reply with collie reply if needed.\n● Checked quota: Gemini weekly limit at 67% remaining.\n❯ \n",
+			"reply with collie reply if needed.\n● Checked quota pools:\n  Claude quota reached; Gemini remains available.\n  Gemini weekly limit at 67% remaining.\n❯ \n",
+			"reply with collie reply if needed.\nGemini weekly limit at 67% remaining\n❯ \n",
+			"reply with collie reply if needed.\nClaude quota reached; Gemini remains available\n❯ \n",
+			"Third-party quota reached. Please switch to Gemini models.\n● Finished check — all workers healthy.\n❯ \n",
+		} {
+			if got := routerScreenError(screen); got != "" {
+				t.Fatalf("routerScreenError falsely matched normal reply screen %q: got %q", screen, got)
+			}
+			_, sp, _, _ := newQuotaFallbackTestEnv(t, screen)
+			t.Cleanup(sp.cancelRouterRetry)
+			sp.mu.Lock()
+			sp.st.Settings.RouterKind = "antigravity"
+			sp.st.Settings.RouterModel = "gemini-4-neon-medium"
+			sp.setRouterLaunch(routerLaunchOf(sp.st.Settings))
+			sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+			sp.mu.Unlock()
+
+			sp.routerSettled(context.Background(), "w1:p1")
+
+			sp.mu.Lock()
+			retries := sp.routerRetries
+			retrying := sp.routerRetrying
+			rErr := sp.routerErr
+			fb := sp.routerFallbackLocked()
+			entries := len(sp.st.Entries)
+			sp.mu.Unlock()
+
+			if retries != 0 || retrying || rErr != nil || entries != 0 || (fb != nil && (fb.Active || len(fb.ExhaustedKeys) > 0)) {
+				t.Fatalf("normal quota prose must stay completely silent on screen %q: retries=%d retrying=%v err=%+v fb=%+v entries=%d",
+					screen, retries, retrying, rErr, fb, entries)
+			}
+		}
+	})
+
+	t.Run("handleRouterQuotaExhausted logs single-line truncated rawErr at entry", func(t *testing.T) {
+		_, sp, _, _ := newQuotaFallbackTestEnv(t, "")
+		sp.mu.Lock()
+		sp.st.Settings.RouterKind = "antigravity"
+		sp.st.Settings.RouterModel = "gemini-4-neon-medium"
+		sp.setRouterLaunch(routerLaunchOf(sp.st.Settings))
+		sp.mu.Unlock()
+
+		var logMu sync.Mutex
+		var logBuf bytes.Buffer
+		origOut := log.Writer()
+		log.SetOutput(quotaTestSyncWriter{mu: &logMu, buf: &logBuf})
+		t.Cleanup(func() { log.SetOutput(origOut) })
+
+		longRaw := "Gemini quota reached.\nResets in 2h.\t" + strings.Repeat("detail ", 60)
+		sp.handleRouterQuotaExhausted(context.Background(), "w1:p1", longRaw, quotaResetHint{Text: "2h"})
+
+		logMu.Lock()
+		out := logBuf.String()
+		logMu.Unlock()
+
+		if !strings.Contains(out, "router quota exhausted (antigravity/gemini-4-neon-medium, reset=\"2h\"): rawErr=\"Gemini quota reached. Resets in 2h.") {
+			t.Fatalf("missing single-line rawErr entry log: %s", out)
+		}
+		if !strings.Contains(out, " …\"") {
+			t.Fatalf("expected long rawErr to be truncated cleanly in log: %s", out)
+		}
+	})
+}
+
+type quotaTestSyncWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w quotaTestSyncWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
 }
 
 func TestRouterQuotaAutoFallbackBlocksSamePoolSwitch(t *testing.T) {

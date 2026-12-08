@@ -142,6 +142,11 @@ func TestAgentErrRe(t *testing.T) {
 		"⚠ Error: upstream request failed":     true,
 		"⚠ Connection timed out":               true,
 		"⚠ Warning: API Error: 529 overloaded": true,
+		"API Error: 429 RESOURCE_EXHAUSTED":    true,
+		"RESOURCE_EXHAUSTED":                   true,
+		"Gemini quota reached. Resets in 2h.":  true,
+		"You've hit your limit":                true,
+		"You've hit your 5-hour usage limit.":  true,
 
 		// Non-fatal CLI warnings (including model fallback and soft quota/limit notices) -> false
 		`⚠ Warning`: false,
@@ -161,10 +166,18 @@ func TestAgentErrRe(t *testing.T) {
 		`  └ {"status":"error","data":null,"error":{"message":"Remote API error: missing cluster or queue name"}}`: false,
 		`{"status":"error","code":401,"error":"401 Unauthorized"}`:                                                 false,
 
-		// Normal agent reasoning / task text -> false
+		// Normal agent reasoning / task text / quota status prose -> false
 		"○ Thought for 8.0s (The backup has failed twice, so I'm considering a different route)":        false,
+		"○ Thought for 4.2s (Claude quota reached; Gemini weekly limit at 67% remaining)":               false,
 		"purchase-ingest-run is waiting for the logs of the f2-vs-f4 comparison and the failed backup.": false,
 		"purchase-ingest-run is pulling the comparison job's latest error output (python.stderr).":      false,
+		"Gemini weekly limit at 67% remaining":                                                          false,
+		"Gemini weekly limit at 67%":                                                                    false,
+		"Gemini 5-hour limit has 80% left":                                                              false,
+		"Claude quota reached; Gemini remains available":                                                false,
+		"No usage limit reached yet; Gemini is available":                                               false,
+		"Haven't hit your daily limit yet":                                                              false,
+		"Credit balance is $50 remaining":                                                               false,
 	} {
 		if got := isAgentErrLine(l); got != want {
 			t.Errorf("isAgentErrLine(%q): got %v, want %v", l, got, want)
@@ -277,6 +290,58 @@ func TestRouterScreenError(t *testing.T) {
 				"❯ ",
 			}, "\n"),
 			want: "",
+		},
+		{
+			name: "normal assistant reply discussing quota status never triggers routerScreenError",
+			screen: strings.Join([]string{
+				"reply with collie reply if needed.",
+				"○ Thought for 3.1s (Checking pools: Claude quota reached; Gemini weekly limit at 67% remaining.)",
+				"● Checked quota snapshot for all pools:",
+				"  Gemini weekly limit at 67% remaining.",
+				"  Claude quota reached; Gemini remains available.",
+				"❯ ",
+			}, "\n"),
+			want: "",
+		},
+		{
+			name: "stale quota banner before normal assistant reply is ignored",
+			screen: strings.Join([]string{
+				"Third-party quota reached. Please switch to Gemini models.",
+				"● Checked all workers — everything is green, staying silent.",
+				"❯ ",
+			}, "\n"),
+			want: "",
+		},
+		{
+			name: "unprefixed quota status prose lines are ignored",
+			screen: strings.Join([]string{
+				"reply with collie reply if needed.",
+				"Gemini weekly limit at 67% remaining",
+				"Claude quota reached; Gemini remains available",
+				"No usage limit reached; credit balance is $50 remaining",
+				"❯ ",
+			}, "\n"),
+			want: "",
+		},
+		{
+			name: "real CLI 429 RESOURCE_EXHAUSTED after partial assistant line is still caught",
+			screen: strings.Join([]string{
+				"reply with collie reply if needed.",
+				"● Checking worker logs...",
+				"API Error: 429 RESOURCE_EXHAUSTED",
+				"❯ ",
+			}, "\n"),
+			want: "API Error: 429 RESOURCE_EXHAUSTED ❯",
+		},
+		{
+			name: "real bare quota exhaustion banner after partial assistant line is still caught",
+			screen: strings.Join([]string{
+				"reply with collie reply if needed.",
+				"● Checking worker logs...",
+				"Gemini quota reached. Resets in 2h.",
+				"❯ ",
+			}, "\n"),
+			want: "Gemini quota reached. Resets in 2h. ❯",
 		},
 	}
 	for _, tc := range cases {

@@ -1350,6 +1350,14 @@ func TestWorkerHardQuota429Classification(t *testing.T) {
 		"已接近用量上限",
 		"查询 模型套餐 用量上限",
 		"查看当前用量上限",
+		"Gemini weekly limit at 67% remaining",
+		"Gemini weekly limit at 67%",
+		"Gemini 5-hour limit has 80% left",
+		"We are approaching the usage limit for this plan",
+		"No usage limit reached yet",
+		"Haven't hit your daily limit",
+		"Usage limit is not reached",
+		"Credit balance is $50 remaining",
 	}
 	for _, nearMiss := range nearMisses {
 		if isQuotaExhaustedError(nearMiss) {

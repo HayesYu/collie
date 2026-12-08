@@ -111,16 +111,17 @@ func TestUnflushedIdleRotationActiveProtectionAndSnapshotInjection(t *testing.T)
 	})
 	sp.nowFn = getNow
 	sp.routerLaunching = false
-	sp.routerLaunchAt = now.Add(-60 * time.Minute)
+	sp.routerLaunchAt = now.Add(-4 * time.Hour)
 	sp.st.Settings.RouterKind = "cursor"
-	sp.st.Settings.RotatePct = 60
+	sp.st.Settings.RotatePct = 0 // default 75% / 250K cap
+	sp.st.Settings.DreamAt = "off"
 
 	curDir := filepath.Join(sp.dir, "transcripts", "cursor")
 	if err := os.MkdirAll(curDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	logPath := filepath.Join(curDir, sid+".jsonl")
-	if err := os.WriteFile(logPath, []byte(`{"type":"usage","used":95000,"window":1000000}`+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(logPath, []byte(`{"type":"usage","used":160000,"window":1000000}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeACPPaneMeta(curDir, acpPaneMeta{
@@ -135,29 +136,46 @@ func TestUnflushedIdleRotationActiveProtectionAndSnapshotInjection(t *testing.T)
 	u1.At = now.Add(-10 * time.Minute)
 	c1 := sp.addEntryLocked("collie", mainThread, "已核对 pricing.md：Tier A $9/月，Tier B $5+用量包。", "", "")
 	c1.At = now.Add(-9 * time.Minute)
-	sp.routerIdleSince = now.Add(-35 * time.Minute)
+	sp.routerIdleSince = now.Add(-3*time.Hour - 10*time.Minute)
 	sp.mu.Unlock()
 
-	// 1) Recent human interaction (10m ago < 30m protection window) blocks silent rotation even though idleSince=35m and used=95K.
+	// 1) Recent human interaction (10m ago < 30m protection window) blocks silent rotation even when idle>=3h and used=160K.
 	sp.Ingest("chat", mainThread, "you", "继续聊 Tier A", "", "", "e-in-1")
 	sp.tick(context.Background())
 	if mock.promptCount() != 1 {
 		t.Fatalf("recent human interaction within 30m must block silent rotation, prompts=%d", mock.promptCount())
 	}
 
-	// 2) Move clock forward 40m so prior human message is >30m old, but seed an unresolved --opt card -> still protected!
+	// 1b) Short/medium idle (10m / 30m / 1h) MUST NEVER trigger silent rotation even after active human window passes and used=160K.
+	tMed := now.Add(40 * time.Minute)
+	for i, dur := range []time.Duration{10 * time.Minute, 30 * time.Minute, time.Hour} {
+		sp.mu.Lock()
+		sp.resetRouterTurnStateLocked()
+		ts := tMed.Add(time.Duration(i) * time.Minute)
+		setNow(ts)
+		sp.routerIdleSince = ts.Add(-dur)
+		sp.mu.Unlock()
+		sp.Ingest("chat", mainThread, "you", "短中空闲不轮换-"+dur.String(), "", "", "e-med-"+jsonNumber(i))
+		sp.tick(context.Background())
+		wantPrompts := 2 + i
+		if mock.promptCount() != wantPrompts {
+			t.Fatalf("idle %v with 160K must never trigger silent rotation (prompts=%d want=%d)", dur, mock.promptCount(), wantPrompts)
+		}
+	}
+
+	// 2) Move clock forward with idle>=3h and no recent human turn, but seed an unresolved --opt card -> still protected!
 	sp.mu.Lock()
 	sp.resetRouterTurnStateLocked()
-	t2 := now.Add(40 * time.Minute)
+	t2 := now.Add(50 * time.Minute)
 	setNow(t2)
-	sp.routerIdleSince = t2.Add(-35 * time.Minute)
+	sp.routerIdleSince = t2.Add(-3*time.Hour - 10*time.Minute)
 	optCard := sp.addEntryLocked("collie", mainThread, "是否确认发布会员方案？", "", "")
-	optCard.At = t2.Add(-35 * time.Minute)
+	optCard.At = t2.Add(-3*time.Hour - 10*time.Minute)
 	optCard.Options = []string{"确认发布", "暂缓"}
 	sp.mu.Unlock()
 	sp.Ingest("chat", mainThread, "you", "我再确认一下数字", "", "", "e-in-2")
 	sp.tick(context.Background())
-	if mock.promptCount() != 2 {
+	if mock.promptCount() != 5 {
 		t.Fatalf("open --opt confirmation card must block silent rotation, prompts=%d", mock.promptCount())
 	}
 
@@ -175,22 +193,22 @@ func TestUnflushedIdleRotationActiveProtectionAndSnapshotInjection(t *testing.T)
 			ExpiresAt: t2.Add(1 * time.Hour),
 		},
 	}
-	sp.routerIdleSince = t2.Add(-35 * time.Minute)
+	sp.routerIdleSince = t2.Add(-3*time.Hour - 10*time.Minute)
 	sp.mu.Unlock()
 	sp.Ingest("chat", mainThread, "you", "执行已授权外发", "", "", "e-in-3")
 	sp.tick(context.Background())
-	if mock.promptCount() != 3 {
+	if mock.promptCount() != 6 {
 		t.Fatalf("active approval token must block silent rotation, prompts=%d", mock.promptCount())
 	}
 
-	// 4) Mark approval token used, flush entries to SQLite, and wake with a new human entry ->
+	// 4) Mark approval token used, idle>=3h + high watermark (160K >= 150K), wake with a new human entry ->
 	// silent rotation fires AND sessionStart injects a <=3KB bidirectional snapshot WITHOUT duplicating the waking entry!
 	sp.mu.Lock()
 	sp.resetRouterTurnStateLocked()
 	sp.approvalTokens["apv_active_guard"].Status = approvalStatusUsed
 	t3 := t2.Add(10 * time.Minute)
 	setNow(t3)
-	sp.routerIdleSince = t3.Add(-35 * time.Minute)
+	sp.routerIdleSince = t3.Add(-3*time.Hour - 5*time.Minute)
 	wakingEntry := sp.addEntryLocked("user", mainThread, "新唤醒问题：请基于前面结论起草摘要", "", "")
 	wakingEntry.At = t3
 	trig := sp.ingestLocked("chat", mainThread, "you", wakingEntry.Text, "", "", wakingEntry.ID)
@@ -202,7 +220,7 @@ func TestUnflushedIdleRotationActiveProtectionAndSnapshotInjection(t *testing.T)
 		defer sp.mu.Unlock()
 		return !sp.routerLaunching
 	})
-	if mock.promptCount() != 3 || trig.Status != "queued" {
+	if mock.promptCount() != 6 || trig.Status != "queued" {
 		t.Fatalf("expected silent rotation without prompting old pane (prompts=%d status=%q)", mock.promptCount(), trig.Status)
 	}
 
@@ -212,7 +230,7 @@ func TestUnflushedIdleRotationActiveProtectionAndSnapshotInjection(t *testing.T)
 	sp.routerLaunchAt = t3
 	sp.mu.Unlock()
 	sp.tick(context.Background())
-	if mock.promptCount() != 4 {
+	if mock.promptCount() != 7 {
 		t.Fatalf("fresh router should receive queued trigger, prompts=%d", mock.promptCount())
 	}
 	_, firstPrompt := mock.lastPrompt()

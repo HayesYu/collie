@@ -226,24 +226,56 @@ func TestRouterContextUsageAndHandoverBridgeAndACPPlugin(t *testing.T) {
 	}
 }
 
-func TestHandoverCap150KAndCopyContract(t *testing.T) {
+func TestHandoverCap250KAndCopyContract(t *testing.T) {
 	t.Parallel()
-	if routerRotateMaxTokens != 150000 {
-		t.Fatalf("routerRotateMaxTokens = %d, want 150000", routerRotateMaxTokens)
+	if defaultRotatePct != 75 {
+		t.Fatalf("defaultRotatePct = %d, want 75", defaultRotatePct)
 	}
-	if ok, _ := shouldRotateForSize(ctxUsage{Used: 149999, Window: 1000000}, 60); ok {
-		t.Fatal("149999/1M should not rotate under 150K cap")
+	if routerRotateMaxTokens != 250000 {
+		t.Fatalf("routerRotateMaxTokens = %d, want 250000", routerRotateMaxTokens)
 	}
-	if ok, why := shouldRotateForSize(ctxUsage{Used: 150000, Window: 1000000}, 60); !ok || why != "tokens" {
-		t.Fatalf("150000/1M = (%v, %q), want (true, tokens)", ok, why)
+	if ok, _ := shouldRotateForSize(ctxUsage{Used: 150000, Window: 1000000}, defaultRotatePct); ok {
+		t.Fatal("150000/1M must not rotate under 250K cap")
+	}
+	if ok, _ := shouldRotateForSize(ctxUsage{Used: 249999, Window: 1000000}, defaultRotatePct); ok {
+		t.Fatal("249999/1M should not rotate under 250K cap")
+	}
+	if ok, why := shouldRotateForSize(ctxUsage{Used: 250000, Window: 1000000}, defaultRotatePct); !ok || why != "tokens" {
+		t.Fatalf("250000/1M = (%v, %q), want (true, tokens)", ok, why)
+	}
+	// 200K window: default 75% rotates at 150K, while explicit 60% still rotates at 120K.
+	if ok, _ := shouldRotateForSize(ctxUsage{Used: 149999, Window: 200000}, defaultRotatePct); ok {
+		t.Fatal("149999/200K should not rotate at default 75%")
+	}
+	if ok, why := shouldRotateForSize(ctxUsage{Used: 150000, Window: 200000}, defaultRotatePct); !ok || why != "pct" {
+		t.Fatalf("150000/200K at 75%% = (%v, %q), want (true, pct)", ok, why)
+	}
+	if ok, why := shouldRotateForSize(ctxUsage{Used: 120000, Window: 200000}, 60); !ok || why != "pct" {
+		t.Fatalf("120000/200K at explicit 60%% = (%v, %q), want (true, pct)", ok, why)
 	}
 
 	_, sp := newHandoverTestSuper(t)
-	if p := sp.handoverPrompt(ctxUsage{Used: 140000, Window: 1000000}); strings.Contains(p, "140K tokens") {
-		t.Fatalf("handover prompt below 150K cap should not include token-cap suffix:\n%s", p)
+	// rotateAtLocked: unset (0) -> default 75, negative (-1) -> disabled (0), explicit values preserved verbatim.
+	sp.st.Settings.RotatePct = 0
+	if got := sp.rotateAtLocked(); got != 75 {
+		t.Fatalf("rotateAtLocked(0) = %d, want 75", got)
 	}
-	if p := sp.handoverPrompt(ctxUsage{Used: 150000, Window: 1000000}); !strings.Contains(p, "150K tokens") {
-		t.Fatalf("handover prompt at 150K cap missing token hint:\n%s", p)
+	sp.st.Settings.RotatePct = -1
+	if got := sp.rotateAtLocked(); got != 0 {
+		t.Fatalf("rotateAtLocked(-1) = %d, want 0", got)
+	}
+	for _, explicit := range []int{50, 60, 70, 75, 80, 85} {
+		sp.st.Settings.RotatePct = explicit
+		if got := sp.rotateAtLocked(); got != explicit {
+			t.Fatalf("rotateAtLocked(%d) = %d, want %d (must preserve explicit user setting)", explicit, got, explicit)
+		}
+	}
+
+	if p := sp.handoverPrompt(ctxUsage{Used: 240000, Window: 1000000}); strings.Contains(p, "240K tokens") {
+		t.Fatalf("handover prompt below 250K cap should not include token-cap suffix:\n%s", p)
+	}
+	if p := sp.handoverPrompt(ctxUsage{Used: 250000, Window: 1000000}); !strings.Contains(p, "250K tokens") {
+		t.Fatalf("handover prompt at 250K cap missing token hint:\n%s", p)
 	}
 
 	root := filepath.Join("..", "..")
@@ -258,10 +290,10 @@ func TestHandoverCap150KAndCopyContract(t *testing.T) {
 	for _, rel := range []string{"web/i18n.js", "docs/demo/i18n.js"} {
 		src := read(rel)
 		for _, want := range []string{
-			`"collie.head.autoRotate": "自动交接 {pct}%（上限 150k）"`,
-			`"set.rotateHelp": "窗口大小按 agent 算，单次最多 150k"`,
-			`"collie.head.autoRotate": "Auto handover {pct}% (max 150k)"`,
-			`"set.rotateHelp": "Window size follows the agent, capped at 150k"`,
+			`"collie.head.autoRotate": "自动交接 {pct}%（上限 250k）"`,
+			`"set.rotateHelp": "窗口大小按 agent 算，单次最多 250k"`,
+			`"collie.head.autoRotate": "Auto handover {pct}% (max 250k)"`,
+			`"set.rotateHelp": "Window size follows the agent, capped at 250k"`,
 		} {
 			if !strings.Contains(src, want) {
 				t.Errorf("%s missing %s", rel, want)
@@ -270,8 +302,9 @@ func TestHandoverCap150KAndCopyContract(t *testing.T) {
 	}
 	demoApp := read("docs/demo/app.js")
 	for _, want := range []string{
-		`tx("collie.head.autoRotate", "自动交接 {pct}%（上限 150k）"`,
-		`tx("set.rotateHelp", "窗口大小按 agent 算，单次最多 150k")`,
+		`tx("collie.head.autoRotate", "自动交接 {pct}%（上限 250k）"`,
+		`tx("set.rotateHelp", "窗口大小按 agent 算，单次最多 250k")`,
+		`const cur = s.rotate_pct || 75;`,
 	} {
 		if !strings.Contains(demoApp, want) {
 			t.Errorf("docs/demo/app.js missing %s", want)

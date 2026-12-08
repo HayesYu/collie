@@ -1987,7 +1987,7 @@ func (sp *Super) legacyMemory() bool {
 const migrateNote = "memory.md (and memory-archive.md, if present) are the old single-file memory. Move their contents into memory/ as laid out in ROUTER.md (instructions, notes with an index, concise pointer files in tasks/ for multi-step/waiting work, finished work to tasks/done/), then delete those two files."
 
 // routerUnflushedPrev records the previous router session replaced by a
-// lightweight idle cold-cache rotation (which skips the handover flush) so the
+// lightweight long-idle rotation (which skips the handover flush) so the
 // next session's first prompt can point directly to its transcript/history if
 // the user refers to recent details missing from memory/messages.md.
 type routerUnflushedPrev struct {
@@ -2021,9 +2021,9 @@ func (p *routerUnflushedPrev) startNote(memPrefix string) string {
 	}
 	msgPath := memPrefix + "/messages.md"
 	if p.Transcript != "" {
-		return fmt.Sprintf("Previous session was rotated lightly after idle cache expiry without a memory flush (%s). If the incoming message references recent details missing from %s, read the tail of that transcript first.\n", strings.Join(refs, ", "), msgPath)
+		return fmt.Sprintf("Previous session was rotated lightly after long idle without a memory flush (%s). If the incoming message references recent details missing from %s, read the tail of that transcript first.\n", strings.Join(refs, ", "), msgPath)
 	}
-	return fmt.Sprintf("Previous session was rotated lightly after idle cache expiry without a memory flush (%s). If the incoming message references recent details missing from %s, check that session's history first.\n", strings.Join(refs, ", "), msgPath)
+	return fmt.Sprintf("Previous session was rotated lightly after long idle without a memory flush (%s). If the incoming message references recent details missing from %s, check that session's history first.\n", strings.Join(refs, ", "), msgPath)
 }
 
 // sessionStart is the preamble of a fresh session's first prompt.

@@ -59,6 +59,7 @@ const appTargets = [
 // ── 1) Minimalist CSS & HTML contracts ──
 for (const sel of [
   ".th-pop-dot.is-unread",
+  ".th-pop-cue.is-unread",
   ".th-head-dot.is-unread-only",
   ".np-tab-dot.is-unread-only",
   ".th-pop-item.is-unread .th-pop-title",
@@ -71,6 +72,20 @@ for (const removedSel of [".np-th-bar", ".np-th-read-all"]) {
 }
 const unreadDotRule = (cssSrc.match(/\.th-pop-dot\.is-unread\s*\{[^}]*\}/) || [""])[0];
 assert.ok(unreadDotRule && !unreadDotRule.includes("var(--attn)"), ".th-pop-dot.is-unread must use calm neutral gray, NOT var(--attn): " + unreadDotRule);
+const unreadCueRule = (cssSrc.match(/\.th-pop-cue\.is-unread\s*\{[^}]*\}/) || [""])[0];
+assert.ok(
+  unreadCueRule &&
+  !unreadCueRule.includes("var(--attn)") &&
+  !unreadCueRule.includes("var(--danger)") &&
+  !unreadCueRule.includes("background:") &&
+  !unreadCueRule.includes("border:") &&
+  (unreadCueRule.includes("var(--fg-3)") || unreadCueRule.includes("var(--fg-2)")),
+  ".th-pop-cue.is-unread must use frameless calm neutral gray, NOT var(--attn): " + unreadCueRule
+);
+assert.match(cssSrc, /\.th-pop-main\.has-cue\s*\{[^}]*grid-template-columns:\s*10px minmax\(0,\s*1fr\) auto;/, ".th-pop-main.has-cue must reserve minmax(0, 1fr) for title and auto for cue");
+assert.match(cssSrc, /\.th-pop-title\s*\{[^}]*min-width:\s*0;[^}]*white-space:\s*nowrap;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/, ".th-pop-title must truncate cleanly with ellipsis on narrow 248px cards");
+assert.match(cssSrc, /\.th-pop-cue\s*\{[^}]*justify-self:\s*end;\s*white-space:\s*nowrap;/, ".th-pop-cue must stay single-line nowrap at right edge");
+assert.equal(i18nSrc.split('"notes.unreadCue"').length - 1, 2, "web/i18n.js must define zh and en entries for notes.unreadCue");
 const headUnreadRule = (cssSrc.match(/\.th-head-dot\.is-unread-only\s*\{[^}]*\}/) || [""])[0];
 assert.ok(headUnreadRule && !headUnreadRule.includes("var(--attn)") && headUnreadRule.includes("background:"), ".th-head-dot.is-unread-only must override yellow with calm neutral gray: " + headUnreadRule);
 const tabUnreadRule = (cssSrc.match(/\.np-tab-dot\.is-unread-only\s*\{[^}]*\}/) || [""])[0];
@@ -481,22 +496,25 @@ async function runSuite(label, appSrc) {
   // Pending bar stays strictly hidden (ordinary reports never pollute todo bar above input!)
   assert.equal(getEl("#pending-wrap").hidden, true, label + ": plain completion reports must NOT enter pending todo bar");
 
-  // e7 (Topic A) and e8 (Topic B) were pushed off top -> unread dot lit & floated above settled history!
+  // e7 (Topic A) and e8 (Topic B) were pushed off top -> unread dot + calm neutral 未读 cue, floated above settled history!
   // e9 (Topic C) is visible right at bottom -> suppressed from flickering unread!
   assert.ok(
     rowOf("e1").includes('data-th-unread="1"') &&
     rowOf("e1").includes('class="th-pop-dot is-unread"') &&
-    !rowOf("e1").includes("th-pop-cue"),
-    label + ": pushed-off Topic A lights subtle unread dot without pill noise: " + rowOf("e1")
+    rowOf("e1").includes('class="th-pop-main has-cue"') &&
+    rowOf("e1").includes('<span class="th-pop-cue is-unread" aria-hidden="true">未读</span>'),
+    label + ": pushed-off completed Topic A lights subtle unread dot + calm neutral 未读 cue: " + rowOf("e1")
   );
   assert.ok(
     rowOf("e3").includes('data-th-unread="1"') &&
-    rowOf("e3").includes('class="th-pop-dot is-unread"'),
-    label + ": pushed-off middle Topic B lights subtle unread dot: " + rowOf("e3")
+    rowOf("e3").includes('class="th-pop-dot is-unread"') &&
+    rowOf("e3").includes('class="th-pop-main has-cue"') &&
+    rowOf("e3").includes('<span class="th-pop-cue is-unread" aria-hidden="true">未读</span>'),
+    label + ": pushed-off middle Topic B lights subtle unread dot + calm neutral 未读 cue: " + rowOf("e3")
   );
   assert.ok(
-    !rowOf("e5").includes('data-th-unread="1"') && rowOf("e5").includes("is-inactive"),
-    label + ": bottom-visible Topic C does not flash unread: " + rowOf("e5")
+    !rowOf("e5").includes('data-th-unread="1"') && !rowOf("e5").includes("th-pop-cue") && rowOf("e5").includes("is-inactive"),
+    label + ": bottom-visible Topic C does not flash unread or cue: " + rowOf("e5")
   );
   assert.deepEqual(
     rowOrder(),
@@ -550,7 +568,68 @@ async function runSuite(label, appSrc) {
     ["e10", "e3", "e1", "e12", "e5"],
     label + ": 4-tier sort must place Tier 0 pending (e10) > Tier 1 unread (e3, e1) > Tier 2 running (e12) > Tier 3 history (e5); got " + JSON.stringify(rowOrder())
   );
+  assert.ok(
+    rowOf("e10").includes('class="th-pop-cue is-opt"') && !rowOf("e10").includes("th-pop-cue is-unread"),
+    label + ": pending topic shows 待拍板 cue instead of 未读: " + rowOf("e10")
+  );
+  assert.ok(
+    !rowOf("e12").includes("th-pop-cue") && rowOf("e12").includes('data-th-active="1"'),
+    label + ": running topic keeps dot only with no text cue: " + rowOf("e12")
+  );
   assert.equal(getEl("#open-notes-dot").classList.contains("is-unread-only"), false, label + ": pending dot overrides is-unread-only when pending > 0");
+
+  // Running / Collie-busy topics that are ALSO unread (inProgress && unread) must NOT render 未读 cue;
+  // stuck unread topic must prioritize 卡住 cue over 未读.
+  const busyUnreadEntries = [
+    ...initialEntries,
+    { id: "e12", role: "user", text: "跑压测回归", at: atSec(95), topic: "在跑压测" },
+    { id: "e12b", role: "collie", text: "第一轮压测已出，正在跑第二轮。", at: atSec(100), re: { entry: "e12" }, topic: "在跑压测" },
+    { id: "e12c", role: "collie", text: "补充指标已写入。", at: atSec(105), re: { entry: "e12b" }, topic: "在跑压测" },
+    { id: "e13", role: "user", text: "发版前检查", at: atSec(96), topic: "卡住话题" },
+    { id: "e13b", role: "collie", text: "已派出检查任务。", at: atSec(101), re: { entry: "e13" }, topic: "卡住话题" },
+    { id: "e13c", role: "collie", text: "需要确认凭据。", at: atSec(106), re: { entry: "e13b" }, topic: "卡住话题" },
+    { id: "e13d", role: "user", text: "分析日志异常", at: atSec(97), topic: "处理中话题" },
+    { id: "e13e", role: "collie", text: "正在汇总异常堆栈。", at: atSec(102), re: { entry: "e13d" }, topic: "处理中话题" },
+    { id: "e13f", role: "collie", text: "继续比对上下文。", at: atSec(107), re: { entry: "e13e" }, topic: "处理中话题" },
+    ...burstEntries.slice(initialEntries.length),
+  ];
+  T.setState({
+    agents: [
+      { pane_id: "w1:p1", name: "wk-bench", kind: "codex", status: "working", is_agent: true },
+      { pane_id: "w1:p2", name: "wk-stuck", kind: "codex", status: "blocked", is_agent: true },
+    ],
+  });
+  T.setSup({
+    router: { status: "idle", alive: true },
+    entries: busyUnreadEntries,
+    msg_states: { e13f: { state: "processing", since: atSec(107) } },
+    workers: [
+      { name: "wk-bench", kind: "codex", status: "working", pane_id: "w1:p1", topic: "在跑压测", created_at: atSec(95) },
+      { name: "wk-stuck", kind: "codex", status: "blocked", pane_id: "w1:p2", topic: "卡住话题", created_at: atSec(96) },
+    ],
+    pending: [],
+  });
+  T.renderSuper({ force: true });
+  assert.ok(
+    rowOf("e12").includes('data-th-unread="1"') &&
+    rowOf("e12").includes('data-th-active="1"') &&
+    !rowOf("e12").includes("th-pop-cue"),
+    label + ": in-progress unread topic keeps dot only without 未读 text cue: " + rowOf("e12")
+  );
+  assert.ok(
+    rowOf("e13").includes('data-th-unread="1"') &&
+    rowOf("e13").includes('data-th-stuck="1"') &&
+    rowOf("e13").includes('class="th-pop-cue is-stuck"') &&
+    !rowOf("e13").includes("th-pop-cue is-unread"),
+    label + ": stuck unread topic prioritizes 卡住 cue over 未读: " + rowOf("e13")
+  );
+  assert.ok(
+    rowOf("e13d").includes('data-th-unread="1"') &&
+    rowOf("e13d").includes('data-th-collie-busy="1"') &&
+    rowOf("e13d").includes('class="th-pop-dot is-collie-busy"') &&
+    !rowOf("e13d").includes("th-pop-cue"),
+    label + ": Collie-busy unread topic keeps breathing dot with no 未读 text cue: " + rowOf("e13d")
+  );
 
   // Clear pending & worker to continue unread clearing tests cleanly
   T.setState({ agents: [] });
@@ -559,10 +638,10 @@ async function runSuite(label, appSrc) {
   assert.equal(getEl("#open-notes-dot").hidden, false);
   assert.equal(getEl("#open-notes-dot").classList.contains("is-unread-only"), true);
 
-  // ── 5) Opening Topic A drawer automatically clears Topic A unread dot (zero extra clicks) ──
+  // ── 5) Opening Topic A drawer automatically clears Topic A unread dot & cue (zero extra clicks) ──
   T.openThreadDrawer("e1", "e7", "e7", { immediate: true });
-  assert.ok(!rowOf("e1").includes('data-th-unread="1"'), label + ": opening Topic A drawer clears its unread dot immediately");
-  assert.ok(rowOf("e3").includes('data-th-unread="1"'), label + ": Topic B remains unread after opening Topic A");
+  assert.ok(!rowOf("e1").includes('data-th-unread="1"') && !rowOf("e1").includes("th-pop-cue"), label + ": opening Topic A drawer clears its unread dot and cue immediately");
+  assert.ok(rowOf("e3").includes('data-th-unread="1"') && rowOf("e3").includes('class="th-pop-cue is-unread"'), label + ": Topic B remains unread with cue after opening Topic A");
   assert.equal(getEl("#open-notes-dot").hidden, false, label + ": collapsed button dot stays lit while Topic B is still unread");
   const afterOpenA = JSON.parse(storage.get("collie.topicRead") || "null");
   assert.equal(afterOpenA?.topics?.["t:话题a"]?.id, "e7", label + ": opening Topic A persists its read cursor e7");
@@ -593,7 +672,7 @@ async function runSuite(label, appSrc) {
   // Scrolling so Topic B's report is genuinely in view immediately clears its unread dot:
   H2.scroller.scrollTop = Math.max(0, e8Node.y - 40);
   H2.scroller.dispatch("scroll");
-  assert.ok(!H2.rowOf("e3").includes('data-th-unread="1"'), label + ": scrolling to see e8 automatically clears Topic B unread dot");
+  assert.ok(!H2.rowOf("e3").includes('data-th-unread="1"') && !H2.rowOf("e3").includes("th-pop-cue"), label + ": scrolling to see e8 automatically clears Topic B unread dot and cue");
   assert.equal(H2.getEl("#open-notes-dot").hidden, true, label + ": collapsed notebook dot turns off once all unread & pending clear");
   assert.equal(H2.getEl("#collie-threads-dot").hidden, true, label + ": 话题 tab dot turns off once all unread & pending clear");
   assert.equal(H2.getEl("#open-notes-btn").classList.contains("has-unread"), false);
@@ -621,13 +700,17 @@ async function runSuite(label, appSrc) {
   assert.ok(!H2.rowOf("e14").includes('data-th-unread="1"'), label + ": user follow-up in Topic D clears Topic D unread state");
   assert.ok(H2.rowOf("e15").includes('data-th-unread="1"'), label + ": untouched Topic E remains unread");
 
-  // English aria-label check
+  // English aria-label & unread cue check
   H2.ctx.window.CollieI18n.setLang("en");
   H2.T.renderCollieThreadsMenu();
   assert.ok(
     H2.getEl("#open-notes-btn").getAttribute("aria-label").includes("Notes") &&
     H2.getEl("#open-notes-btn").getAttribute("aria-label").includes("unread"),
     label + ": English aria-label preserves visible name Notes + unread cue"
+  );
+  assert.ok(
+    H2.rowOf("e15").includes('<span class="th-pop-cue is-unread" aria-hidden="true">Unread</span>'),
+    label + ": English completed unread topic renders calm Unread cue: " + H2.rowOf("e15")
   );
 
   // ── 10) Underlying markAllTopicsRead() API clears all unread indicators cleanly ──
@@ -636,7 +719,7 @@ async function runSuite(label, appSrc) {
   H2.T.markAllTopicsRead();
   assert.equal(H2.getEl("#open-notes-dot").hidden, true, label + ": markAllTopicsRead clears collapsed notebook dot when pending=0");
   assert.equal(H2.getEl("#collie-threads-dot").hidden, true, label + ": markAllTopicsRead clears 话题 tab dot when pending=0");
-  assert.ok(!H2.rowOf("e15").includes('data-th-unread="1"'), label + ": Topic E unread dot cleared by markAllTopicsRead");
+  assert.ok(!H2.rowOf("e15").includes('data-th-unread="1"') && !H2.rowOf("e15").includes("th-pop-cue"), label + ": Topic E unread dot and cue cleared by markAllTopicsRead");
 
   // ── 11) Natural unread decay (>4h) + main chat read cursor awareness ──
   const decayStorage = new Map();

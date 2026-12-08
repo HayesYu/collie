@@ -139,7 +139,7 @@ func (sp *Super) effectiveRouterSettingsLocked() Settings {
 	if fb := sp.routerFallbackLocked(); fb != nil && fb.Active && strings.TrimSpace(fb.ToKind) != "" {
 		st.RouterKind = fb.ToKind
 		st.RouterModel = fb.ToModel
-		st.RouterEffort = effectiveEffort(fb.ToKind, fb.ToModel, "")
+		st.RouterEffort = fallbackRouterEffort(fb.ToKind, fb.ToModel, st.RouterEffort)
 	}
 	return st
 }
@@ -470,6 +470,8 @@ func (sp *Super) handleRouterQuotaExhausted(ctx context.Context, pane, rawErr st
 	sp.routerRetries = 0
 	sp.cancelRouterRetryLocked()
 	sp.mu.Unlock()
+
+	log.Printf("router quota exhausted (%s/%s, reset=%q): rawErr=%q", curKind, curModel, reset.Text, clip(oneLine(rawErr), 240))
 
 	var qSnap QuotaSnapshot
 	hasQuota := false
@@ -833,7 +835,11 @@ func (sp *Super) ApplyQuotaSwitchRecovery(ctx context.Context, entryID string, o
 		effort = ""
 	}
 	ns.RouterModel = model
-	ns.RouterEffort = effectiveEffort(webKind, model, effort)
+	if effort == "" {
+		ns.RouterEffort = fallbackRouterEffort(webKind, model, prev.RouterEffort)
+	} else {
+		ns.RouterEffort = effectiveEffort(webKind, model, effort)
+	}
 	sp.st.Settings = ns
 	sp.clearRouterFallbackLocked()
 	sp.routerErr = nil

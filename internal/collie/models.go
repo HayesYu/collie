@@ -122,6 +122,61 @@ func effectiveEffort(kind, model, effort string) string {
 	return effort
 }
 
+// fallbackRouterEffort carries prevEffort across an engine/model switch or
+// automatic quota fallback when the target supports an independent effort
+// flag, clamping or dropping engine-incompatible values (e.g. pi/omp-only
+// "off"/"minimal"/"auto" on non-pi engines, "max" -> "xhigh" on Codex,
+// "xhigh"/"max" -> "high" on Doubao).
+func fallbackRouterEffort(kind, model, prevEffort string) string {
+	e := effectiveEffort(kind, model, prevEffort)
+	if e == "" {
+		return ""
+	}
+	canon := kinds[strings.ToLower(strings.TrimSpace(kind))]
+	if canon == "" {
+		canon = strings.ToLower(strings.TrimSpace(kind))
+	}
+	low := strings.ToLower(e)
+	switch canon {
+	case "codex", windowsCodexKind:
+		switch low {
+		case "low", "medium", "high", "xhigh":
+			return low
+		case "max":
+			return "xhigh"
+		default:
+			return ""
+		}
+	case "claude", "agy":
+		switch low {
+		case "low", "medium", "high", "xhigh", "max":
+			return low
+		default:
+			return ""
+		}
+	case "doubao":
+		switch low {
+		case "low", "medium", "high":
+			return low
+		case "xhigh", "max":
+			return "high"
+		default:
+			return ""
+		}
+	case "pi", "omp":
+		return e
+	case "cursor":
+		return ""
+	default:
+		switch low {
+		case "low", "medium", "high", "xhigh", "max":
+			return low
+		default:
+			return ""
+		}
+	}
+}
+
 // modelArgs are the launch flags for a model and effort ("" = the agent's own default).
 func modelArgs(kind, model, effort string) []string {
 	effort = effectiveEffort(kind, model, effort)

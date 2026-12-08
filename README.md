@@ -271,6 +271,7 @@ collie subscribe [--off] <worker> <thread>                   # route thread dire
 collie stop <worker>                                         # stop a worker
 collie show [--screen [--lines N] [--source S]] <id|worker>  # fetch spilled content or live worker screen
 collie list                                                  # list workers, threads, timers
+collie search [--scope S] [--limit 10] [--thread T] [--json] <query>  # search chat, workers, topics, memory, files
 collie timer add [--thread T] [--to worker] "<spec>" "text"  # daily/weekdays/weekly/every/in/at
 collie timer ls | rm <id>
 collie memory export [file.zip]                              # export router memory as ZIP

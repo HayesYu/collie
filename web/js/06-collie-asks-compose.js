@@ -637,12 +637,13 @@
     }
   });
   function collapseOpenSilentAcks(exceptBtn = null) {
+    const keepSlot = exceptBtn?.closest?.(".silent-ack-slot") || null;
     for (const openAck of document.querySelectorAll?.("button.silent-ack.is-revealed") || []) {
       if (openAck === exceptBtn) continue;
       openAck.classList.remove("is-revealed");
       openAck.setAttribute?.("aria-expanded", "false");
       const slot = openAck.closest?.(".silent-ack-slot");
-      if (slot) {
+      if (slot && slot !== keepSlot) {
         slot.classList.remove("is-revealed");
         const askBtn = slot.querySelector?.(".ack-ask-btn");
         if (askBtn) askBtn.setAttribute?.("tabindex", "-1");
@@ -775,6 +776,8 @@
       ackBtn.setAttribute?.("aria-expanded", on ? "true" : "false");
       const slot = ackBtn.closest?.(".silent-ack-slot");
       if (slot) {
+        slot.classList.remove("is-dismissed-focus");
+        slot.classList.toggle("is-dismissed-hover", !on);
         slot.classList.toggle("is-revealed", on);
         const slotAsk = slot.querySelector?.(".ack-ask-btn");
         if (slotAsk) slotAsk.setAttribute?.("tabindex", on ? "0" : "-1");
@@ -806,29 +809,52 @@
       setReply(e, { mode: "quote" });
     }
   });
+  document.addEventListener("pointerdown", (ev) => {
+    if (ev.target?.closest?.("button.silent-ack, .ack-ask-btn")) return;
+    const openAcks = document.querySelectorAll?.("button.silent-ack.is-revealed") || [];
+    if (openAcks.length) collapseOpenSilentAcks();
+  });
   document.addEventListener("pointerover", (ev) => {
-    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-td-inline.has-ask-reply");
+    const btn = ev.target?.closest?.("button.silent-ack");
+    if (!btn) return;
+    const slot = btn.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-corner-paw.has-reaction, .silent-ack-slot.is-td-inline.has-ask-reply, .silent-ack-slot.is-td-inline.has-reaction, .silent-ack-slot.is-receipt-react.has-reaction");
     if (!slot) return;
-    slot.classList?.remove?.("is-dismissed-hover");
+    if (!ev.relatedTarget || typeof btn.contains !== "function" || !btn.contains(ev.relatedTarget)) {
+      slot.classList?.remove?.("is-dismissed-hover");
+    }
     alignMineAckPop(slot);
   });
   document.addEventListener("pointerout", (ev) => {
-    const slot = ev.target?.closest?.(".silent-ack-slot.is-dismissed-hover");
+    const btn = ev.target?.closest?.("button.silent-ack");
+    if (!btn) return;
+    const slot = btn.closest?.(".silent-ack-slot.is-dismissed-hover");
     if (!slot) return;
-    if (ev.relatedTarget && typeof slot.contains === "function" && slot.contains(ev.relatedTarget)) return;
+    if (ev.relatedTarget && typeof btn.contains === "function" && btn.contains(ev.relatedTarget)) return;
     slot.classList?.remove?.("is-dismissed-hover");
   });
   document.addEventListener("focusin", (ev) => {
-    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-td-inline.has-ask-reply");
-    if (slot) alignMineAckPop(slot);
+    const btn = ev.target?.closest?.("button.silent-ack, .ack-ask-btn");
+    if (!btn) return;
+    const slot = btn.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-corner-paw.has-reaction, .silent-ack-slot.is-td-inline.has-ask-reply, .silent-ack-slot.is-td-inline.has-reaction, .silent-ack-slot.is-receipt-react.has-reaction");
+    if (!slot) return;
+    slot.classList?.remove?.("is-dismissed-focus");
+    alignMineAckPop(slot);
+  });
+  document.addEventListener("focusout", (ev) => {
+    const slot = ev.target?.closest?.(".silent-ack-slot.is-dismissed-focus");
+    if (!slot) return;
+    if (ev.relatedTarget && typeof slot.contains === "function" && slot.contains(ev.relatedTarget)) return;
+    slot.classList?.remove?.("is-dismissed-focus");
   });
   document.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape" || ev.isComposing || ev.keyCode === 229) return;
     const openAcks = document.querySelectorAll?.("button.silent-ack.is-revealed") || [];
     if (openAcks.length) collapseOpenSilentAcks();
-    for (const hovered of document.querySelectorAll?.(".silent-ack-slot.is-corner-paw:hover, .silent-ack-slot.is-td-inline:hover") || []) {
+    for (const hovered of document.querySelectorAll?.(".silent-ack-slot.is-corner-paw:hover, .silent-ack-slot.is-td-inline:hover, .silent-ack-slot.is-receipt-react:hover") || []) {
       hovered.classList?.add?.("is-dismissed-hover");
     }
+    const focusedSlot = document.activeElement?.closest?.(".silent-ack-slot.is-corner-paw, .silent-ack-slot.is-td-inline, .silent-ack-slot.is-receipt-react");
+    if (focusedSlot) focusedSlot.classList?.add?.("is-dismissed-focus");
   });
 
   const newClientMsgID = () => (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")

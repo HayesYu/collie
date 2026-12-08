@@ -111,10 +111,6 @@
       : ' alt=""';
     return `<img src="${esc(a)}"${alt}${avatarIsRasterSrc(a) ? ' class="av-bitmap"' : ""}>`;
   }
-  // Wrapped avatar for Pals list rows (stable 30px circle layout).
-  function peerAvatarSpanHTML(p) {
-    return `<span class="pm-peer-av">${peerAvatarImgHTML(p, p && p.name)}</span>`;
-  }
   function collieRowAvatarHTML(e) {
     const ref = String(e && e.ref || "");
     if (e && e.tone === "peer-note") {
@@ -1026,7 +1022,6 @@
   const hubMarks = (h) => ["!" + h.key, "%21" + h.key];
   const hubOf = (text) => hubs.find((h) => hubMarks(h).some((m) => text.includes(m))) || null;
   const untag = (text, h) => hubMarks(h).reduce((t, m) => t.split(m).join(""), text);
-  const hubName = (k) => hubs.find((h) => h.key === k)?.name || "";
   function routeReq(path, body, hub) {
     const b = body === undefined ? undefined : JSON.stringify(body);
     const h = hub || hubOf(path + (b || ""));
@@ -3524,7 +3519,6 @@
   }
   var lastSSEActivityAt = 0, lastFocusProbeAt = 0, sseWatchdogTimer = 0;
   const SSE_ZOMBIE_MS = 35000;
-  const SSE_FOCUS_STALE_MS = 35000;
   const SSE_FOCUS_THROTTLE_MS = 3000;
   function ensureSSEWatchdog() {
     if (sseWatchdogTimer) return;
@@ -5933,7 +5927,6 @@
     };
   }
   // ───────────────────────────── sidebar
-  const ICON_SIDE_CLOSE = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>`;
   function formatSidebarTodo(todo) {
     if (!todo || typeof todo !== "object") return null;
     const total = Number(todo.total) || 0;
@@ -6086,12 +6079,6 @@
   };
   const isCollieOwned = (v) => v.name === ROUTER || isWorker(v.name);
 
-  // "09:00", "明天 09:00", "11月24日 09:00".
-  function whenShort(at) {
-    const d = new Date(at), hm = d.toTimeString().slice(0, 5);
-    const days = Math.round((new Date(d).setHours(0, 0, 0, 0) - new Date().setHours(0, 0, 0, 0)) / 864e5);
-    return days === 0 ? hm : days === 1 ? tx("common.tomorrowTime", "明天 {hm}", { hm }) : tx("common.monthDayTime", "{m}月{d}日 {hm}", { m: d.getMonth() + 1, d: d.getDate(), hm });
-  }
   function formatAutoNavSub(s) {
     const intSum = s?.integrations_summary || {};
     const peerSum = s?.peers_summary || null;
@@ -6432,7 +6419,6 @@
   let activeCollieRestore = null;
   let collieLayoutLock = null;
   let activeJump = null;
-  let scrollTrackRAF = 0;
   const INITIAL_ANCHOR_MS = 2500;
   let collieInitialAnchor = null;
   let collieStickBottom = true;
@@ -7736,11 +7722,6 @@
     if (chpOptimisticTimer) { clearTimeout(chpOptimisticTimer); chpOptimisticTimer = 0; }
     chpOptimisticHandover = false;
   }
-  // Which model Collie itself runs with, next to its status.
-  function isRouterBusy(r = sup.router) {
-    if (!r) return false;
-    return ["working", "starting", "dreaming", "blocked"].includes(r.status) || !!r.handover || !!r.dreaming;
-  }
   function renderRouterPendingBars(onBeforeCollieMutate) {
     const r = sup.router || {};
     if (!(r.alive && r.pending)) chpPendingModelName = "";
@@ -7836,7 +7817,7 @@
   let chpEngines = null, chpEnginesLoaded = false;
   let chpEnginePreview = "", chpPreviewInfo = null, chpPreviewKind = "", chpPreviewModel = "";
   let chpPreviewLoading = false, chpPreviewErr = false, chpPreviewSeq = 0;
-  let chpEngineSaving = false, chpRestoringPrimary = false, chpEngineErr = "", chpEngineMenuOpen = false;
+  let chpEngineSaving = false, chpRestoringPrimary = false, chpEngineErr = "", chpEngineBusyForce = false, chpEngineMenuOpen = false;
   function chpFocusEl(el) {
     if (el && typeof el.focus === "function" && !el.disabled) {
       try { el.focus({ preventScroll: true }); } catch { try { el.focus(); } catch {} }
@@ -8090,10 +8071,6 @@
       if ((alias && GLYPHS[alias]) || (raw && pluginById.has(raw))) return k;
     }
     return kinds[0];
-  }
-  function chpHeadEngineGlyph(r) {
-    const k = chpHeadEngineKind(r);
-    return k ? engineGlyph(k) : "";
   }
   function chpHeadEffort(r) {
     r = r || {};
@@ -8518,11 +8495,14 @@
     const confirmBarHtml = preview ? `
         <div class="chp-eng-confirm" role="alertdialog" aria-labelledby="chp-eng-confirm-title">
           <div class="chp-eng-confirm-title" id="chp-eng-confirm-title">${esc(tx("collie.head.enginePreviewTitle", "切换到 {engine}", { engine: chpEngineLabel(chpEnginePreview) }))}</div>
-          <div class="chp-eng-confirm-warn">${esc(tx("collie.head.engineSwitchConfirm", "切换引擎将交接并重启新会话（记忆自动保留）"))}</div>
-          ${chpEngineErr ? `<div class="chp-eng-confirm-err" role="alert">${esc(chpEngineErr)}</div>` : ""}
+          ${chpEngineBusyForce
+            ? `${chpEngineErr ? `<div class="chp-eng-confirm-err" role="alert">${esc(chpEngineErr)}</div>` : ""}
+          <div class="chp-eng-confirm-warn" id="chp-eng-force-hint">${esc(tx("collie.head.engineForceHint", "跳过当前轮交接，直接重启并切换"))}</div>`
+            : `<div class="chp-eng-confirm-warn">${esc(tx("collie.head.engineSwitchConfirm", "切换引擎将交接并重启新会话（记忆自动保留）"))}</div>
+          ${chpEngineErr ? `<div class="chp-eng-confirm-err" role="alert">${esc(chpEngineErr)}</div>` : ""}`}
           <div class="chp-eng-confirm-acts">
             <button type="button" class="pop-btn chp-eng-confirm-cancel" data-engine-cancel${chpEngineSaving ? " disabled" : ""}>${esc(tx("collie.head.engineCancel", "取消"))}</button>
-            <button type="button" class="pop-btn chp-eng-confirm-primary" data-engine-confirm${chpEngineSaving ? " disabled" : ""}>${esc(chpEngineSaving ? tx("collie.head.engineSwitching", "正在切换…") : tx("collie.head.engineConfirm", "确认切换"))}</button>
+            <button type="button" class="pop-btn chp-eng-confirm-primary" data-engine-confirm${chpEngineBusyForce ? ' data-engine-force="1" aria-describedby="chp-eng-force-hint"' : ""}${chpEngineSaving ? " disabled" : ""}>${esc(chpEngineSaving ? tx("collie.head.engineSwitching", "正在切换…") : (chpEngineBusyForce ? tx("collie.head.engineForceConfirm", "不等了，强制切换") : tx("collie.head.engineConfirm", "确认切换")))}</button>
           </div>
         </div>` : "";
 
@@ -8530,7 +8510,7 @@
       ? tx("collie.head.modelAuto", "空闲后自动生效")
       : tx("collie.head.modelInstant", "即时生效");
     const rotateHint = rotate > 0
-      ? tx("collie.head.autoRotate", "自动交接 {pct}%（上限 150k）", { pct: rotate })
+      ? tx("collie.head.autoRotate", "自动交接 {pct}%（上限 250k）", { pct: rotate })
       : tx("collie.head.autoRotateOff", "自动交接已关");
     let desc;
     if (doneNow) {
@@ -8701,7 +8681,7 @@
       chpPreviewLoading ? 1 : 0, chpPreviewErr ? 1 : 0,
       (chpPreviewInfo && chpPreviewInfo.default) || "",
       ((chpPreviewInfo && chpPreviewInfo.models) || []).map((m) => m.id + ":" + (m.label || "")).join(","),
-      chpEngineSaving ? 1 : 0, chpEngineErr,
+      chpEngineSaving ? 1 : 0, chpEngineErr, chpEngineBusyForce ? 1 : 0,
       sup.paused ? 1 : 0, chpMaintOpen ? 1 : 0,
       typeof updateFlow !== "undefined" ? `${updateFlow.phase}:${updateFlow.index}/${updateFlow.total}:${updateFlow.canceling ? 1 : 0}:${updateFlow.pending?.version || ""}:${updateFlow.pending?.reason || ""}:${updateFlow.pending?.download_state || ""}:${updateFlow.pending?.router_blocked ? 1 : 0}` : "",
       typeof outdatedOnlineMachines === "function" ? outdatedOnlineMachines().length : 0,
@@ -9064,6 +9044,7 @@
     chpPreviewLoading = true;
     chpPreviewErr = false;
     chpEngineErr = "";
+    chpEngineBusyForce = false;
     chpPopSig = "";
     renderCollieHeadPop();
     const key = chpKindKey(kind);
@@ -9094,6 +9075,7 @@
     if (chpEngineSaving || !chpEnginePreview) return;
     chpPreviewModel = id || "";
     chpEngineErr = "";
+    chpEngineBusyForce = false;
     chpPopSig = "";
     renderCollieHeadPop();
   }
@@ -9108,25 +9090,30 @@
     chpPreviewLoading = false;
     chpPreviewErr = false;
     chpEngineErr = "";
+    chpEngineBusyForce = false;
     chpPopSig = "";
     renderCollieHeadPop();
     const pop = chpPopEl();
     chpFocusEl(pop?.querySelector?.("[data-engine-menu-toggle]"));
   }
 
-  async function chpConfirmEngineSwitch() {
+  async function chpConfirmEngineSwitch(opts = {}) {
     if (chpEngineSaving || !chpEnginePreview) return;
     const kind = chpEnginePreview;
     const model = chpPreviewModel || "";
+    const force = !!(opts && opts.force);
     chpEngineSaving = true;
     chpEngineErr = "";
     chpPopSig = "";
     renderCollieHeadPop();
     try {
       chpCancelSettingsRefresh();
+      const body = force
+        ? { kind, model, effort: "", confirm: true, force: true }
+        : { kind, model, effort: "", confirm: true };
       const res = await api("/api/super/router/engine", {
         method: "POST",
-        body: { kind, model, effort: "", confirm: true },
+        body,
       });
       chpCancelSettingsRefresh();
       const switchedKind = (res && res.kind) || kind;
@@ -9140,6 +9127,7 @@
       chpPreviewLoading = false;
       chpPreviewErr = false;
       chpEngineErr = "";
+      chpEngineBusyForce = false;
       chpEngineSaving = false;
       chpEngineMenuOpen = false;
       chpModelsInfo = null;
@@ -9155,7 +9143,7 @@
         sup.router.kind = chpKindKey(switchedKind);
         sup.router.quota_kind = "";
         sup.router.model = model;
-        sup.router.pending = !!sup.router.alive;
+        sup.router.pending = res && res.mode === "restart" ? false : !!sup.router.alive;
       }
       if (res && res.settings && typeof res.settings === "object") {
         chpSyncSettingsBase(res.settings, sup.router);
@@ -9167,13 +9155,19 @@
       ensureChpPopData(chpKindKey(switchedKind), { refreshSettings: false }).then(() => {
         if (chpOpen) { chpPopSig = ""; renderCollieHeadPop(); }
       }).catch(() => {});
-      toast(tx("collie.head.engineSwitched", "已切换到 {engine}，记忆自动保留，正在开启新会话", { engine: chpEngineLabel(switchedKind) }));
+      toast(force && res && res.mode === "restart"
+        ? tx("collie.head.engineForceSwitched", "已强制切换到 {engine}，正在直接重启新会话", { engine: chpEngineLabel(switchedKind) })
+        : tx("collie.head.engineSwitched", "已切换到 {engine}，记忆自动保留，正在开启新会话", { engine: chpEngineLabel(switchedKind) }));
       api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
     } catch (err) {
       chpEngineSaving = false;
+      chpEngineBusyForce = !!(err && err.code === "router_busy");
       chpEngineErr = chpEngineErrText(err && err.code, err);
       chpPopSig = "";
       renderCollieHeadPop();
+      if (chpEngineBusyForce && chpOpen) {
+        chpFocusEl(chpPopEl()?.querySelector?.("[data-engine-confirm]"));
+      }
       toast(chpEngineErr, "attn");
       api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
     }
@@ -9349,7 +9343,10 @@
       const engCancel = e.target.closest("[data-engine-cancel]");
       if (engCancel && pop.contains(engCancel) && !engCancel.disabled) { chpCancelEnginePreview(); return; }
       const engConfirm = e.target.closest("[data-engine-confirm]");
-      if (engConfirm && pop.contains(engConfirm) && !engConfirm.disabled) { chpConfirmEngineSwitch(); return; }
+      if (engConfirm && pop.contains(engConfirm) && !engConfirm.disabled) {
+        chpConfirmEngineSwitch({ force: engConfirm.dataset?.engineForce === "1" || chpEngineBusyForce });
+        return;
+      }
       const retryModels = e.target.closest("[data-models-retry]");
       if (retryModels && pop.contains(retryModels)) {
         if (chpEnginePreview) {
@@ -10638,11 +10635,17 @@
   }
   function patchInPlaceReceiptsInPlace(oldWrap, newWrap) {
     if (!oldWrap || !newWrap) return false;
-    const oBtns = oldWrap.querySelectorAll?.(".inplace-receipt") || [];
-    const nBtns = newWrap.querySelectorAll?.(".inplace-receipt") || [];
-    if (!oBtns.length || oBtns.length !== nBtns.length) return false;
-    for (let i = 0; i < oBtns.length; i++) {
-      const ob = oBtns[i], nb = nBtns[i];
+    const oKids = [...(oldWrap.children || [])];
+    const nKids = [...(newWrap.children || [])];
+    if (!oKids.length || oKids.length !== nKids.length) return false;
+    const getBtn = (el) => el?.classList?.contains?.("inplace-receipt") ? el : (el?.querySelector?.(":scope > .inplace-receipt") || null);
+    for (let i = 0; i < oKids.length; i++) {
+      const ok = oKids[i], nk = nKids[i];
+      const oIsRow = !!ok?.classList?.contains?.("inplace-receipt-row");
+      const nIsRow = !!nk?.classList?.contains?.("inplace-receipt-row");
+      if (oIsRow !== nIsRow) return false;
+      const ob = getBtn(ok), nb = getBtn(nk);
+      if (!ob || !nb) return false;
       if ((ob.dataset?.focusMsg || "") !== (nb.dataset?.focusMsg || "")) return false;
       if ((ob.querySelector?.(".ir-val")?.textContent || "") !== (nb.querySelector?.(".ir-val")?.textContent || "")) return false;
       const ol = ob.querySelector?.(".ir-lbl"), nl = nb.querySelector?.(".ir-lbl");
@@ -10652,8 +10655,9 @@
       const oc = ob.querySelector?.(".ir-chev"), nc = nb.querySelector?.(".ir-chev");
       if (!!oc !== !!nc) return false;
     }
-    for (let i = 0; i < oBtns.length; i++) {
-      const ob = oBtns[i], nb = nBtns[i];
+    for (let i = 0; i < oKids.length; i++) {
+      const ok = oKids[i], nk = nKids[i];
+      const ob = getBtn(ok), nb = getBtn(nk);
       for (const cls of ["is-sending", "is-processing", "is-retrying", "is-queued"]) {
         ob.classList?.toggle?.(cls, !!nb.classList?.contains?.(cls));
       }
@@ -10666,8 +10670,59 @@
       if (ol && nl && ol.textContent !== nl.textContent) ol.textContent = nl.textContent;
       const ot = ob.querySelector?.(".ir-time"), nt = nb.querySelector?.(".ir-time");
       if (ot && nt && ot.textContent !== nt.textContent) ot.textContent = nt.textContent;
+      if (ok.classList?.contains?.("inplace-receipt-row")) {
+        const oSlot = ok.querySelector?.(":scope > .silent-ack-slot");
+        const nSlot = nk.querySelector?.(":scope > .silent-ack-slot");
+        if (oSlot && nSlot) {
+          patchReceiptReactionSlotEl(ok, oSlot, nSlot);
+        } else if (nSlot && !oSlot) {
+          ok.appendChild(nSlot);
+        } else if (oSlot && !nSlot && oSlot.parentNode === ok) {
+          ok.removeChild(oSlot);
+        }
+      }
     }
     return true;
+  }
+  function patchReceiptReactionSlotEl(hostEl, oldSlot, newSlot) {
+    if (!hostEl || !oldSlot || !newSlot) return false;
+    const oBtns = [...(oldSlot.querySelectorAll?.("button.silent-ack") || [])];
+    const nBtns = [...(newSlot.querySelectorAll?.("button.silent-ack") || [])];
+    const oPop = oldSlot.querySelector?.(".mine-ack-pop");
+    const nPop = newSlot.querySelector?.(".mine-ack-pop");
+    const oAsk = oPop?.querySelector?.(".ack-ask-btn") || null;
+    const nAsk = nPop?.querySelector?.(".ack-ask-btn") || null;
+    const sameShape = oBtns.length > 0 && oBtns.length === nBtns.length
+      && !!oPop && !!nPop && (!!oAsk === !!nAsk)
+      && (oldSlot.dataset?.msgState || "") === (newSlot.dataset?.msgState || "")
+      && oBtns.every((b, idx) => (b.dataset?.reaction || "ack") === (nBtns[idx].dataset?.reaction || "ack")
+        && (b.dataset?.reactionBy || "collie") === (nBtns[idx].dataset?.reactionBy || "collie"));
+    if (sameShape) {
+      for (let idx = 0; idx < oBtns.length; idx++) {
+        const ob = oBtns[idx], nb = nBtns[idx];
+        if (ob.title !== nb.title) ob.title = nb.title;
+        const ar = nb.getAttribute?.("aria-label");
+        if (ar != null && ob.getAttribute?.("aria-label") !== ar) ob.setAttribute?.("aria-label", ar);
+        if (nb.dataset?.silentAck && ob.dataset) ob.dataset.silentAck = nb.dataset.silentAck;
+      }
+      const pAr = nPop.getAttribute?.("aria-label");
+      if (pAr != null && oPop.getAttribute?.("aria-label") !== pAr) oPop.setAttribute?.("aria-label", pAr);
+      const pRole = nPop.getAttribute?.("role");
+      if (pRole && oPop.getAttribute?.("role") !== pRole) oPop.setAttribute?.("role", pRole);
+      const ot = oPop.querySelector?.(".ack-reveal-txt"), nt = nPop.querySelector?.(".ack-reveal-txt");
+      if (ot && nt && ot.textContent !== nt.textContent) ot.textContent = nt.textContent;
+      if (oAsk && nAsk) {
+        if (oAsk.textContent !== nAsk.textContent) oAsk.textContent = nAsk.textContent;
+        oAsk.disabled = !!nAsk.disabled;
+        if (nAsk.dataset?.msgAskReply && oAsk.dataset) oAsk.dataset.msgAskReply = nAsk.dataset.msgAskReply;
+      }
+      return false;
+    }
+    if (oldSlot.parentNode === hostEl) {
+      hostEl.replaceChild(newSlot, oldSlot);
+      return true;
+    }
+    return false;
   }
   function hideInlineAck(btn) {
     if (!btn || btn.hidden || btn.hasAttribute?.("data-closing")) return;
@@ -10747,39 +10802,58 @@
       const newInner = newOpts.querySelector?.(":scope > .reply-receipt") || newOpts.querySelector?.(".reply-receipt");
       const innerRes = oldInner && newInner ? patchReplyReceiptInPlace(oldInner, newInner) : null;
       if (!innerRes) return null;
-      const oldSlot = oldOpts.querySelector?.(":scope > .silent-ack-slot");
-      const newSlot = newOpts.querySelector?.(":scope > .silent-ack-slot");
       oldOpts.classList?.toggle?.("has-silent-ack", !!newOpts.classList?.contains?.("has-silent-ack"));
+      oldOpts.classList?.toggle?.("has-reaction", !!newOpts.classList?.contains?.("has-reaction"));
       oldOpts.classList?.toggle?.("has-msg-state", !!newOpts.classList?.contains?.("has-msg-state"));
-      if (newSlot && !oldSlot) {
-        oldOpts.appendChild(newSlot);
-        return { layoutChanged: true };
+      let layoutChanged = !!innerRes.layoutChanged;
+      const findDirectSlot = (parent, isReact) => {
+        for (const ch of parent?.children || []) {
+          if (!ch?.classList?.contains?.("silent-ack-slot")) continue;
+          if (!!ch.classList.contains("is-receipt-react") === isReact) return ch;
+        }
+        return null;
+      };
+      const oldReact = findDirectSlot(oldOpts, true);
+      const newReact = findDirectSlot(newOpts, true);
+      const oldState = findDirectSlot(oldOpts, false);
+      const newState = findDirectSlot(newOpts, false);
+      if (newReact && !oldReact) {
+        if (oldState && oldState.parentNode === oldOpts) oldOpts.insertBefore(newReact, oldState);
+        else oldOpts.appendChild(newReact);
+        layoutChanged = true;
+      } else if (!newReact && oldReact && oldReact.parentNode === oldOpts) {
+        oldOpts.removeChild(oldReact);
+        layoutChanged = true;
+      } else if (newReact && oldReact) {
+        patchReceiptReactionSlotEl(oldOpts, oldReact, newReact);
       }
-      if (!newSlot && oldSlot && oldSlot.parentNode === oldOpts) {
-        oldOpts.removeChild(oldSlot);
-        return { layoutChanged: true };
-      }
-      if (newSlot && oldSlot) {
-        const ob = oldSlot.querySelector?.(".silent-ack"), nb = newSlot.querySelector?.(".silent-ack");
+      if (newState && !oldState) {
+        oldOpts.appendChild(newState);
+        layoutChanged = true;
+      } else if (!newState && oldState && oldState.parentNode === oldOpts) {
+        oldOpts.removeChild(oldState);
+        layoutChanged = true;
+      } else if (newState && oldState) {
+        const ob = oldState.querySelector?.(".silent-ack"), nb = newState.querySelector?.(".silent-ack");
         if (ob && nb) {
           if (ob.title !== nb.title) ob.title = nb.title;
           const ar = nb.getAttribute?.("aria-label");
           if (ar != null && ob.getAttribute?.("aria-label") !== ar) ob.setAttribute?.("aria-label", ar);
           const ot = ob.querySelector?.(".ack-reveal-txt"), nt = nb.querySelector?.(".ack-reveal-txt");
           if (ot && nt && ot.textContent !== nt.textContent) ot.textContent = nt.textContent;
-          const oa = oldSlot.querySelector?.(".ack-ask-btn"), na = newSlot.querySelector?.(".ack-ask-btn");
+          const oa = oldState.querySelector?.(".ack-ask-btn"), na = newState.querySelector?.(".ack-ask-btn");
           if (oa && na) {
             if (oa.textContent !== na.textContent) oa.textContent = na.textContent;
             oa.disabled = !!na.disabled;
             if (na.dataset?.msgAskReply && oa.dataset) oa.dataset.msgAskReply = na.dataset.msgAskReply;
           } else if (na && !oa) {
-            oldOpts.replaceChild(newSlot, oldSlot);
+            oldOpts.replaceChild(newState, oldState);
           }
-        } else if (oldSlot.outerHTML !== newSlot.outerHTML) {
-          oldOpts.replaceChild(newSlot, oldSlot);
+        } else if (oldState.outerHTML !== newState.outerHTML) {
+          oldOpts.replaceChild(newState, oldState);
         }
       }
-      return innerRes;
+      return { layoutChanged };
     }
     if (oldOpts?.classList?.contains?.("reply-receipt") && newOpts?.classList?.contains?.("reply-receipt-wrap")) {
       const newInner = newOpts.querySelector?.(":scope > .reply-receipt") || newOpts.querySelector?.(".reply-receipt");
@@ -10919,15 +10993,86 @@
   const ICON_SILENT_PAW = `<svg class="ack-paw" viewBox="0 0 24 24" aria-hidden="true">${PAW_SVG_INNER}</svg>`;
   const ICON_MSG_PAW = `<svg class="ms-paw" viewBox="0 0 24 24" aria-hidden="true">${PAW_SVG_INNER}</svg>`;
   const ICON_MSG_PAW_BREATH = `<svg class="ms-paw is-breathing" viewBox="0 0 24 24" aria-hidden="true">${PAW_SVG_INNER}</svg>`;
-  function renderSilentAckSlotHtml(entryId = "", opts = null) {
-    const noted = tx("collie.silentAck.noted", "已记下");
-    const aria = tx("collie.silentAck.aria", "Collie 已静默记下");
-    const enterAttr = opts?.entering ? ' data-ack-enter="1"' : "";
-    const idAttr = entryId ? ` data-silent-ack="${esc(entryId)}"` : "";
-    const askHtml = entryId
-      ? `<span class="ack-ask-wrap"><button type="button" class="ms-act ack-ask-btn" data-msg-ask-reply="${esc(entryId)}" tabindex="-1"${opts?.asking ? " disabled" : ""}>${esc(opts?.asking ? tx("collie.silentAck.asking", "已提醒…") : tx("collie.silentAck.askReply", "让它回一句"))}</button><span class="ms-sep ack-ask-sep" aria-hidden="true">·</span></span>`
-      : "";
-    return `<div class="silent-ack-slot${entryId ? " has-ask-reply" : ""}" data-msg-state="silent_ack">${askHtml}<button type="button" class="silent-ack"${idAttr}${enterAttr} title="${esc(noted)}" aria-label="${esc(aria)}" aria-expanded="false"><span class="ack-reveal-txt">${esc(noted)}</span>${ICON_SILENT_PAW}</button></div>`;
+  // Three orthogonal monochrome hand-drawn reactions (14px optical clarity, pure
+  // currentColor, zero OS native emoji). "ack" unifies directly onto Collie's
+  // signature monochrome paw (ICON_SILENT_PAW).
+  const REACTION_SVG = {
+    ack: ICON_SILENT_PAW,
+    watching: `<svg class="react-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 10.1C1.9 7.1 2.2 4.4 3.2 2.3c1.3 1.1 2.2 2.6 2.9 4.3a5.4 5.4 0 0 1 3.8 0c.7-1.7 1.6-3.2 2.9-4.3 1 2.1 1.3 4.8 1 7.8"/><circle cx="5.6" cy="11.7" r="1.25" fill="currentColor" stroke="none"/><circle cx="10.4" cy="11.7" r="1.25" fill="currentColor" stroke="none"/></svg>`,
+    approved: `<svg class="react-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 8.6q1.9 1.65 3.65 3.65Q9.6 7.35 13.6 3.6"/></svg>`,
+  };
+  function normalizeReactionKind(raw) {
+    const k = String(raw || "").trim().toLowerCase();
+    // Gracefully degrade legacy persisted "noted" rows onto "ack".
+    if (k === "ack" || k === "noted" || k === "paw" || k === "ok" || k === "got_it" || k === "got-it" || k === "received" || k === "on_it" || k === "on-it") return "ack";
+    if (k === "watching" || k === "eyes" || k === "look" || k === "looking" || k === "listening") return "watching";
+    if (k === "approved" || k === "nod" || k === "spark" || k === "sparkle" || k === "agree" || k === "lgtm" || k === "like" || k === "check" || k === "check_mark") return "approved";
+    return "";
+  }
+  function normalizeEntryReactions(entry) {
+    if (!entry || !Array.isArray(entry.reactions) || !entry.reactions.length) return [];
+    const byMap = new Map();
+    for (const r of entry.reactions) {
+      if (!r || typeof r !== "object") continue;
+      const kind = normalizeReactionKind(r.kind);
+      if (!kind) continue;
+      const by = String(r.by || "").trim().toLowerCase() === "you" ? "you" : "collie";
+      const note = typeof r.note === "string" ? r.note.replace(/\s+/g, " ").trim() : "";
+      byMap.set(by, { kind, by, note, implicitSilentAck: false });
+    }
+    const out = [];
+    if (byMap.has("collie")) out.push(byMap.get("collie"));
+    if (byMap.has("you")) out.push(byMap.get("you"));
+    return out;
+  }
+  function resolveUnifiedEntryReactions(entry, opts = null) {
+    const out = normalizeEntryReactions(entry);
+    const silentAck = !!(entry?.silent_ack && !opts?.suppressSilentAck);
+    if (silentAck) {
+      const collieIdx = out.findIndex((r) => r.by === "collie");
+      if (collieIdx >= 0) {
+        out[collieIdx] = { ...out[collieIdx], canAskReply: true };
+      } else {
+        out.unshift({ kind: "ack", by: "collie", note: "", implicitSilentAck: true, canAskReply: true });
+      }
+    }
+    return out;
+  }
+  function reactionIconHtml(kind) {
+    return REACTION_SVG[normalizeReactionKind(kind)] || ICON_SILENT_PAW;
+  }
+  function reactionShortLabel(kind) {
+    const k = normalizeReactionKind(kind);
+    if (k === "watching") return tx("collie.react.watching", "在盯");
+    if (k === "approved") return tx("collie.react.approved", "通过");
+    return tx("collie.react.ack", "收到");
+  }
+  function reactionDefaultLabel(kind) {
+    const k = normalizeReactionKind(kind);
+    if (k === "watching") return tx("collie.react.watchingDefault", "在盯 · 推进中");
+    if (k === "approved") return tx("collie.react.approvedDefault", "通过 · 赞");
+    return tx("collie.react.ackDefault", "收到 · 已记下");
+  }
+  function reactionAriaBase(kind) {
+    const k = normalizeReactionKind(kind);
+    if (k === "watching") return tx("collie.react.watchingAria", "Collie 正在盯进这条消息");
+    if (k === "approved") return tx("collie.react.approvedAria", "Collie 表示通过");
+    return tx("collie.react.ackAria", "Collie 已收到");
+  }
+  function reactionDisplayCopy(r) {
+    if (!r || r.implicitSilentAck) {
+      const noted = tx("collie.silentAck.noted", "已记下");
+      const aria = tx("collie.silentAck.aria", "Collie 已静默记下");
+      return { text: noted, title: noted, aria };
+    }
+    const text = r.note || reactionDefaultLabel(r.kind);
+    const baseAria = reactionAriaBase(r.kind);
+    const aria = r.note ? `${baseAria}：${r.note}` : baseAria;
+    return { text, title: text, aria };
+  }
+  function reactionsSig(reactions) {
+    if (!Array.isArray(reactions) || !reactions.length) return "";
+    return reactions.map((r) => `${r.kind}:${r.by}:${r.implicitSilentAck ? 1 : 0}:${r.canAskReply ? 1 : 0}:${r.note || ""}`).join("|");
   }
   function computeMsgStateContext(entries, opts = null) {
     const inDrawer = !!opts?.inDrawer;
@@ -11017,29 +11162,43 @@
         };
       }
     }
-    if (entry.silent_ack && !opts?.suppressSilentAck) {
+    const reactions = resolveUnifiedEntryReactions(entry, opts);
+    if (reactions.length > 0) {
+      if (entry.silent_ack && !opts?.suppressSilentAck) {
+        return {
+          kind: "silent_ack",
+          entryId: id,
+          reason: "",
+          busy: msgActionInFlight.has("ask:" + id),
+          reactions,
+        };
+      }
       return {
-        kind: "silent_ack",
+        kind: "reaction",
         entryId: id,
         reason: "",
-        busy: msgActionInFlight.has("ask:" + id),
+        busy: false,
+        reactions,
       };
     }
     return null;
   }
   function msgStateSlotSig(ms) {
     if (!ms) return "";
-    return `${curLang()}:${ms.kind}:${ms.entryId || ""}:${ms.reason || ""}:${ms.busy ? 1 : 0}`;
+    const rSig = reactionsSig(ms.reactions);
+    return `${curLang()}:${ms.kind}:${ms.entryId || ""}:${ms.reason || ""}:${ms.busy ? 1 : 0}${rSig ? ":" + rSig : ""}`;
   }
   function userHasLeftPaw(ms) {
-    return !!(ms && (ms.kind === "queued" || ms.kind === "processing" || ms.kind === "silent_ack"));
+    return !!(ms && (ms.kind === "queued" || ms.kind === "processing" || ms.kind === "silent_ack" || ms.kind === "reaction"));
   }
   function userHasBelowStateBar(ms) {
     return !!(ms && (ms.kind === "missed" || (ms.kind === "queued" && ms.reason === "paused")));
   }
   function userLeftPawSig(ms) {
     if (!userHasLeftPaw(ms)) return "";
-    if (ms.kind === "silent_ack") return `${curLang()}:silent_ack:${ms.entryId || ""}:${ms.busy ? 1 : 0}`;
+    if (ms.kind === "silent_ack" || ms.kind === "reaction") {
+      return `${curLang()}:${ms.kind}:${ms.entryId || ""}:${ms.busy ? 1 : 0}:${reactionsSig(ms.reactions)}`;
+    }
     return `${curLang()}:${ms.kind}:${ms.reason || ""}`;
   }
   function userBelowBarSig(ms) {
@@ -11057,21 +11216,101 @@
     if (!slot || typeof slot.querySelector !== "function" || typeof slot.getBoundingClientRect !== "function") return;
     const pop = slot.querySelector(".mine-ack-pop");
     if (!pop || !pop.classList) return;
-    if (slot.classList?.contains?.("is-td-inline")) {
-      const box = slot.closest?.("#td-body") || slot.closest?.("#thread-drawer") || null;
-      const sr = slot.getBoundingClientRect();
-      const br = box && typeof box.getBoundingClientRect === "function" ? box.getBoundingClientRect() : { left: 0, right: window.innerWidth || 1024 };
-      const popW = Math.max(pop.offsetWidth || 0, 148);
-      const flipRight = (sr.left + popW) > (br.right - 8) && (sr.right - popW) >= (br.left + 8);
-      pop.classList.toggle("is-align-right", flipRight);
-      return;
-    }
-    const sc = slot.closest?.("#super-thread")?.parentElement || slot.closest?.("#v-collie") || null;
+    pop.style?.removeProperty?.("--ack-pop-max-w");
+    pop.style?.removeProperty?.("--ack-pop-shift");
+    pop.classList.remove("is-pop-above");
+    const inDrawer = !!slot.classList?.contains?.("is-td-inline") || !!slot.closest?.("#thread-drawer");
+    const box = inDrawer
+      ? (slot.closest?.("#td-body") || slot.closest?.("#thread-drawer") || null)
+      : (slot.closest?.("#super-thread")?.parentElement || slot.closest?.("#v-collie") || null);
     const sr = slot.getBoundingClientRect();
-    const br = sc && typeof sc.getBoundingClientRect === "function" ? sc.getBoundingClientRect() : { left: 0, right: window.innerWidth || 1024 };
-    const popW = Math.max(pop.offsetWidth || 0, 148);
-    const needLeftAnchor = (sr.right - popW) < (br.left + 10);
-    pop.classList.toggle("is-align-left", needLeftAnchor);
+    const rawBr = box && typeof box.getBoundingClientRect === "function"
+      ? box.getBoundingClientRect()
+      : { left: 0, right: window.innerWidth || 1024, top: 0, bottom: window.innerHeight || 768 };
+    const vw = window.innerWidth || 1024;
+    const brLeft = Math.max(0, Number.isFinite(rawBr.left) ? rawBr.left : 0);
+    const brRight = Math.min(vw, Number.isFinite(rawBr.right) && rawBr.right > 0 ? rawBr.right : vw);
+    const pad = 8;
+    const gap = 6;
+    const hasGeom = Number.isFinite(sr.left) && Number.isFinite(sr.right) && (sr.right > sr.left || sr.left > 0);
+    if (!hasGeom) return;
+    const spaceLeft = Math.max(0, Math.floor(sr.left - gap - (brLeft + pad)));
+    const spaceRight = Math.max(0, Math.floor((brRight - pad) - (sr.right + gap)));
+    const popW = Math.max(pop.scrollWidth || 0, pop.offsetWidth || 0, 96);
+    const defaultLeftExpand = !!slot.classList?.contains?.("is-corner-paw")
+      || (!!slot.classList?.contains?.("is-receipt-react") && !!slot.closest?.(".mine > .inplace-receipts, .mine > .mine-reply-row"));
+    let availSide = 0;
+    if (defaultLeftExpand) {
+      const flipRight = spaceLeft < popW && spaceRight > spaceLeft;
+      pop.classList.toggle("is-align-left", flipRight);
+      pop.classList.remove("is-align-right");
+      availSide = flipRight ? spaceRight : spaceLeft;
+    } else {
+      const flipLeft = spaceRight < popW && spaceLeft > spaceRight;
+      pop.classList.toggle("is-align-right", flipLeft);
+      pop.classList.remove("is-align-left");
+      availSide = flipLeft ? spaceLeft : spaceRight;
+    }
+    const maxW = Math.max(88, Math.min(380, availSide));
+    pop.style?.setProperty?.("--ack-pop-max-w", `${maxW}px`);
+  }
+  function renderReceiptReactionSlotHtml(entryId, reactions, opts = null) {
+    if (!Array.isArray(reactions) || !reactions.length) return "";
+    const id = entryId || "";
+    const primary = reactions[0];
+    const hasAskReply = !!(opts?.silentAck && id);
+    const enterAttr = opts?.entering ? ' data-ack-enter="1"' : "";
+    const idAttr = id ? ` data-silent-ack="${esc(id)}"` : "";
+    const askLbl = opts?.busy ? tx("collie.silentAck.asking", "已提醒…") : tx("collie.silentAck.askReply", "让它回一句");
+    const askHtml = hasAskReply
+      ? `<span class="ms-sep ack-ask-sep" aria-hidden="true">·</span><button type="button" class="ms-act ack-ask-btn" data-msg-ask-reply="${esc(id)}" tabindex="-1"${opts?.busy ? " disabled" : ""}>${esc(askLbl)}</button>`
+      : "";
+    const copies = reactions.map((r) => reactionDisplayCopy(r));
+    const popText = copies.map((c) => c.text).join(" · ");
+    const popAria = copies.map((c) => c.aria).join(" · ");
+    const multiCls = reactions.length > 1 ? " has-multi-reaction" : "";
+    const btnsHtml = reactions.map((r, i) => {
+      const c = copies[i];
+      return `<button type="button" class="silent-ack react-stamp is-react-${esc(r.kind)}"${idAttr}${enterAttr} data-reaction="${esc(r.kind)}" data-reaction-by="${esc(r.by)}" aria-label="${esc(c.aria)}" aria-expanded="false">${reactionIconHtml(r.kind)}</button>`;
+    }).join("");
+    const popRole = hasAskReply ? "group" : "tooltip";
+    const popHtml = `<span class="mine-ack-pop" role="${popRole}" aria-label="${esc(popAria)}"><span class="ack-reveal-txt">${esc(popText)}</span>${askHtml}</span>`;
+    return `<div class="silent-ack-slot is-receipt-react has-reaction${multiCls}${hasAskReply ? " has-ask-reply" : ""}" data-msg-state="${hasAskReply ? "silent_ack" : "reaction"}" data-reaction="${esc(primary.kind)}">${btnsHtml}${popHtml}</div>`;
+  }
+  function resolveDecisionReceiptReactions(e, res, allEntries, opts = null) {
+    if (!e || !e.id || !res) return null;
+    if (res.state === "dismissed" || res.state === "superseded") return null;
+    let matchedReply = null;
+    if (res.state === "custom" && res.inPlace && !opts?.inDrawer) {
+      const pickNorm = receiptSummaryText(res.text || "");
+      const ipList = Array.isArray(opts?.inPlaceReplies) ? opts.inPlaceReplies : null;
+      if (ipList && ipList.length) {
+        matchedReply = ipList.find((r) => r && (!pickNorm || receiptSummaryText(r.text) === pickNorm)) || null;
+      }
+      if (!matchedReply && Array.isArray(allEntries)) {
+        const cand = getEntryGraph(allEntries).replyByTarget.get(e.id);
+        if (cand && cand.in_place && (!pickNorm || receiptSummaryText(cand.text) === pickNorm)) {
+          matchedReply = cand;
+        }
+      }
+    }
+    const byMap = new Map();
+    for (const r of normalizeEntryReactions(e)) byMap.set(r.by, r);
+    if (matchedReply) {
+      for (const r of normalizeEntryReactions(matchedReply)) byMap.set(r.by, r);
+    }
+    const out = [];
+    if (byMap.has("collie")) out.push(byMap.get("collie"));
+    if (byMap.has("you")) out.push(byMap.get("you"));
+    if (!out.length) return null;
+    const entryId = matchedReply?.id || e.id;
+    const silentAck = !!(matchedReply?.silent_ack || e.silent_ack);
+    return {
+      entryId,
+      reactions: out,
+      silentAck,
+      busy: msgActionInFlight.has("ask:" + entryId),
+    };
   }
   function resolveReceiptMicroState(entry, ctx) {
     if (!entry || !entry.id) return null;
@@ -11113,17 +11352,36 @@
     if (!userHasLeftPaw(ms)) return "";
     const varCls = opts?.variant === "drawer" ? "is-td-inline" : "is-corner-paw";
     const id = ms.entryId || "";
-    if (ms.kind === "silent_ack") {
-      const noted = tx("collie.silentAck.noted", "已记下");
-      const aria = tx("collie.silentAck.aria", "Collie 已静默记下");
+    if (ms.kind === "silent_ack" || ms.kind === "reaction") {
+      const reactions = Array.isArray(ms.reactions) && ms.reactions.length
+        ? ms.reactions
+        : (ms.kind === "silent_ack" ? [{ kind: "ack", by: "collie", note: "", implicitSilentAck: true, canAskReply: true }] : []);
+      if (!reactions.length) return "";
+      const isPureImplicit = reactions.length === 1 && !!reactions[0].implicitSilentAck;
+      const hasAskReply = ms.kind === "silent_ack" && !!id;
       const enterAttr = opts?.entering ? ' data-ack-enter="1"' : "";
       const idAttr = id ? ` data-silent-ack="${esc(id)}"` : "";
       const askLbl = ms.busy ? tx("collie.silentAck.asking", "已提醒…") : tx("collie.silentAck.askReply", "让它回一句");
-      const askHtml = id
+      const askHtml = hasAskReply
         ? `<span class="ms-sep ack-ask-sep" aria-hidden="true">·</span><button type="button" class="ms-act ack-ask-btn" data-msg-ask-reply="${esc(id)}" tabindex="-1"${ms.busy ? " disabled" : ""}>${esc(askLbl)}</button>`
         : "";
-      const popHtml = `<span class="mine-ack-pop" role="group" aria-label="${esc(aria)}"><span class="ack-reveal-txt">${esc(noted)}</span>${askHtml}</span>`;
-      return `<div class="silent-ack-slot ${varCls}${id ? " has-ask-reply" : ""}" data-msg-state="silent_ack"><button type="button" class="silent-ack"${idAttr}${enterAttr} title="${esc(noted)}" aria-label="${esc(aria)}" aria-expanded="false">${ICON_SILENT_PAW}</button>${popHtml}</div>`;
+      if (isPureImplicit) {
+        const copy = reactionDisplayCopy(reactions[0]);
+        const popHtml = `<span class="mine-ack-pop" role="group" aria-label="${esc(copy.aria)}"><span class="ack-reveal-txt">${esc(copy.text)}</span>${askHtml}</span>`;
+        return `<div class="silent-ack-slot ${varCls}${hasAskReply ? " has-ask-reply" : ""}" data-msg-state="silent_ack" data-reaction="ack"><button type="button" class="silent-ack react-stamp is-react-ack"${idAttr}${enterAttr} data-reaction="ack" data-reaction-by="collie" title="${esc(copy.title)}" aria-label="${esc(copy.aria)}" aria-expanded="false">${ICON_SILENT_PAW}</button>${popHtml}</div>`;
+      }
+      const primary = reactions[0];
+      const copies = reactions.map((r) => reactionDisplayCopy(r));
+      const popText = copies.map((c) => c.text).join(" · ");
+      const popAria = copies.map((c) => c.aria).join(" · ");
+      const multiCls = reactions.length > 1 ? " has-multi-reaction" : "";
+      const btnsHtml = reactions.map((r, i) => {
+        const c = copies[i];
+        return `<button type="button" class="silent-ack react-stamp is-react-${esc(r.kind)}"${idAttr}${enterAttr} data-reaction="${esc(r.kind)}" data-reaction-by="${esc(r.by)}" aria-label="${esc(c.aria)}" aria-expanded="false">${reactionIconHtml(r.kind)}</button>`;
+      }).join("");
+      const popRole = hasAskReply ? "group" : "tooltip";
+      const popHtml = `<span class="mine-ack-pop" role="${popRole}" aria-label="${esc(popAria)}"><span class="ack-reveal-txt">${esc(popText)}</span>${askHtml}</span>`;
+      return `<div class="silent-ack-slot ${varCls} has-reaction${multiCls}${hasAskReply ? " has-ask-reply" : ""}" data-msg-state="${esc(ms.kind)}" data-reaction="${esc(primary.kind)}">${btnsHtml}${popHtml}</div>`;
     }
     if (ms.kind === "queued") {
       const reason = ms.reason || "";
@@ -11185,7 +11443,10 @@
     if (!hostEl) return { layoutChanged: false };
     const want = userHasLeftPaw(ms);
     if (!want) {
-      if (curSlot && curSlot.parentNode === hostEl) fadeOutLeftPawSlot(hostEl, curSlot);
+      if (curSlot && curSlot.parentNode === hostEl) {
+        if (opts?.immediate) hostEl.removeChild(curSlot);
+        else fadeOutLeftPawSlot(hostEl, curSlot);
+      }
       return { layoutChanged: false };
     }
     const nextSig = userLeftPawSig(ms);
@@ -11198,20 +11459,39 @@
         curSlot.removeAttribute?.("data-closing");
         curSlot.removeAttribute?.("aria-hidden");
       }
-      if (ms.kind === "silent_ack") {
-        const ackBtn = curSlot.querySelector?.(".silent-ack");
+      if (ms.kind === "silent_ack" || ms.kind === "reaction") {
+        const reactions = Array.isArray(ms.reactions) && ms.reactions.length
+          ? ms.reactions
+          : (ms.kind === "silent_ack" ? [{ kind: "ack", by: "collie", note: "", implicitSilentAck: true, canAskReply: true }] : []);
+        const isPureImplicit = reactions.length === 1 && !!reactions[0].implicitSilentAck;
+        const wantHasReaction = !isPureImplicit;
+        const curHasReaction = !!curSlot.classList?.contains?.("has-reaction");
+        const curBtns = curSlot.querySelectorAll?.("button.silent-ack") || [];
+        const sameShape = curHasReaction === wantHasReaction
+          && curBtns.length === reactions.length
+          && curSlot.dataset?.msgState === ms.kind
+          && reactions.every((r, i) => (curBtns[i]?.dataset?.reaction || "ack") === r.kind && (curBtns[i]?.dataset?.reactionBy || "collie") === r.by);
         const pop = curSlot.querySelector?.(".mine-ack-pop");
-        if (ackBtn && pop) {
-          if (ms.entryId && ackBtn.dataset) ackBtn.dataset.silentAck = ms.entryId;
-          const noted = tx("collie.silentAck.noted", "已记下");
-          const aria = tx("collie.silentAck.aria", "Collie 已静默记下");
-          if (ackBtn.title !== noted) ackBtn.title = noted;
-          if (ackBtn.getAttribute?.("aria-label") !== aria) ackBtn.setAttribute?.("aria-label", aria);
-          if (pop.getAttribute?.("aria-label") !== aria) pop.setAttribute?.("aria-label", aria);
+        if (sameShape && pop) {
+          const copies = reactions.map((r) => reactionDisplayCopy(r));
+          for (let i = 0; i < reactions.length; i++) {
+            const btn = curBtns[i], c = copies[i];
+            if (ms.entryId && btn.dataset) btn.dataset.silentAck = ms.entryId;
+            if (isPureImplicit) {
+              if (btn.title !== c.title) btn.title = c.title;
+            } else if (btn.hasAttribute?.("title")) {
+              btn.removeAttribute("title");
+            }
+            if (btn.getAttribute?.("aria-label") !== c.aria) btn.setAttribute?.("aria-label", c.aria);
+          }
+          const popText = copies.map((c) => c.text).join(" · ");
+          const popAria = copies.map((c) => c.aria).join(" · ");
+          if (pop.getAttribute?.("aria-label") !== popAria) pop.setAttribute?.("aria-label", popAria);
           const txt = pop.querySelector?.(".ack-reveal-txt");
-          if (txt && txt.textContent !== noted) txt.textContent = noted;
+          if (txt && txt.textContent !== popText) txt.textContent = popText;
+          const wantAsk = ms.kind === "silent_ack" && !!ms.entryId;
           const askBtn = pop.querySelector?.(".ack-ask-btn");
-          if (askBtn && ms.entryId) {
+          if (wantAsk && askBtn) {
             if (askBtn.dataset) askBtn.dataset.msgAskReply = ms.entryId;
             const askLbl = ms.busy ? tx("collie.silentAck.asking", "已提醒…") : tx("collie.silentAck.askReply", "让它回一句");
             if (askBtn.textContent !== askLbl) askBtn.textContent = askLbl;
@@ -11219,7 +11499,7 @@
             curSlot._msSig = nextSig;
             return { layoutChanged: false };
           }
-          if (!ms.entryId && !askBtn) {
+          if (!wantAsk && !askBtn) {
             curSlot._msSig = nextSig;
             return { layoutChanged: false };
           }
@@ -11253,14 +11533,14 @@
     }
     const hadCurSlot = !!(curSlot && curSlot.parentNode === hostEl);
     let prevPawOpacity = "";
-    if (hadCurSlot && (ms.kind === "silent_ack" || ms.kind === "queued") && !prefersReducedMotion() && !document.hidden && typeof getComputedStyle === "function") {
+    if (hadCurSlot && (ms.kind === "silent_ack" || ms.kind === "reaction" || ms.kind === "queued") && !prefersReducedMotion() && !document.hidden && typeof getComputedStyle === "function") {
       const prevVisual = curSlot.querySelector?.("svg.ms-paw") || curSlot.querySelector?.(".silent-ack");
       if (prevVisual) {
         const op = parseFloat(getComputedStyle(prevVisual)?.opacity);
         if (Number.isFinite(op)) prevPawOpacity = String(op);
       }
     }
-    const entering = !hadCurSlot && ms.kind === "silent_ack" && typeof isSilentAckEntering === "function" && isSilentAckEntering(ms.entryId || "");
+    const entering = !hadCurSlot && (ms.kind === "silent_ack" || ms.kind === "reaction") && typeof isSilentAckEntering === "function" && isSilentAckEntering(ms.entryId || "");
     const nextEl = parseSuperNode(renderUserLeftPawSlotHtml(ms, { entering, variant: opts?.variant }));
     if (!nextEl) return { layoutChanged: false };
     if (!hadCurSlot && !entering) nextEl.setAttribute?.("data-paw-enter", "1");
@@ -11268,7 +11548,7 @@
     if (hadCurSlot) {
       hostEl.replaceChild(nextEl, curSlot);
       if (prevPawOpacity) {
-        const nextVisual = ms.kind === "silent_ack"
+        const nextVisual = (ms.kind === "silent_ack" || ms.kind === "reaction")
           ? nextEl.querySelector?.(".silent-ack")
           : nextEl.querySelector?.("svg.ms-paw");
         if (nextVisual && nextVisual.style) {
@@ -11387,95 +11667,64 @@
     else hostEl.appendChild(nextEl);
     return { layoutChanged: true };
   }
-  function renderMsgStateSlotHtml(ms, opts = null) {
-    if (!ms) return "";
-    const id = ms.entryId || "";
-    if (ms.kind === "silent_ack") {
-      return renderSilentAckSlotHtml(id, { entering: !!opts?.entering, asking: !!ms.busy });
-    }
-    if (ms.kind === "queued") {
-      const reason = ms.reason || "";
-      if (reason === "paused") {
-        const lbl = tx("collie.msgState.paused", "已暂停");
-        const actLbl = ms.busy ? tx("collie.msgState.resuming", "恢复中…") : tx("collie.msgState.resume", "恢复投递");
-        return `<div class="silent-ack-slot is-msg-state" data-msg-state="queued" data-msg-reason="paused"><span class="msg-state is-queued is-paused">${ICON_MSG_PAW}<span class="ms-txt">${esc(lbl)}</span><span class="ms-sep" aria-hidden="true">·</span><button type="button" class="ms-act" data-msg-resume="1"${ms.busy ? " disabled" : ""}>${esc(actLbl)}</button></span></div>`;
-      }
-      const lbl = userQueuedStateLabel(reason);
-      const reasonAttr = reason ? ` data-msg-reason="${esc(reason)}"` : "";
-      const clsExtra = reason ? ` is-${esc(reason)}` : "";
-      return `<div class="silent-ack-slot is-msg-state" data-msg-state="queued"${reasonAttr}><span class="msg-state is-queued${clsExtra}">${ICON_MSG_PAW}<span class="ms-txt">${esc(lbl)}</span></span></div>`;
-    }
-    if (ms.kind === "processing") {
-      const retrying = ms.reason === "retrying";
-      const aria = retrying
-        ? tx("collie.msgState.retryingAria", "Collie 正在重试")
-        : tx("collie.msgState.processingAria", "Collie 正在处理");
-      if (retrying) {
-        const lbl = tx("collie.msgState.retrying", "重试中");
-        return `<div class="silent-ack-slot is-msg-state" data-msg-state="processing" data-msg-reason="retrying"><span class="msg-state is-processing is-retrying" role="status" aria-label="${esc(aria)}" title="${esc(aria)}">${ICON_MSG_PAW_BREATH}<span class="ms-txt">${esc(lbl)}</span></span></div>`;
-      }
-      return `<div class="silent-ack-slot is-msg-state" data-msg-state="processing"><span class="msg-state is-processing is-paw-only" role="status" aria-label="${esc(aria)}" title="${esc(aria)}">${ICON_MSG_PAW_BREATH}</span></div>`;
-    }
-    if (ms.kind === "missed") {
-      const lbl = tx("collie.msgState.missed", "未处理");
-      const actLbl = ms.busy ? tx("collie.msgState.resending", "重送中…") : tx("collie.msgState.resend", "重送");
-      const reasonAttr = ms.reason ? ` data-msg-reason="${esc(ms.reason)}"` : "";
-      return `<div class="silent-ack-slot is-msg-state" data-msg-state="missed"${reasonAttr}><span class="msg-state is-missed" role="status"><span class="ms-txt">${esc(lbl)}</span><span class="ms-sep" aria-hidden="true">·</span><button type="button" class="ms-act" data-msg-resend="${esc(id)}"${ms.busy ? " disabled" : ""}>${esc(actLbl)}</button></span></div>`;
-    }
-    return "";
+  function renderUserReplyRowHtml(replyJump, ms = null, opts = null) {
+    if (!replyJump || !replyJump.replyId) return "";
+    const jumpHtml = renderUserReplyJumpHtml(replyJump);
+    const hasRowReact = !!(ms && ms.kind === "reaction" && Array.isArray(ms.reactions) && ms.reactions.length);
+    const reactHtml = hasRowReact
+      ? renderReceiptReactionSlotHtml(ms.entryId || "", ms.reactions, { entering: !!opts?.entering })
+      : "";
+    return `<div class="mine-reply-row${hasRowReact ? " has-reaction" : ""}">${jumpHtml}${reactHtml}</div>`;
   }
-  function patchMsgStateSlotInPlace(hostEl, curSlot, ms, insertBeforeEl = null) {
+  function patchUserReplyRowInPlace(hostEl, curRow, replyJump, ms = null, insertBeforeEl = null) {
     if (!hostEl) return { layoutChanged: false };
-    if (!ms) {
-      if (curSlot && curSlot.parentNode === hostEl) {
-        hostEl.removeChild(curSlot);
+    if (!replyJump || !replyJump.replyId) {
+      if (curRow && curRow.parentNode === hostEl) {
+        hostEl.removeChild(curRow);
         return { layoutChanged: true };
       }
       return { layoutChanged: false };
     }
-    const nextSig = msgStateSlotSig(ms);
-    if (curSlot && curSlot._msSig === nextSig) {
-      return { layoutChanged: false };
-    }
-    if (ms.kind === "silent_ack" && curSlot) {
-      const ackBtn = curSlot.querySelector?.(".silent-ack");
-      if (ackBtn) {
-        if (ms.entryId && ackBtn.dataset) ackBtn.dataset.silentAck = ms.entryId;
-        const noted = tx("collie.silentAck.noted", "已记下");
-        const aria = tx("collie.silentAck.aria", "Collie 已静默记下");
-        if (ackBtn.title !== noted) ackBtn.title = noted;
-        if (ackBtn.getAttribute?.("aria-label") !== aria) ackBtn.setAttribute?.("aria-label", aria);
-        const txt = ackBtn.querySelector?.(".ack-reveal-txt");
-        if (txt && txt.textContent !== noted) txt.textContent = noted;
-        const askBtn = curSlot.querySelector?.(".ack-ask-btn");
-        if (askBtn && ms.entryId) {
-          if (askBtn.dataset) askBtn.dataset.msgAskReply = ms.entryId;
-          const askLbl = ms.busy ? tx("collie.silentAck.asking", "已提醒…") : tx("collie.silentAck.askReply", "让它回一句");
-          if (askBtn.textContent !== askLbl) askBtn.textContent = askLbl;
-          askBtn.disabled = !!ms.busy;
-          curSlot._msSig = nextSig;
-          return { layoutChanged: false };
-        }
-      }
-    }
-    if (ms.kind === "processing" && !ms.reason && curSlot && curSlot.dataset?.msgState === "processing" && !curSlot.dataset?.msgReason) {
-      const span = curSlot.querySelector?.(".msg-state.is-processing.is-paw-only");
-      if (span) {
-        const aria = tx("collie.msgState.processingAria", "Collie 正在处理");
-        if (span.title !== aria) span.title = aria;
-        if (span.getAttribute?.("aria-label") !== aria) span.setAttribute?.("aria-label", aria);
-        curSlot._msSig = nextSig;
+    const hasRowReact = !!(ms && ms.kind === "reaction" && Array.isArray(ms.reactions) && ms.reactions.length);
+    if (curRow && curRow.parentNode === hostEl) {
+      curRow.classList?.toggle?.("has-reaction", hasRowReact);
+      const curJump = curRow.querySelector?.(":scope > .mine-reply-jump") || null;
+      patchUserReplyJumpInPlace(curRow, curJump, replyJump, curRow.firstElementChild || null);
+      const curSlot = curRow.querySelector?.(":scope > .silent-ack-slot") || null;
+      if (!hasRowReact) {
+        if (curSlot && curSlot.parentNode === curRow) fadeOutLeftPawSlot(curRow, curSlot);
         return { layoutChanged: false };
       }
-    }
-    const entering = ms.kind === "silent_ack" && typeof isSilentAckEntering === "function" && isSilentAckEntering(ms.entryId || "");
-    const nextEl = parseSuperNode(renderMsgStateSlotHtml(ms, { entering }));
-    if (!nextEl) return { layoutChanged: false };
-    nextEl._msSig = nextSig;
-    if (curSlot && curSlot.parentNode === hostEl) {
-      hostEl.replaceChild(nextEl, curSlot);
+      const nextSig = userLeftPawSig(ms);
+      if (curSlot && curSlot.parentNode === curRow && !curSlot.hasAttribute?.("data-closing") && curSlot._msSig === nextSig) {
+        return { layoutChanged: false };
+      }
+      if (curSlot && curSlot.parentNode === curRow && curSlot.hasAttribute?.("data-closing")) {
+        curSlot._closingGen = (curSlot._closingGen || 0) + 1;
+        curSlot.removeAttribute?.("data-closing");
+        curSlot.removeAttribute?.("aria-hidden");
+      }
+      const entering = !curSlot && typeof isSilentAckEntering === "function" && isSilentAckEntering(ms.entryId || "");
+      const nextSlot = parseSuperNode(renderReceiptReactionSlotHtml(ms.entryId || "", ms.reactions, { entering }));
+      if (!nextSlot) return { layoutChanged: false };
+      if (curSlot && curSlot.parentNode === curRow) {
+        const replaced = patchReceiptReactionSlotEl(curRow, curSlot, nextSlot);
+        if (replaced) nextSlot._msSig = nextSig;
+        else curSlot._msSig = nextSig;
+      } else {
+        if (!entering) nextSlot.setAttribute?.("data-paw-enter", "1");
+        nextSlot._msSig = nextSig;
+        curRow.appendChild(nextSlot);
+      }
       return { layoutChanged: false };
     }
+    const entering = hasRowReact && typeof isSilentAckEntering === "function" && isSilentAckEntering(ms.entryId || "");
+    const nextEl = parseSuperNode(renderUserReplyRowHtml(replyJump, hasRowReact ? ms : null, { entering }));
+    if (!nextEl) return { layoutChanged: false };
+    const nextJump = nextEl.querySelector?.(":scope > .mine-reply-jump") || null;
+    if (nextJump) nextJump._rjSig = replyJumpSig(replyJump);
+    const nextSlot = nextEl.querySelector?.(":scope > .silent-ack-slot") || null;
+    if (nextSlot && hasRowReact) nextSlot._msSig = userLeftPawSig(ms);
     if (insertBeforeEl && insertBeforeEl.parentNode === hostEl) hostEl.insertBefore(nextEl, insertBeforeEl);
     else hostEl.appendChild(nextEl);
     return { layoutChanged: true };
@@ -11484,7 +11733,6 @@
   const ICON_ACK_DONE = `<svg class="reply-ack-done-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
   const ICON_SEND_UP = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>`;
   const ICON_CLOSE_MINI = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>`;
-  const ICON_SPLIT_MINI = `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M13 4v16"/></svg>`;
   const ICON_DOC_MINI = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h4"/></svg>`;
   function entryPendingNow(allEntries, idx, id, pendIds = null) {
     if (!id) return false;
@@ -11653,7 +11901,9 @@
         const allowSlot = res.state !== "dismissed" && res.state !== "superseded";
         const slotMs = allowSlot ? resolveReceiptMicroState(e, opts?.msgCtx || null) : null;
         const slotSig = msgStateSlotSig(slotMs);
-        return `rec|${curLang()}|${e.id}|${res.state}|${res.text || ""}|${atStr}|${res.sending ? 1 : 0}|${res.inPlace ? 1 : 0}|${e.pick?.by || ""}|ms:${slotSig}|${optList.join("\x1e")}`;
+        const rxInfo = allowSlot ? resolveDecisionReceiptReactions(e, res, allEntries, opts) : null;
+        const rxSig = rxInfo ? `${rxInfo.entryId}:${rxInfo.silentAck ? 1 : 0}:${rxInfo.busy ? 1 : 0}:${reactionsSig(rxInfo.reactions)}` : "";
+        return `rec|${curLang()}|${e.id}|${res.state}|${res.text || ""}|${atStr}|${res.sending ? 1 : 0}|${res.inPlace ? 1 : 0}|${e.pick?.by || ""}|ms:${slotSig}|rx:${rxSig}|${optList.join("\x1e")}`;
       }
       return "";
     }
@@ -11737,8 +11987,11 @@
           : slotMs?.kind === "queued" ? userQueuedStateLabel(slotMs.reason || "") : "";
         const sumTitleAttr = sumTitle ? ` title="${esc(sumTitle)}"` : "";
         const receiptHtml = `<details class="reply-receipt${stateClass}${msClass}${res.sending ? " is-sending" : ""}" data-entry="${esc(e.id)}"${msAttrs}${justSettled ? ' data-just-settled="1"' : ""}><summary${sumTitleAttr}>${ICON_RECEIPT_PAW}${lblHtml}${valHtml}${atStr ? `<span class="rr-time">· ${esc(atStr)}</span>` : ""}${gotoHtml}</summary><div class="rr-body">${noteHtml}<div class="rr-body-cap">${esc(tx("collie.origOptions", "原候选选项"))}</div><div class="rr-orig-list">${origHtml}</div></div></details>`;
-        if (receiptHasActionSlot(slotMs)) {
-          return `<div class="reply-receipt-wrap has-msg-state" data-entry="${esc(e.id)}">${receiptHtml}${renderReceiptActionSlotHtml(slotMs)}</div>`;
+        const rxInfo = allowSlot ? resolveDecisionReceiptReactions(e, res, allEntries, opts) : null;
+        const reactSlotHtml = rxInfo ? renderReceiptReactionSlotHtml(rxInfo.entryId, rxInfo.reactions, { silentAck: rxInfo.silentAck, busy: rxInfo.busy }) : "";
+        const actionSlotHtml = receiptHasActionSlot(slotMs) ? renderReceiptActionSlotHtml(slotMs) : "";
+        if (reactSlotHtml || actionSlotHtml) {
+          return `<div class="reply-receipt-wrap${reactSlotHtml ? " has-reaction" : ""}${actionSlotHtml ? " has-msg-state" : ""}" data-entry="${esc(e.id)}">${receiptHtml}${reactSlotHtml}${actionSlotHtml}</div>`;
         }
         return receiptHtml;
       }
@@ -11765,7 +12018,9 @@
           || pendingSays.some((m) => userReplyResolvesEntry(m, e, allEntries))
         ));
       const doneLbl = isReplied ? tx("collie.receiptReplied", "已文字回复") : tx("collie.handledBtn", "已处理");
-      return `<div class="reply-opts reply-check is-done${isReplied ? " is-replied" : ""}" data-entry="${esc(e.id)}"><span class="reply-ack-done">${ICON_ACK_DONE}<span>${esc(doneLbl)}</span></span></div>`;
+      const checkRx = normalizeEntryReactions(e);
+      const checkRxHtml = checkRx.length ? renderReceiptReactionSlotHtml(e.id, checkRx, { silentAck: !!e.silent_ack, busy: msgActionInFlight.has("ask:" + e.id) }) : "";
+      return `<div class="reply-opts reply-check is-done${isReplied ? " is-replied" : ""}${checkRxHtml ? " has-reaction" : ""}" data-entry="${esc(e.id)}"><span class="reply-ack-done">${ICON_ACK_DONE}<span>${esc(doneLbl)}</span></span>${checkRxHtml}</div>`;
     }
     return "";
   }
@@ -12222,14 +12477,6 @@
     const lines = cleanThreadLines(text);
     if (lines.length) return lines[0];
     const rawText = String(text || "");
-    if (/\[image:[^\]]+\]/.test(rawText)) return tx("collie.imageMsg", "图片消息");
-    if (/^[ \t]{0,3}(?:`{3,}|~{3,})/m.test(rawText)) return tx("collie.codeSnippet", "代码片段");
-    return stripThreadMarkdownLine(plainLine(rawText));
-  }
-  function collapseThreadMarkdown(text) {
-    const rawText = String(text || "");
-    const lines = cleanThreadLines(rawText);
-    if (lines.length) return lines.join(" ").replace(/\s+/g, " ").trim();
     if (/\[image:[^\]]+\]/.test(rawText)) return tx("collie.imageMsg", "图片消息");
     if (/^[ \t]{0,3}(?:`{3,}|~{3,})/m.test(rawText)) return tx("collie.codeSnippet", "代码片段");
     return stripThreadMarkdownLine(plainLine(rawText));
@@ -12718,6 +12965,14 @@
       if (e.claps) h = Math.imul(h ^ (((Number(e.claps) || 0) * 2654435761) >>> 0), 16777619);
       if (e.downvoted) h = Math.imul(h ^ 61, 16777619);
       if (e.silent_ack) h = Math.imul(h ^ 67, 16777619);
+      if (Array.isArray(e.reactions) && e.reactions.length) {
+        h = Math.imul(h ^ 71, 16777619);
+        for (let ri = 0; ri < e.reactions.length; ri++) {
+          const rx = e.reactions[ri];
+          if (!rx || typeof rx !== "object") continue;
+          h = fnvHashStr(h, `${rx.kind || ""}:${rx.by || ""}:${rx.note || ""}`);
+        }
+      }
       if (e.pick) {
         h = fnvHashStr(h, e.pick.state || "");
         h = fnvHashStr(h, e.pick.text || "");
@@ -16006,12 +16261,13 @@
     const prevPinned = !!el.classList?.contains("is-pinned");
     const ms = item.msgState !== undefined ? item.msgState : (item.silentAck ? { kind: "silent_ack", entryId: item.entryId || "", reason: "", busy: false } : null);
     const wantSilentAck = ms?.kind === "silent_ack";
-    const wantMsgState = !!ms && ms.kind !== "silent_ack";
+    const wantReaction = !!(item.hasReaction || (ms && (ms.kind === "reaction" || (ms.kind === "silent_ack" && Array.isArray(ms.reactions) && ms.reactions.some((r) => !r.implicitSilentAck)))));
+    const wantMsgState = !!ms && ms.kind !== "silent_ack" && ms.kind !== "reaction";
     const curBar = el.querySelector?.(":scope > .mine-state-bar") || null;
-    const curJump = el.querySelector?.(":scope > .mine-reply-jump") || null;
+    const curReplyRow = el.querySelector?.(":scope > .mine-reply-row") || null;
     const prevBelowBar = !!curBar;
     const wantBelowBar = userHasBelowStateBar(ms);
-    const prevReplyJump = !!curJump;
+    const prevReplyJump = !!curReplyRow;
     const wantReplyJump = !!(item.replyJump && item.replyJump.replyId);
     const hasMedia = el.classList?.contains("has-media");
     const prevHasQuote = !!el.classList?.contains("has-quote");
@@ -16020,7 +16276,7 @@
     const quoteChanged = item.quoteSig !== undefined && el._collieQuoteSig !== item.quoteSig;
     const structuralLayoutDelta = prevPinned !== !!item.pinned || prevHasQuote !== hasQuote || prevBelowBar !== wantBelowBar || prevReplyJump !== wantReplyJump;
     if (structuralLayoutDelta && typeof onBeforeMutate === "function") onBeforeMutate();
-    const nextCls = `mine${hasMedia ? " has-media" : ""}${hasQuote ? " has-quote" : ""}${isMediaOnly ? " is-media-only" : ""}${item.pinned ? " is-pinned" : ""}${wantSilentAck ? " has-silent-ack" : ""}${wantMsgState ? " has-msg-state" : ""}`;
+    const nextCls = `mine${hasMedia ? " has-media" : ""}${hasQuote ? " has-quote" : ""}${isMediaOnly ? " is-media-only" : ""}${item.pinned ? " is-pinned" : ""}${wantSilentAck ? " has-silent-ack" : ""}${wantReaction ? " has-reaction" : ""}${wantMsgState ? " has-msg-state" : ""}`;
     if (el.className !== nextCls) el.className = nextCls;
     if (item.rootId) el.dataset.threadRoot = item.rootId;
     else delete el.dataset.threadRoot;
@@ -16051,13 +16307,13 @@
     if (pinRes.layoutChanged) layoutChanged = true;
     if (bubbleRow) {
       const curPawSlot = bubbleRow.querySelector?.(":scope > .silent-ack-slot");
-      patchUserLeftPawSlotInPlace(bubbleRow, curPawSlot, ms, null);
+      patchUserLeftPawSlotInPlace(bubbleRow, curPawSlot, wantReplyJump ? null : ms, null, { immediate: wantReplyJump });
     }
-    const barRefEl = curJump || el.querySelector?.(":scope > .inplace-receipts") || el.querySelector?.(":scope > .msg-acts") || null;
+    const barRefEl = curReplyRow || el.querySelector?.(":scope > .inplace-receipts") || el.querySelector?.(":scope > .msg-acts") || null;
     const barRes = patchUserBelowStateBarInPlace(el, curBar, ms, barRefEl);
     if (barRes.layoutChanged) layoutChanged = true;
     const jumpRefEl = el.querySelector?.(":scope > .inplace-receipts") || el.querySelector?.(":scope > .msg-acts") || null;
-    const jumpRes = patchUserReplyJumpInPlace(el, curJump, item.replyJump || null, jumpRefEl);
+    const jumpRes = patchUserReplyRowInPlace(el, curReplyRow, item.replyJump || null, wantReplyJump ? ms : null, jumpRefEl);
     if (jumpRes.layoutChanged) layoutChanged = true;
     const oldActs = el.querySelector?.(":scope > .msg-acts") || null;
     if (oldActs && oldActs.parentNode === el && el._collieEntryId === (item.entryId || "") && item.entryId) {
@@ -17788,8 +18044,24 @@
       if (superBusyHideTimer) { clearTimeout(superBusyHideTimer); superBusyHideTimer = 0; }
       superWorkingTurnActive = false;
       stopSuperWorkingRotate();
+      let flashText = tx("collie.silentAck.noted", "已记下");
+      let flashIconHtml = ICON_SILENT_PAW;
+      let flashReactKind = "ack";
+      const saIds = Array.isArray(r?.silent_ack?.entries) ? r.silent_ack.entries : [];
+      if (saIds.length && Array.isArray(allEntries)) {
+        const lastAckId = String(saIds[saIds.length - 1] || "");
+        const ackEntry = lastAckId ? allEntries.find((x) => x && x.id === lastAckId) : null;
+        const explicitCollie = ackEntry ? normalizeEntryReactions(ackEntry).find((x) => x.by === "collie") : null;
+        if (explicitCollie) {
+          flashReactKind = explicitCollie.kind;
+          flashIconHtml = reactionIconHtml(explicitCollie.kind);
+          flashText = explicitCollie.note || reactionShortLabel(explicitCollie.kind);
+        }
+      }
       superBusyShown = {
-        text: tx("collie.silentAck.noted", "已记下"),
+        text: flashText,
+        iconHtml: flashIconHtml,
+        reactKind: flashReactKind,
         cls: "working-row say is-ack-flash",
         rotating: false,
         phase: "silent-ack",
@@ -19018,12 +19290,16 @@
       }
       const syncSilentAckPaw = (wrapEl) => {
         if (!wrapEl) return;
-        const curPaw = wrapEl.querySelector?.(".ack-paw");
+        const curPaw = wrapEl.querySelector?.(".ack-paw, .react-svg");
         if (isSilentAckFlash) {
-          if (!curPaw) {
-            const pawNode = parseSuperNode(ICON_SILENT_PAW);
+          const wantIconHtml = busyInfo.iconHtml || ICON_SILENT_PAW;
+          const wantKind = busyInfo.reactKind || "ack";
+          if (!curPaw || curPaw.dataset?.wkReact !== wantKind) {
+            if (curPaw && curPaw.parentNode === wrapEl) wrapEl.removeChild(curPaw);
+            const pawNode = parseSuperNode(wantIconHtml);
             const textNode = wrapEl.querySelector?.(".wk-t");
             if (pawNode) {
+              if (pawNode.dataset) pawNode.dataset.wkReact = wantKind;
               if (textNode && textNode.parentNode === wrapEl) wrapEl.insertBefore(pawNode, textNode);
               else wrapEl.insertBefore(pawNode, wrapEl.firstElementChild || null);
             }
@@ -19083,7 +19359,8 @@
           }
         } else {
           wk._swapTargetText = "";
-          wk.innerHTML = `<span class="avatar">${collieAvatarImgHTML()}</span><span class="wk-wrap">${isSilentAckFlash ? ICON_SILENT_PAW : ""}<span class="wk-t">${esc(busy)}</span></span>`;
+          const flashIconHtml = isSilentAckFlash ? (busyInfo.iconHtml || ICON_SILENT_PAW) : "";
+          wk.innerHTML = `<span class="avatar">${collieAvatarImgHTML()}</span><span class="wk-wrap">${flashIconHtml}<span class="wk-t">${esc(busy)}</span></span>`;
         }
       }
       if (!ctx.wasWorking) {
@@ -19150,7 +19427,7 @@
             superSilentAckCollapsing = false;
             wk.classList?.remove("is-ack-leaving", "is-ack-flash", "is-ack-collapsing", "is-ack-collapsed");
             wk.style?.removeProperty?.("--ack-collapse-h");
-            wk.querySelector?.(".ack-paw")?.remove?.();
+            wk.querySelector?.(".ack-paw, .react-svg")?.remove?.();
             wk.hidden = true;
           }, SUPER_SILENT_ACK_COLLAPSE_MS + 20);
         }, SUPER_SILENT_ACK_LEAVE_MS);
@@ -19321,7 +19598,13 @@
       const rStateAttr = (rState === "processing" || rState === "queued")
         ? ` data-msg-state="${esc(rState)}"${rReason ? ` data-msg-reason="${esc(rReason)}"` : ""}`
         : "";
-      return `<button type="button" class="inplace-receipt${r.pending ? " is-sending" : ""}${rProcCls}"${rStateAttr} data-open-thread="${esc(replyRoot)}" data-focus-msg="${esc(rk)}" title="${esc(full)}">${ICON_RECEIPT_PAW}<span class="ir-lbl">${esc(lbl)}</span><span class="ir-val">${esc(sum)}</span>${atStr ? `<span class="ir-time">· ${esc(atStr)}</span>` : ""}<span class="ir-chev" aria-hidden="true">${ICON_RE_CHEV}</span></button>`;
+      const btnHtml = `<button type="button" class="inplace-receipt${r.pending ? " is-sending" : ""}${rProcCls}"${rStateAttr} data-open-thread="${esc(replyRoot)}" data-focus-msg="${esc(rk)}" title="${esc(full)}">${ICON_RECEIPT_PAW}<span class="ir-lbl">${esc(lbl)}</span><span class="ir-val">${esc(sum)}</span>${atStr ? `<span class="ir-time">· ${esc(atStr)}</span>` : ""}<span class="ir-chev" aria-hidden="true">${ICON_RE_CHEV}</span></button>`;
+      const rxList = normalizeEntryReactions(r);
+      if (rxList.length > 0) {
+        const rxHtml = renderReceiptReactionSlotHtml(r.id || rk, rxList, { silentAck: !!r.silent_ack, busy: msgActionInFlight.has("ask:" + (r.id || "")) });
+        return `<div class="inplace-receipt-row has-reaction" data-focus-msg="${esc(rk)}">${btnHtml}${rxHtml}</div>`;
+      }
+      return btnHtml;
     }).join("")}</div>`;
   }
 
@@ -19473,8 +19756,9 @@
     const ms = resolveEntryMicroState(e, st.msgCtx);
     const msSig = msgStateSlotSig(ms);
     const isSilentAck = ms?.kind === "silent_ack";
-    const isMsgState = !!ms && ms.kind !== "silent_ack";
-    const replyJump = !ms && e.id && st.crossFloorReplies ? (st.crossFloorReplies.get(e.id) || null) : null;
+    const hasReaction = !!(ms && (ms.kind === "reaction" || (ms.kind === "silent_ack" && Array.isArray(ms.reactions) && ms.reactions.some((r) => !r.implicitSilentAck))));
+    const isMsgState = !!ms && ms.kind !== "silent_ack" && ms.kind !== "reaction";
+    const replyJump = (!ms || ms.kind === "reaction") && e.id && st.crossFloorReplies ? (st.crossFloorReplies.get(e.id) || null) : null;
     const rjSig = replyJumpSig(replyJump);
     const msgSig = `u:${curLang()}:${srcSig}|${inPlaceHtml}${vidVerSig}|${e.text || ""}`;
     const sig = `u|${e.id || ""}|${at}|${isPinned ? 1 : 0}|ms:${msSig}|rj:${rjSig}|${eRoot}|${st.curDayStamp}|q:${qSig}|${msgSig}`;
@@ -19492,6 +19776,7 @@
       entryId: e.id || "",
       pinned: isPinned,
       silentAck: isSilentAck,
+      hasReaction,
       msgState: ms,
       replyJump,
       rootId: eRoot,
@@ -19508,14 +19793,17 @@
         const quoteCls = quoteHtml ? " has-quote" : "";
         const pinCls = isPinned ? " is-pinned" : "";
         const ackCls = isSilentAck ? " has-silent-ack" : "";
+        const reactCls = hasReaction ? " has-reaction" : "";
         const msCls = isMsgState ? " has-msg-state" : "";
-        const cornerPawHtml = ms ? renderUserLeftPawSlotHtml(ms, { entering: isSilentAck && isSilentAckEntering(e.id || "") }) : "";
+        const hasReplyJump = !!(replyJump && replyJump.replyId);
+        const cornerMs = hasReplyJump ? null : ms;
+        const cornerPawHtml = cornerMs ? renderUserLeftPawSlotHtml(cornerMs, { entering: (isSilentAck || hasReaction) && isSilentAckEntering(e.id || "") }) : "";
         const belowBarHtml = ms ? renderUserBelowStateBarHtml(ms) : "";
-        const replyJumpHtml = replyJump ? renderUserReplyJumpHtml(replyJump) : "";
+        const replyRowHtml = hasReplyJump ? renderUserReplyRowHtml(replyJump, ms, { entering: hasReaction && isSilentAckEntering(e.id || "") }) : "";
         if (mediaHtml && !parts.hasBubbleContent) {
-          return `<div class="mine is-media-only${quoteCls}${pinCls}${ackCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}<div class="mine-bubble-row"><div class="msg user is-media-only" ${idTitleAttrs}>${mediaHtml}</div>${cornerPawHtml}</div>${belowBarHtml}${replyJumpHtml}${inPlaceHtml}${renderFoot()}</div>`;
+          return `<div class="mine is-media-only${quoteCls}${pinCls}${ackCls}${reactCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}<div class="mine-bubble-row"><div class="msg user is-media-only" ${idTitleAttrs}>${mediaHtml}</div>${cornerPawHtml}</div>${belowBarHtml}${replyRowHtml}${inPlaceHtml}${renderFoot()}</div>`;
         }
-        return `<div class="mine${mediaHtml ? " has-media" : ""}${quoteCls}${pinCls}${ackCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}${mediaHtml}<div class="mine-bubble-row">${renderUserMsgBubbleHtml(parts, idTitleAttrs, e.id || eKey)}${cornerPawHtml}</div>${belowBarHtml}${replyJumpHtml}${inPlaceHtml}${renderFoot()}</div>`;
+        return `<div class="mine${mediaHtml ? " has-media" : ""}${quoteCls}${pinCls}${ackCls}${reactCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}${mediaHtml}<div class="mine-bubble-row">${renderUserMsgBubbleHtml(parts, idTitleAttrs, e.id || eKey)}${cornerPawHtml}</div>${belowBarHtml}${replyRowHtml}${inPlaceHtml}${renderFoot()}</div>`;
       },
     };
   }
@@ -19794,7 +20082,8 @@
     const copyOpenUsed = !!(copyOpenTarget && isCopyOpenUsed(e.id));
     const hasCoCheck = !!(copyOpenTarget && isPureCheckEntry(e));
     const actsCopyOpenTarget = hasCoCheck ? null : copyOpenTarget;
-    const optsArg = hasCoCheck ? { copyOpenTarget, msgCtx } : { msgCtx };
+    const inPlaceReplies = e?.id ? (inPlaceByTarget.get(e.id) || null) : null;
+    const optsArg = hasCoCheck ? { copyOpenTarget, msgCtx, inPlaceReplies } : { msgCtx, inPlaceReplies };
     const optsSig = hasDecisionCard ? replyOptsSig(e, ei, allEntries, actionPendIds, optsArg) : "";
     const renderOpts = () => (hasDecisionCard ? replyOptsMarkup(e, ei, allEntries, actionPendIds, optsArg) : "");
     const attachedWorkers = resolveAttachedWorkerInfos(attachedSpawnsByCollie?.get(eKey), workerByNameMap);
@@ -22025,12 +22314,13 @@
     }
   });
   function collapseOpenSilentAcks(exceptBtn = null) {
+    const keepSlot = exceptBtn?.closest?.(".silent-ack-slot") || null;
     for (const openAck of document.querySelectorAll?.("button.silent-ack.is-revealed") || []) {
       if (openAck === exceptBtn) continue;
       openAck.classList.remove("is-revealed");
       openAck.setAttribute?.("aria-expanded", "false");
       const slot = openAck.closest?.(".silent-ack-slot");
-      if (slot) {
+      if (slot && slot !== keepSlot) {
         slot.classList.remove("is-revealed");
         const askBtn = slot.querySelector?.(".ack-ask-btn");
         if (askBtn) askBtn.setAttribute?.("tabindex", "-1");
@@ -22163,6 +22453,8 @@
       ackBtn.setAttribute?.("aria-expanded", on ? "true" : "false");
       const slot = ackBtn.closest?.(".silent-ack-slot");
       if (slot) {
+        slot.classList.remove("is-dismissed-focus");
+        slot.classList.toggle("is-dismissed-hover", !on);
         slot.classList.toggle("is-revealed", on);
         const slotAsk = slot.querySelector?.(".ack-ask-btn");
         if (slotAsk) slotAsk.setAttribute?.("tabindex", on ? "0" : "-1");
@@ -22194,29 +22486,52 @@
       setReply(e, { mode: "quote" });
     }
   });
+  document.addEventListener("pointerdown", (ev) => {
+    if (ev.target?.closest?.("button.silent-ack, .ack-ask-btn")) return;
+    const openAcks = document.querySelectorAll?.("button.silent-ack.is-revealed") || [];
+    if (openAcks.length) collapseOpenSilentAcks();
+  });
   document.addEventListener("pointerover", (ev) => {
-    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-td-inline.has-ask-reply");
+    const btn = ev.target?.closest?.("button.silent-ack");
+    if (!btn) return;
+    const slot = btn.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-corner-paw.has-reaction, .silent-ack-slot.is-td-inline.has-ask-reply, .silent-ack-slot.is-td-inline.has-reaction, .silent-ack-slot.is-receipt-react.has-reaction");
     if (!slot) return;
-    slot.classList?.remove?.("is-dismissed-hover");
+    if (!ev.relatedTarget || typeof btn.contains !== "function" || !btn.contains(ev.relatedTarget)) {
+      slot.classList?.remove?.("is-dismissed-hover");
+    }
     alignMineAckPop(slot);
   });
   document.addEventListener("pointerout", (ev) => {
-    const slot = ev.target?.closest?.(".silent-ack-slot.is-dismissed-hover");
+    const btn = ev.target?.closest?.("button.silent-ack");
+    if (!btn) return;
+    const slot = btn.closest?.(".silent-ack-slot.is-dismissed-hover");
     if (!slot) return;
-    if (ev.relatedTarget && typeof slot.contains === "function" && slot.contains(ev.relatedTarget)) return;
+    if (ev.relatedTarget && typeof btn.contains === "function" && btn.contains(ev.relatedTarget)) return;
     slot.classList?.remove?.("is-dismissed-hover");
   });
   document.addEventListener("focusin", (ev) => {
-    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-td-inline.has-ask-reply");
-    if (slot) alignMineAckPop(slot);
+    const btn = ev.target?.closest?.("button.silent-ack, .ack-ask-btn");
+    if (!btn) return;
+    const slot = btn.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-corner-paw.has-reaction, .silent-ack-slot.is-td-inline.has-ask-reply, .silent-ack-slot.is-td-inline.has-reaction, .silent-ack-slot.is-receipt-react.has-reaction");
+    if (!slot) return;
+    slot.classList?.remove?.("is-dismissed-focus");
+    alignMineAckPop(slot);
+  });
+  document.addEventListener("focusout", (ev) => {
+    const slot = ev.target?.closest?.(".silent-ack-slot.is-dismissed-focus");
+    if (!slot) return;
+    if (ev.relatedTarget && typeof slot.contains === "function" && slot.contains(ev.relatedTarget)) return;
+    slot.classList?.remove?.("is-dismissed-focus");
   });
   document.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape" || ev.isComposing || ev.keyCode === 229) return;
     const openAcks = document.querySelectorAll?.("button.silent-ack.is-revealed") || [];
     if (openAcks.length) collapseOpenSilentAcks();
-    for (const hovered of document.querySelectorAll?.(".silent-ack-slot.is-corner-paw:hover, .silent-ack-slot.is-td-inline:hover") || []) {
+    for (const hovered of document.querySelectorAll?.(".silent-ack-slot.is-corner-paw:hover, .silent-ack-slot.is-td-inline:hover, .silent-ack-slot.is-receipt-react:hover") || []) {
       hovered.classList?.add?.("is-dismissed-hover");
     }
+    const focusedSlot = document.activeElement?.closest?.(".silent-ack-slot.is-corner-paw, .silent-ack-slot.is-td-inline, .silent-ack-slot.is-receipt-react");
+    if (focusedSlot) focusedSlot.classList?.add?.("is-dismissed-focus");
   });
 
   const newClientMsgID = () => (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
@@ -33355,9 +33670,6 @@
       searching,
     };
   }
-  function memoryHTML(r, query = "") {
-    return renderMemoryHTML(r, query).html;
-  }
 
   function snapshotOpenMemoryKeys(root) {
     const out = new Set();
@@ -35691,7 +36003,7 @@
       <section class="card set-sec">
         <header><h4>${esc(tx("set.memSecTitle", "记忆与会话"))}</h4><p>${esc(tx("set.memSecDesc", "对话超限时自动交接新会话，夜间自动整理记忆。"))}</p></header>
         <div class="set-grid">
-          <label>${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}<select name="rotate_pct" data-pick="compact" data-title="${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}">${[50, 60, 70, 80, -1].map((p) => `<option value="${p}" ${(s.rotate_pct || 60) === p ? "selected" : ""}>${p < 0 ? esc(tx("common.never", "从不")) : p + "%"}</option>`).join("")}</select><small>${esc(tx("set.rotateHelp", "窗口大小按 agent 算，单次最多 150k"))}</small></label>
+          <label>${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}<select name="rotate_pct" data-pick="compact" data-title="${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}">${(() => { const cur = s.rotate_pct || 75; const opts = [50, 60, 70, 75, 80]; if (cur > 0 && !opts.includes(cur)) { opts.push(cur); opts.sort((a, b) => a - b); } opts.push(-1); return opts.map((p) => `<option value="${p}" ${cur === p ? "selected" : ""}>${p < 0 ? esc(tx("common.never", "从不")) : p + "%"}</option>`).join(""); })()}</select><small>${esc(tx("set.rotateHelp", "窗口大小按 agent 算，单次最多 250k"))}</small></label>
           <label>${esc(tx("set.dreamLabel", "每晚做梦"))}<select name="dream_at" data-pick="compact" data-title="${esc(tx("set.dreamLabel", "每晚做梦"))}">${["02:00", "04:00", "06:00", "off"].map((t) => `<option value="${t}" ${(s.dream_at || "04:00") === t ? "selected" : ""}>${t === "off" ? esc(tx("common.off", "不做")) : t}</option>`).join("")}</select><small>${esc(tx("set.dreamHelp", "当天没有新对话就跳过"))}</small></label>
         </div>
         <p class="int-set-note set-routines-moved">${tx("set.routinesMovedNoteHtml", '每日晨报、每周复盘、滞留事项轻提醒、主动参谋已统一到 <button type="button" data-go-tab="timers">自动化 → 定时</button> 的「推荐定时」分区。')}</p>
@@ -40453,8 +40765,6 @@
   const isKnownAgentPane = (paneId, v = find(paneId), w = findWorkerForPane(paneId, v)) =>
     !!((v && v.is_agent) || isActiveWorker(w));
   const isMetaPending = (v) => !v && !state.ok && !(state.agents?.length || state.shells?.length);
-  const isBootingPane = (paneId, v = find(paneId), w = findWorkerForPane(paneId, v)) =>
-    isBootingAgentWorker({ supW: w, livePane: v, liveAgent: v?.is_agent ? v : null });
   const isShell = () => { const v = find(current); return !!v && !isKnownAgentPane(current, v); };
   let shellMode = null; // a shell's own pick; never overwrites the agent default
   let detailPeekMode = "";
@@ -47125,9 +47435,6 @@
   function tlInterruptIconSvg() {
     return `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke-dasharray="24 6" opacity=".58"/><path d="M8 5.2v3.3"/><circle cx="8" cy="10.8" r=".75" fill="currentColor" stroke="none"/></svg>`;
   }
-  function tlStackIconSvg() {
-    return `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="4.2" r="1.2" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/><circle cx="8" cy="11.8" r="1.2" fill="currentColor" stroke="none"/></svg>`;
-  }
   function tlShortenPath(raw, cwd, home) {
     const s = String(raw || "").trim();
     if (!s) return "";
@@ -50476,7 +50783,6 @@
   const thumbMeta = new Map(); // path -> { size, machine, path }
   const thumbDims = new Map(); // path -> { w, h } natural dimensions to keep 0px layout stability on redraws
   const decodedThumbs = new Set(); // path or URL already decoded -> zero fade delay on redraws
-  const IMG_RUN = /(?:\[image:~\/\.collie\/images\/[0-9a-f]+\.(?:png|jpe?g|gif|webp|svg)\]\n?)+/gi;
   function revealDecodedImg(img, key = "") {
     if (!img) return;
     if (key) decodedThumbs.add(key);
@@ -50560,7 +50866,6 @@
     return cls + (src ? ` src="${src}"` : "") + (dim ? ` width="${dim.w}" height="${dim.h}"` : "");
   };
   const thumbBtn = (p) => `<button type="button" class="thumb" data-img="${esc(p)}" aria-label="${esc(tx("file.viewImgTip", "查看大图 {name}", { name: p.split("/").pop() || tx("lb.image", "图片") }))}"><img alt="" decoding="async"${thumbImgAttrs(p)}></button>`;
-  const withImages = (html) => html.includes("[image:") ? html.replace(IMG_RUN, (run) => `<span class="thumbs">${run.replace(IMG_TOKEN, (_, p) => thumbBtn(p))}</span>`) : html;
   async function loadThumb(img) {
     const p = img?.parentElement?.dataset?.img;
     if (!p) return;
@@ -54569,7 +54874,6 @@
   };
   // The widest the panel may be: unified with #thread-drawer and #worker-drawer (#t12811).
   const fileMax = () => drawerDragMaxW();
-  const fileWideW = () => drawerWideW();
   let paneTimer = 0;
   function syncFileWidenUI() {
     if (!fvWidenBtn) return;
@@ -56111,7 +56415,7 @@
   const NOTES_TABS = ["threads", "notes", "pins"], NOTES_REF_KEYS = ["plans", "files", "timers"];
   const NP_ICON_EXPAND = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 20H4v-6M20 4l-6.5 6.5M4 20l6.5-6.5"/></svg>';
   const NP_ICON_SHRINK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 14h6v6M20 10h-6V4M14 10l6.5-6.5M10 14l-6.5 6.5"/></svg>';
-  const notesPane = $("#notes-pane"), notesScrim = $("#notes-scrim"), notesBtn = $("#open-notes-btn"), notesBtnDot = $("#open-notes-dot");
+  const notesPane = $("#notes-pane"), notesScrim = $("#notes-scrim"), notesBtn = $("#open-notes-btn");
   const npTabsEl = $("#np-tabs"), npTabThreadsBtn = $("#np-tab-threads"), npTabNotesBtn = $("#np-tab-notes"), npTabPinsBtn = $("#np-tab-pins");
   const npSecTasksEl = $("#np-sec-tasks"), npPanelThreadsEl = $("#np-panel-threads"), npPanelTasksEl = $("#np-panel-tasks"), npPanelPinsEl = $("#np-panel-pins");
   const npTasksMoreEl = $("#np-tasks-more"), npThreadsMoreEl = $("#np-threads-more"), npPinsMoreEl = $("#np-pins-more");
@@ -56119,7 +56423,7 @@
   const npSecPlansEl = $("#np-sec-plans"), npPlansCountEl = $("#np-plans-count"), npPlansMoreEl = $("#np-plans-more");
   const npPlansListEl = $("#np-plans-list"), npPlansTreeEl = $("#np-plans-tree"), npPlansGroupsEl = $("#np-plans-groups"), npPlansFootEl = $("#np-plans-foot");
   const npDateEl = $("#np-date"), npHeadEl = $("#np-head"), npBodyEl = $("#np-body"), npRefEl = $("#np-ref");
-  const thHeadDot = $("#collie-threads-dot"), thPopList = $("#collie-threads-list");
+  const thPopList = $("#collie-threads-list");
 
   function normalizeNotesTab(v) { return (v === "notes" || v === "threads" || v === "pins") ? v : "threads"; }
   const normalizeSidePanePref = (v) => (v === "notes" || v === "threads" || v === "pins" || v === "none") ? v : "";
@@ -57938,8 +58242,11 @@
     const renderRow = ({ th, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, hasBlockedWorker, hasCollieBusy, inProgress }, foldPreview) => {
       const isAct = activeThreadRoot === th.rootId, stuck = !!hasBlockedWorker;
       const dotCls = stuck ? "is-stuck" : pending ? "is-attn" : hasCollieBusy ? "is-collie-busy" : unread ? "is-unread" : inProgress ? "" : "is-idle";
-      const cue = notebookUrgentCue(stuck, pendingKind);
-      const srPrefix = cue ? cue.prefix : hasCollieBusy ? tx("notes.collieBusyPrefix", "Collie 处理中，") : unread ? tx("notes.unreadPrefix", "未读，") : "";
+      const urgentCue = notebookUrgentCue(stuck, pendingKind);
+      const cue = urgentCue || (unread && !inProgress && !pending && !stuck && !hasCollieBusy
+        ? { kind: "unread", label: tx("notes.unreadCue", "未读") }
+        : null);
+      const srPrefix = urgentCue ? urgentCue.prefix : hasCollieBusy ? tx("notes.collieBusyPrefix", "Collie 处理中，") : unread ? tx("notes.unreadPrefix", "未读，") : "";
       const dotHtml = `<span class="th-pop-dot${dotCls ? " " + dotCls : ""}" aria-hidden="true"></span>${srPrefix ? `<span class="visually-hidden">${esc(srPrefix)}</span>` : ""}`;
       const cueHtml = cue ? `<span class="th-pop-cue is-${cue.kind}" aria-hidden="true">${esc(cue.label)}</span>` : "";
       const previewInner = th.preview ? `<div class="th-pop-preview" title="${esc(th.preview)}">${esc(th.preview)}</div>` : "";
@@ -58055,9 +58362,6 @@
     }
     setAppDrawerW(px);
   };
-  const threadAvail = () => drawerAvail();
-  const threadWideW = () => drawerWideW();
-  const threadMax = () => drawerMaxW();
   const threadDragMax = () => drawerDragMaxW();
   function syncThreadWideUI() {
     const activeWide = !!(activeThreadRoot && drawerWide && isDesktopDrawerViewport());
@@ -58698,7 +59002,9 @@
       const curBar = contentEl.querySelector?.(":scope > .mine-state-bar");
       patchUserBelowStateBarInPlace(contentEl, curBar, item.msgState, null);
       el.classList?.toggle?.("has-silent-ack", item.msgState?.kind === "silent_ack");
-      el.classList?.toggle?.("has-msg-state", !!item.msgState && item.msgState.kind !== "silent_ack");
+      const tdHasReact = !!(item.msgState && (item.msgState.kind === "reaction" || (item.msgState.kind === "silent_ack" && Array.isArray(item.msgState.reactions) && item.msgState.reactions.some((r) => !r.implicitSilentAck))));
+      el.classList?.toggle?.("has-reaction", tdHasReact);
+      el.classList?.toggle?.("has-msg-state", !!item.msgState && item.msgState.kind !== "silent_ack" && item.msgState.kind !== "reaction");
     }
     el._tdKey = item.key;
     el._tdSig = item.sig;
@@ -59132,14 +59438,15 @@
             const srcBadgeHtml = renderSourceBadgeHtml(m, "td-src-badge");
             const attachedWorkersHtml = m.role === "collie" ? renderAttachedWorkersHtml(attachedWorkers) : "";
             const optsHtml = m.role === "collie" ? renderOpts() : "";
-            const tdUserPawHtml = tdUserMs ? renderUserLeftPawSlotHtml(tdUserMs, { entering: tdUserMs.kind === "silent_ack" && isSilentAckEntering(m.id || ""), variant: "drawer" }) : "";
+            const tdUserPawHtml = tdUserMs ? renderUserLeftPawSlotHtml(tdUserMs, { entering: (tdUserMs.kind === "silent_ack" || tdUserMs.kind === "reaction") && isSilentAckEntering(m.id || ""), variant: "drawer" }) : "";
             const tdUserBarHtml = tdUserMs ? renderUserBelowStateBarHtml(tdUserMs) : "";
             const tdAckCls = tdUserMs?.kind === "silent_ack" ? " has-silent-ack" : "";
-            const tdMsCls = tdUserMs && tdUserMs.kind !== "silent_ack" ? " has-msg-state" : "";
+            const tdReactCls = tdUserMs && (tdUserMs.kind === "reaction" || (tdUserMs.kind === "silent_ack" && Array.isArray(tdUserMs.reactions) && tdUserMs.reactions.some((r) => !r.implicitSilentAck))) ? " has-reaction" : "";
+            const tdMsCls = tdUserMs && tdUserMs.kind !== "silent_ack" && tdUserMs.kind !== "reaction" ? " has-msg-state" : "";
             const bodyHtml = m.role === "user"
               ? `<div class="td-text td-user-text">${rootQuoteHtml}${userText(m.text)}</div>`
               : `<div class="td-text msg assistant">${rootQuoteHtml}${renderCollieBody(m.text, m.files, m.tone === "peer-note")}${artifactsHtml}${attachedWorkersHtml}${optsHtml}</div>`;
-            return `<article class="td-node${isBranch ? " is-branch" : ""}${tdAckCls}${tdMsCls}" data-td-id="${esc(k)}" data-entry-id="${esc(m.id || "")}">
+            return `<article class="td-node${isBranch ? " is-branch" : ""}${tdAckCls}${tdReactCls}${tdMsCls}" data-td-id="${esc(k)}" data-entry-id="${esc(m.id || "")}">
           ${branchBreakHtml}
           <div class="td-rail">${avHtml}</div>
           <div class="td-content">
@@ -60108,9 +60415,6 @@
   let wdHeaderRawModel = "";
   let wdHeaderEffort = "";
   let wdHeaderModelInfo = null;
-  function wdEngineShortLabel(kind) {
-    return engineDisplayName(kind);
-  }
   function wdShortErrText(err) {
     const first = String(err || "").split(/\r?\n/)[0].replace(/\s+/g, " ").trim();
     if (!first) return "";
@@ -60142,7 +60446,6 @@
     setAppDrawerW(px);
   };
   const workerMax = () => drawerDragMaxW();
-  const workerWideW = () => drawerWideW();
   function syncWorkerWidenUI() {
     const desktop = isDesktopDrawerViewport();
     const on = !!(activeWorkerKey && drawerWide && desktop);
@@ -60625,9 +60928,6 @@
     if (isKnownAgentWorker()) return false;
     return true;
   }
-  function supportsWdMoreAnchor() {
-    return supportsNativeAnchorPositioning();
-  }
   function isWdPopOpen(pop) {
     return !!(pop && (pop.matches?.(":popover-open") || pop.classList?.contains(":popover-open") || pop.classList?.contains("is-open")));
   }
@@ -61092,23 +61392,6 @@
     wdThreadEl._fresh = true;
     wdThreadEl._trackedAtBottom = true;
     wdLastLive = null; wdShowRaw = false;
-  }
-  function resetWdChat() {
-    if (!wdThreadEl) return;
-    clearTimeout(wdSkelTimer);
-    wdSkelTimer = 0;
-    wdThreadEl.innerHTML = "";
-    wdThreadEl.classList.remove("asking");
-    if (wdLiveEl) {
-      wdLiveEl.hidden = true;
-      wdLiveEl.classList?.remove("is-working");
-      wdLiveEl.innerHTML = "";
-      wdLiveEl._html = "";
-      wdLiveEl._lastTail = "";
-      wdLiveEl._paneId = "";
-      wdLiveEl._prevLiveStatus = "";
-    }
-    resetWdChatStateOnly();
   }
   function resetWdScreen() {
     wdScreenSeq++;
@@ -64965,16 +65248,6 @@
     }
     return out.join("\n");
   }
-  function sanitizeSvgCssText(css, scopeId = "s_inline") {
-    const norm = normalizeSvgCss(css);
-    const keyframeMap = new Map();
-    const state = { hasMotion: false };
-    if (norm.includes("{")) {
-      collectKeyframesFromCss(norm, scopeId, keyframeMap);
-      return sanitizeSvgStyleSheet(norm, scopeId, keyframeMap, state, 0);
-    }
-    return sanitizeSvgDeclarations(norm, scopeId, keyframeMap, false, state);
-  }
   function serializeSvgForExport(svgRaw) {
     let out = String(svgRaw || "");
     if (!out.includes("xmlns=")) {
@@ -66736,7 +67009,6 @@
   const CODE_FOLD_HEAD = 14;
   const ICON_MD_COPY = `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>`;
   const ICON_MD_CHEV = `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>`;
-  const ICON_TASK_CHECK = `<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" aria-hidden="true"><path d="M2.5 6.2 5 8.7 9.5 3.6"/></svg>`;
   const ICON_TASK_BOX_DONE = `<svg class="md-task-svg" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="13" height="13" rx="4" fill="currentColor"/><path d="M4.6 8.2 6.9 10.5 11.4 5.6" fill="none" stroke="var(--md-task-chk, var(--bg))" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   const ICON_TASK_BOX_TODO = `<svg class="md-task-svg" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="13" height="13" rx="4" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>`;
   const CALLOUT_META = {

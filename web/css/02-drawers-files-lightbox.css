@@ -27,7 +27,6 @@
 .badge.candidate { color: var(--attn); border-color: color-mix(in srgb, var(--attn) 40%, transparent); }
 .empty-row { padding: 22px 16px; text-align: center; color: var(--fg-3); font-size: 13px; }
 .form { display: grid; gap: 12px; padding: 16px; }
-.form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .form label { display: grid; gap: 6px; font-size: 12px; font-weight: 500; color: var(--fg-2); }
 .form label small { font-weight: 400; color: var(--fg-3); }
 .form .check { display: flex; align-items: center; gap: 8px; font-weight: 500; }
@@ -677,7 +676,6 @@ body.dragging { cursor: col-resize; user-select: none; }
   color: var(--danger-fg);
   background: var(--danger-tint);
 }
-.sd-act-btn .sd-arm-lbl { display: none; font: 550 11.5px/1 var(--sans); white-space: nowrap; }
 .sd-act-btn.is-stop.is-armed {
   display: inline-flex; align-items: center; justify-content: center; gap: 4.5px;
   width: auto; min-inline-size: 32px; padding: 0 9px;
@@ -690,7 +688,6 @@ body.dragging { cursor: col-resize; user-select: none; }
   background: var(--danger-solid-bg-hover);
 }
 .sd-act-btn.is-stop.is-armed svg { width: 11px; height: 11px; fill: currentColor; stroke: none; flex: none; }
-.sd-act-btn.is-stop.is-armed .sd-arm-lbl { display: inline; }
 .wd-summary { padding: 0 18px 10px; flex: none; }
 .wd-top.has-bar .wd-summary { padding-bottom: 4px; }
 .wd-summary-text {
@@ -3056,9 +3053,6 @@ dialog.lightbox.is-dragging .lb-svg { cursor: grabbing !important; }
 .set-save-state.saving { color: var(--fg-2); }
 .set-save-state.saved { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 34%, var(--line-2)); }
 .set-save-state.error { color: var(--danger-fg); border-color: color-mix(in oklab, var(--danger-fg) 42%, var(--line-2)); }
-.set-foot { display: flex; align-items: center; gap: 10px; padding: 2px 2px 12px; }
-.set-foot .muted { font-size: 12px; }
-.set-foot .grow { flex: 1; }
 .inbox-bar {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
   gap: 8px 12px; margin-bottom: 12px;

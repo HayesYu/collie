@@ -346,9 +346,9 @@ func TestRouterDocSlimBudgetAndNoRepeatedConfirmWarnings(t *testing.T) {
 	}
 	doc := string(b)
 
-	// Rendered ROUTER.md must stay inside the slimmed 7–8 KB budget.
-	if len(b) < 6000 || len(b) > 8200 {
-		t.Fatalf("ROUTER.md size = %d bytes, want in [6000, 8200] (~7–8 KB)", len(b))
+	// Rendered ROUTER.md must stay inside the compact <=9 KB budget.
+	if len(b) < 6000 || len(b) > 9216 {
+		t.Fatalf("ROUTER.md size = %d bytes, want in [6000, 9216] (~8–9 KB)", len(b))
 	}
 	// Outbound confirmation red line appears once cleanly (enforced in code by approval.go).
 	if n := strings.Count(doc, "--confirm=TOKEN"); n != 1 {

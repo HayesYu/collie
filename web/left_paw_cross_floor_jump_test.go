@@ -96,29 +96,45 @@ const cacheSrc = fs.readFileSync(path.join(process.cwd(), "cache.js"), "utf8");
     assert.ok(!kBlk.includes("transform"), "@keyframes " + kfName + " must use pure opacity only with zero transform bounce");
   }
 
-  const jumpIdx = cssSrc.indexOf("#v-collie .mine > .mine-reply-jump {");
-  assert.ok(jumpIdx >= 0, "CSS must define #v-collie .mine > .mine-reply-jump");
+  const replyRowIdx = cssSrc.indexOf("#v-collie .mine > .mine-reply-row {");
+  assert.ok(replyRowIdx >= 0, "CSS must define #v-collie .mine > .mine-reply-row");
+  const replyRowBlock = cssSrc.slice(replyRowIdx, cssSrc.indexOf("}", replyRowIdx) + 1);
+  assert.ok(
+    replyRowBlock.includes("display: inline-flex;")
+      && replyRowBlock.includes("align-items: center;")
+      && replyRowBlock.includes("justify-content: flex-end;")
+      && replyRowBlock.includes("flex-wrap: nowrap;")
+      && replyRowBlock.includes("gap: 8px;"),
+    "mine-reply-row must place jump capsule and reaction slot side-by-side in one nowrap flex row with clean gap",
+  );
+  assert.ok(
+    cssSrc.includes("#v-collie .mine > .mine-reply-row.has-reaction {\n  padding-right: 4px;\n}"),
+    "reacted mine-reply-row must align trailing reaction stamp onto the same right: 4px optical rail as standalone corner paw",
+  );
+  const jumpIdx = cssSrc.indexOf("#v-collie .mine-reply-row > .mine-reply-jump {");
+  assert.ok(jumpIdx >= 0, "CSS must define #v-collie .mine-reply-row > .mine-reply-jump");
   const jumpBlock = cssSrc.slice(jumpIdx, cssSrc.indexOf("}", jumpIdx) + 1);
   assert.ok(
     jumpBlock.includes("border: 0;")
       && jumpBlock.includes("border-radius: 999px;")
+      && jumpBlock.includes("margin: 0;")
       && jumpBlock.includes("background: color-mix(in oklab, var(--fg) var(--mrj-wash), transparent);"),
-    "cross-floor reply jump must use borderless 999px neutral light capsule aligned with .reply-receipt",
+    "cross-floor reply jump must use borderless 999px neutral light capsule inside .mine-reply-row with zero outer margin",
   );
   assert.ok(!jumpBlock.includes("border: 1px") && !jumpBlock.includes("box-shadow:"), "cross-floor reply jump must not introduce card border or shadow");
   assert.ok(jumpBlock.includes("min-block-size: 24px;"), "cross-floor reply jump must maintain >=24px target height");
   assert.ok(jumpBlock.includes("--mrj-wash: 4.5%;") && jumpBlock.includes("color: var(--fg-2);"), "light mode reply jump capsule must use restrained 4.5% neutral wash and var(--fg-2)");
   assert.ok(
-    cssSrc.includes(':root[data-theme="dark"] #v-collie .mine > .mine-reply-jump {\n  --mrj-wash: 6.5%;')
-      && cssSrc.includes(':root:not([data-theme="light"]) #v-collie .mine > .mine-reply-jump {\n    --mrj-wash: 6.5%;'),
+    cssSrc.includes(':root[data-theme="dark"] #v-collie .mine-reply-row > .mine-reply-jump {\n  --mrj-wash: 6.5%;')
+      && cssSrc.includes(':root:not([data-theme="light"]) #v-collie .mine-reply-row > .mine-reply-jump {\n    --mrj-wash: 6.5%;'),
     "dark mode reply jump capsule must balance wash at 6.5% in explicit and system dark themes",
   );
   assert.ok(
-    cssSrc.includes("#v-collie .mine > .mine-reply-jump:hover {\n  background: color-mix(in oklab, var(--fg) var(--mrj-wash-hover), transparent);\n  color: var(--fg);"),
+    cssSrc.includes("#v-collie .mine-reply-row > .mine-reply-jump:hover {\n  background: color-mix(in oklab, var(--fg) var(--mrj-wash-hover), transparent);\n  color: var(--fg);"),
     "cross-floor reply jump hover must gently deepen neutral wash and lift text to var(--fg)",
   );
-  const arrowIdx = cssSrc.indexOf("#v-collie .mine > .mine-reply-jump .mrj-arrow {");
-  assert.ok(arrowIdx >= 0, "CSS must define #v-collie .mine > .mine-reply-jump .mrj-arrow");
+  const arrowIdx = cssSrc.indexOf("#v-collie .mine-reply-row > .mine-reply-jump .mrj-arrow {");
+  assert.ok(arrowIdx >= 0, "CSS must define #v-collie .mine-reply-row > .mine-reply-jump .mrj-arrow");
   const arrowBlock = cssSrc.slice(arrowIdx, cssSrc.indexOf("}", arrowIdx) + 1);
   const aW = arrowBlock.match(/width:\s*(\d+(?:\.\d+)?)px/);
   const aH = arrowBlock.match(/height:\s*(\d+(?:\.\d+)?)px/);
@@ -1095,6 +1111,72 @@ function createEnv(opts = {}) {
   // Flash clears automatically after timeout
   E.advance(1500);
   assert.equal(targetC5.classList.contains("flash"), false, "flash highlight clears cleanly after animation window");
+
+  // Step D: Cross-floor jump + reaction coexistence (single paw/dog/check & multi-reaction) shares .mine-reply-row with zero corner-paw overlap!
+  const uReactJump = {
+    id: "uRJ", role: "user", text: "既表态又跨楼层回复的消息",
+    reactions: [{ kind: "ack", by: "collie", note: "收到，稍后一起汇报" }],
+    at: t0,
+  };
+  const rjM1 = { id: "rj1", role: "user", text: "中间穿插 1", at: t0 };
+  const rjM2 = { id: "rj2", role: "collie", text: "中间回复 2", re: { entry: "rj1", who: "你", text: rjM1.text }, at: t0 };
+  const rjM3 = { id: "rj3", role: "collie", text: "中间同步 3", at: t0 };
+  const cRJ = { id: "cRJ", role: "collie", text: "跨楼层的正式答复。", re: { entry: "uRJ", who: "你", text: uReactJump.text }, at: t0 };
+
+  // D1: Before cross-floor reply arrives, reaction sits as standalone .is-corner-paw in .mine-bubble-row
+  E.T.applyLiveSuper({
+    router: { alive: true, status: "idle" },
+    entries: [uReactJump, rjM1, rjM2, rjM3],
+    msg_states: {},
+    workers: [], pending: [], pinned: [],
+  });
+  E.flushRAF();
+  const mineRJ = mineOf("uRJ");
+  const bubbleRJ = mineRJ.querySelector(".msg.user");
+  assert.equal(Boolean(mineRJ.querySelector(".mine-bubble-row > .silent-ack-slot.is-corner-paw.has-reaction")), true, "reaction-only message keeps standalone corner paw");
+  assert.equal(mineRJ.querySelector(".mine-reply-row"), null, "reaction-only message renders zero .mine-reply-row");
+
+  // D2: Cross-floor reply cRJ arrives -> corner paw clears immediately (no overlap!) and moves into .mine-reply-row beside 查看回复
+  E.T.applyLiveSuper({
+    router: { alive: true, status: "idle" },
+    entries: [uReactJump, rjM1, rjM2, rjM3, cRJ],
+    msg_states: {},
+    workers: [], pending: [], pinned: [],
+  });
+  E.flushRAF();
+  assert.equal(mineOf("uRJ"), mineRJ, ".mine preserved in-place when reaction+jump promotes");
+  assert.equal(mineRJ.querySelector(".msg.user"), bubbleRJ, ".msg.user preserved in-place");
+  assert.equal(mineRJ.querySelector(".mine-bubble-row > .silent-ack-slot"), null, "coexisting jump+reaction must mount ZERO absolute .is-corner-paw in .mine-bubble-row");
+  const rjRow = mineRJ.querySelector(":scope > .mine-reply-row.has-reaction");
+  assert.equal(Boolean(rjRow), true, "coexisting jump+reaction renders .mine-reply-row.has-reaction");
+  const rjLink = rjRow.children[0];
+  const rjSlot = rjRow.children[1];
+  assert.equal(Boolean(rjLink && rjLink.classList.contains("mine-reply-jump") && rjLink.getAttribute("data-goto") === "cRJ"), true, "jump capsule sits first in .mine-reply-row");
+  assert.equal(Boolean(rjSlot && rjSlot.classList.contains("is-receipt-react") && rjSlot.getAttribute("data-reaction") === "ack"), true, "reaction slot sits beside jump capsule as flex sibling");
+  assert.equal(rjSlot.querySelector(".ack-reveal-txt")?.textContent, "收到，稍后一起汇报");
+
+  // D3: Switch ack -> watching + multi-reaction -> clear back to jump-only, preserving exact a.mine-reply-jump node!
+  E.T.applyLiveSuper({
+    router: { alive: true, status: "idle" },
+    entries: [{ ...uReactJump, reactions: [{ kind: "watching", by: "collie", note: "正在推进" }, { kind: "approved", by: "you" }] }, rjM1, rjM2, rjM3, cRJ],
+    msg_states: {},
+    workers: [], pending: [], pinned: [],
+  });
+  E.flushRAF();
+  assert.equal(mineRJ.querySelector(".mine-reply-row > .mine-reply-jump"), rjLink, "switching to multi-reaction preserves exact a.mine-reply-jump node");
+  assert.equal(mineRJ.querySelector(".mine-reply-row > .silent-ack-slot.is-receipt-react.has-multi-reaction")?.querySelectorAll("button.silent-ack").length, 2, "multi-reaction renders 2 stamps side-by-side in .mine-reply-row");
+  assert.equal(mineRJ.querySelector(".mine-bubble-row > .silent-ack-slot"), null, "still zero corner paw in .mine-bubble-row");
+
+  E.T.applyLiveSuper({
+    router: { alive: true, status: "idle" },
+    entries: [{ ...uReactJump, reactions: [] }, rjM1, rjM2, rjM3, cRJ],
+    msg_states: {},
+    workers: [], pending: [], pinned: [],
+  });
+  E.flushRAF();
+  assert.equal(mineRJ.querySelector(".mine-reply-row > .mine-reply-jump"), rjLink, "clearing reaction preserves exact a.mine-reply-jump node");
+  assert.equal(mineRJ.querySelector(".mine-reply-row").classList.contains("has-reaction"), false, "clearing reaction removes .has-reaction from .mine-reply-row");
+  assert.equal(mineRJ.querySelector(".mine-reply-row > .silent-ack-slot"), null, "clearing reaction removes reaction slot from .mine-reply-row");
 }
 
 // ─── 6. Topic drawer inline paw alignment (zero below-body paw slot) ───

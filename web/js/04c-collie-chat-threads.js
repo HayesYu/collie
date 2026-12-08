@@ -39,14 +39,6 @@
     if (/^[ \t]{0,3}(?:`{3,}|~{3,})/m.test(rawText)) return tx("collie.codeSnippet", "代码片段");
     return stripThreadMarkdownLine(plainLine(rawText));
   }
-  function collapseThreadMarkdown(text) {
-    const rawText = String(text || "");
-    const lines = cleanThreadLines(rawText);
-    if (lines.length) return lines.join(" ").replace(/\s+/g, " ").trim();
-    if (/\[image:[^\]]+\]/.test(rawText)) return tx("collie.imageMsg", "图片消息");
-    if (/^[ \t]{0,3}(?:`{3,}|~{3,})/m.test(rawText)) return tx("collie.codeSnippet", "代码片段");
-    return stripThreadMarkdownLine(plainLine(rawText));
-  }
   function threadCleanText(e) {
     const t = threadEntryPlainText(e);
     const line = firstCleanThreadLine(t);
@@ -531,6 +523,14 @@
       if (e.claps) h = Math.imul(h ^ (((Number(e.claps) || 0) * 2654435761) >>> 0), 16777619);
       if (e.downvoted) h = Math.imul(h ^ 61, 16777619);
       if (e.silent_ack) h = Math.imul(h ^ 67, 16777619);
+      if (Array.isArray(e.reactions) && e.reactions.length) {
+        h = Math.imul(h ^ 71, 16777619);
+        for (let ri = 0; ri < e.reactions.length; ri++) {
+          const rx = e.reactions[ri];
+          if (!rx || typeof rx !== "object") continue;
+          h = fnvHashStr(h, `${rx.kind || ""}:${rx.by || ""}:${rx.note || ""}`);
+        }
+      }
       if (e.pick) {
         h = fnvHashStr(h, e.pick.state || "");
         h = fnvHashStr(h, e.pick.text || "");

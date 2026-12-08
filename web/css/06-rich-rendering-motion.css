@@ -276,6 +276,9 @@
   margin: 4px 0 4px; max-width: 100%; min-width: 0;
 }
 .mine > .inplace-receipts { align-items: flex-end; }
+#v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw:not([data-closing])) > .inplace-receipts {
+  margin-top: 26px;
+}
 .inplace-receipt {
   --ir-wash: 4.5%;
   --ir-wash-hover: 7.5%;
@@ -307,16 +310,34 @@
 .inplace-receipts > .inplace-receipt {
   background: color-mix(in oklab, var(--fg) var(--ir-wash), transparent);
 }
+.inplace-receipt-row {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 7px;
+  max-width: 100%;
+  min-width: 0;
+}
+.inplace-receipt-row > .inplace-receipt {
+  flex: 0 1 auto;
+  min-width: 0;
+  background: color-mix(in oklab, var(--fg) var(--ir-wash), transparent);
+}
+.mine > .inplace-receipts .inplace-receipt-row {
+  justify-content: flex-end;
+}
 .mine > .inplace-receipts .inplace-receipt {
   margin-inline-start: 0;
   margin-inline-end: 0;
 }
 .inplace-receipts > .inplace-receipt:hover,
+.inplace-receipt-row > .inplace-receipt:hover,
 .inplace-receipt:hover {
   background: color-mix(in oklab, var(--fg) var(--ir-wash-hover), transparent);
   color: var(--fg);
 }
 .inplace-receipts > .inplace-receipt:active,
+.inplace-receipt-row > .inplace-receipt:active,
 .inplace-receipt:active {
   background: color-mix(in oklab, var(--fg) var(--ir-wash-active), transparent);
 }
@@ -420,7 +441,8 @@
   max-width: 100%;
   margin: 4px 0 4px;
 }
-.reply-receipt-wrap:has(> .silent-ack-slot[data-msg-state="processing"]:not([data-msg-reason])):not(:has(> .reply-receipt[open])) {
+.reply-receipt-wrap:has(> .silent-ack-slot[data-msg-state="processing"]:not([data-msg-reason])):not(:has(> .reply-receipt[open])),
+.reply-receipt-wrap.has-reaction:not(.has-msg-state):not(:has(> .reply-receipt[open])) {
   flex-wrap: nowrap;
 }
 .reply-receipt-wrap > .reply-receipt {
@@ -493,37 +515,11 @@
 .silent-ack:hover .ack-reveal-txt,
 .silent-ack:focus-visible .ack-reveal-txt,
 .silent-ack.is-revealed .ack-reveal-txt,
-.silent-ack-slot.has-ask-reply:hover .ack-reveal-txt,
-.silent-ack-slot.has-ask-reply:focus-within .ack-reveal-txt,
-.silent-ack-slot.has-ask-reply.is-revealed .ack-reveal-txt {
+.silent-ack-slot.has-ask-reply:hover .silent-ack .ack-reveal-txt,
+.silent-ack-slot.has-ask-reply:focus-within .silent-ack .ack-reveal-txt,
+.silent-ack-slot.has-ask-reply.is-revealed .silent-ack .ack-reveal-txt {
   max-width: 64px;
   opacity: 1;
-  margin-right: 4px;
-  transform: translateX(0);
-}
-.silent-ack-slot .ack-ask-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 0;
-  opacity: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  pointer-events: none;
-  margin-right: 0;
-  color: var(--fg-3);
-  font-size: 11.5px;
-  line-height: 1.3;
-  letter-spacing: .01em;
-  transform: translateX(4px);
-  transition: max-width .24s var(--ease-out-expo, cubic-bezier(.22, 1, .36, 1)), opacity .2s ease, margin-right .24s var(--ease-out-expo, cubic-bezier(.22, 1, .36, 1)), transform .24s var(--ease-out-expo, cubic-bezier(.22, 1, .36, 1));
-}
-.silent-ack-slot.has-ask-reply:hover .ack-ask-wrap,
-.silent-ack-slot.has-ask-reply:focus-within .ack-ask-wrap,
-.silent-ack-slot.has-ask-reply.is-revealed .ack-ask-wrap {
-  max-width: 132px;
-  opacity: .92;
-  pointer-events: auto;
   margin-right: 4px;
   transform: translateX(0);
 }
@@ -617,9 +613,11 @@
   color: var(--attn);
   text-decoration-color: currentColor;
 }
-/* User bubble bottom-right absolute paw (0px flow height) & topic drawer inline paw */
+/* User bubble bottom-right absolute paw (0px flow height), topic drawer inline & receipt reaction */
 .silent-ack-slot.is-corner-paw {
   --paw-rest-op: .38;
+  --react-rest-op: .80;
+  --react-ack-rest-op: .66;
   position: absolute;
   top: calc(100% + 8px);
   right: 4px;
@@ -633,8 +631,17 @@
   margin: 0;
   padding: 0;
 }
+.silent-ack-slot.is-corner-paw.has-reaction {
+  top: calc(100% + 7px);
+  width: auto;
+  min-width: 14px;
+  height: 14px;
+  gap: 6px;
+}
 .silent-ack-slot.is-td-inline {
   --paw-rest-op: .38;
+  --react-rest-op: .80;
+  --react-ack-rest-op: .66;
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -647,20 +654,51 @@
   margin: 0;
   padding: 0;
 }
+.silent-ack-slot.is-td-inline.has-reaction {
+  width: auto;
+  min-width: 14px;
+  height: 14px;
+  gap: 5px;
+}
+.silent-ack-slot.is-receipt-react {
+  --paw-rest-op: .58;
+  --react-rest-op: .82;
+  --react-ack-rest-op: .68;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  width: auto;
+  min-width: 14px;
+  height: 14px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  gap: 5px;
+}
 :root[data-theme="dark"] .silent-ack-slot {
   --paw-rest-op: .42;
+  --react-rest-op: .86;
+  --react-ack-rest-op: .74;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .silent-ack-slot {
     --paw-rest-op: .42;
+    --react-rest-op: .86;
+    --react-ack-rest-op: .74;
   }
 }
 @media (prefers-contrast: more) {
   .silent-ack-slot {
     --paw-rest-op: .68;
+    --react-rest-op: .94;
+    --react-ack-rest-op: .86;
   }
 }
-.silent-ack-slot:is(.is-corner-paw, .is-td-inline)[data-closing] {
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline)[data-closing],
+.silent-ack-slot.is-receipt-react[data-closing] {
   opacity: 0;
   pointer-events: none;
 }
@@ -668,10 +706,12 @@
   animation-play-state: paused;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .silent-ack-slot:is(.is-corner-paw, .is-td-inline) {
+  .silent-ack-slot:is(.is-corner-paw, .is-td-inline),
+  .silent-ack-slot.is-receipt-react {
     transition: opacity 220ms ease;
   }
-  .silent-ack-slot:is(.is-corner-paw, .is-td-inline)[data-paw-enter="1"] {
+  .silent-ack-slot:is(.is-corner-paw, .is-td-inline)[data-paw-enter="1"],
+  .silent-ack-slot.is-receipt-react[data-paw-enter="1"] {
     animation: cm-ack-fade 220ms ease backwards;
   }
 }
@@ -711,7 +751,8 @@
   height: 12px;
   opacity: .44;
 }
-.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .silent-ack {
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .silent-ack,
+.silent-ack-slot.is-receipt-react .silent-ack {
   position: relative;
   width: 100%;
   height: 100%;
@@ -730,10 +771,17 @@
   opacity: .72;
   color: var(--fg-2);
 }
-.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .silent-ack::after {
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .silent-ack:focus-visible,
+.silent-ack-slot.is-receipt-react .silent-ack:focus-visible {
+  outline: 2px solid color-mix(in oklab, var(--accent) 48%, transparent);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .silent-ack::after,
+.silent-ack-slot.is-receipt-react .silent-ack::after {
   content: "";
   position: absolute;
-  inset: -8px;
+  inset: -4px;
 }
 .silent-ack-slot.is-corner-paw .silent-ack .ack-paw {
   width: 12px;
@@ -743,95 +791,290 @@
   width: 12px;
   height: 12px;
 }
-.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop {
+.silent-ack-slot.is-receipt-react .silent-ack .ack-paw {
+  width: 12px;
+  height: 12px;
+}
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .silent-ack.react-stamp,
+.silent-ack-slot.is-receipt-react .silent-ack.react-stamp {
+  -webkit-appearance: none;
+  appearance: none;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack,
+.silent-ack-slot.is-receipt-react.has-reaction .silent-ack {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--accent);
+  opacity: var(--react-rest-op, .80);
+}
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack.is-react-approved,
+.silent-ack-slot.is-receipt-react.has-reaction .silent-ack.is-react-approved {
+  color: var(--ok-muted);
+}
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack.is-react-ack,
+.silent-ack-slot.is-receipt-react.has-reaction .silent-ack.is-react-ack {
+  width: 12px;
+  height: 12px;
+  color: var(--accent);
+  opacity: var(--react-ack-rest-op, .66);
+}
+@media (hover: hover) {
+  #v-collie .mine:hover .silent-ack-slot.is-corner-paw.has-reaction .silent-ack,
+  #v-collie .mine:hover .mine-reply-row > .silent-ack-slot.is-receipt-react.has-reaction .silent-ack {
+    opacity: .94;
+  }
+  #v-collie .mine:hover .silent-ack-slot.is-corner-paw.has-reaction .silent-ack.is-react-ack,
+  #v-collie .mine:hover .mine-reply-row > .silent-ack-slot.is-receipt-react.has-reaction .silent-ack.is-react-ack {
+    opacity: .84;
+  }
+}
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack:hover,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack:focus-visible,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack.is-revealed,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction:hover .silent-ack,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction:focus-within .silent-ack,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction.is-revealed .silent-ack,
+.silent-ack-slot.is-receipt-react.has-reaction .silent-ack:hover,
+.silent-ack-slot.is-receipt-react.has-reaction .silent-ack:focus-visible,
+.silent-ack-slot.is-receipt-react.has-reaction .silent-ack.is-revealed,
+.silent-ack-slot.is-receipt-react.has-reaction:hover .silent-ack,
+.silent-ack-slot.is-receipt-react.has-reaction:focus-within .silent-ack,
+.silent-ack-slot.is-receipt-react.has-reaction.is-revealed .silent-ack {
+  opacity: 1;
+  color: var(--accent);
+}
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack.is-react-approved:hover,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack.is-react-approved:focus-visible,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack.is-react-approved.is-revealed,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction:hover .silent-ack.is-react-approved,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction:focus-within .silent-ack.is-react-approved,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction.is-revealed .silent-ack.is-react-approved,
+.silent-ack-slot.is-receipt-react.has-reaction .silent-ack.is-react-approved:hover,
+.silent-ack-slot.is-receipt-react.has-reaction .silent-ack.is-react-approved:focus-visible,
+.silent-ack-slot.is-receipt-react.has-reaction .silent-ack.is-react-approved.is-revealed,
+.silent-ack-slot.is-receipt-react.has-reaction:hover .silent-ack.is-react-approved,
+.silent-ack-slot.is-receipt-react.has-reaction:focus-within .silent-ack.is-react-approved,
+.silent-ack-slot.is-receipt-react.has-reaction.is-revealed .silent-ack.is-react-approved {
+  opacity: 1;
+  color: var(--ok-muted);
+}
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack.is-react-ack:hover,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack.is-react-ack:focus-visible,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack.is-react-ack.is-revealed,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction:hover .silent-ack.is-react-ack,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction:focus-within .silent-ack.is-react-ack,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction.is-revealed .silent-ack.is-react-ack,
+.silent-ack-slot.is-receipt-react.has-reaction .silent-ack.is-react-ack:hover,
+.silent-ack-slot.is-receipt-react.has-reaction .silent-ack.is-react-ack:focus-visible,
+.silent-ack-slot.is-receipt-react.has-reaction .silent-ack.is-react-ack.is-revealed,
+.silent-ack-slot.is-receipt-react.has-reaction:hover .silent-ack.is-react-ack,
+.silent-ack-slot.is-receipt-react.has-reaction:focus-within .silent-ack.is-react-ack,
+.silent-ack-slot.is-receipt-react.has-reaction.is-revealed .silent-ack.is-react-ack {
+  opacity: .94;
+  color: var(--accent);
+}
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .silent-ack .react-svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  flex: none;
+  display: block;
+}
+.silent-ack-slot.is-receipt-react .silent-ack .react-svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  flex: none;
+  display: block;
+}
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop,
+.silent-ack-slot.is-receipt-react .mine-ack-pop {
   position: absolute;
-  bottom: calc(100% + 6px);
-  right: -2px;
+  top: 50%;
+  bottom: auto;
+  right: calc(100% + 6px);
+  left: auto;
+  transform: translateY(-50%);
   z-index: var(--z-ack-pop);
   display: inline-flex;
   align-items: center;
+  flex-wrap: nowrap;
   gap: 5px;
-  padding: 4px 9px;
+  width: max-content;
+  max-width: var(--ack-pop-max-w, min(380px, calc(100vw - 48px)));
+  padding: 3px 9px;
   border: 1px solid var(--line-2);
-  border-radius: 8px;
-  background: var(--bg);
-  color: var(--fg-2);
-  box-shadow: var(--shadow-sm);
+  border-radius: 7px;
+  background: var(--pin-list-bg, var(--bg));
+  color: var(--fg);
+  box-shadow: none;
   font-size: 11.5px;
-  line-height: 1.35;
+  font-weight: 450;
+  line-height: 16px;
   letter-spacing: .01em;
   white-space: nowrap;
+  text-align: left;
   user-select: none;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop {
+  .silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop,
+  .silent-ack-slot.is-receipt-react .mine-ack-pop {
     transition: opacity .16s ease, visibility 0s linear .16s;
   }
 }
-.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop::after {
-  content: "";
-  position: absolute;
-  left: -6px;
-  right: -6px;
-  top: 100%;
-  height: 10px;
+.silent-ack-slot.is-corner-paw .mine-ack-pop {
+  right: calc(100% + 6px);
+  left: auto;
 }
 .silent-ack-slot.is-corner-paw .mine-ack-pop.is-align-left {
-  left: -4px;
+  left: calc(100% + 6px);
   right: auto;
 }
-.silent-ack-slot.is-td-inline .mine-ack-pop {
-  left: -4px;
+.silent-ack-slot.is-td-inline .mine-ack-pop,
+.silent-ack-slot.is-receipt-react .mine-ack-pop {
+  left: calc(100% + 6px);
   right: auto;
 }
-.silent-ack-slot.is-td-inline .mine-ack-pop.is-align-right {
+.silent-ack-slot.is-td-inline .mine-ack-pop.is-align-right,
+.silent-ack-slot.is-receipt-react .mine-ack-pop.is-align-right {
   left: auto;
-  right: -6px;
+  right: calc(100% + 6px);
 }
-:root[data-theme="dark"] .silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop {
-  background: var(--bg-2);
+.mine > :is(.inplace-receipts, .mine-reply-row) .silent-ack-slot.is-receipt-react .mine-ack-pop {
+  left: auto;
+  right: calc(100% + 6px);
+}
+.mine > :is(.inplace-receipts, .mine-reply-row) .silent-ack-slot.is-receipt-react .mine-ack-pop.is-align-left {
+  left: calc(100% + 6px);
+  right: auto;
+}
+:root[data-theme="dark"] .silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop,
+:root[data-theme="dark"] .silent-ack-slot.is-receipt-react .mine-ack-pop {
+  background: var(--bg-3);
+  border-color: var(--line-2);
+  color: var(--fg);
+  box-shadow: none;
 }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop {
-    background: var(--bg-2);
+  :root:not([data-theme="light"]) .silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop,
+  :root:not([data-theme="light"]) .silent-ack-slot.is-receipt-react .mine-ack-pop {
+    background: var(--bg-3);
+    border-color: var(--line-2);
+    color: var(--fg);
+    box-shadow: none;
   }
 }
-.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop .ack-reveal-txt {
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop .ack-reveal-txt,
+.silent-ack-slot.is-receipt-react .mine-ack-pop .ack-reveal-txt {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: none;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: inherit;
+  opacity: 1;
+  transform: none;
+}
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop .ms-sep,
+.silent-ack-slot.is-receipt-react .mine-ack-pop .ms-sep {
+  flex: none;
   color: var(--fg-3);
+  opacity: .72;
 }
-.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop .ack-ask-btn {
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop .ack-ask-btn,
+.silent-ack-slot.is-receipt-react .mine-ack-pop .ack-ask-btn {
+  flex: none;
+  white-space: nowrap;
   color: var(--fg-2);
-  font-weight: 450;
+  opacity: 1;
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, currentColor 38%, transparent);
+  text-underline-offset: 2px;
+  pointer-events: none;
 }
-.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop .ack-ask-btn:hover:not(:disabled) {
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react).has-ask-reply.is-revealed > .mine-ack-pop .ack-ask-btn,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react).has-ask-reply:not(.is-dismissed-focus) > .mine-ack-pop:focus-within .ack-ask-btn {
+  pointer-events: auto;
+}
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop .ack-ask-btn:hover:not(:disabled),
+.silent-ack-slot.is-receipt-react .mine-ack-pop .ack-ask-btn:hover:not(:disabled) {
   color: var(--fg);
+  opacity: 1;
+  text-decoration-color: currentColor;
+}
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop .ack-ask-btn:focus-visible,
+.silent-ack-slot.is-receipt-react .mine-ack-pop .ack-ask-btn:focus-visible {
+  outline: 2px solid color-mix(in oklab, var(--accent) 48%, transparent);
+  outline-offset: 1px;
+  box-shadow: none;
 }
 @media (hover: hover) {
-  .silent-ack-slot:is(.is-corner-paw, .is-td-inline):not(.is-dismissed-hover):hover > .mine-ack-pop {
+  .silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):not(.is-dismissed-hover) > button.silent-ack:hover ~ .mine-ack-pop {
     opacity: 1;
     visibility: visible;
-    pointer-events: auto;
+  }
+  #v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw:not(.is-dismissed-hover) > button.silent-ack:hover) > .msg-acts,
+  #v-collie .mine:has(> .mine-reply-row > .silent-ack-slot.is-receipt-react:not(.is-dismissed-hover) > button.silent-ack:hover) > .msg-acts,
+  #v-collie .mine > .mine-reply-row:has(> .silent-ack-slot.is-receipt-react:not(.is-dismissed-hover) > button.silent-ack:hover ~ .mine-ack-pop:not(.is-align-left)) > .mine-reply-jump,
+  .mine > .inplace-receipts .inplace-receipt-row:has(> .silent-ack-slot.is-receipt-react:not(.is-dismissed-hover) > button.silent-ack:hover ~ .mine-ack-pop:not(.is-align-left)) > .inplace-receipt,
+  .inplace-receipt-row:has(> .silent-ack-slot.is-receipt-react:not(.is-dismissed-hover) > button.silent-ack:hover ~ .mine-ack-pop.is-align-right) > .inplace-receipt,
+  .reply-receipt-wrap:has(> .silent-ack-slot.is-receipt-react:not(.is-dismissed-hover) > button.silent-ack:hover ~ .mine-ack-pop.is-align-right) > .reply-receipt {
+    opacity: 0;
   }
 }
-.silent-ack-slot:is(.is-corner-paw, .is-td-inline):is(:focus-within, .is-revealed) > .mine-ack-pop {
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):not(.is-dismissed-focus) > button.silent-ack:focus-visible ~ .mine-ack-pop,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):not(.is-dismissed-focus) > .mine-ack-pop:focus-within,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react).is-revealed > .mine-ack-pop {
   opacity: 1;
   visibility: visible;
-  pointer-events: auto;
+}
+#v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw:not(.is-dismissed-focus) > button.silent-ack:focus-visible) > .msg-acts,
+#v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw:not(.is-dismissed-focus) > .mine-ack-pop:focus-within) > .msg-acts,
+#v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw.is-revealed) > .msg-acts,
+#v-collie .mine:has(> .mine-reply-row > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > button.silent-ack:focus-visible) > .msg-acts,
+#v-collie .mine:has(> .mine-reply-row > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > .mine-ack-pop:focus-within) > .msg-acts,
+#v-collie .mine:has(> .mine-reply-row > .silent-ack-slot.is-receipt-react.is-revealed) > .msg-acts,
+#v-collie .mine > .mine-reply-row:has(> .silent-ack-slot.is-receipt-react.is-revealed > .mine-ack-pop:not(.is-align-left), > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > button.silent-ack:focus-visible ~ .mine-ack-pop:not(.is-align-left), > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > .mine-ack-pop:not(.is-align-left):focus-within) > .mine-reply-jump,
+.mine > .inplace-receipts .inplace-receipt-row:has(> .silent-ack-slot.is-receipt-react.is-revealed > .mine-ack-pop:not(.is-align-left), > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > button.silent-ack:focus-visible ~ .mine-ack-pop:not(.is-align-left), > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > .mine-ack-pop:not(.is-align-left):focus-within) > .inplace-receipt,
+.inplace-receipt-row:has(> .silent-ack-slot.is-receipt-react.is-revealed > .mine-ack-pop.is-align-right, > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > button.silent-ack:focus-visible ~ .mine-ack-pop.is-align-right, > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > .mine-ack-pop.is-align-right:focus-within) > .inplace-receipt,
+.reply-receipt-wrap:has(> .silent-ack-slot.is-receipt-react.is-revealed > .mine-ack-pop.is-align-right, > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > button.silent-ack:focus-visible ~ .mine-ack-pop.is-align-right, > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > .mine-ack-pop.is-align-right:focus-within) > .reply-receipt {
+  opacity: 0;
+}
+#v-collie .mine > .mine-reply-row:has(> .silent-ack-slot.is-receipt-react.is-revealed > .mine-ack-pop:not(.is-align-left)) > .mine-reply-jump {
+  pointer-events: none;
 }
 @media (prefers-reduced-motion: no-preference) {
   @media (hover: hover) {
-    .silent-ack-slot:is(.is-corner-paw, .is-td-inline):not(.is-dismissed-hover):hover > .mine-ack-pop {
+    .silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):not(.is-dismissed-hover) > button.silent-ack:hover ~ .mine-ack-pop {
       transition: opacity .16s ease, visibility 0s linear 0s;
     }
   }
-  .silent-ack-slot:is(.is-corner-paw, .is-td-inline):is(:focus-within, .is-revealed) > .mine-ack-pop {
+  .silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):not(.is-dismissed-focus) > button.silent-ack:focus-visible ~ .mine-ack-pop,
+  .silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):not(.is-dismissed-focus) > .mine-ack-pop:focus-within,
+  .silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react).is-revealed > .mine-ack-pop {
     transition: opacity .16s ease, visibility 0s linear 0s;
   }
 }
-#v-collie .mine:has(.silent-ack-slot.is-revealed) {
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):is(.is-revealed, :focus-within),
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):has(> button.silent-ack:hover) {
+  z-index: var(--z-ack-pop);
+}
+#v-collie .mine:has(.silent-ack-slot.is-revealed, .silent-ack-slot > button.silent-ack:hover, .silent-ack-slot > button.silent-ack:focus-visible, .silent-ack-slot > .mine-ack-pop:focus-within),
+#v-collie .say:has(.silent-ack-slot.is-revealed, .silent-ack-slot > button.silent-ack:hover, .silent-ack-slot > button.silent-ack:focus-visible, .silent-ack-slot > .mine-ack-pop:focus-within),
+#td-list .td-node:has(.silent-ack-slot.is-revealed, .silent-ack-slot > button.silent-ack:hover, .silent-ack-slot > button.silent-ack:focus-visible, .silent-ack-slot > .mine-ack-pop:focus-within) {
+  position: relative;
   z-index: 5;
 }
 .mine-state-bar {
@@ -846,26 +1089,44 @@
 #v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw:not([data-closing])) > .mine-state-bar {
   padding-right: 20px;
 }
+#v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw.has-multi-reaction:not([data-closing])) > .mine-state-bar {
+  padding-right: 40px;
+}
 .td-content > .mine-state-bar {
   margin-top: 4px;
   padding-right: 0;
   justify-content: flex-start;
   align-self: flex-start;
 }
-/* Cross-floor "查看回复" borderless neutral light capsule aligned with .reply-receipt / .inplace-receipt */
-#v-collie .mine > .mine-reply-jump {
+/* Cross-floor "查看回复" flex row & borderless neutral light capsule aligned with .reply-receipt / .inplace-receipt */
+#v-collie .mine > .mine-reply-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: nowrap;
+  gap: 8px;
+  align-self: flex-end;
+  max-width: 100%;
+  min-width: 0;
+  margin: 5px 0 0;
+}
+#v-collie .mine > .mine-reply-row.has-reaction {
+  padding-right: 4px;
+}
+#v-collie .mine-reply-row > .mine-reply-jump {
   --mrj-wash: 4.5%;
   --mrj-wash-hover: 7.5%;
   --mrj-wash-active: 10.5%;
   position: relative;
-  align-self: flex-end;
+  flex: 0 1 auto;
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
-  max-width: min(82%, 320px);
+  max-width: min(100%, 320px);
   min-block-size: 24px;
-  margin: 5px 0 0;
+  margin: 0;
   padding: 2.5px 9px 2.5px 10px;
   border: 0;
   border-radius: 999px;
@@ -884,37 +1145,37 @@
   touch-action: manipulation;
   -webkit-appearance: none;
   appearance: none;
-  transition: background-color .14s ease, color .14s ease;
+  transition: background-color .14s ease, color .14s ease, opacity .15s ease;
 }
-:root[data-theme="dark"] #v-collie .mine > .mine-reply-jump {
+:root[data-theme="dark"] #v-collie .mine-reply-row > .mine-reply-jump {
   --mrj-wash: 6.5%;
   --mrj-wash-hover: 10%;
   --mrj-wash-active: 13%;
 }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) #v-collie .mine > .mine-reply-jump {
+  :root:not([data-theme="light"]) #v-collie .mine-reply-row > .mine-reply-jump {
     --mrj-wash: 6.5%;
     --mrj-wash-hover: 10%;
     --mrj-wash-active: 13%;
   }
 }
-#v-collie .mine > .mine-reply-jump:hover {
+#v-collie .mine-reply-row > .mine-reply-jump:hover {
   background: color-mix(in oklab, var(--fg) var(--mrj-wash-hover), transparent);
   color: var(--fg);
 }
-#v-collie .mine > .mine-reply-jump:active {
+#v-collie .mine-reply-row > .mine-reply-jump:active {
   background: color-mix(in oklab, var(--fg) var(--mrj-wash-active), transparent);
   color: var(--fg);
 }
-#v-collie .mine > .mine-reply-jump:focus-visible {
+#v-collie .mine-reply-row > .mine-reply-jump:focus-visible {
   outline: 2px solid color-mix(in oklab, var(--fg) 30%, transparent);
   outline-offset: 2px;
   color: var(--fg);
 }
-#v-collie .mine > .mine-reply-jump .mrj-lbl {
+#v-collie .mine-reply-row > .mine-reply-jump .mrj-lbl {
   line-height: 1.3;
 }
-#v-collie .mine > .mine-reply-jump .mrj-arrow {
+#v-collie .mine-reply-row > .mine-reply-jump .mrj-arrow {
   display: block;
   width: 12px;
   height: 12px;
@@ -927,15 +1188,15 @@
   opacity: .72;
   transition: opacity .14s ease;
 }
-#v-collie .mine > .mine-reply-jump:hover .mrj-arrow,
-#v-collie .mine > .mine-reply-jump:focus-visible .mrj-arrow {
+#v-collie .mine-reply-row > .mine-reply-jump:hover .mrj-arrow,
+#v-collie .mine-reply-row > .mine-reply-jump:focus-visible .mrj-arrow {
   opacity: 1;
 }
 @media (prefers-reduced-motion: no-preference) {
-  #v-collie .mine > .mine-reply-jump .mrj-arrow {
+  #v-collie .mine-reply-row > .mine-reply-jump .mrj-arrow {
     transition: transform .14s ease, opacity .14s ease;
   }
-  #v-collie .mine > .mine-reply-jump:hover .mrj-arrow {
+  #v-collie .mine-reply-row > .mine-reply-jump:hover .mrj-arrow {
     transform: translateY(1px);
   }
 }
@@ -952,36 +1213,23 @@
   margin-top: 0;
   min-height: 0;
 }
-:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot.has-ask-reply {
+:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot.has-ask-reply:not(.is-receipt-react) {
   flex-direction: row-reverse;
 }
-:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot .silent-ack {
+:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot:not(.is-receipt-react) .silent-ack {
   flex-direction: row-reverse;
 }
-:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot .silent-ack .ack-reveal-txt {
+:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot:not(.is-receipt-react) .silent-ack .ack-reveal-txt {
   margin-right: 0;
   margin-left: 0;
   transform: translateX(-4px);
 }
-:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot .silent-ack:hover .ack-reveal-txt,
-:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot .silent-ack:focus-visible .ack-reveal-txt,
-:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot .silent-ack.is-revealed .ack-reveal-txt,
-:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot.has-ask-reply:hover .ack-reveal-txt,
-:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot.has-ask-reply:focus-within .ack-reveal-txt,
-:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot.has-ask-reply.is-revealed .ack-reveal-txt {
-  margin-right: 0;
-  margin-left: 4px;
-  transform: translateX(0);
-}
-:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot .ack-ask-wrap {
-  flex-direction: row-reverse;
-  margin-right: 0;
-  margin-left: 0;
-  transform: translateX(-4px);
-}
-:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot.has-ask-reply:hover .ack-ask-wrap,
-:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot.has-ask-reply:focus-within .ack-ask-wrap,
-:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot.has-ask-reply.is-revealed .ack-ask-wrap {
+:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot:not(.is-receipt-react) .silent-ack:hover .ack-reveal-txt,
+:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot:not(.is-receipt-react) .silent-ack:focus-visible .ack-reveal-txt,
+:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot:not(.is-receipt-react) .silent-ack.is-revealed .ack-reveal-txt,
+:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot.has-ask-reply:not(.is-receipt-react):hover .ack-reveal-txt,
+:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot.has-ask-reply:not(.is-receipt-react):focus-within .ack-reveal-txt,
+:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot.has-ask-reply:not(.is-receipt-react).is-revealed .ack-reveal-txt {
   margin-right: 0;
   margin-left: 4px;
   transform: translateX(0);
@@ -999,10 +1247,16 @@
     position: absolute;
     inset: -8px -6px;
   }
-  #v-collie .mine > .mine-reply-jump::after {
+  #v-collie .mine > .mine-reply-row.has-reaction {
+    gap: 10px;
+  }
+  #v-collie .mine-reply-row > .mine-reply-jump::after {
     content: "";
     position: absolute;
     inset: -6px -4px;
+  }
+  #v-collie .mine-reply-row .silent-ack::after {
+    inset: -8px -4px;
   }
 }
 @keyframes ms-paw-breathe {
@@ -1037,12 +1291,13 @@
   from { opacity: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .silent-ack, .silent-ack .ack-paw, .silent-ack .ack-reveal-txt,
-  .silent-ack-slot .ack-ask-wrap,
+  .silent-ack, .silent-ack .ack-paw, .silent-ack .react-svg, .silent-ack .ack-reveal-txt,
   .silent-ack-slot:is(.is-corner-paw, .is-td-inline),
+  .silent-ack-slot.is-receipt-react,
+  .silent-ack-slot .mine-ack-pop,
   .msg-state .ms-paw,
-  #v-collie .mine > .mine-reply-jump,
-  #v-collie .mine > .mine-reply-jump .mrj-arrow {
+  #v-collie .mine-reply-row > .mine-reply-jump,
+  #v-collie .mine-reply-row > .mine-reply-jump .mrj-arrow {
     transition: none;
     animation: none;
   }
@@ -1068,22 +1323,28 @@ html.is-idle .inplace-receipt .rr-ico {
   .msg-state.is-missed { color: Highlight; }
   .msg-state .ms-paw,
   .silent-ack .ack-paw { fill: CanvasText; opacity: 1; }
-  .silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop {
+  .silent-ack .react-svg { color: CanvasText; stroke: CanvasText; opacity: 1; }
+  .silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop,
+  .silent-ack-slot.is-receipt-react .mine-ack-pop {
     background: Canvas;
     color: CanvasText;
-    border-color: CanvasText;
+    border: 1px solid CanvasText;
     box-shadow: none;
   }
-  #v-collie .mine > .mine-reply-jump {
+  #v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw:not([data-closing])) > .msg-acts::after {
+    background: CanvasText;
+    opacity: .7;
+  }
+  #v-collie .mine-reply-row > .mine-reply-jump {
     border: 1px solid LinkText;
     background: Canvas;
     color: LinkText;
     opacity: 1;
   }
-  #v-collie .mine > .mine-reply-jump .mrj-arrow {
+  #v-collie .mine-reply-row > .mine-reply-jump .mrj-arrow {
     opacity: 1;
   }
-  #v-collie .mine > .mine-reply-jump:focus-visible {
+  #v-collie .mine-reply-row > .mine-reply-jump:focus-visible {
     outline-color: Highlight;
   }
 }

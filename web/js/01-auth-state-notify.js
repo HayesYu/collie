@@ -956,7 +956,6 @@
   }
   var lastSSEActivityAt = 0, lastFocusProbeAt = 0, sseWatchdogTimer = 0;
   const SSE_ZOMBIE_MS = 35000;
-  const SSE_FOCUS_STALE_MS = 35000;
   const SSE_FOCUS_THROTTLE_MS = 3000;
   function ensureSSEWatchdog() {
     if (sseWatchdogTimer) return;

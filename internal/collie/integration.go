@@ -1383,7 +1383,7 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 		entryID = pickTarget.ID
 		sp.changedLocked()
 		resolvedPickTarget = true
-		promptText = "[The human picked option \"" + clip(oneLine(text), 300) + "\" in reply to your message \"" + clip(pickTarget.Text, 240) + "\"]\n" + promptText
+		promptText = "[The human picked option \"" + clip(oneLine(text), 300) + "\" in reply to your message \"" + clipQuoteRunes(pickTarget.Text, silentPickTargetClipRunes) + "\"]\n" + promptText
 	} else {
 		beforeIdx := len(sp.st.Entries)
 		e := sp.addEntryReLocked("user", thread, text, "", "", re)
@@ -1403,9 +1403,9 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 		}
 		if re != nil {
 			if re.Who == "你" {
-				promptText = "[In reply to what the human said earlier: \"" + clip(re.Text, 300) + "\"]\n" + promptText
+				promptText = "[In reply to what the human said earlier: \"" + clipQuoteRunes(re.Text, replyToQuoteClipRunes) + "\"]\n" + promptText
 			} else {
-				promptText = "[In reply to what you said earlier: \"" + clip(re.Text, 300) + "\"]\n" + promptText
+				promptText = "[In reply to what you said earlier: \"" + clipQuoteRunes(re.Text, replyToQuoteClipRunes) + "\"]\n" + promptText
 			}
 		}
 	}

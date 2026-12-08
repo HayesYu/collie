@@ -379,7 +379,7 @@ func (s *Server) superShow(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, out)
 		return
 	}
-	http.Error(w, "nothing found for "+id+" (ids look like t12, a thread like chat:main, or a worker name)", 404)
+	http.Error(w, "nothing found for "+id+" (ids look like t12, e12, a thread like chat:main, or a worker name)", 404)
 }
 
 func (s *Server) superShowWorkerScreen(w http.ResponseWriter, r *http.Request, name string) {

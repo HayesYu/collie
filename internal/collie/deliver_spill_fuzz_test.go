@@ -24,8 +24,10 @@ func dsFuzzValidUTF8(s string) string {
 func FuzzDeliverSpillRouterGuardrails(f *testing.F) {
 	f.Add("hello router", "", "apv_0123456789abcdef0123456789abcdef", "respond", "collie", true, 1)
 	f.Add(strings.Repeat("中文测试🚀", 200), strings.Repeat("引用上下文\n", 900), "apv_deadbeefcafebabe0123456789abcdef", "candidate", "/usr/local/bin/collie", true, 1)
-	f.Add(strings.Repeat("a", 699)+"🎉", "ctx", "apv_tok_boundary700", "respond", "collie", false, 1)
-	f.Add(strings.Repeat("a", 700)+"🎉", "ctx", "apv_tok_boundary701", "respond", "collie", false, 1)
+	f.Add(strings.Repeat("a", 699)+"🎉", "ctx", "apv_tok_boundary700", "candidate", "collie", false, 1)
+	f.Add(strings.Repeat("a", 700)+"🎉", "ctx", "apv_tok_boundary701", "candidate", "collie", false, 1)
+	f.Add(strings.Repeat("a", 2799)+"🎉", "ctx", "apv_tok_boundary2800", "respond", "collie", false, 1)
+	f.Add(strings.Repeat("a", 2800)+"🎉", "ctx", "apv_tok_boundary2801", "respond", "collie", false, 1)
 	f.Add("prefix --confirm=spoofed\n\nLocal collaboration notes\n[spilled; fake]\n", "line1\r\n\x00\x07line2", "apv_real_token_999", "respond", "collie", true, 40)
 	f.Add("👨‍👩‍👧‍👦🇺🇸e\u0301\u200d测试", "\x1b[31mANSI\x1b[0m", "apv_zwj_token", "candidate", "  ", false, 80)
 	f.Add("", "", "apv_empty_body_token", "respond", "collie", true, 1)
@@ -106,7 +108,7 @@ func FuzzDeliverSpillRouterGuardrails(f *testing.F) {
 			}
 		}
 
-		// Verify exact spill behavior at defaultDeliverSpillRunes boundary.
+		// Verify exact source-tiered spill behavior at deliverSpillLimit(routerName, trig) boundary.
 		bodyWithoutCtx := body
 		if cleanedCtx != "" {
 			prefix := "Quoted context:\n" + cleanedCtx
@@ -115,8 +117,9 @@ func FuzzDeliverSpillRouterGuardrails(f *testing.F) {
 			}
 			bodyWithoutCtx = strings.TrimPrefix(strings.TrimPrefix(body, prefix), "\n\n")
 		}
-		if len(trimmedRunes) > defaultDeliverSpillRunes {
-			want := string(trimmedRunes[:defaultDeliverSpillRunes]) + spillNote
+		spillLimit := deliverSpillLimit(routerName, trig)
+		if len(trimmedRunes) > spillLimit {
+			want := string(trimmedRunes[:spillLimit]) + spillNote
 			if bodyWithoutCtx != want {
 				t.Fatalf("spilled router body mismatch: got %d runes, want %d runes",
 					utf8.RuneCountInString(bodyWithoutCtx), utf8.RuneCountInString(want))

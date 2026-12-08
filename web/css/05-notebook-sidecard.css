@@ -811,7 +811,6 @@
     overflow: hidden;
   }
   .notepane .th-pop-preview { padding-top: 2px; font-size: 12px; line-height: 1.42; }
-  .notepane .th-pop-meta { padding-top: 2px; font-size: 11px; line-height: 1.4; }
   .notepane .np-item,
   .notepane .np-file,
   .notepane .np-plan-row,

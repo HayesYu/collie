@@ -17,7 +17,20 @@ import (
 )
 
 func TestListDirsLocalFilteringHiddenLimitsAndRecent(t *testing.T) {
-	t.Parallel()
+	// Isolates package-global history so recent-dir assertions cannot be evicted
+	// by Ended entries written by other tests in the package.
+	history.Lock()
+	origList := append([]*Ended(nil), history.list...)
+	origLoaded := history.loaded
+	history.list = nil
+	history.loaded = true
+	history.Unlock()
+	t.Cleanup(func() {
+		history.Lock()
+		history.list = origList
+		history.loaded = origLoaded
+		history.Unlock()
+	})
 	realHome := t.TempDir()
 	// Simulate a symlinked $HOME (e.g. /home/u -> /data00/home/u).
 	linkRoot := t.TempDir()

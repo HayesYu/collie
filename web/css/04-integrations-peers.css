@@ -1244,15 +1244,6 @@ dialog.int-sheet[data-modal-kind="peers"] .btn.sm { height: 29px; padding: 0 11p
 dialog.int-sheet[data-modal-kind="peers"] .btn.xs { height: 25px; padding: 0 8px; font-size: 12px; border-radius: 6px; }
 dialog.int-sheet[data-modal-kind="peers"] .btn.ghost { border-color: transparent; color: var(--pm-fg-2); }
 dialog.int-sheet[data-modal-kind="peers"] .btn.ghost:hover:not(:disabled) { border-color: transparent; background: transparent; color: var(--pm-fg); }
-dialog.int-sheet[data-modal-kind="peers"] .btn.pm-danger {
-  color: var(--pm-fg-2); border-color: var(--pm-line-2); background: transparent;
-}
-dialog.int-sheet[data-modal-kind="peers"] .btn.pm-danger:hover:not(:disabled),
-dialog.int-sheet[data-modal-kind="peers"] .btn.pm-danger:focus-visible:not(:disabled) {
-  color: var(--pm-danger); background: var(--pm-danger-soft); border-color: transparent;
-}
-dialog.int-sheet[data-modal-kind="peers"] .btn.ghost.pm-danger { border-color: transparent; }
-dialog.int-sheet[data-modal-kind="peers"] .btn.ghost.pm-danger:hover:not(:disabled) { background: var(--pm-danger-soft); color: var(--pm-danger); opacity: 1; }
 dialog.int-sheet[data-modal-kind="peers"] .btn svg { width: 13px; height: 13px; flex: none; }
 dialog.int-sheet[data-modal-kind="peers"] .icon-btn {
   width: 26px; height: 28px; border: 0; border-radius: 5px;
@@ -1453,7 +1444,6 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-inline-name-input {
   outline: 1.5px solid var(--pm-focus-ring); outline-offset: 2px;
 }
 .pm-pick-txt { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.pm-pick .pm-lbl-mobile { display: none; }
 .pm-pick-chev {
   width: 12px; height: 12px; color: var(--pm-fg-3); flex: none;
   transition: transform .15s ease, color .14s ease;

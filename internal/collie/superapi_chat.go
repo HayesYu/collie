@@ -257,7 +257,7 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		entryID = pickTarget.ID
 		sp.changedLocked()
 		resolvedPickTarget = wasResolvable
-		text = "[The human picked option \"" + clip(oneLine(pickedLabel), 300) + "\" in reply to your message \"" + clip(pickTarget.Text, 240) + "\"]\n" + pickedLabel
+		text = "[The human picked option \"" + clip(oneLine(pickedLabel), 300) + "\" in reply to your message \"" + clipQuoteRunes(pickTarget.Text, silentPickTargetClipRunes) + "\"]\n" + pickedLabel
 	} else {
 		beforeIdx := len(sp.st.Entries)
 		e := sp.addEntryReLocked("user", mainThread, body.Text, "", "", re)
@@ -295,9 +295,9 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		}
 		if re != nil { // which message they mean: Collie need not guess
 			if re.Who == "你" {
-				text = "[In reply to what the human said earlier: \"" + clip(re.Text, 300) + "\"]\n" + text
+				text = "[In reply to what the human said earlier: \"" + clipQuoteRunes(re.Text, replyToQuoteClipRunes) + "\"]\n" + text
 			} else {
-				text = "[In reply to what you said earlier: \"" + clip(re.Text, 300) + "\"]\n" + text
+				text = "[In reply to what you said earlier: \"" + clipQuoteRunes(re.Text, replyToQuoteClipRunes) + "\"]\n" + text
 			}
 		}
 	}

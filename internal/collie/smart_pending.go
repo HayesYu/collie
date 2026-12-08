@@ -172,7 +172,17 @@ func (sp *Super) pendingForThreadLocked(thread string, now time.Time) []PendingI
 	return sp.pendingForThreadWithMaxAgeLocked(thread, now, pendingMaxAge)
 }
 
+type superEntryIndex struct {
+	byID    map[string]*Entry
+	idxByID map[string]int
+}
+
 func (sp *Super) pendingForThreadWithMaxAgeLocked(thread string, now time.Time, optMaxAge time.Duration) []PendingItem {
+	items, _ := sp.pendingForThreadWithIndexLocked(thread, now, optMaxAge)
+	return items
+}
+
+func (sp *Super) pendingForThreadWithIndexLocked(thread string, now time.Time, optMaxAge time.Duration) ([]PendingItem, superEntryIndex) {
 	th := normalizeThreadID(thread)
 	es := sp.st.Entries
 	parentOf := make(map[string]string, len(es))
@@ -308,7 +318,7 @@ func (sp *Super) pendingForThreadWithMaxAgeLocked(thread string, now time.Time, 
 		}
 		return out[i].ID > out[j].ID
 	})
-	return out
+	return out, superEntryIndex{byID: byID, idxByID: idxByID}
 }
 
 // resolvePendingChainForUserReplyLocked durably closes tracked --opt/--check

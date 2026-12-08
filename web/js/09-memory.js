@@ -1251,9 +1251,6 @@
       searching,
     };
   }
-  function memoryHTML(r, query = "") {
-    return renderMemoryHTML(r, query).html;
-  }
 
   function snapshotOpenMemoryKeys(root) {
     const out = new Set();

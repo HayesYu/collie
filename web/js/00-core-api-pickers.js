@@ -108,10 +108,6 @@
       : ' alt=""';
     return `<img src="${esc(a)}"${alt}${avatarIsRasterSrc(a) ? ' class="av-bitmap"' : ""}>`;
   }
-  // Wrapped avatar for Pals list rows (stable 30px circle layout).
-  function peerAvatarSpanHTML(p) {
-    return `<span class="pm-peer-av">${peerAvatarImgHTML(p, p && p.name)}</span>`;
-  }
   function collieRowAvatarHTML(e) {
     const ref = String(e && e.ref || "");
     if (e && e.tone === "peer-note") {
@@ -1023,7 +1019,6 @@
   const hubMarks = (h) => ["!" + h.key, "%21" + h.key];
   const hubOf = (text) => hubs.find((h) => hubMarks(h).some((m) => text.includes(m))) || null;
   const untag = (text, h) => hubMarks(h).reduce((t, m) => t.split(m).join(""), text);
-  const hubName = (k) => hubs.find((h) => h.key === k)?.name || "";
   function routeReq(path, body, hub) {
     const b = body === undefined ? undefined : JSON.stringify(body);
     const h = hub || hubOf(path + (b || ""));

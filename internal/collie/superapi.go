@@ -24,6 +24,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/resend", s.superResend)
 	api("POST /api/super/ask-reply", s.superAskReply)
 	api("POST /api/super/reply", s.superReply)
+	api("POST /api/super/react", s.superReact)
 	api("POST /api/super/dismiss", s.superDismiss)
 	api("POST /api/super/dismiss-all", s.superDismissAll)
 	api("POST /api/super/apply-recommended", s.superApplyRecommended)
@@ -32,6 +33,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/chat/read", s.superMarkRead)
 	api("POST /api/chat/clap", s.superClap)
 	api("POST /api/chat/downvote", s.superDownvote)
+	api("POST /api/chat/react", s.superReact)
 	api("POST /api/super/spawn", s.superSpawn)
 	api("POST /api/super/send", s.superSend)
 	api("POST /api/super/report", s.superReport)
@@ -421,11 +423,12 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 		}
 		v.Entries = append(v.Entries, cloneEntry(e))
 	}
-	v.Pending = sp.pendingLocked(now)
+	var entryIdx superEntryIndex
+	v.Pending, entryIdx = sp.pendingWithIndexLocked(now)
 	if v.Pending == nil {
 		v.Pending = []PendingItem{}
 	}
-	v.Pinned = sp.pinnedLocked()
+	v.Pinned = sp.pinnedWithIndexLocked(entryIdx.byID)
 	if v.Pinned == nil {
 		v.Pinned = []PinnedItem{}
 	}
@@ -519,7 +522,7 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 	v.PendingUpdate = sp.pendingUpdateViewLocked()
 	v.UpdateError = sp.lastUpdateErrorViewLocked(now)
 	if start > 0 {
-		v.Topics = sp.superTopicsLocked(now, start, v.Pending, processingEntries)
+		v.Topics = sp.superTopicsWithIndexLocked(now, start, v.Pending, processingEntries, entryIdx)
 	}
 	sp.mu.Unlock()
 	v.TasksSig = memoryTasksDirSig(sp.memDir())

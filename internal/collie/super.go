@@ -41,6 +41,7 @@ type Super struct {
 	flushMu       sync.Mutex // serializes SQLite state flushes outside Super.mu
 	st            *State
 	saved         *flushCache
+	topicsCache   superTopicsCache // cached superTopicsLocked snapshot; guarded by mu
 	dirty         bool
 	dirtyGen      uint64
 	sseGen        atomic.Uint64
@@ -121,7 +122,7 @@ type routerRuntime struct {
 	routerIdleScreen          screenMark           // static idle-looking screen observed while router reports "working"
 	routerIdleCheckedAt       time.Time            // throttle pane.read checks during stale-working detection
 	routerStaleWorking        bool                 // router is verified idle despite herdr reporting "working"
-	routerIdleSince           time.Time            // when alive router entered continuous idle/done state (Prompt Cache TTL)
+	routerIdleSince           time.Time            // when alive router entered continuous idle/done state (long-absence idle rotation)
 	routerBaselineTokens      int                  // first non-zero context usage observed in a freshly started router session (0 when adopted/unsampled)
 	routerBaselineKey         string               // session or pane identity bound to routerBaselineTokens
 	routerBaselineArmed       bool                 // true after Hub launches/rotates a fresh router session until its first non-zero usage is sampled

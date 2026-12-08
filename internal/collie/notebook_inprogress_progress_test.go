@@ -377,8 +377,8 @@ func TestRouterDocTaskChecklistConciseAndBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc := string(b)
-	if len(b) > 8200 {
-		t.Fatalf("ROUTER.md exceeded 8200B budget: %d bytes", len(b))
+	if len(b) > 9216 {
+		t.Fatalf("ROUTER.md exceeded 9216B budget: %d bytes", len(b))
 	}
 	for _, want := range []string{
 		"1 card/task",

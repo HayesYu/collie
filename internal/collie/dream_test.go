@@ -138,7 +138,7 @@ func TestMemoryUpFrontSplitAnd10KBBudget(t *testing.T) {
 		!strings.Contains(routerStr, "one standing rule per short bullet") ||
 		!strings.Contains(routerStr, "never pack distinct active rules into a dense comma-separated paragraph") ||
 		!strings.Contains(routerStr, "worthwhile one-tap next step") ||
-		!strings.Contains(routerStr, "handling only routing and `memory/` yourself") ||
+		!strings.Contains(routerStr, "You own the outcome") ||
 		strings.Contains(routerStr, "whenever you propose an actionable suggestion") {
 		t.Fatalf("ROUTER.md missing timer-in-notes, one-rule-per-bullet, or disciplined --opt guidance:\n%s", routerStr)
 	}

@@ -232,6 +232,72 @@ func (s *Server) superDownvote(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) superReact(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		EntryID string `json:"entry_id"`
+		ID      string `json:"id"`
+		Re      string `json:"re"`
+		Kind    string `json:"kind"`
+		Note    string `json:"note"`
+		By      string `json:"by"`
+		Toggle  bool   `json:"toggle"`
+		Off     bool   `json:"off"`
+		Remove  bool   `json:"remove"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	target := strings.TrimSpace(body.EntryID)
+	if target == "" {
+		target = strings.TrimSpace(body.ID)
+	}
+	if target == "" {
+		target = strings.TrimSpace(body.Re)
+	}
+	if target == "" {
+		writeJSON(w, 400, map[string]any{"error": "entry_id is required"})
+		return
+	}
+	by, okBy := normalizeReactionBy(body.By)
+	if !okBy {
+		writeJSON(w, 400, map[string]any{"error": errInvalidReactionBy.Error()})
+		return
+	}
+	if by == ReactionByCollie && s.sup.dreaming() {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "dream session is offline and silent; write findings to dreams/ instead of reacting in chat"})
+		return
+	}
+	res, err := s.sup.ReactEntry(ReactEntryOpts{
+		Target: target,
+		Kind:   body.Kind,
+		Note:   body.Note,
+		By:     by,
+		Toggle: body.Toggle,
+		Remove: body.Off || body.Remove,
+	})
+	if err != nil {
+		code := 500
+		if errors.Is(err, errEntryNotFound) {
+			code = 404
+		} else if errors.Is(err, errNotReactable) || errors.Is(err, errInvalidReactionKind) || errors.Is(err, errInvalidReactionBy) || strings.Contains(err.Error(), "invalid") {
+			code = 400
+		}
+		writeJSON(w, code, map[string]any{"error": err.Error()})
+		return
+	}
+	reactions := res.Reactions
+	if reactions == nil {
+		reactions = []EntryReaction{}
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":         true,
+		"entry_id":   res.EntryID,
+		"reactions":  reactions,
+		"silent_ack": res.SilentAck,
+		"changed":    res.Changed,
+	})
+}
+
 // superSeen: a page of Collie is open in front of you. Its origin goes in
 // the notifications' link.
 func (s *Server) superSeen(w http.ResponseWriter, r *http.Request) {

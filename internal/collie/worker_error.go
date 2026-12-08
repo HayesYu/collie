@@ -92,18 +92,33 @@ const workerHardQuotaZh = `(?:额度|用量|配额)(?:已|已经)?(?:用完|用�
 // it sits behind a negation or neutral verb ("没有超过用量上限", "查询用量上限"),
 // while workerHardQuotaExplicitZhRe keeps explicit exhaustion ("额度已用完")
 // authoritative even if the same line later contains a negation.
+//
+// Similarly, workerHardQuotaNegEnRe vetoes English negations ("no usage limit
+// reached", "haven't hit your limit"), and workerHardQuotaStatusEnRe vetoes
+// English availability/remaining-capacity prose ("at 67% remaining", "80% left",
+// "available", "approaching") unless accompanied by an explicit English
+// exhaustion predicate.
 var (
 	workerHardQuotaNegZhRe      = regexp.MustCompile(`(?:未|没有|没|尚未|还没|并非|不是|不|别|无需|不必|接近|查询|查看|了解|咨询|关于)[^。；！\n]{0,12}(?:额度|用量|配额)?[^。；！\n]{0,6}上限`)
 	workerHardQuotaExplicitZhRe = regexp.MustCompile(`(?:额度|用量|配额)(?:已|已经)?(?:用完|用尽|耗尽|超限|封顶|满|不足)`)
+	workerHardQuotaNegEnRe      = regexp.MustCompile(`(?i)(?:\b(?:no|not|never|haven'?t|hasn'?t|didn'?t|won'?t|without)\s+(?:yet\s+)?(?:hit|reached|exceeded|exhausted|at|near|over)?\s*(?:your|the|any|a)?\s*(?:[a-z0-9_-]+\s+){0,2}(?:quota|usage\s+limit|spending\s+limit|billing\s+limit|(?:daily|weekly|monthly|5[\s-]*hour)\s+limit|rate[\s-]*limit|limit)\b|\b(?:quota|usage\s+limit|spending\s+limit|billing\s+limit|(?:daily|weekly|monthly|5[\s-]*hour)\s+limit|limit)\s+(?:is|are|was|has|have)\s+(?:not|never|n't)\s+(?:been\s+)?(?:reached|exceeded|exhausted|hit|full)\b)`)
+	workerHardQuotaStatusEnRe   = regexp.MustCompile(`(?i)(?:\b(?:remaining|remains?\s+available|available|left|approaching|healthy|plenty)\b|\bat\s+[1-9]\d*(?:\.\d+)?%|\b[1-9]\d*(?:\.\d+)?%\s*(?:remaining|left|available|used|free)\b)`)
+	workerHardQuotaExplicitEnRe = regexp.MustCompile(`(?i)(?:\b(?:quota|limit)\s+(?:reached|exceeded|exhausted)\b|\bexceeded\s+your(?:\s+[\w-]+){0,3}\s+quota\b|\binsufficient[_\s-]+quota\b|\b(?:you'?ve\s+|you\s+have\s+)?(?:hit|reached)\s+your(?:\s+[\w-]+){0,3}\s+limit\b|\bcredit\s+balance(?:\s+is)?\s+too\s+low\b|\binsufficient\s+(?:balance|credits?)\b|\bout\s+of\s+credits?\b)`)
 )
 
 // hardQuotaLineMatches reports whether one line is a deterministic hard-quota
-// exhaustion line rather than negation/near-miss prose.
+// exhaustion line rather than negation/near-miss/status prose.
 func hardQuotaLineMatches(s string) bool {
 	if !strongQuotaExhaustedRe.MatchString(s) {
 		return false
 	}
 	if workerHardQuotaNegZhRe.MatchString(s) && !workerHardQuotaExplicitZhRe.MatchString(s) {
+		return false
+	}
+	if workerHardQuotaNegEnRe.MatchString(s) {
+		return false
+	}
+	if workerHardQuotaStatusEnRe.MatchString(s) && !workerHardQuotaExplicitEnRe.MatchString(s) {
 		return false
 	}
 	return true
@@ -194,7 +209,7 @@ func isQuotaExhaustedError(msg string) bool {
 	if hardQuotaLineMatches(s) {
 		return true
 	}
-	if genericLimitReachedRe.MatchString(s) && !transientRateBurstRe.MatchString(s) {
+	if genericLimitReachedRe.MatchString(s) && !transientRateBurstRe.MatchString(s) && !workerHardQuotaNegEnRe.MatchString(s) {
 		return true
 	}
 	return false

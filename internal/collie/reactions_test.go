@@ -652,6 +652,17 @@ for (const [label, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoC
   assert.ok(!css.includes(".mine-ack-pop.is-pop-above"), label + " inline-row tooltip must not rely on obsolete downward/upward pop-above flipping");
   assert.ok(css.includes(".silent-ack-slot.is-receipt-react {"), label + " must style .silent-ack-slot.is-receipt-react beside receipt capsules");
   assert.ok(css.includes(".inplace-receipt-row {"), label + " must style .inplace-receipt-row flex wrapper for reacted in-place receipts");
+  assert.ok(css.includes("#v-collie .mine > .mine-reply-row {"), label + " must style .mine-reply-row flex wrapper for jump-to-reply + reaction coexistence");
+  assert.ok(
+    css.includes(".mine > :is(.inplace-receipts, .mine-reply-row) .silent-ack-slot.is-receipt-react .mine-ack-pop {\n  left: auto;\n  right: calc(100% + 6px);"),
+    label + " right-aligned .mine-reply-row reactions must expand .mine-ack-pop inline-left",
+  );
+  assert.ok(
+    css.includes("#v-collie .mine > .mine-reply-row:has(> .silent-ack-slot.is-receipt-react:not(.is-dismissed-hover) > button.silent-ack:hover ~ .mine-ack-pop:not(.is-align-left)) > .mine-reply-jump")
+      && css.includes("#v-collie .mine:has(> .mine-reply-row > .silent-ack-slot.is-receipt-react:not(.is-dismissed-hover) > button.silent-ack:hover) > .msg-acts")
+      && css.includes("#v-collie .mine > .mine-reply-row:has(> .silent-ack-slot.is-receipt-react.is-revealed > .mine-ack-pop:not(.is-align-left)) > .mine-reply-jump {\n  pointer-events: none;"),
+    label + " .mine-reply-row reaction hover/reveal must cross-fade overlapped .mine-reply-jump and .msg-acts cleanly without accidental tap-through jumps",
+  );
   assert.ok(css.includes(".silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack.is-react-approved,\n.silent-ack-slot.is-receipt-react.has-reaction .silent-ack.is-react-approved {\n  color: var(--ok-muted);"), label + " approved reaction must use distinct semantic accent color");
 }
 
@@ -1428,6 +1439,66 @@ function createEnv() {
   E.clickEl(dBtn);
   assert.equal(dPop.classList.contains("is-align-right"), true, "wide left-aligned receipt near right edge flips inline-left (.is-align-right)");
   assert.equal(dPop.style.getPropertyValue("--ack-pop-max-w"), "306px", "flipped left-aligned receipt clamps safely to available left width");
+}
+
+// Case 8: Cross-floor jump + reaction coexistence on user bubble (375px inline-left tooltip alignment, zero corner-paw overlap, tap/outside-dismiss/Escape).
+{
+  const E = createEnv();
+  E.T.setView("collie");
+  const box = E.getEl("#super-thread");
+  const t0 = "2026-12-08T01:00:00Z";
+  const uJumpReact = {
+    id: "u_jr", role: "user", text: "先记一下这个修复点，后面给我看截图",
+    reactions: [{ kind: "watching", by: "collie", note: "正在排查并拍 375px 实测截图，稍后发你验收" }],
+    at: t0,
+  };
+  const m1 = { id: "jr_m1", role: "user", text: "插一句 1", at: t0 };
+  const m2 = { id: "jr_m2", role: "collie", text: "插一句回复 2", re: { entry: "jr_m1", who: "你", text: m1.text }, at: t0 };
+  const m3 = { id: "jr_m3", role: "collie", text: "进度同步 3", at: t0 };
+  const cReply = { id: "c_jr", role: "collie", text: "已经修好并通过全量验收。", re: { entry: "u_jr", who: "你", text: uJumpReact.text }, at: t0 };
+
+  E.T.applyLiveSuper({
+    router: { alive: true, status: "idle" },
+    entries: [uJumpReact, m1, m2, m3, cReply],
+    workers: [], pending: [], pinned: [],
+  });
+
+  const mine = box.querySelector('.msg.user[data-id="u_jr"]')?.closest(".mine");
+  assert.ok(mine, "user bubble mounted");
+  assert.equal(mine.querySelector(".mine-bubble-row > .silent-ack-slot"), null, "zero absolute .is-corner-paw in .mine-bubble-row when jump+reaction coexist");
+  const row = mine.querySelector(":scope > .mine-reply-row.has-reaction");
+  assert.ok(row, "renders .mine-reply-row.has-reaction");
+  const jump = row.querySelector(":scope > a.mine-reply-jump");
+  const slot = row.querySelector(":scope > .silent-ack-slot.is-receipt-react.has-reaction");
+  assert.ok(jump && slot, "jump capsule and reaction slot sit side-by-side in .mine-reply-row");
+  assert.equal(jump.getAttribute("data-goto"), "c_jr");
+  assert.equal(slot.getAttribute("data-reaction"), "watching");
+
+  // 375px mobile inline-left alignment matches right-aligned user bubble (327px clearance)
+  E.ctx.window.innerWidth = 375;
+  const vCollie = E.getEl("#v-collie");
+  if (vCollie) vCollie.getBoundingClientRect = () => ({ left: 0, right: 375, top: 0, bottom: 812, width: 375, height: 812 });
+  if (box.parentElement) box.parentElement.getBoundingClientRect = () => ({ left: 0, right: 375, top: 0, bottom: 812, width: 375, height: 812 });
+  const btn = slot.querySelector("button.silent-ack");
+  const pop = slot.querySelector(".mine-ack-pop");
+  slot.getBoundingClientRect = () => ({ left: 341, right: 355, top: 240, bottom: 254, width: 14, height: 14 });
+  pop.offsetWidth = 260;
+  pop.scrollWidth = 260;
+  E.clickEl(btn);
+  assert.equal(slot.classList.contains("is-revealed"), true, "tapping .mine-reply-row reaction reveals tooltip");
+  assert.equal(pop.classList.contains("is-align-left"), false, ".mine-reply-row reaction expands inline-left on 375px mobile");
+  assert.equal(pop.style.getPropertyValue("--ack-pop-max-w"), "327px", ".mine-reply-row tooltip clamps to exact 327px left clearance on 375px mobile");
+
+  // Outside pointerdown dismisses cleanly
+  E.emitDoc("pointerdown", { target: box, preventDefault() {}, stopPropagation() {} });
+  assert.equal(slot.classList.contains("is-revealed"), false, "outside pointerdown collapses .mine-reply-row tooltip");
+  assert.equal(btn.getAttribute("aria-expanded"), "false");
+
+  // Re-open and dismiss with Escape
+  E.clickEl(btn);
+  assert.equal(slot.classList.contains("is-revealed"), true);
+  E.keydown("Escape");
+  assert.equal(slot.classList.contains("is-revealed"), false, "Escape collapses .mine-reply-row tooltip");
 }
 
 console.log("ALL_REACTION_VM_TESTS_OK");

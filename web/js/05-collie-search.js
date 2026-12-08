@@ -845,10 +845,10 @@
     const wantReaction = !!(item.hasReaction || (ms && (ms.kind === "reaction" || (ms.kind === "silent_ack" && Array.isArray(ms.reactions) && ms.reactions.some((r) => !r.implicitSilentAck)))));
     const wantMsgState = !!ms && ms.kind !== "silent_ack" && ms.kind !== "reaction";
     const curBar = el.querySelector?.(":scope > .mine-state-bar") || null;
-    const curJump = el.querySelector?.(":scope > .mine-reply-jump") || null;
+    const curReplyRow = el.querySelector?.(":scope > .mine-reply-row") || null;
     const prevBelowBar = !!curBar;
     const wantBelowBar = userHasBelowStateBar(ms);
-    const prevReplyJump = !!curJump;
+    const prevReplyJump = !!curReplyRow;
     const wantReplyJump = !!(item.replyJump && item.replyJump.replyId);
     const hasMedia = el.classList?.contains("has-media");
     const prevHasQuote = !!el.classList?.contains("has-quote");
@@ -888,13 +888,13 @@
     if (pinRes.layoutChanged) layoutChanged = true;
     if (bubbleRow) {
       const curPawSlot = bubbleRow.querySelector?.(":scope > .silent-ack-slot");
-      patchUserLeftPawSlotInPlace(bubbleRow, curPawSlot, ms, null);
+      patchUserLeftPawSlotInPlace(bubbleRow, curPawSlot, wantReplyJump ? null : ms, null, { immediate: wantReplyJump });
     }
-    const barRefEl = curJump || el.querySelector?.(":scope > .inplace-receipts") || el.querySelector?.(":scope > .msg-acts") || null;
+    const barRefEl = curReplyRow || el.querySelector?.(":scope > .inplace-receipts") || el.querySelector?.(":scope > .msg-acts") || null;
     const barRes = patchUserBelowStateBarInPlace(el, curBar, ms, barRefEl);
     if (barRes.layoutChanged) layoutChanged = true;
     const jumpRefEl = el.querySelector?.(":scope > .inplace-receipts") || el.querySelector?.(":scope > .msg-acts") || null;
-    const jumpRes = patchUserReplyJumpInPlace(el, curJump, item.replyJump || null, jumpRefEl);
+    const jumpRes = patchUserReplyRowInPlace(el, curReplyRow, item.replyJump || null, wantReplyJump ? ms : null, jumpRefEl);
     if (jumpRes.layoutChanged) layoutChanged = true;
     const oldActs = el.querySelector?.(":scope > .msg-acts") || null;
     if (oldActs && oldActs.parentNode === el && el._collieEntryId === (item.entryId || "") && item.entryId) {

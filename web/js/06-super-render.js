@@ -524,13 +524,15 @@
         const ackCls = isSilentAck ? " has-silent-ack" : "";
         const reactCls = hasReaction ? " has-reaction" : "";
         const msCls = isMsgState ? " has-msg-state" : "";
-        const cornerPawHtml = ms ? renderUserLeftPawSlotHtml(ms, { entering: (isSilentAck || hasReaction) && isSilentAckEntering(e.id || "") }) : "";
+        const hasReplyJump = !!(replyJump && replyJump.replyId);
+        const cornerMs = hasReplyJump ? null : ms;
+        const cornerPawHtml = cornerMs ? renderUserLeftPawSlotHtml(cornerMs, { entering: (isSilentAck || hasReaction) && isSilentAckEntering(e.id || "") }) : "";
         const belowBarHtml = ms ? renderUserBelowStateBarHtml(ms) : "";
-        const replyJumpHtml = replyJump ? renderUserReplyJumpHtml(replyJump) : "";
+        const replyRowHtml = hasReplyJump ? renderUserReplyRowHtml(replyJump, ms, { entering: hasReaction && isSilentAckEntering(e.id || "") }) : "";
         if (mediaHtml && !parts.hasBubbleContent) {
-          return `<div class="mine is-media-only${quoteCls}${pinCls}${ackCls}${reactCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}<div class="mine-bubble-row"><div class="msg user is-media-only" ${idTitleAttrs}>${mediaHtml}</div>${cornerPawHtml}</div>${belowBarHtml}${replyJumpHtml}${inPlaceHtml}${renderFoot()}</div>`;
+          return `<div class="mine is-media-only${quoteCls}${pinCls}${ackCls}${reactCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}<div class="mine-bubble-row"><div class="msg user is-media-only" ${idTitleAttrs}>${mediaHtml}</div>${cornerPawHtml}</div>${belowBarHtml}${replyRowHtml}${inPlaceHtml}${renderFoot()}</div>`;
         }
-        return `<div class="mine${mediaHtml ? " has-media" : ""}${quoteCls}${pinCls}${ackCls}${reactCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}${mediaHtml}<div class="mine-bubble-row">${renderUserMsgBubbleHtml(parts, idTitleAttrs, e.id || eKey)}${cornerPawHtml}</div>${belowBarHtml}${replyJumpHtml}${inPlaceHtml}${renderFoot()}</div>`;
+        return `<div class="mine${mediaHtml ? " has-media" : ""}${quoteCls}${pinCls}${ackCls}${reactCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}${mediaHtml}<div class="mine-bubble-row">${renderUserMsgBubbleHtml(parts, idTitleAttrs, e.id || eKey)}${cornerPawHtml}</div>${belowBarHtml}${replyRowHtml}${inPlaceHtml}${renderFoot()}</div>`;
       },
     };
   }

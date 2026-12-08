@@ -276,6 +276,9 @@
   margin: 4px 0 4px; max-width: 100%; min-width: 0;
 }
 .mine > .inplace-receipts { align-items: flex-end; }
+#v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw:not([data-closing])) > .inplace-receipts {
+  margin-top: 26px;
+}
 .inplace-receipt {
   --ir-wash: 4.5%;
   --ir-wash-hover: 7.5%;
@@ -819,10 +822,12 @@
   opacity: var(--react-ack-rest-op, .66);
 }
 @media (hover: hover) {
-  #v-collie .mine:hover .silent-ack-slot.is-corner-paw.has-reaction .silent-ack {
+  #v-collie .mine:hover .silent-ack-slot.is-corner-paw.has-reaction .silent-ack,
+  #v-collie .mine:hover .mine-reply-row > .silent-ack-slot.is-receipt-react.has-reaction .silent-ack {
     opacity: .94;
   }
-  #v-collie .mine:hover .silent-ack-slot.is-corner-paw.has-reaction .silent-ack.is-react-ack {
+  #v-collie .mine:hover .silent-ack-slot.is-corner-paw.has-reaction .silent-ack.is-react-ack,
+  #v-collie .mine:hover .mine-reply-row > .silent-ack-slot.is-receipt-react.has-reaction .silent-ack.is-react-ack {
     opacity: .84;
   }
 }
@@ -943,11 +948,11 @@
   left: auto;
   right: calc(100% + 6px);
 }
-.mine > .inplace-receipts .silent-ack-slot.is-receipt-react .mine-ack-pop {
+.mine > :is(.inplace-receipts, .mine-reply-row) .silent-ack-slot.is-receipt-react .mine-ack-pop {
   left: auto;
   right: calc(100% + 6px);
 }
-.mine > .inplace-receipts .silent-ack-slot.is-receipt-react .mine-ack-pop.is-align-left {
+.mine > :is(.inplace-receipts, .mine-reply-row) .silent-ack-slot.is-receipt-react .mine-ack-pop.is-align-left {
   left: calc(100% + 6px);
   right: auto;
 }
@@ -1021,6 +1026,8 @@
     visibility: visible;
   }
   #v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw:not(.is-dismissed-hover) > button.silent-ack:hover) > .msg-acts,
+  #v-collie .mine:has(> .mine-reply-row > .silent-ack-slot.is-receipt-react:not(.is-dismissed-hover) > button.silent-ack:hover) > .msg-acts,
+  #v-collie .mine > .mine-reply-row:has(> .silent-ack-slot.is-receipt-react:not(.is-dismissed-hover) > button.silent-ack:hover ~ .mine-ack-pop:not(.is-align-left)) > .mine-reply-jump,
   .mine > .inplace-receipts .inplace-receipt-row:has(> .silent-ack-slot.is-receipt-react:not(.is-dismissed-hover) > button.silent-ack:hover ~ .mine-ack-pop:not(.is-align-left)) > .inplace-receipt,
   .inplace-receipt-row:has(> .silent-ack-slot.is-receipt-react:not(.is-dismissed-hover) > button.silent-ack:hover ~ .mine-ack-pop.is-align-right) > .inplace-receipt,
   .reply-receipt-wrap:has(> .silent-ack-slot.is-receipt-react:not(.is-dismissed-hover) > button.silent-ack:hover ~ .mine-ack-pop.is-align-right) > .reply-receipt {
@@ -1036,10 +1043,17 @@
 #v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw:not(.is-dismissed-focus) > button.silent-ack:focus-visible) > .msg-acts,
 #v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw:not(.is-dismissed-focus) > .mine-ack-pop:focus-within) > .msg-acts,
 #v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw.is-revealed) > .msg-acts,
+#v-collie .mine:has(> .mine-reply-row > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > button.silent-ack:focus-visible) > .msg-acts,
+#v-collie .mine:has(> .mine-reply-row > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > .mine-ack-pop:focus-within) > .msg-acts,
+#v-collie .mine:has(> .mine-reply-row > .silent-ack-slot.is-receipt-react.is-revealed) > .msg-acts,
+#v-collie .mine > .mine-reply-row:has(> .silent-ack-slot.is-receipt-react.is-revealed > .mine-ack-pop:not(.is-align-left), > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > button.silent-ack:focus-visible ~ .mine-ack-pop:not(.is-align-left), > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > .mine-ack-pop:not(.is-align-left):focus-within) > .mine-reply-jump,
 .mine > .inplace-receipts .inplace-receipt-row:has(> .silent-ack-slot.is-receipt-react.is-revealed > .mine-ack-pop:not(.is-align-left), > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > button.silent-ack:focus-visible ~ .mine-ack-pop:not(.is-align-left), > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > .mine-ack-pop:not(.is-align-left):focus-within) > .inplace-receipt,
 .inplace-receipt-row:has(> .silent-ack-slot.is-receipt-react.is-revealed > .mine-ack-pop.is-align-right, > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > button.silent-ack:focus-visible ~ .mine-ack-pop.is-align-right, > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > .mine-ack-pop.is-align-right:focus-within) > .inplace-receipt,
 .reply-receipt-wrap:has(> .silent-ack-slot.is-receipt-react.is-revealed > .mine-ack-pop.is-align-right, > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > button.silent-ack:focus-visible ~ .mine-ack-pop.is-align-right, > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > .mine-ack-pop.is-align-right:focus-within) > .reply-receipt {
   opacity: 0;
+}
+#v-collie .mine > .mine-reply-row:has(> .silent-ack-slot.is-receipt-react.is-revealed > .mine-ack-pop:not(.is-align-left)) > .mine-reply-jump {
+  pointer-events: none;
 }
 @media (prefers-reduced-motion: no-preference) {
   @media (hover: hover) {
@@ -1084,20 +1098,35 @@
   justify-content: flex-start;
   align-self: flex-start;
 }
-/* Cross-floor "查看回复" borderless neutral light capsule aligned with .reply-receipt / .inplace-receipt */
-#v-collie .mine > .mine-reply-jump {
+/* Cross-floor "查看回复" flex row & borderless neutral light capsule aligned with .reply-receipt / .inplace-receipt */
+#v-collie .mine > .mine-reply-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: nowrap;
+  gap: 8px;
+  align-self: flex-end;
+  max-width: 100%;
+  min-width: 0;
+  margin: 5px 0 0;
+}
+#v-collie .mine > .mine-reply-row.has-reaction {
+  padding-right: 4px;
+}
+#v-collie .mine-reply-row > .mine-reply-jump {
   --mrj-wash: 4.5%;
   --mrj-wash-hover: 7.5%;
   --mrj-wash-active: 10.5%;
   position: relative;
-  align-self: flex-end;
+  flex: 0 1 auto;
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
-  max-width: min(82%, 320px);
+  max-width: min(100%, 320px);
   min-block-size: 24px;
-  margin: 5px 0 0;
+  margin: 0;
   padding: 2.5px 9px 2.5px 10px;
   border: 0;
   border-radius: 999px;
@@ -1116,37 +1145,37 @@
   touch-action: manipulation;
   -webkit-appearance: none;
   appearance: none;
-  transition: background-color .14s ease, color .14s ease;
+  transition: background-color .14s ease, color .14s ease, opacity .15s ease;
 }
-:root[data-theme="dark"] #v-collie .mine > .mine-reply-jump {
+:root[data-theme="dark"] #v-collie .mine-reply-row > .mine-reply-jump {
   --mrj-wash: 6.5%;
   --mrj-wash-hover: 10%;
   --mrj-wash-active: 13%;
 }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) #v-collie .mine > .mine-reply-jump {
+  :root:not([data-theme="light"]) #v-collie .mine-reply-row > .mine-reply-jump {
     --mrj-wash: 6.5%;
     --mrj-wash-hover: 10%;
     --mrj-wash-active: 13%;
   }
 }
-#v-collie .mine > .mine-reply-jump:hover {
+#v-collie .mine-reply-row > .mine-reply-jump:hover {
   background: color-mix(in oklab, var(--fg) var(--mrj-wash-hover), transparent);
   color: var(--fg);
 }
-#v-collie .mine > .mine-reply-jump:active {
+#v-collie .mine-reply-row > .mine-reply-jump:active {
   background: color-mix(in oklab, var(--fg) var(--mrj-wash-active), transparent);
   color: var(--fg);
 }
-#v-collie .mine > .mine-reply-jump:focus-visible {
+#v-collie .mine-reply-row > .mine-reply-jump:focus-visible {
   outline: 2px solid color-mix(in oklab, var(--fg) 30%, transparent);
   outline-offset: 2px;
   color: var(--fg);
 }
-#v-collie .mine > .mine-reply-jump .mrj-lbl {
+#v-collie .mine-reply-row > .mine-reply-jump .mrj-lbl {
   line-height: 1.3;
 }
-#v-collie .mine > .mine-reply-jump .mrj-arrow {
+#v-collie .mine-reply-row > .mine-reply-jump .mrj-arrow {
   display: block;
   width: 12px;
   height: 12px;
@@ -1159,15 +1188,15 @@
   opacity: .72;
   transition: opacity .14s ease;
 }
-#v-collie .mine > .mine-reply-jump:hover .mrj-arrow,
-#v-collie .mine > .mine-reply-jump:focus-visible .mrj-arrow {
+#v-collie .mine-reply-row > .mine-reply-jump:hover .mrj-arrow,
+#v-collie .mine-reply-row > .mine-reply-jump:focus-visible .mrj-arrow {
   opacity: 1;
 }
 @media (prefers-reduced-motion: no-preference) {
-  #v-collie .mine > .mine-reply-jump .mrj-arrow {
+  #v-collie .mine-reply-row > .mine-reply-jump .mrj-arrow {
     transition: transform .14s ease, opacity .14s ease;
   }
-  #v-collie .mine > .mine-reply-jump:hover .mrj-arrow {
+  #v-collie .mine-reply-row > .mine-reply-jump:hover .mrj-arrow {
     transform: translateY(1px);
   }
 }
@@ -1218,10 +1247,16 @@
     position: absolute;
     inset: -8px -6px;
   }
-  #v-collie .mine > .mine-reply-jump::after {
+  #v-collie .mine > .mine-reply-row.has-reaction {
+    gap: 10px;
+  }
+  #v-collie .mine-reply-row > .mine-reply-jump::after {
     content: "";
     position: absolute;
     inset: -6px -4px;
+  }
+  #v-collie .mine-reply-row .silent-ack::after {
+    inset: -8px -4px;
   }
 }
 @keyframes ms-paw-breathe {
@@ -1261,8 +1296,8 @@
   .silent-ack-slot.is-receipt-react,
   .silent-ack-slot .mine-ack-pop,
   .msg-state .ms-paw,
-  #v-collie .mine > .mine-reply-jump,
-  #v-collie .mine > .mine-reply-jump .mrj-arrow {
+  #v-collie .mine-reply-row > .mine-reply-jump,
+  #v-collie .mine-reply-row > .mine-reply-jump .mrj-arrow {
     transition: none;
     animation: none;
   }
@@ -1300,16 +1335,16 @@ html.is-idle .inplace-receipt .rr-ico {
     background: CanvasText;
     opacity: .7;
   }
-  #v-collie .mine > .mine-reply-jump {
+  #v-collie .mine-reply-row > .mine-reply-jump {
     border: 1px solid LinkText;
     background: Canvas;
     color: LinkText;
     opacity: 1;
   }
-  #v-collie .mine > .mine-reply-jump .mrj-arrow {
+  #v-collie .mine-reply-row > .mine-reply-jump .mrj-arrow {
     opacity: 1;
   }
-  #v-collie .mine > .mine-reply-jump:focus-visible {
+  #v-collie .mine-reply-row > .mine-reply-jump:focus-visible {
     outline-color: Highlight;
   }
 }

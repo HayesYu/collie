@@ -11138,7 +11138,7 @@
     const spaceRight = Math.max(0, Math.floor((brRight - pad) - (sr.right + gap)));
     const popW = Math.max(pop.scrollWidth || 0, pop.offsetWidth || 0, 96);
     const defaultLeftExpand = !!slot.classList?.contains?.("is-corner-paw")
-      || (!!slot.classList?.contains?.("is-receipt-react") && !!slot.closest?.(".mine > .inplace-receipts"));
+      || (!!slot.classList?.contains?.("is-receipt-react") && !!slot.closest?.(".mine > .inplace-receipts, .mine > .mine-reply-row"));
     let availSide = 0;
     if (defaultLeftExpand) {
       const flipRight = spaceLeft < popW && spaceRight > spaceLeft;
@@ -11159,6 +11159,7 @@
     const id = entryId || "";
     const primary = reactions[0];
     const hasAskReply = !!(opts?.silentAck && id);
+    const enterAttr = opts?.entering ? ' data-ack-enter="1"' : "";
     const idAttr = id ? ` data-silent-ack="${esc(id)}"` : "";
     const askLbl = opts?.busy ? tx("collie.silentAck.asking", "已提醒…") : tx("collie.silentAck.askReply", "让它回一句");
     const askHtml = hasAskReply
@@ -11170,7 +11171,7 @@
     const multiCls = reactions.length > 1 ? " has-multi-reaction" : "";
     const btnsHtml = reactions.map((r, i) => {
       const c = copies[i];
-      return `<button type="button" class="silent-ack react-stamp is-react-${esc(r.kind)}"${idAttr} data-reaction="${esc(r.kind)}" data-reaction-by="${esc(r.by)}" aria-label="${esc(c.aria)}" aria-expanded="false">${reactionIconHtml(r.kind)}</button>`;
+      return `<button type="button" class="silent-ack react-stamp is-react-${esc(r.kind)}"${idAttr}${enterAttr} data-reaction="${esc(r.kind)}" data-reaction-by="${esc(r.by)}" aria-label="${esc(c.aria)}" aria-expanded="false">${reactionIconHtml(r.kind)}</button>`;
     }).join("");
     const popRole = hasAskReply ? "group" : "tooltip";
     const popHtml = `<span class="mine-ack-pop" role="${popRole}" aria-label="${esc(popAria)}"><span class="ack-reveal-txt">${esc(popText)}</span>${askHtml}</span>`;
@@ -11342,7 +11343,10 @@
     if (!hostEl) return { layoutChanged: false };
     const want = userHasLeftPaw(ms);
     if (!want) {
-      if (curSlot && curSlot.parentNode === hostEl) fadeOutLeftPawSlot(hostEl, curSlot);
+      if (curSlot && curSlot.parentNode === hostEl) {
+        if (opts?.immediate) hostEl.removeChild(curSlot);
+        else fadeOutLeftPawSlot(hostEl, curSlot);
+      }
       return { layoutChanged: false };
     }
     const nextSig = userLeftPawSig(ms);
@@ -11559,6 +11563,68 @@
     const nextEl = parseSuperNode(renderUserReplyJumpHtml(replyJump));
     if (!nextEl) return { layoutChanged: false };
     nextEl._rjSig = nextSig;
+    if (insertBeforeEl && insertBeforeEl.parentNode === hostEl) hostEl.insertBefore(nextEl, insertBeforeEl);
+    else hostEl.appendChild(nextEl);
+    return { layoutChanged: true };
+  }
+  function renderUserReplyRowHtml(replyJump, ms = null, opts = null) {
+    if (!replyJump || !replyJump.replyId) return "";
+    const jumpHtml = renderUserReplyJumpHtml(replyJump);
+    const hasRowReact = !!(ms && ms.kind === "reaction" && Array.isArray(ms.reactions) && ms.reactions.length);
+    const reactHtml = hasRowReact
+      ? renderReceiptReactionSlotHtml(ms.entryId || "", ms.reactions, { entering: !!opts?.entering })
+      : "";
+    return `<div class="mine-reply-row${hasRowReact ? " has-reaction" : ""}">${jumpHtml}${reactHtml}</div>`;
+  }
+  function patchUserReplyRowInPlace(hostEl, curRow, replyJump, ms = null, insertBeforeEl = null) {
+    if (!hostEl) return { layoutChanged: false };
+    if (!replyJump || !replyJump.replyId) {
+      if (curRow && curRow.parentNode === hostEl) {
+        hostEl.removeChild(curRow);
+        return { layoutChanged: true };
+      }
+      return { layoutChanged: false };
+    }
+    const hasRowReact = !!(ms && ms.kind === "reaction" && Array.isArray(ms.reactions) && ms.reactions.length);
+    if (curRow && curRow.parentNode === hostEl) {
+      curRow.classList?.toggle?.("has-reaction", hasRowReact);
+      const curJump = curRow.querySelector?.(":scope > .mine-reply-jump") || null;
+      patchUserReplyJumpInPlace(curRow, curJump, replyJump, curRow.firstElementChild || null);
+      const curSlot = curRow.querySelector?.(":scope > .silent-ack-slot") || null;
+      if (!hasRowReact) {
+        if (curSlot && curSlot.parentNode === curRow) fadeOutLeftPawSlot(curRow, curSlot);
+        return { layoutChanged: false };
+      }
+      const nextSig = userLeftPawSig(ms);
+      if (curSlot && curSlot.parentNode === curRow && !curSlot.hasAttribute?.("data-closing") && curSlot._msSig === nextSig) {
+        return { layoutChanged: false };
+      }
+      if (curSlot && curSlot.parentNode === curRow && curSlot.hasAttribute?.("data-closing")) {
+        curSlot._closingGen = (curSlot._closingGen || 0) + 1;
+        curSlot.removeAttribute?.("data-closing");
+        curSlot.removeAttribute?.("aria-hidden");
+      }
+      const entering = !curSlot && typeof isSilentAckEntering === "function" && isSilentAckEntering(ms.entryId || "");
+      const nextSlot = parseSuperNode(renderReceiptReactionSlotHtml(ms.entryId || "", ms.reactions, { entering }));
+      if (!nextSlot) return { layoutChanged: false };
+      if (curSlot && curSlot.parentNode === curRow) {
+        const replaced = patchReceiptReactionSlotEl(curRow, curSlot, nextSlot);
+        if (replaced) nextSlot._msSig = nextSig;
+        else curSlot._msSig = nextSig;
+      } else {
+        if (!entering) nextSlot.setAttribute?.("data-paw-enter", "1");
+        nextSlot._msSig = nextSig;
+        curRow.appendChild(nextSlot);
+      }
+      return { layoutChanged: false };
+    }
+    const entering = hasRowReact && typeof isSilentAckEntering === "function" && isSilentAckEntering(ms.entryId || "");
+    const nextEl = parseSuperNode(renderUserReplyRowHtml(replyJump, hasRowReact ? ms : null, { entering }));
+    if (!nextEl) return { layoutChanged: false };
+    const nextJump = nextEl.querySelector?.(":scope > .mine-reply-jump") || null;
+    if (nextJump) nextJump._rjSig = replyJumpSig(replyJump);
+    const nextSlot = nextEl.querySelector?.(":scope > .silent-ack-slot") || null;
+    if (nextSlot && hasRowReact) nextSlot._msSig = userLeftPawSig(ms);
     if (insertBeforeEl && insertBeforeEl.parentNode === hostEl) hostEl.insertBefore(nextEl, insertBeforeEl);
     else hostEl.appendChild(nextEl);
     return { layoutChanged: true };
@@ -16098,10 +16164,10 @@
     const wantReaction = !!(item.hasReaction || (ms && (ms.kind === "reaction" || (ms.kind === "silent_ack" && Array.isArray(ms.reactions) && ms.reactions.some((r) => !r.implicitSilentAck)))));
     const wantMsgState = !!ms && ms.kind !== "silent_ack" && ms.kind !== "reaction";
     const curBar = el.querySelector?.(":scope > .mine-state-bar") || null;
-    const curJump = el.querySelector?.(":scope > .mine-reply-jump") || null;
+    const curReplyRow = el.querySelector?.(":scope > .mine-reply-row") || null;
     const prevBelowBar = !!curBar;
     const wantBelowBar = userHasBelowStateBar(ms);
-    const prevReplyJump = !!curJump;
+    const prevReplyJump = !!curReplyRow;
     const wantReplyJump = !!(item.replyJump && item.replyJump.replyId);
     const hasMedia = el.classList?.contains("has-media");
     const prevHasQuote = !!el.classList?.contains("has-quote");
@@ -16141,13 +16207,13 @@
     if (pinRes.layoutChanged) layoutChanged = true;
     if (bubbleRow) {
       const curPawSlot = bubbleRow.querySelector?.(":scope > .silent-ack-slot");
-      patchUserLeftPawSlotInPlace(bubbleRow, curPawSlot, ms, null);
+      patchUserLeftPawSlotInPlace(bubbleRow, curPawSlot, wantReplyJump ? null : ms, null, { immediate: wantReplyJump });
     }
-    const barRefEl = curJump || el.querySelector?.(":scope > .inplace-receipts") || el.querySelector?.(":scope > .msg-acts") || null;
+    const barRefEl = curReplyRow || el.querySelector?.(":scope > .inplace-receipts") || el.querySelector?.(":scope > .msg-acts") || null;
     const barRes = patchUserBelowStateBarInPlace(el, curBar, ms, barRefEl);
     if (barRes.layoutChanged) layoutChanged = true;
     const jumpRefEl = el.querySelector?.(":scope > .inplace-receipts") || el.querySelector?.(":scope > .msg-acts") || null;
-    const jumpRes = patchUserReplyJumpInPlace(el, curJump, item.replyJump || null, jumpRefEl);
+    const jumpRes = patchUserReplyRowInPlace(el, curReplyRow, item.replyJump || null, wantReplyJump ? ms : null, jumpRefEl);
     if (jumpRes.layoutChanged) layoutChanged = true;
     const oldActs = el.querySelector?.(":scope > .msg-acts") || null;
     if (oldActs && oldActs.parentNode === el && el._collieEntryId === (item.entryId || "") && item.entryId) {
@@ -19629,13 +19695,15 @@
         const ackCls = isSilentAck ? " has-silent-ack" : "";
         const reactCls = hasReaction ? " has-reaction" : "";
         const msCls = isMsgState ? " has-msg-state" : "";
-        const cornerPawHtml = ms ? renderUserLeftPawSlotHtml(ms, { entering: (isSilentAck || hasReaction) && isSilentAckEntering(e.id || "") }) : "";
+        const hasReplyJump = !!(replyJump && replyJump.replyId);
+        const cornerMs = hasReplyJump ? null : ms;
+        const cornerPawHtml = cornerMs ? renderUserLeftPawSlotHtml(cornerMs, { entering: (isSilentAck || hasReaction) && isSilentAckEntering(e.id || "") }) : "";
         const belowBarHtml = ms ? renderUserBelowStateBarHtml(ms) : "";
-        const replyJumpHtml = replyJump ? renderUserReplyJumpHtml(replyJump) : "";
+        const replyRowHtml = hasReplyJump ? renderUserReplyRowHtml(replyJump, ms, { entering: hasReaction && isSilentAckEntering(e.id || "") }) : "";
         if (mediaHtml && !parts.hasBubbleContent) {
-          return `<div class="mine is-media-only${quoteCls}${pinCls}${ackCls}${reactCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}<div class="mine-bubble-row"><div class="msg user is-media-only" ${idTitleAttrs}>${mediaHtml}</div>${cornerPawHtml}</div>${belowBarHtml}${replyJumpHtml}${inPlaceHtml}${renderFoot()}</div>`;
+          return `<div class="mine is-media-only${quoteCls}${pinCls}${ackCls}${reactCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}<div class="mine-bubble-row"><div class="msg user is-media-only" ${idTitleAttrs}>${mediaHtml}</div>${cornerPawHtml}</div>${belowBarHtml}${replyRowHtml}${inPlaceHtml}${renderFoot()}</div>`;
         }
-        return `<div class="mine${mediaHtml ? " has-media" : ""}${quoteCls}${pinCls}${ackCls}${reactCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}${mediaHtml}<div class="mine-bubble-row">${renderUserMsgBubbleHtml(parts, idTitleAttrs, e.id || eKey)}${cornerPawHtml}</div>${belowBarHtml}${replyJumpHtml}${inPlaceHtml}${renderFoot()}</div>`;
+        return `<div class="mine${mediaHtml ? " has-media" : ""}${quoteCls}${pinCls}${ackCls}${reactCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}${mediaHtml}<div class="mine-bubble-row">${renderUserMsgBubbleHtml(parts, idTitleAttrs, e.id || eKey)}${cornerPawHtml}</div>${belowBarHtml}${replyRowHtml}${inPlaceHtml}${renderFoot()}</div>`;
       },
     };
   }

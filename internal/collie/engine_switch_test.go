@@ -3,11 +3,13 @@ package collie
 import (
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -436,4 +438,246 @@ func TestWriteHandoverErrorMapping(t *testing.T) {
 	if code := decodeEngineBody(t, rec)["code"]; code != "handover_failed" {
 		t.Fatalf("generic code = %v, want handover_failed", code)
 	}
+}
+
+func TestSuperSwitchRouterEngineForceBusyEscape(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "herdr.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var (
+		mu            sync.Mutex
+		routerStatus  = "working"
+		routerKind    = "claude"
+		promptTargets []string
+		closedWS      []string
+	)
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				dec := json.NewDecoder(conn)
+				enc := json.NewEncoder(conn)
+				for {
+					var req struct {
+						ID     string         `json:"id"`
+						Method string         `json:"method"`
+						Params map[string]any `json:"params"`
+					}
+					if err := dec.Decode(&req); err != nil {
+						return
+					}
+					switch req.Method {
+					case "agent.list":
+						mu.Lock()
+						st, rk := routerStatus, routerKind
+						mu.Unlock()
+						agents := []map[string]any{{
+							"pane_id":      "w1:p1",
+							"name":         routerName,
+							"agent":        rk,
+							"agent_status": st,
+							"ready":        true,
+						}}
+						_ = enc.Encode(map[string]any{"id": req.ID, "ok": true, "result": map[string]any{"agents": agents}})
+					case "agent.prompt":
+						target, _ := req.Params["target"].(string)
+						mu.Lock()
+						promptTargets = append(promptTargets, target)
+						mu.Unlock()
+						_ = enc.Encode(map[string]any{"id": req.ID, "ok": true, "result": map[string]any{}})
+					case "pane.get":
+						_ = enc.Encode(map[string]any{
+							"id": req.ID, "ok": true,
+							"result": map[string]any{"pane": map[string]any{"pane_id": "w1:p1", "workspace_id": "ws-router-1"}},
+						})
+					case "workspace.list":
+						_ = enc.Encode(map[string]any{
+							"id": req.ID, "ok": true,
+							"result": map[string]any{"workspaces": []map[string]any{{"workspace_id": "ws-router-1", "label": routerLabel}}},
+						})
+					case "workspace.close":
+						wsID, _ := req.Params["workspace_id"].(string)
+						mu.Lock()
+						closedWS = append(closedWS, wsID)
+						mu.Unlock()
+						_ = enc.Encode(map[string]any{"id": req.ID, "ok": true, "result": map[string]any{}})
+					case "workspace.create":
+						// Fail fast in test so ensureRouter exits without spawning real CLIs.
+						_ = enc.Encode(map[string]any{
+							"id": req.ID, "ok": false,
+							"error": map[string]any{"code": "test_stop", "message": "test stub"},
+						})
+					default:
+						_ = enc.Encode(map[string]any{"id": req.ID, "ok": true, "result": map[string]any{}})
+					}
+				}
+			}(c)
+		}
+	}()
+
+	srv, sp := newHandoverTestSuper(t)
+	srv.herdr = newHerdr(sockPath, "test-hub", dir)
+	srv.engineLookup = engineTestLookup("agy", "claude", "codex", "cursor-agent")
+	sp.st.Settings.RouterKind = "claude"
+	sp.st.Settings.RouterModel = "claude-sonnet-4-5"
+
+	// 1) Busy router without force (omitted and force:false) -> 409 router_busy; settings untouched.
+	for _, payload := range []string{
+		`{"kind":"codex","model":"gpt-5.4","confirm":true}`,
+		`{"kind":"codex","model":"gpt-5.4","confirm":true,"force":false}`,
+	} {
+		rec := engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine", payload)
+		if rec.Code != http.StatusConflict || decodeEngineBody(t, rec)["code"] != "router_busy" {
+			t.Fatalf("payload %s = %d %s, want 409 router_busy", payload, rec.Code, rec.Body.String())
+		}
+		sp.mu.Lock()
+		got := sp.st.Settings
+		sp.mu.Unlock()
+		if got.RouterKind != "claude" || got.RouterModel != "claude-sonnet-4-5" {
+			t.Fatalf("settings mutated on router_busy rejection: %+v", got)
+		}
+	}
+
+	// 2) force:true without confirm:true still returns 409 confirm_required.
+	rec := engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5.4","confirm":false,"force":true}`)
+	if rec.Code != http.StatusConflict || decodeEngineBody(t, rec)["code"] != "confirm_required" {
+		t.Fatalf("force without confirm = %d %s, want 409 confirm_required", rec.Code, rec.Body.String())
+	}
+
+	// 3) force:true MUST still be blocked during an active handover (409 handover_in_progress).
+	sp.mu.Lock()
+	sp.handover = &handover{at: time.Now(), kind: "claude", session: "s-active", pct: 30}
+	sp.mu.Unlock()
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5.4","confirm":true,"force":true}`)
+	if rec.Code != http.StatusConflict || decodeEngineBody(t, rec)["code"] != "handover_in_progress" {
+		t.Fatalf("force during handover = %d %s, want 409 handover_in_progress", rec.Code, rec.Body.String())
+	}
+	sp.mu.Lock()
+	if sp.st.Settings.RouterKind != "claude" {
+		sp.mu.Unlock()
+		t.Fatalf("settings mutated under force+handover_in_progress: %+v", sp.st.Settings)
+	}
+	sp.handover = nil
+	// Also blocked during active dream (409 handover_in_progress).
+	sp.dream = &dreamRun{at: time.Now()}
+	sp.mu.Unlock()
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5.4","confirm":true,"force":true}`)
+	if rec.Code != http.StatusConflict || decodeEngineBody(t, rec)["code"] != "handover_in_progress" {
+		t.Fatalf("force during dream = %d %s, want 409 handover_in_progress", rec.Code, rec.Body.String())
+	}
+	sp.mu.Lock()
+	sp.dream = nil
+	// 4) force:true MUST still be blocked during hub self-update (503 hub_updating).
+	sp.hubUpdating = true
+	sp.mu.Unlock()
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5.4","confirm":true,"force":true}`)
+	if rec.Code != http.StatusServiceUnavailable || decodeEngineBody(t, rec)["code"] != "hub_updating" {
+		t.Fatalf("force during hub update = %d %s, want 503 hub_updating", rec.Code, rec.Body.String())
+	}
+	sp.mu.Lock()
+	if sp.st.Settings.RouterKind != "claude" {
+		sp.mu.Unlock()
+		t.Fatalf("settings mutated under force+hub_updating: %+v", sp.st.Settings)
+	}
+	sp.hubUpdating = false
+	sp.mu.Unlock()
+	mu.Lock()
+	if len(closedWS) != 0 || len(promptTargets) != 0 {
+		mu.Unlock()
+		t.Fatalf("guards must not restart or prompt: closed=%v prompts=%v", closedWS, promptTargets)
+	}
+	mu.Unlock()
+
+	// 5) force:true with busy router ("working") bypasses memory handover,
+	//    persists the new engine, and takes the direct RestartRouter path (202 mode=restart).
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5.4","effort":"high","confirm":true,"force":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("force busy switch status = %d, want 202 body=%s", rec.Code, rec.Body.String())
+	}
+	body := decodeEngineBody(t, rec)
+	if body["ok"] != true || body["switched"] != true || body["mode"] != "restart" || body["kind"] != "codex" || body["current"] != "codex" {
+		t.Fatalf("force busy switch response = %#v, want ok=true switched=true mode=restart kind=codex", body)
+	}
+	waitRouterLaunchDone(t, sp)
+	sp.mu.Lock()
+	got := sp.st.Settings
+	inHandover := sp.handover != nil
+	sp.mu.Unlock()
+	if got.RouterKind != "codex" || got.RouterModel != "gpt-5.4" {
+		t.Fatalf("persisted settings after force switch = %+v, want codex/gpt-5.4", got)
+	}
+	if inHandover {
+		t.Fatal("force busy switch must skip memory handover and not set sp.handover")
+	}
+	mu.Lock()
+	if len(promptTargets) != 0 {
+		mu.Unlock()
+		t.Fatalf("force busy switch must not deliver handover prompt, got %v", promptTargets)
+	}
+	if len(closedWS) == 0 {
+		mu.Unlock()
+		t.Fatal("force busy switch must invoke RestartRouter and close old router workspace")
+	}
+	closedAfterFirst := len(closedWS)
+	mu.Unlock()
+
+	// 6) Blocked router (e.g. stuck on trust/login prompt) also succeeds via force:true.
+	mu.Lock()
+	routerKind = "codex"
+	routerStatus = "blocked"
+	mu.Unlock()
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"antigravity","model":"","confirm":true,"force":true}`)
+	if rec.Code != http.StatusAccepted || decodeEngineBody(t, rec)["mode"] != "restart" {
+		t.Fatalf("force blocked switch = %d %s, want 202 mode=restart", rec.Code, rec.Body.String())
+	}
+	waitRouterLaunchDone(t, sp)
+	mu.Lock()
+	if len(closedWS) <= closedAfterFirst {
+		mu.Unlock()
+		t.Fatal("force blocked switch must restart router")
+	}
+	mu.Unlock()
+	sp.mu.Lock()
+	if sp.st.Settings.RouterKind != "antigravity" {
+		sp.mu.Unlock()
+		t.Fatalf("persisted RouterKind = %q, want antigravity", sp.st.Settings.RouterKind)
+	}
+	sp.mu.Unlock()
+
+	// 7) Normal idle router without force still takes the memory handover path (202 mode=handover).
+	mu.Lock()
+	routerKind = "agy"
+	routerStatus = "idle"
+	mu.Unlock()
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"claude","model":"claude-opus-4-6","confirm":true}`)
+	if rec.Code != http.StatusAccepted || decodeEngineBody(t, rec)["mode"] != "handover" {
+		t.Fatalf("idle switch = %d %s, want 202 mode=handover", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	if len(promptTargets) != 1 {
+		mu.Unlock()
+		t.Fatalf("idle switch must deliver handover prompt, got %v", promptTargets)
+	}
+	mu.Unlock()
+
+	waitRouterFilesSettled(t, sp.dir)
 }

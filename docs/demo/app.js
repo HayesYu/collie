@@ -7737,7 +7737,7 @@
   let chpEngines = null, chpEnginesLoaded = false;
   let chpEnginePreview = "", chpPreviewInfo = null, chpPreviewKind = "", chpPreviewModel = "";
   let chpPreviewLoading = false, chpPreviewErr = false, chpPreviewSeq = 0;
-  let chpEngineSaving = false, chpRestoringPrimary = false, chpEngineErr = "", chpEngineMenuOpen = false;
+  let chpEngineSaving = false, chpRestoringPrimary = false, chpEngineErr = "", chpEngineBusyForce = false, chpEngineMenuOpen = false;
   function chpFocusEl(el) {
     if (el && typeof el.focus === "function" && !el.disabled) {
       try { el.focus({ preventScroll: true }); } catch { try { el.focus(); } catch {} }
@@ -8415,11 +8415,14 @@
     const confirmBarHtml = preview ? `
         <div class="chp-eng-confirm" role="alertdialog" aria-labelledby="chp-eng-confirm-title">
           <div class="chp-eng-confirm-title" id="chp-eng-confirm-title">${esc(tx("collie.head.enginePreviewTitle", "切换到 {engine}", { engine: chpEngineLabel(chpEnginePreview) }))}</div>
-          <div class="chp-eng-confirm-warn">${esc(tx("collie.head.engineSwitchConfirm", "切换引擎将交接并重启新会话（记忆自动保留）"))}</div>
-          ${chpEngineErr ? `<div class="chp-eng-confirm-err" role="alert">${esc(chpEngineErr)}</div>` : ""}
+          ${chpEngineBusyForce
+            ? `${chpEngineErr ? `<div class="chp-eng-confirm-err" role="alert">${esc(chpEngineErr)}</div>` : ""}
+          <div class="chp-eng-confirm-warn" id="chp-eng-force-hint">${esc(tx("collie.head.engineForceHint", "跳过当前轮交接，直接重启并切换"))}</div>`
+            : `<div class="chp-eng-confirm-warn">${esc(tx("collie.head.engineSwitchConfirm", "切换引擎将交接并重启新会话（记忆自动保留）"))}</div>
+          ${chpEngineErr ? `<div class="chp-eng-confirm-err" role="alert">${esc(chpEngineErr)}</div>` : ""}`}
           <div class="chp-eng-confirm-acts">
             <button type="button" class="pop-btn chp-eng-confirm-cancel" data-engine-cancel${chpEngineSaving ? " disabled" : ""}>${esc(tx("collie.head.engineCancel", "取消"))}</button>
-            <button type="button" class="pop-btn chp-eng-confirm-primary" data-engine-confirm${chpEngineSaving ? " disabled" : ""}>${esc(chpEngineSaving ? tx("collie.head.engineSwitching", "正在切换…") : tx("collie.head.engineConfirm", "确认切换"))}</button>
+            <button type="button" class="pop-btn chp-eng-confirm-primary" data-engine-confirm${chpEngineBusyForce ? ' data-engine-force="1" aria-describedby="chp-eng-force-hint"' : ""}${chpEngineSaving ? " disabled" : ""}>${esc(chpEngineSaving ? tx("collie.head.engineSwitching", "正在切换…") : (chpEngineBusyForce ? tx("collie.head.engineForceConfirm", "不等了，强制切换") : tx("collie.head.engineConfirm", "确认切换")))}</button>
           </div>
         </div>` : "";
 
@@ -8598,7 +8601,7 @@
       chpPreviewLoading ? 1 : 0, chpPreviewErr ? 1 : 0,
       (chpPreviewInfo && chpPreviewInfo.default) || "",
       ((chpPreviewInfo && chpPreviewInfo.models) || []).map((m) => m.id + ":" + (m.label || "")).join(","),
-      chpEngineSaving ? 1 : 0, chpEngineErr,
+      chpEngineSaving ? 1 : 0, chpEngineErr, chpEngineBusyForce ? 1 : 0,
       sup.paused ? 1 : 0, chpMaintOpen ? 1 : 0,
       typeof updateFlow !== "undefined" ? `${updateFlow.phase}:${updateFlow.index}/${updateFlow.total}:${updateFlow.canceling ? 1 : 0}:${updateFlow.pending?.version || ""}:${updateFlow.pending?.reason || ""}:${updateFlow.pending?.download_state || ""}:${updateFlow.pending?.router_blocked ? 1 : 0}` : "",
       typeof outdatedOnlineMachines === "function" ? outdatedOnlineMachines().length : 0,
@@ -8961,6 +8964,7 @@
     chpPreviewLoading = true;
     chpPreviewErr = false;
     chpEngineErr = "";
+    chpEngineBusyForce = false;
     chpPopSig = "";
     renderCollieHeadPop();
     const key = chpKindKey(kind);
@@ -8991,6 +8995,7 @@
     if (chpEngineSaving || !chpEnginePreview) return;
     chpPreviewModel = id || "";
     chpEngineErr = "";
+    chpEngineBusyForce = false;
     chpPopSig = "";
     renderCollieHeadPop();
   }
@@ -9005,25 +9010,30 @@
     chpPreviewLoading = false;
     chpPreviewErr = false;
     chpEngineErr = "";
+    chpEngineBusyForce = false;
     chpPopSig = "";
     renderCollieHeadPop();
     const pop = chpPopEl();
     chpFocusEl(pop?.querySelector?.("[data-engine-menu-toggle]"));
   }
 
-  async function chpConfirmEngineSwitch() {
+  async function chpConfirmEngineSwitch(opts = {}) {
     if (chpEngineSaving || !chpEnginePreview) return;
     const kind = chpEnginePreview;
     const model = chpPreviewModel || "";
+    const force = !!(opts && opts.force);
     chpEngineSaving = true;
     chpEngineErr = "";
     chpPopSig = "";
     renderCollieHeadPop();
     try {
       chpCancelSettingsRefresh();
+      const body = force
+        ? { kind, model, effort: "", confirm: true, force: true }
+        : { kind, model, effort: "", confirm: true };
       const res = await api("/api/super/router/engine", {
         method: "POST",
-        body: { kind, model, effort: "", confirm: true },
+        body,
       });
       chpCancelSettingsRefresh();
       const switchedKind = (res && res.kind) || kind;
@@ -9037,6 +9047,7 @@
       chpPreviewLoading = false;
       chpPreviewErr = false;
       chpEngineErr = "";
+      chpEngineBusyForce = false;
       chpEngineSaving = false;
       chpEngineMenuOpen = false;
       chpModelsInfo = null;
@@ -9052,7 +9063,7 @@
         sup.router.kind = chpKindKey(switchedKind);
         sup.router.quota_kind = "";
         sup.router.model = model;
-        sup.router.pending = !!sup.router.alive;
+        sup.router.pending = res && res.mode === "restart" ? false : !!sup.router.alive;
       }
       if (res && res.settings && typeof res.settings === "object") {
         chpSyncSettingsBase(res.settings, sup.router);
@@ -9064,13 +9075,19 @@
       ensureChpPopData(chpKindKey(switchedKind), { refreshSettings: false }).then(() => {
         if (chpOpen) { chpPopSig = ""; renderCollieHeadPop(); }
       }).catch(() => {});
-      toast(tx("collie.head.engineSwitched", "已切换到 {engine}，记忆自动保留，正在开启新会话", { engine: chpEngineLabel(switchedKind) }));
+      toast(force && res && res.mode === "restart"
+        ? tx("collie.head.engineForceSwitched", "已强制切换到 {engine}，正在直接重启新会话", { engine: chpEngineLabel(switchedKind) })
+        : tx("collie.head.engineSwitched", "已切换到 {engine}，记忆自动保留，正在开启新会话", { engine: chpEngineLabel(switchedKind) }));
       api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
     } catch (err) {
       chpEngineSaving = false;
+      chpEngineBusyForce = !!(err && err.code === "router_busy");
       chpEngineErr = chpEngineErrText(err && err.code, err);
       chpPopSig = "";
       renderCollieHeadPop();
+      if (chpEngineBusyForce && chpOpen) {
+        chpFocusEl(chpPopEl()?.querySelector?.("[data-engine-confirm]"));
+      }
       toast(chpEngineErr, "attn");
       api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
     }
@@ -9246,7 +9263,10 @@
       const engCancel = e.target.closest("[data-engine-cancel]");
       if (engCancel && pop.contains(engCancel) && !engCancel.disabled) { chpCancelEnginePreview(); return; }
       const engConfirm = e.target.closest("[data-engine-confirm]");
-      if (engConfirm && pop.contains(engConfirm) && !engConfirm.disabled) { chpConfirmEngineSwitch(); return; }
+      if (engConfirm && pop.contains(engConfirm) && !engConfirm.disabled) {
+        chpConfirmEngineSwitch({ force: engConfirm.dataset?.engineForce === "1" || chpEngineBusyForce });
+        return;
+      }
       const retryModels = e.target.closest("[data-models-retry]");
       if (retryModels && pop.contains(retryModels)) {
         if (chpEnginePreview) {

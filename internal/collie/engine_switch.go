@@ -168,14 +168,17 @@ type switchRouterEngineRequest struct {
 	Model   string `json:"model"`
 	Effort  string `json:"effort"`
 	Confirm bool   `json:"confirm"`
+	Force   bool   `json:"force,omitempty"`
 }
 
 // superSwitchRouterEngine persists a cross-engine router choice and then
 // hands memory over to the old session (RequestHandover -> finishHandover ->
 // RestartRouter boots the new engine) or restarts directly when no router is
-// live. The client must preview the target catalog and send confirm:true;
-// busy/in-flight guards are preflighted before any settings mutation so a
-// rejected switch leaves the persisted configuration untouched.
+// live (or when force:true explicitly bypasses ErrHandoverRouterBusy). The
+// client must preview the target catalog and send confirm:true; busy/in-flight
+// guards are preflighted before any settings mutation so a rejected switch
+// leaves the persisted configuration untouched. ErrHandoverInProgress and
+// ErrHandoverHubUpdating are always enforced even when force:true.
 func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request) {
 	var body switchRouterEngineRequest
 	if !decode(w, r, &body) {
@@ -225,14 +228,17 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 	ctx := r.Context()
 	preflightErr := sp.handoverPreflight(ctx)
 	switch {
-	case errors.Is(preflightErr, ErrHandoverInProgress), errors.Is(preflightErr, ErrHandoverRouterBusy):
+	case errors.Is(preflightErr, ErrHandoverInProgress), errors.Is(preflightErr, ErrHandoverHubUpdating):
 		writeHandoverError(w, preflightErr)
 		return
-	case errors.Is(preflightErr, ErrHandoverHubUpdating):
-		writeHandoverError(w, preflightErr)
-		return
-		// ErrHandoverRouterDown and nil are both switchable: down -> direct
-		// restart with the new engine; idle/done -> memory handover first.
+	case errors.Is(preflightErr, ErrHandoverRouterBusy):
+		if !body.Force {
+			writeHandoverError(w, preflightErr)
+			return
+		}
+		// ErrHandoverRouterDown, nil, and (ErrHandoverRouterBusy with Force)
+		// are all switchable: down or forced-busy -> direct restart with the
+		// new engine; idle/done -> memory handover first.
 	}
 
 	res := sp.applyRouterEngineSwitch(webKind, body.Model, body.Effort, time.Now())
@@ -255,19 +261,21 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 		"kind":     webKind,
 		"current":  webKind,
 	}
+	forceBusy := body.Force && errors.Is(preflightErr, ErrHandoverRouterBusy)
 	sameKind := res.prevKind == webKind
-	if sameKind && !res.wasFallback {
+	if sameKind && !res.wasFallback && !forceBusy {
 		resp["switched"] = false
 		resp["mode"] = "model"
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 	resp["switched"] = true
-	if errors.Is(preflightErr, ErrHandoverRouterDown) || res.wasQuotaErr || res.wasAuthErr || res.wasRegionErr {
-		// No live router to flush memory from (or current router just hit
-		// quota exhaustion, CLI auth failure, or region restriction and cannot
-		// run an LLM handover turn): archive/flush deterministically and
-		// relaunch directly with the persisted new engine.
+	if errors.Is(preflightErr, ErrHandoverRouterDown) || forceBusy || res.wasQuotaErr || res.wasAuthErr || res.wasRegionErr {
+		// No live router to flush memory from (or caller explicitly forced past
+		// a busy/stuck router, or current router just hit quota exhaustion, CLI
+		// auth failure, or region restriction and cannot run an LLM handover
+		// turn): archive/flush deterministically and relaunch directly with the
+		// persisted new engine.
 		if res.wasQuotaErr {
 			sp.archiveRouterSessionBeforeSwitch(ctx, "Collie · 切换模型前的会话（"+time.Now().Format("01-02 15:04")+"）")
 		}
@@ -280,6 +288,14 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 	}
 	pct, err := sp.RequestHandover(ctx)
 	if err != nil {
+		if body.Force && errors.Is(err, ErrHandoverRouterBusy) {
+			if err := sp.RestartRouter(ctx); err != nil {
+				log.Printf("engine switch restart: %v", err)
+			}
+			resp["mode"] = "restart"
+			writeJSON(w, http.StatusAccepted, resp)
+			return
+		}
 		// A race with a turn starting between preflight and prompt delivery:
 		// the new settings are persisted; surface the guard so the UI can
 		// offer a retry without losing the chosen engine.

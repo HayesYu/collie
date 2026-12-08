@@ -776,7 +776,8 @@
       ackBtn.setAttribute?.("aria-expanded", on ? "true" : "false");
       const slot = ackBtn.closest?.(".silent-ack-slot");
       if (slot) {
-        slot.classList.remove("is-dismissed-hover", "is-dismissed-focus");
+        slot.classList.remove("is-dismissed-focus");
+        slot.classList.toggle("is-dismissed-hover", !on);
         slot.classList.toggle("is-revealed", on);
         const slotAsk = slot.querySelector?.(".ack-ask-btn");
         if (slotAsk) slotAsk.setAttribute?.("tabindex", on ? "0" : "-1");
@@ -808,22 +809,33 @@
       setReply(e, { mode: "quote" });
     }
   });
+  document.addEventListener("pointerdown", (ev) => {
+    if (ev.target?.closest?.("button.silent-ack, .ack-ask-btn")) return;
+    const openAcks = document.querySelectorAll?.("button.silent-ack.is-revealed") || [];
+    if (openAcks.length) collapseOpenSilentAcks();
+  });
   document.addEventListener("pointerover", (ev) => {
-    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-corner-paw.has-reaction, .silent-ack-slot.is-td-inline.has-ask-reply, .silent-ack-slot.is-td-inline.has-reaction, .silent-ack-slot.is-receipt-react.has-reaction");
+    const btn = ev.target?.closest?.("button.silent-ack");
+    if (!btn) return;
+    const slot = btn.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-corner-paw.has-reaction, .silent-ack-slot.is-td-inline.has-ask-reply, .silent-ack-slot.is-td-inline.has-reaction, .silent-ack-slot.is-receipt-react.has-reaction");
     if (!slot) return;
-    if (!ev.relatedTarget || typeof slot.contains !== "function" || !slot.contains(ev.relatedTarget)) {
+    if (!ev.relatedTarget || typeof btn.contains !== "function" || !btn.contains(ev.relatedTarget)) {
       slot.classList?.remove?.("is-dismissed-hover");
     }
     alignMineAckPop(slot);
   });
   document.addEventListener("pointerout", (ev) => {
-    const slot = ev.target?.closest?.(".silent-ack-slot.is-dismissed-hover");
+    const btn = ev.target?.closest?.("button.silent-ack");
+    if (!btn) return;
+    const slot = btn.closest?.(".silent-ack-slot.is-dismissed-hover");
     if (!slot) return;
-    if (ev.relatedTarget && typeof slot.contains === "function" && slot.contains(ev.relatedTarget)) return;
+    if (ev.relatedTarget && typeof btn.contains === "function" && btn.contains(ev.relatedTarget)) return;
     slot.classList?.remove?.("is-dismissed-hover");
   });
   document.addEventListener("focusin", (ev) => {
-    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-corner-paw.has-reaction, .silent-ack-slot.is-td-inline.has-ask-reply, .silent-ack-slot.is-td-inline.has-reaction, .silent-ack-slot.is-receipt-react.has-reaction");
+    const btn = ev.target?.closest?.("button.silent-ack, .ack-ask-btn");
+    if (!btn) return;
+    const slot = btn.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-corner-paw.has-reaction, .silent-ack-slot.is-td-inline.has-ask-reply, .silent-ack-slot.is-td-inline.has-reaction, .silent-ack-slot.is-receipt-react.has-reaction");
     if (!slot) return;
     slot.classList?.remove?.("is-dismissed-focus");
     alignMineAckPop(slot);

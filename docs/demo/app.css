@@ -16398,9 +16398,9 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
 .silent-ack:hover .ack-reveal-txt,
 .silent-ack:focus-visible .ack-reveal-txt,
 .silent-ack.is-revealed .ack-reveal-txt,
-.silent-ack-slot.has-ask-reply:hover .ack-reveal-txt,
-.silent-ack-slot.has-ask-reply:focus-within .ack-reveal-txt,
-.silent-ack-slot.has-ask-reply.is-revealed .ack-reveal-txt {
+.silent-ack-slot.has-ask-reply:hover .silent-ack .ack-reveal-txt,
+.silent-ack-slot.has-ask-reply:focus-within .silent-ack .ack-reveal-txt,
+.silent-ack-slot.has-ask-reply.is-revealed .silent-ack .ack-reveal-txt {
   max-width: 64px;
   opacity: 1;
   margin-right: 4px;
@@ -16664,7 +16664,7 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
 .silent-ack-slot.is-receipt-react .silent-ack::after {
   content: "";
   position: absolute;
-  inset: -8px;
+  inset: -4px;
 }
 .silent-ack-slot.is-corner-paw .silent-ack .ack-paw {
   width: 12px;
@@ -16776,29 +16776,29 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
 .silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop,
 .silent-ack-slot.is-receipt-react .mine-ack-pop {
   position: absolute;
-  top: calc(100% + 7px);
+  top: 50%;
   bottom: auto;
-  right: -2px;
+  right: calc(100% + 6px);
+  left: auto;
+  transform: translateY(-50%);
   z-index: var(--z-ack-pop);
   display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 5px;
   width: max-content;
-  max-width: min(268px, calc(100vw - 24px));
-  padding: 4px 8.5px;
-  border: 0;
+  max-width: var(--ack-pop-max-w, min(380px, calc(100vw - 48px)));
+  padding: 3px 9px;
+  border: 1px solid var(--line-2);
   border-radius: 7px;
-  background: #1c1c1e;
-  background: color-mix(in oklab, var(--fg) 93%, var(--bg));
-  color: var(--bg);
-  box-shadow: 0 0 0 1.5px color-mix(in oklab, var(--bg) 82%, transparent), 0 4px 12px rgba(0, 0, 0, .18);
+  background: var(--pin-list-bg, var(--bg));
+  color: var(--fg);
+  box-shadow: none;
   font-size: 11.5px;
   font-weight: 450;
-  line-height: 1.38;
+  line-height: 16px;
   letter-spacing: .01em;
-  white-space: normal;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
   text-align: left;
   user-select: none;
   opacity: 0;
@@ -16811,130 +16811,141 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
     transition: opacity .16s ease, visibility 0s linear .16s;
   }
 }
-.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop::after,
-.silent-ack-slot.is-receipt-react .mine-ack-pop::after {
-  content: "";
-  position: absolute;
-  left: -6px;
-  right: -6px;
-  bottom: 100%;
-  top: auto;
-  height: 12px;
-}
-.silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop.is-pop-above::after,
-.silent-ack-slot.is-receipt-react .mine-ack-pop.is-pop-above::after {
-  top: 100%;
-  bottom: auto;
-  height: 16px;
-}
 .silent-ack-slot.is-corner-paw .mine-ack-pop {
-  top: calc(100% + 8px);
-  right: calc(-2px - var(--ack-pop-shift, 0px));
+  right: calc(100% + 6px);
   left: auto;
 }
 .silent-ack-slot.is-corner-paw .mine-ack-pop.is-align-left {
-  left: calc(-4px + var(--ack-pop-shift, 0px));
+  left: calc(100% + 6px);
   right: auto;
-}
-.silent-ack-slot.is-corner-paw .mine-ack-pop.is-pop-above {
-  top: auto;
-  bottom: calc(100% + 14px);
 }
 .silent-ack-slot.is-td-inline .mine-ack-pop,
 .silent-ack-slot.is-receipt-react .mine-ack-pop {
-  left: calc(-4px + var(--ack-pop-shift, 0px));
+  left: calc(100% + 6px);
   right: auto;
 }
 .silent-ack-slot.is-td-inline .mine-ack-pop.is-align-right,
 .silent-ack-slot.is-receipt-react .mine-ack-pop.is-align-right {
   left: auto;
-  right: calc(-4px - var(--ack-pop-shift, 0px));
-}
-.silent-ack-slot.is-td-inline .mine-ack-pop.is-pop-above,
-.silent-ack-slot.is-receipt-react .mine-ack-pop.is-pop-above {
-  top: auto;
-  bottom: calc(100% + 7px);
+  right: calc(100% + 6px);
 }
 .mine > .inplace-receipts .silent-ack-slot.is-receipt-react .mine-ack-pop {
   left: auto;
-  right: calc(-2px - var(--ack-pop-shift, 0px));
+  right: calc(100% + 6px);
 }
 .mine > .inplace-receipts .silent-ack-slot.is-receipt-react .mine-ack-pop.is-align-left {
-  left: calc(-4px + var(--ack-pop-shift, 0px));
+  left: calc(100% + 6px);
   right: auto;
 }
 :root[data-theme="dark"] .silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop,
 :root[data-theme="dark"] .silent-ack-slot.is-receipt-react .mine-ack-pop {
-  background: var(--fg);
-  color: var(--bg);
-  box-shadow: 0 0 0 1.5px color-mix(in oklab, var(--bg) 78%, transparent), 0 4px 14px rgba(0, 0, 0, .42);
+  background: var(--bg-3);
+  border-color: var(--line-2);
+  color: var(--fg);
+  box-shadow: none;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop,
   :root:not([data-theme="light"]) .silent-ack-slot.is-receipt-react .mine-ack-pop {
-    background: var(--fg);
-    color: var(--bg);
-    box-shadow: 0 0 0 1.5px color-mix(in oklab, var(--bg) 78%, transparent), 0 4px 14px rgba(0, 0, 0, .42);
+    background: var(--bg-3);
+    border-color: var(--line-2);
+    color: var(--fg);
+    box-shadow: none;
   }
 }
 .silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop .ack-reveal-txt,
 .silent-ack-slot.is-receipt-react .mine-ack-pop .ack-reveal-txt {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: none;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: inherit;
-  opacity: .96;
+  opacity: 1;
+  transform: none;
 }
 .silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop .ms-sep,
 .silent-ack-slot.is-receipt-react .mine-ack-pop .ms-sep {
-  color: inherit;
-  opacity: .42;
+  flex: none;
+  color: var(--fg-3);
+  opacity: .72;
 }
 .silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop .ack-ask-btn,
 .silent-ack-slot.is-receipt-react .mine-ack-pop .ack-ask-btn {
-  color: inherit;
-  opacity: .84;
+  flex: none;
+  white-space: nowrap;
+  color: var(--fg-2);
+  opacity: 1;
   font-weight: 500;
   text-decoration: underline;
-  text-decoration-color: color-mix(in oklab, currentColor 42%, transparent);
+  text-decoration-color: color-mix(in oklab, currentColor 38%, transparent);
   text-underline-offset: 2px;
+  pointer-events: none;
+}
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react).has-ask-reply.is-revealed > .mine-ack-pop .ack-ask-btn,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react).has-ask-reply:not(.is-dismissed-focus) > .mine-ack-pop:focus-within .ack-ask-btn {
+  pointer-events: auto;
 }
 .silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop .ack-ask-btn:hover:not(:disabled),
 .silent-ack-slot.is-receipt-react .mine-ack-pop .ack-ask-btn:hover:not(:disabled) {
-  color: inherit;
+  color: var(--fg);
   opacity: 1;
   text-decoration-color: currentColor;
 }
 .silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop .ack-ask-btn:focus-visible,
 .silent-ack-slot.is-receipt-react .mine-ack-pop .ack-ask-btn:focus-visible {
-  outline: 2px solid currentColor;
+  outline: 2px solid color-mix(in oklab, var(--accent) 48%, transparent);
   outline-offset: 1px;
   box-shadow: none;
 }
 @media (hover: hover) {
-  .silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):not(.is-dismissed-hover):hover > .mine-ack-pop {
+  .silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):not(.is-dismissed-hover) > button.silent-ack:hover ~ .mine-ack-pop {
     opacity: 1;
     visibility: visible;
-    pointer-events: auto;
+  }
+  #v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw:not(.is-dismissed-hover) > button.silent-ack:hover) > .msg-acts,
+  .mine > .inplace-receipts .inplace-receipt-row:has(> .silent-ack-slot.is-receipt-react:not(.is-dismissed-hover) > button.silent-ack:hover ~ .mine-ack-pop:not(.is-align-left)) > .inplace-receipt,
+  .inplace-receipt-row:has(> .silent-ack-slot.is-receipt-react:not(.is-dismissed-hover) > button.silent-ack:hover ~ .mine-ack-pop.is-align-right) > .inplace-receipt,
+  .reply-receipt-wrap:has(> .silent-ack-slot.is-receipt-react:not(.is-dismissed-hover) > button.silent-ack:hover ~ .mine-ack-pop.is-align-right) > .reply-receipt {
+    opacity: 0;
   }
 }
-.silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):not(.is-dismissed-focus):focus-within > .mine-ack-pop,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):not(.is-dismissed-focus) > button.silent-ack:focus-visible ~ .mine-ack-pop,
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):not(.is-dismissed-focus) > .mine-ack-pop:focus-within,
 .silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react).is-revealed > .mine-ack-pop {
   opacity: 1;
   visibility: visible;
-  pointer-events: auto;
+}
+#v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw:not(.is-dismissed-focus) > button.silent-ack:focus-visible) > .msg-acts,
+#v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw:not(.is-dismissed-focus) > .mine-ack-pop:focus-within) > .msg-acts,
+#v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw.is-revealed) > .msg-acts,
+.mine > .inplace-receipts .inplace-receipt-row:has(> .silent-ack-slot.is-receipt-react.is-revealed > .mine-ack-pop:not(.is-align-left), > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > button.silent-ack:focus-visible ~ .mine-ack-pop:not(.is-align-left), > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > .mine-ack-pop:not(.is-align-left):focus-within) > .inplace-receipt,
+.inplace-receipt-row:has(> .silent-ack-slot.is-receipt-react.is-revealed > .mine-ack-pop.is-align-right, > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > button.silent-ack:focus-visible ~ .mine-ack-pop.is-align-right, > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > .mine-ack-pop.is-align-right:focus-within) > .inplace-receipt,
+.reply-receipt-wrap:has(> .silent-ack-slot.is-receipt-react.is-revealed > .mine-ack-pop.is-align-right, > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > button.silent-ack:focus-visible ~ .mine-ack-pop.is-align-right, > .silent-ack-slot.is-receipt-react:not(.is-dismissed-focus) > .mine-ack-pop.is-align-right:focus-within) > .reply-receipt {
+  opacity: 0;
 }
 @media (prefers-reduced-motion: no-preference) {
   @media (hover: hover) {
-    .silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):not(.is-dismissed-hover):hover > .mine-ack-pop {
+    .silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):not(.is-dismissed-hover) > button.silent-ack:hover ~ .mine-ack-pop {
       transition: opacity .16s ease, visibility 0s linear 0s;
     }
   }
-  .silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):not(.is-dismissed-focus):focus-within > .mine-ack-pop,
+  .silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):not(.is-dismissed-focus) > button.silent-ack:focus-visible ~ .mine-ack-pop,
+  .silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):not(.is-dismissed-focus) > .mine-ack-pop:focus-within,
   .silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react).is-revealed > .mine-ack-pop {
     transition: opacity .16s ease, visibility 0s linear 0s;
   }
 }
-#v-collie .mine:has(.silent-ack-slot:is(:hover, :focus-within, .is-revealed)),
-#v-collie .say:has(.silent-ack-slot:is(:hover, :focus-within, .is-revealed)),
-#td-list .td-node:has(.silent-ack-slot:is(:hover, :focus-within, .is-revealed)) {
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):is(.is-revealed, :focus-within),
+.silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):has(> button.silent-ack:hover) {
+  z-index: var(--z-ack-pop);
+}
+#v-collie .mine:has(.silent-ack-slot.is-revealed, .silent-ack-slot > button.silent-ack:hover, .silent-ack-slot > button.silent-ack:focus-visible, .silent-ack-slot > .mine-ack-pop:focus-within),
+#v-collie .say:has(.silent-ack-slot.is-revealed, .silent-ack-slot > button.silent-ack:hover, .silent-ack-slot > button.silent-ack:focus-visible, .silent-ack-slot > .mine-ack-pop:focus-within),
+#td-list .td-node:has(.silent-ack-slot.is-revealed, .silent-ack-slot > button.silent-ack:hover, .silent-ack-slot > button.silent-ack:focus-visible, .silent-ack-slot > .mine-ack-pop:focus-within) {
   position: relative;
   z-index: 5;
 }

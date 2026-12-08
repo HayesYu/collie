@@ -698,7 +698,9 @@
     if (!slot || typeof slot.querySelector !== "function" || typeof slot.getBoundingClientRect !== "function") return;
     const pop = slot.querySelector(".mine-ack-pop");
     if (!pop || !pop.classList) return;
+    pop.style?.removeProperty?.("--ack-pop-max-w");
     pop.style?.removeProperty?.("--ack-pop-shift");
+    pop.classList.remove("is-pop-above");
     const inDrawer = !!slot.classList?.contains?.("is-td-inline") || !!slot.closest?.("#thread-drawer");
     const box = inDrawer
       ? (slot.closest?.("#td-body") || slot.closest?.("#thread-drawer") || null)
@@ -708,41 +710,31 @@
       ? box.getBoundingClientRect()
       : { left: 0, right: window.innerWidth || 1024, top: 0, bottom: window.innerHeight || 768 };
     const vw = window.innerWidth || 1024;
-    const vh = window.innerHeight || 768;
     const brLeft = Math.max(0, Number.isFinite(rawBr.left) ? rawBr.left : 0);
     const brRight = Math.min(vw, Number.isFinite(rawBr.right) && rawBr.right > 0 ? rawBr.right : vw);
-    const brTop = Math.max(0, Number.isFinite(rawBr.top) ? rawBr.top : 0);
-    const brBottom = Math.min(vh, Number.isFinite(rawBr.bottom) && rawBr.bottom > 0 ? rawBr.bottom : vh);
     const pad = 8;
-    const availW = Math.max(120, brRight - brLeft - pad * 2);
-    const popW = Math.min(Math.max(pop.offsetWidth || 0, 148), availW);
-    const popH = Math.max(pop.offsetHeight || 0, 28);
-    const spaceBelow = brBottom - sr.bottom;
-    const spaceAbove = sr.top - brTop;
-    const needAbove = Number.isFinite(sr.bottom) && (spaceBelow < popH + 12) && (spaceAbove > spaceBelow);
-    pop.classList.toggle("is-pop-above", !!needAbove);
-    const defaultRight = !!slot.classList?.contains?.("is-corner-paw")
+    const gap = 6;
+    const hasGeom = Number.isFinite(sr.left) && Number.isFinite(sr.right) && (sr.right > sr.left || sr.left > 0);
+    if (!hasGeom) return;
+    const spaceLeft = Math.max(0, Math.floor(sr.left - gap - (brLeft + pad)));
+    const spaceRight = Math.max(0, Math.floor((brRight - pad) - (sr.right + gap)));
+    const popW = Math.max(pop.scrollWidth || 0, pop.offsetWidth || 0, 96);
+    const defaultLeftExpand = !!slot.classList?.contains?.("is-corner-paw")
       || (!!slot.classList?.contains?.("is-receipt-react") && !!slot.closest?.(".mine > .inplace-receipts"));
-    let popL, popR;
-    if (defaultRight) {
-      const needLeftAnchor = (sr.right - popW) < (brLeft + pad) && (sr.left + popW) <= (brRight - pad);
-      pop.classList.toggle("is-align-left", needLeftAnchor);
+    let availSide = 0;
+    if (defaultLeftExpand) {
+      const flipRight = spaceLeft < popW && spaceRight > spaceLeft;
+      pop.classList.toggle("is-align-left", flipRight);
       pop.classList.remove("is-align-right");
-      popL = needLeftAnchor ? (sr.left - 4) : (sr.right + 2 - popW);
-      popR = popL + popW;
+      availSide = flipRight ? spaceRight : spaceLeft;
     } else {
-      const flipRight = (sr.left + popW) > (brRight - pad) && (sr.right - popW) >= (brLeft + pad);
-      pop.classList.toggle("is-align-right", flipRight);
+      const flipLeft = spaceRight < popW && spaceLeft > spaceRight;
+      pop.classList.toggle("is-align-right", flipLeft);
       pop.classList.remove("is-align-left");
-      popL = flipRight ? (sr.right + 4 - popW) : (sr.left - 4);
-      popR = popL + popW;
+      availSide = flipLeft ? spaceLeft : spaceRight;
     }
-    let shift = 0;
-    if (popR > brRight - pad) shift = (brRight - pad) - popR;
-    if (popL + shift < brLeft + pad) shift = (brLeft + pad) - popL;
-    if (Math.abs(shift) >= 1) {
-      pop.style?.setProperty?.("--ack-pop-shift", `${Math.round(shift)}px`);
-    }
+    const maxW = Math.max(88, Math.min(380, availSide));
+    pop.style?.setProperty?.("--ack-pop-max-w", `${maxW}px`);
   }
   function renderReceiptReactionSlotHtml(entryId, reactions, opts = null) {
     if (!Array.isArray(reactions) || !reactions.length) return "";

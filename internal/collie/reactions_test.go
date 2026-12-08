@@ -618,14 +618,38 @@ for (const [label, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoC
   assert.ok(css.includes(".silent-ack-slot.is-corner-paw:not([data-closing])) > .msg-acts::after {\n  content: \"\";\n  width: 1px;\n  height: 10px;"), label + " hover action bar must render subtle 1px x 10px vertical divider separating actions from reaction stamp");
   assert.ok(css.includes(".silent-ack .react-svg { color: CanvasText; stroke: CanvasText; opacity: 1; }"), label + " forced-colors must keep .react-svg stroke and fill dots visible in CanvasText");
 
-  // High-contrast inverted tooltip positioned cleanly below icon with zero border collision + semantic accent colors.
+  // Inline-left light-surface 1px-bordered tooltip (zero vertical collision, click-through pointer-events: none, all 6 coats + light/dark).
   const popIdx = css.indexOf(".silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop,\n.silent-ack-slot.is-receipt-react .mine-ack-pop {");
-  assert.ok(popIdx >= 0, label + " must style unified high-contrast .mine-ack-pop across corner, drawer, and receipt slots");
+  assert.ok(popIdx >= 0, label + " must style unified inline .mine-ack-pop across corner, drawer, and receipt slots");
   const popBlk = css.slice(popIdx, css.indexOf("}", popIdx) + 1);
-  assert.ok(popBlk.includes("top: calc(100% + 7px);") && popBlk.includes("border: 0;") && popBlk.includes("color: var(--bg);"), label + " .mine-ack-pop must open cleanly below icon with borderless high-contrast inverted surface");
-  assert.ok(!popBlk.includes("border: 1px solid var(--line-2)"), label + " .mine-ack-pop must not draw gray border that collides with bubble edge");
-  assert.ok(css.includes(".silent-ack-slot.is-corner-paw .mine-ack-pop {\n  top: calc(100% + 8px);"), label + " corner-paw .mine-ack-pop must keep 8px clearance below icon");
-  assert.ok(css.includes(".silent-ack-slot.is-corner-paw .mine-ack-pop.is-pop-above {\n  top: auto;\n  bottom: calc(100% + 14px);"), label + " upward fallback on corner-paw must clear bubble bottom border");
+  assert.ok(
+    popBlk.includes("top: 50%;") && popBlk.includes("right: calc(100% + 6px);") && popBlk.includes("transform: translateY(-50%);"),
+    label + " .mine-ack-pop must expand inline on the same row vertically centered to the left of the stamp",
+  );
+  assert.ok(
+    popBlk.includes("border: 1px solid var(--line-2);") && popBlk.includes("background: var(--pin-list-bg, var(--bg));") && popBlk.includes("color: var(--fg);") && popBlk.includes("box-shadow: none;"),
+    label + " .mine-ack-pop must use opaque light paper surface with 1px fine border, ink text, and zero heavy shadow",
+  );
+  assert.ok(
+    popBlk.includes("white-space: nowrap;") && popBlk.includes("pointer-events: none;"),
+    label + " .mine-ack-pop must stay single-line and click-through (pointer-events: none)",
+  );
+  assert.ok(
+    css.includes(":root[data-theme=\"dark\"] .silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop,\n:root[data-theme=\"dark\"] .silent-ack-slot.is-receipt-react .mine-ack-pop {\n  background: var(--bg-3);\n  border-color: var(--line-2);\n  color: var(--fg);\n  box-shadow: none;"),
+    label + " dark mode .mine-ack-pop must use elevated graphite surface var(--bg-3) + 1px var(--line-2) border + var(--fg) text",
+  );
+  assert.ok(
+    css.includes(".silent-ack-slot.is-td-inline .mine-ack-pop,\n.silent-ack-slot.is-receipt-react .mine-ack-pop {\n  left: calc(100% + 6px);\n  right: auto;"),
+    label + " left-aligned inline/receipt slots must symmetrically expand inline to the right",
+  );
+  assert.ok(
+    css.includes(".silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):not(.is-dismissed-hover) > button.silent-ack:hover ~ .mine-ack-pop {"),
+    label + " tooltip hover trigger must bind strictly to button.silent-ack itself (not row or action bar)",
+  );
+  const hoverIdx = css.indexOf(".silent-ack-slot:is(.is-corner-paw, .is-td-inline, .is-receipt-react):not(.is-dismissed-hover) > button.silent-ack:hover ~ .mine-ack-pop {");
+  const hoverBlk = css.slice(hoverIdx, css.indexOf("}", hoverIdx) + 1);
+  assert.ok(!hoverBlk.includes("pointer-events: auto"), label + " hover state must keep .mine-ack-pop pointer-events: none for click-through");
+  assert.ok(!css.includes(".mine-ack-pop.is-pop-above"), label + " inline-row tooltip must not rely on obsolete downward/upward pop-above flipping");
   assert.ok(css.includes(".silent-ack-slot.is-receipt-react {"), label + " must style .silent-ack-slot.is-receipt-react beside receipt capsules");
   assert.ok(css.includes(".inplace-receipt-row {"), label + " must style .inplace-receipt-row flex wrapper for reacted in-place receipts");
   assert.ok(css.includes(".silent-ack-slot:is(.is-corner-paw, .is-td-inline).has-reaction .silent-ack.is-react-approved,\n.silent-ack-slot.is-receipt-react.has-reaction .silent-ack.is-react-approved {\n  color: var(--ok-muted);"), label + " approved reaction must use distinct semantic accent color");
@@ -1016,7 +1040,7 @@ function createEnv() {
   };
   const clickEl = (target) => emitDoc("click", { target, preventDefault() {}, stopPropagation() {} });
   const keydown = (key) => emitDoc("keydown", { key, isComposing: false, keyCode: 0, preventDefault() {}, stopPropagation() {} });
-  return { T: ctx.__rx, ctx, getEl, advance, clickEl, keydown };
+  return { T: ctx.__rx, ctx, getEl, advance, clickEl, keydown, emitDoc };
 }
 
 // Case 1: Pure silent_ack renders unified slot with data-reaction="ack" & single paw + ask-reply.
@@ -1342,6 +1366,68 @@ function createEnv() {
   assert.equal(box.querySelector('.msg.assistant[data-id="d1"] details.reply-receipt')?.open, true, "unwrapping preserves details.open");
   assert.equal(box.querySelector('.msg.assistant[data-id="c1"] .inplace-receipt-row'), null, "cleared in-place reaction unwraps back to bare button.inplace-receipt");
   assert.ok(box.querySelector('.msg.assistant[data-id="c1"] .inplace-receipts > button.inplace-receipt[data-focus-msg="u_c1"]'), "bare button.inplace-receipt remains intact");
+}
+
+// Case 7: Inline-left/right narrow-screen alignment (375px clamp, left receipt flip) and outside pointerdown dismissal.
+{
+  const E = createEnv();
+  E.T.setView("collie");
+  const box = E.getEl("#super-thread");
+  const u1 = {
+    id: "u_m1", role: "user", text: "到时候先看看",
+    reactions: [{ kind: "watching", by: "collie", note: "收到，继续盯着；跑完先汇总给你看再定交付" }],
+    at: "2026-12-08T00:30:00Z",
+  };
+  const d1 = {
+    id: "d_m1", role: "collie", text: "是否继续？",
+    options: ["继续", "暂停"],
+    pick: { state: "picked", text: "继续", at: "2026-12-08T00:30:10Z" },
+    reactions: [{ kind: "approved", by: "collie", note: "已拍板继续推进" }],
+    at: "2026-12-08T00:30:05Z",
+  };
+  E.T.applyLiveSuper({ router: { alive: true, status: "idle" }, entries: [u1, d1], workers: [], pending: [], pinned: [] });
+
+  // Simulate 375px mobile viewport
+  E.ctx.window.innerWidth = 375;
+  const vCollie = E.getEl("#v-collie");
+  if (vCollie) vCollie.getBoundingClientRect = () => ({ left: 0, right: E.ctx.window.innerWidth, top: 0, bottom: 812, width: E.ctx.window.innerWidth, height: 812 });
+  if (box.parentElement) box.parentElement.getBoundingClientRect = () => ({ left: 0, right: E.ctx.window.innerWidth, top: 0, bottom: 812, width: E.ctx.window.innerWidth, height: 812 });
+  const uSlot = box.querySelector('.mine .silent-ack-slot.is-corner-paw.has-reaction');
+  const uBtn = uSlot.querySelector("button.silent-ack");
+  const uPop = uSlot.querySelector(".mine-ack-pop");
+  uSlot.getBoundingClientRect = () => ({ left: 341, right: 355, top: 200, bottom: 214, width: 14, height: 14 });
+  uPop.offsetWidth = 252;
+  uPop.scrollWidth = 252;
+  E.clickEl(uBtn);
+  assert.equal(uSlot.classList.contains("is-revealed"), true, "mobile tap reveals inline-left tooltip");
+  assert.equal(uPop.classList.contains("is-align-left"), false, "375px right-aligned bubble stays inline-left");
+  assert.equal(uPop.classList.contains("is-pop-above"), false, "inline tooltip never sets is-pop-above");
+  assert.equal(uPop.style.getPropertyValue("--ack-pop-max-w"), "327px", "375px mobile clamps --ack-pop-max-w to exact left clearance (327px)");
+
+  // Outside pointerdown on blank area dismisses immediately
+  const blankEl = E.getEl("#super-thread");
+  E.emitDoc("pointerdown", { target: blankEl, preventDefault() {}, stopPropagation() {} });
+  assert.equal(uSlot.classList.contains("is-revealed"), false, "outside pointerdown collapses revealed tooltip");
+  assert.equal(uBtn.getAttribute("aria-expanded"), "false");
+
+  // Left-aligned receipt capsule: stays inline-right when room on right, flips inline-left (.is-align-right) when pushed near right edge
+  const dSlot = box.querySelector('.msg.assistant[data-id="d_m1"] .silent-ack-slot.is-receipt-react');
+  const dBtn = dSlot.querySelector("button.silent-ack");
+  const dPop = dSlot.querySelector(".mine-ack-pop");
+  dPop.offsetWidth = 180;
+  dPop.scrollWidth = 180;
+  E.ctx.window.innerWidth = 1280;
+  dSlot.getBoundingClientRect = () => ({ left: 420, right: 434, top: 300, bottom: 314, width: 14, height: 14 });
+  E.clickEl(dBtn);
+  assert.equal(dPop.classList.contains("is-align-right"), false, "left-aligned receipt expands inline-right when right side has room");
+  E.clickEl(dBtn); // toggle off
+  assert.equal(dSlot.classList.contains("is-revealed"), false, "second click toggles tooltip off");
+
+  E.ctx.window.innerWidth = 375;
+  dSlot.getBoundingClientRect = () => ({ left: 320, right: 334, top: 300, bottom: 314, width: 14, height: 14 });
+  E.clickEl(dBtn);
+  assert.equal(dPop.classList.contains("is-align-right"), true, "wide left-aligned receipt near right edge flips inline-left (.is-align-right)");
+  assert.equal(dPop.style.getPropertyValue("--ack-pop-max-w"), "306px", "flipped left-aligned receipt clamps safely to available left width");
 }
 
 console.log("ALL_REACTION_VM_TESTS_OK");

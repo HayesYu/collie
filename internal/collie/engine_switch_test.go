@@ -681,3 +681,140 @@ func TestSuperSwitchRouterEngineForceBusyEscape(t *testing.T) {
 
 	waitRouterFilesSettled(t, sp.dir)
 }
+
+func TestSuperSwitchRouterEngineEffortHandling(t *testing.T) {
+	t.Parallel()
+
+	srv, sp := newHandoverTestSuper(t)
+	srv.engineLookup = engineTestLookup("agy", "claude", "codex", "cursor-agent", "plugin-with-effort", "plugin-no-effort")
+
+	// Register two local standalone plugins: one supporting efforts and one without effort support.
+	agentsDir := filepath.Join(sp.dir, "agents")
+	if err := os.MkdirAll(agentsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentsDir, "plugin-effort.json"),
+		[]byte(`{"id":"plugin-effort","label":"Plugin Effort","protocol":"acp","command":"plugin-with-effort","efforts":["low","medium","high"],"effort_flag":"--effort"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentsDir, "plugin-plain.json"),
+		[]byte(`{"id":"plugin-plain","label":"Plugin Plain","protocol":"acp","command":"plugin-no-effort"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) Atomic switch with explicit effort persists kind + model + effort together.
+	sp.mu.Lock()
+	sp.st.Settings.RouterKind = "claude"
+	sp.st.Settings.RouterModel = "claude-opus-4-6"
+	sp.st.Settings.RouterEffort = "max"
+	sp.mu.Unlock()
+
+	rec := engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5.4","effort":"low","confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("explicit effort switch status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	body := decodeEngineBody(t, rec)
+	settingsMap, _ := body["settings"].(map[string]any)
+	if settingsMap["router_kind"] != "codex" || settingsMap["router_model"] != "gpt-5.4" || settingsMap["router_effort"] != "low" {
+		t.Fatalf("explicit effort response settings = %#v", settingsMap)
+	}
+
+	// 2) Explicit default (effort: "" + effort_explicit: true) clears prev RouterEffort instead of inheriting.
+	sp.mu.Lock()
+	sp.st.Settings.RouterKind = "claude"
+	sp.st.Settings.RouterModel = "claude-opus-4-6"
+	sp.st.Settings.RouterEffort = "high"
+	sp.mu.Unlock()
+
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5.4","effort":"","effort_explicit":true,"confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("explicit default switch status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	sp.mu.Lock()
+	got := sp.st.Settings
+	sp.mu.Unlock()
+	if got.RouterKind != "codex" || got.RouterModel != "gpt-5.4" || got.RouterEffort != "" {
+		t.Fatalf("explicit default persisted = (%q, %q, %q), want (codex, gpt-5.4, \"\")", got.RouterKind, got.RouterModel, got.RouterEffort)
+	}
+
+	// 3) Sentinel "default" also explicitly clears prev RouterEffort.
+	sp.mu.Lock()
+	sp.st.Settings.RouterKind = "claude"
+	sp.st.Settings.RouterEffort = "high"
+	sp.mu.Unlock()
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5.4","effort":"default","confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("default sentinel switch status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	sp.mu.Lock()
+	got = sp.st.Settings
+	sp.mu.Unlock()
+	if got.RouterEffort != "" {
+		t.Fatalf("default sentinel persisted RouterEffort = %q, want empty", got.RouterEffort)
+	}
+
+	// 4) Legacy callers omitting effort or sending effort:"" without effort_explicit still inherit & clamp prev effort.
+	sp.mu.Lock()
+	sp.st.Settings.RouterKind = "claude"
+	sp.st.Settings.RouterModel = "claude-opus-4-6"
+	sp.st.Settings.RouterEffort = "max"
+	sp.mu.Unlock()
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5.4","effort":"","confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("legacy inherit switch status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	sp.mu.Lock()
+	got = sp.st.Settings
+	sp.mu.Unlock()
+	if got.RouterEffort != "xhigh" {
+		t.Fatalf("legacy inherit RouterEffort = %q, want xhigh (clamped from max)", got.RouterEffort)
+	}
+
+	// 5) Standalone plugin with efforts: explicit effort persists; legacy inherit clamps smoothly; explicit default clears.
+	sp.mu.Lock()
+	sp.st.Settings.RouterKind = "claude"
+	sp.st.Settings.RouterEffort = "max"
+	sp.mu.Unlock()
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"plugin-effort","model":"m1","confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("plugin inherit switch status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	sp.mu.Lock()
+	got = sp.st.Settings
+	sp.mu.Unlock()
+	if got.RouterKind != "plugin-effort" || got.RouterEffort != "high" {
+		t.Fatalf("plugin inherit = (%q, %q), want (plugin-effort, high)", got.RouterKind, got.RouterEffort)
+	}
+
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"plugin-effort","model":"m1","effort":"medium","confirm":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("plugin explicit effort status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	sp.mu.Lock()
+	got = sp.st.Settings
+	sp.mu.Unlock()
+	if got.RouterEffort != "medium" {
+		t.Fatalf("plugin explicit effort = %q, want medium", got.RouterEffort)
+	}
+
+	// 6) Standalone plugin without effort support always clears RouterEffort.
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"plugin-plain","model":"p1","effort":"high","confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("plain plugin switch status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	sp.mu.Lock()
+	got = sp.st.Settings
+	sp.mu.Unlock()
+	if got.RouterKind != "plugin-plain" || got.RouterEffort != "" {
+		t.Fatalf("plain plugin persisted = (%q, %q), want (plugin-plain, \"\")", got.RouterKind, got.RouterEffort)
+	}
+
+	waitRouterFilesSettled(t, sp.dir)
+}

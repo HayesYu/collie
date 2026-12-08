@@ -54,9 +54,10 @@ const NEW_KEYS = [
 // ─── 1. Frontend API contract (unchanged by the dropdown redesign) ──────
 assert.ok(app.includes('api("/api/super/engines")'), "ensureChpEngines must GET /api/super/engines");
 assert.ok(app.includes('api("/api/super/router/engine", {'), "chpConfirmEngineSwitch must POST /api/super/router/engine");
-assert.ok(app.includes('{ kind, model, effort: "", confirm: true }'), "switch POST must send kind/model/effort and explicit confirm:true");
-assert.ok(app.includes('{ kind, model, effort: "", confirm: true, force: true }'), "forced switch POST must send force:true alongside confirm:true");
-assert.ok(demoApp.includes('data-engine-force="1"') && demoApp.includes('{ kind, model, effort: "", confirm: true, force: true }'), "docs/demo/app.js must stay synced with force-switch flow");
+assert.ok(app.includes('{ kind, model, effort, confirm: true }'), "switch POST must send kind/model/effort and explicit confirm:true");
+assert.ok(app.includes('if (explicitDefault) body.effort_explicit = true;'), "explicit default preview effort must send effort_explicit:true");
+assert.ok(app.includes('if (force) body.force = true;'), "forced switch POST must attach force:true alongside confirm:true");
+assert.ok(demoApp.includes('data-engine-force="1"') && demoApp.includes('{ kind, model, effort, confirm: true }') && demoApp.includes('if (force) body.force = true;'), "docs/demo/app.js must stay synced with effort + force-switch flow");
 assert.strictEqual(demoI18nSrc, i18nSrc, "docs/demo/i18n.js must stay synced with web/i18n.js");
 assert.ok(app.includes(WARN_ZH), "app.js inline default must carry the exact mandated Chinese warning");
 assert.ok(i18nSrc.includes('"collie.head.engineSwitchConfirm": "' + WARN_ZH + '"'), "zh i18n must carry the exact mandated warning wording");
@@ -68,6 +69,7 @@ for (const hook of [
   "data-engine-menu",
   "data-engine-opt",
   "data-preview-model",
+  "data-preview-effort",
   "data-engine-confirm",
   "data-engine-cancel",
 ]) {
@@ -83,7 +85,9 @@ for (const fn of [
   "function chpToggleEngineMenu",
   "function chpEngineMenuKey",
   "async function chpChooseEngine",
+  "function chpAlignEffort",
   "function chpPickPreviewModel",
+  "function chpPickPreviewEffort",
   "function chpCancelEnginePreview",
   "async function chpConfirmEngineSwitch",
 ]) {
@@ -118,6 +122,7 @@ assert.ok(app.includes('e.target.closest("[data-engine-confirm]")') && app.inclu
 assert.ok(app.includes('e.target.closest("[data-engine-cancel]")') && app.includes("!engCancel.disabled"), "cancel delegation must respect disabled state");
 // Focus/scroll preservation across wholesale re-renders covers every new control.
 assert.ok(app.includes('data-preview-model="${chpCssEsc(activeEl.dataset.previewModel)}"'), "focus restore must cover preview model rows");
+assert.ok(app.includes('data-preview-effort="${chpCssEsc(activeEl.dataset.previewEffort)}"'), "focus restore must cover preview effort pills");
 assert.ok(app.includes('activeSel = "[data-engine-menu-toggle]"'), "focus restore must cover the engine trigger");
 assert.ok(app.includes('data-engine-opt="${chpCssEsc(activeEl.dataset.engineOpt)}"'), "focus restore must cover engine option rows");
 assert.ok(app.includes('activeSel = "[data-engine-confirm]"') && app.includes('activeSel = "[data-engine-cancel]"'), "focus restore must cover confirm/cancel");
@@ -371,6 +376,7 @@ assert.ok(hx.indexOf("<img src=x") === -1, "raw markup must not survive into the
 // ─── 7. Go route + handler wiring (backend contract unchanged) ───────────
 assert.ok(apiGo.includes('api("GET /api/super/engines", s.superRouterEngines)'), "superapi must register GET /api/super/engines");
 assert.ok(apiGo.includes('api("POST /api/super/router/engine", s.superSwitchRouterEngine)'), "superapi must register POST /api/super/router/engine");
+assert.match(engGo, /EffortExplicit\s+bool\s+\x60json:"effort_explicit,omitempty"\x60/, "switchRouterEngineRequest must expose optional effort_explicit field");
 assert.match(engGo, /Force\s+bool\s+\x60json:"force,omitempty"\x60/, "switchRouterEngineRequest must expose optional force field");
 assert.ok(engGo.includes("func (s *Server) superRouterEngines"), "engine_switch.go must implement superRouterEngines");
 assert.ok(engGo.includes("func (s *Server) superSwitchRouterEngine"), "engine_switch.go must implement superSwitchRouterEngine");

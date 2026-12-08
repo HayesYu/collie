@@ -259,7 +259,7 @@ function createShareEnv({ lang = "zh", theme = "light", coat = "border-collie", 
   }
 
   function makeCanvas() {
-    const ops = { texts: [], rects: 0, lines: 0, clips: 0, scales: [], fillStyles: [] };
+    const ops = { texts: [], textCalls: [], rects: 0, rectCalls: [], lines: 0, clips: 0, scales: [], fillStyles: [] };
     canvasDrawLogs.push(ops);
     const ctx2d = {
       font: "",
@@ -288,8 +288,15 @@ function createShareEnv({ lang = "zh", theme = "light", coat = "border-collie", 
       setLineDash() {},
       fill() { ops.fillStyles.push(this.fillStyle); },
       stroke() {},
-      fillRect() { ops.rects++; ops.fillStyles.push(this.fillStyle); },
-      fillText(str) { ops.texts.push(String(str)); },
+      fillRect(x, y, w, h) {
+        ops.rects++;
+        ops.fillStyles.push(this.fillStyle);
+        ops.rectCalls.push({ x, y, w, h, fillStyle: this.fillStyle });
+      },
+      fillText(str, x, y) {
+        ops.texts.push(String(str));
+        ops.textCalls.push({ text: String(str), x, y, align: this.textAlign, font: this.font });
+      },
       measureText(str) {
         let w = 0;
         for (const ch of String(str || "")) w += /[\u2e80-\uffff]/.test(ch) ? 13 : 7.2;
@@ -547,7 +554,47 @@ function createShareEnv({ lang = "zh", theme = "light", coat = "border-collie", 
   }
   assert.equal(Buffer.from(decodedBytes).toString("utf8"), REPO_URL, "QR code decodes identically back to REPO_URL");
   const svgStr = qrToSvg(REPO_URL);
-  assert.equal(svgStr.includes('viewBox="0 33 33"') || svgStr.includes('viewBox="0 0 33 33"'), true, "qrToSvg includes 2-module quiet zone");
+  assert.equal(svgStr.includes('viewBox="0 0 33 33"'), true, "qrToSvg includes 2-module quiet zone");
+  assert.equal(svgStr.includes('width="66" height="66"'), true, "qrToSvg declares integer 2x module pixel size (66x66 for 33x33)");
+  assert.equal(svgStr.includes('shape-rendering="crispEdges"'), true, "qrToSvg sets crispEdges");
+  assert.equal(svgStr.includes('stroke="none"') && svgStr.includes('stroke-width="0"'), true, "qrToSvg disables inherited SVG stroke");
+  assert.equal(svgStr.includes('class="sc-qr-bg" x="0" y="0" width="33" height="33"'), true, "qrToSvg includes explicit full quiet-zone background rect");
+
+  // Reconstruct 29x29 QR matrix directly from qrToSvg <path d="..."> runs to prove zero distortion
+  const pathM = svgStr.match(/<path class="sc-qr-fg" d="([^"]+)"/);
+  assert.equal(Boolean(pathM), true, "qrToSvg emits merged crisp <path class=\"sc-qr-fg\">");
+  const svgMat = Array.from({ length: N }, () => new Uint8Array(N));
+  const segRe = /M(\d+),(\d+)h(\d+)v1h-\d+z/g;
+  let segM;
+  while ((segM = segRe.exec(pathM[1])) !== null) {
+    const x = Number(segM[1]) - 2;
+    const y = Number(segM[2]) - 2;
+    const run = Number(segM[3]);
+    assert.equal(x >= 0 && y >= 0 && x + run <= N && y < N, true, "SVG QR run stays inside 29x29 module bounds");
+    for (let k = 0; k < run; k++) svgMat[y][x + k] = 1;
+  }
+  for (let r = 0; r < N; r++) {
+    for (let c = 0; c < N; c++) {
+      assert.equal(svgMat[r][c], mat[r][c], "SVG QR module mismatch at (" + r + "," + c + ")");
+    }
+  }
+
+  // Verify CSS defeats global svg { fill:none; stroke:currentColor; stroke-width:1.6 } and reserves colophon QR spacing
+  const qrSvgCssStart = shareCss.indexOf(".sc-qr-box svg");
+  assert.equal(qrSvgCssStart >= 0, true, "share-card.css styles .sc-qr-box svg");
+  const qrSvgCssBlock = shareCss.slice(qrSvgCssStart, qrSvgCssStart + 520);
+  assert.equal(qrSvgCssBlock.includes("fill: currentColor;"), true, ".sc-qr-box svg restores fill: currentColor");
+  assert.equal(qrSvgCssBlock.includes("stroke: none;"), true, ".sc-qr-box svg zeroes global SVG stroke");
+  assert.equal(qrSvgCssBlock.includes("stroke-width: 0;"), true, ".sc-qr-box svg zeroes global SVG stroke-width");
+  assert.equal(qrSvgCssBlock.includes("shape-rendering: crispEdges;"), true, ".sc-qr-box svg sets crispEdges");
+  assert.equal(qrSvgCssBlock.includes("image-rendering: pixelated;"), true, ".sc-qr-box svg sets pixelated rendering");
+  const qrBoxCssStart = shareCss.indexOf(".sc-qr-box {");
+  const qrBoxCssBlock = shareCss.slice(qrBoxCssStart, shareCss.indexOf("}", qrBoxCssStart) + 1);
+  assert.equal(qrBoxCssBlock.includes("flex-shrink: 0;"), true, ".sc-qr-box enforces flex-shrink: 0");
+  assert.equal(qrBoxCssBlock.includes("width: 68px;") && qrBoxCssBlock.includes("height: 68px;"), true, ".sc-qr-box reserves exact 68px frame (66px integer 2x inner)");
+  const colRightStart = shareCss.indexOf(".sc-colophon-right {");
+  const colRightBlock = shareCss.slice(colRightStart, shareCss.indexOf("}", colRightStart) + 1);
+  assert.equal(colRightBlock.includes("flex-shrink: 0;") && /gap:\s*1[2-9]px;/.test(colRightBlock), true, ".sc-colophon-right sets flex-shrink: 0 and >=12px gap to prevent QR/URL overlap");
 }
 
 // ─── 4. Rich Markdown AST, Context Modes (with-q / reply-only / multi), Redaction & Auto-Sanitize ───
@@ -676,10 +723,133 @@ function createShareEnv({ lang = "zh", theme = "light", coat = "border-collie", 
     assert.equal(allCanvasText.includes(secret), false, "auto-sanitize masks " + secret + " on Canvas 2D");
   }
 
-  // Brand colophon text rendered on Canvas 2D
+  // Brand colophon text rendered on Canvas 2D & QR integer-pixel alignment + anti-overlap clearance
   assert.equal(allCanvasText.includes("Collie · 你的个人 Super Agent"), true, "Canvas renders ZH brand title");
   assert.equal(allCanvasText.includes("开源 · 本地优先"), true, "Canvas renders ZH brand subtitle");
   assert.equal(allCanvasText.includes("github.com/lihuanyu0w0/collie"), true, "Canvas renders open-source repo URL");
+  {
+    const { buildQrMatrix, REPO_URL, REPO_DISPLAY } = env.api._test;
+    const expectedQr = buildQrMatrix(REPO_URL);
+    const N = expectedQr.length;
+    const scale = rendered.scale;
+    const qrFillColor = "#111111"; // light theme QR foreground
+    const urlCall = paintLog.textCalls.find((t) => t.text === REPO_DISPLAY && t.align === "right");
+    assert.equal(Boolean(urlCall), true, "Canvas draws right-aligned repo URL");
+    const qrRects = paintLog.rectCalls.filter((rc) => rc.fillStyle === qrFillColor && rc.x > urlCall.x);
+    assert.equal(qrRects.length > 50, true, "Canvas draws crisp QR foreground runs to the right of repo URL");
+    const minQrX = Math.min(...qrRects.map((rc) => rc.x));
+    const minQrY = Math.min(...qrRects.map((rc) => rc.y));
+    const modH = qrRects[0].h;
+    // Left edge of QR frame is minQrX - 5px (4px quiet zone + 1px border); URL right edge must stay >=12px clear of frame
+    const qrFrameLeft = minQrX - 5;
+    assert.equal(qrFrameLeft - urlCall.x >= 12, true, "Canvas repo URL leaves >=12px clearance before QR frame (actual: " + (qrFrameLeft - urlCall.x) + "px)");
+    const canvasQrMat = Array.from({ length: N }, () => new Uint8Array(N));
+    for (const rc of qrRects) {
+      assert.equal(Math.abs(rc.x * scale - Math.round(rc.x * scale)) < 1e-6, true, "Canvas QR x snaps to exact integer device pixel");
+      assert.equal(Math.abs(rc.y * scale - Math.round(rc.y * scale)) < 1e-6, true, "Canvas QR y snaps to exact integer device pixel");
+      assert.equal(Math.abs(rc.w * scale - Math.round(rc.w * scale)) < 1e-6, true, "Canvas QR width snaps to exact integer device pixel");
+      assert.equal(Math.abs(rc.h * scale - Math.round(rc.h * scale)) < 1e-6, true, "Canvas QR height snaps to exact integer device pixel");
+      assert.equal(Math.abs(rc.h - modH) < 1e-6, true, "Canvas QR module height is uniform across all runs");
+      const r = Math.round((rc.y - minQrY) / modH);
+      const c0 = Math.round((rc.x - minQrX) / modH);
+      const run = Math.round(rc.w / modH);
+      for (let k = 0; k < run; k++) canvasQrMat[r][c0 + k] = 1;
+    }
+    for (let r = 0; r < N; r++) {
+      for (let c = 0; c < N; c++) {
+        assert.equal(canvasQrMat[r][c], expectedQr[r][c], "Canvas 2x PNG QR module mismatch at (" + r + "," + c + ")");
+      }
+    }
+  }
+
+  // Bold wrapping inline code (**code**) must never emit raw backticks in DOM or Canvas
+  {
+    const { tokenizeInline } = env.api._test;
+    const boldCodeRaw = "修复 **" + BT + "share-card.js" + BT + "**、**前缀 " + BT + "reply_to" + BT + " 与 " + BT + "with-q" + BT + "** 以及 **" + BT + "a*b" + BT + "** 渲染";
+    const toks = tokenizeInline(boldCodeRaw, false);
+    assert.equal(toks.some((t) => t.kind === "code" && t.text === "share-card.js" && t.bold === true), true, "bold-wrapped code parses as bold inline code token");
+    assert.equal(toks.some((t) => t.kind === "code" && t.text === "reply_to" && t.bold === true), true, "bold span wrapping inline code splits out reply_to as bold code");
+    assert.equal(toks.some((t) => t.kind === "code" && t.text === "with-q" && t.bold === true), true, "bold span wrapping multiple inline codes parses every code span");
+    assert.equal(toks.some((t) => t.kind === "code" && t.text === "a*b" && t.bold === true), true, "bold-wrapped a*b with asterisk inside backticks parses cleanly");
+    assert.equal(toks.every((t) => !t.text.includes(BT)), true, "tokenizeInline leaves zero raw backticks inside bold code tokens");
+
+    const sensBoldCode = tokenizeInline("接口 **" + BT + "GET /admin/users" + BT + "** 已受控", true);
+    assert.equal(sensBoldCode.some((t) => t.kind === "masked"), true, "auto-sanitize still masks sensitive inline code inside bold");
+    assert.equal(sensBoldCode.every((t) => !t.text.includes("/admin/users") && !t.text.includes(BT)), true, "sensitive bold inline code never leaks raw path or backticks");
+
+    const bcEntry = { id: "bc1", role: "collie", at: "2026-12-07T06:30:00.000Z", text: boldCodeRaw };
+    const bcBundle = resolveContextBundle({ target: bcEntry, entries: [bcEntry] });
+    const bcModel = buildRenderModel(bcBundle, {
+      contextMode: "reply-only", showEyebrow: false, hideUser: true, sanitize: false, showStamp: false, redactedIds: new Set(),
+    });
+    const bcDom = buildDomCardHtml(bcModel);
+    assert.equal(bcDom.includes('<strong><code class="sc-inline-code">share-card.js</code></strong>'), true, "DOM renders bold inline code as <strong><code class=\"sc-inline-code\">");
+    assert.equal(bcDom.includes(BT), false, "DOM card contains zero raw backticks for bold inline code");
+    env.canvasDrawLogs.length = 0;
+    renderShareCanvas(bcModel);
+    const bcCanvasTexts = env.canvasDrawLogs[env.canvasDrawLogs.length - 1].texts.join("\n");
+    assert.equal(bcCanvasTexts.includes("share-card.js") && bcCanvasTexts.includes("reply_to") && bcCanvasTexts.includes("a*b"), true, "Canvas draws bold inline code labels");
+    assert.equal(bcCanvasTexts.includes(BT), false, "Canvas 2D draw calls contain zero raw backticks for bold inline code");
+
+    // Real-world nested inline Markdown + rich blocks audit: bold-wrapped inline code, links/italic/strike inside bold,
+    // GFM callouts (> [!WARNING]), table headers with markdown/secrets, steps with bold + code, metrics, task lists, h5
+    const richAuditText = [
+      "##### 详细档位与规则",
+      "- **" + BT + "0.98" + BT + " 档**：留存 **4,071 万本**（详见 **[文档](https://example.com/guide_(v2))** 与 **保留 *关键* 字段**、***强提示***、~~旧版 " + BT + "v1" + BT + "~~、<kbd>⌘K</kbd>）",
+      "- [x] 已验证 [share-card.js](web/share-card.js) 与 ![预览图](docs/preview.png)",
+      "- [ ] 待清理历史草稿",
+      "",
+      "> [!WARNING] 切换阈值前请先核对",
+      "> 仅打标记，不物理删 **" + BT + "0.98" + BT + " 档** 记录。",
+      "",
+      FENCE + "metrics",
+      "**留存量** | " + BT + "4,071 万" + BT + " | +12%",
+      "告警节点 | " + BT + "10.0.0.42:8080" + BT + " | -2",
+      FENCE,
+      "",
+      FENCE + "steps",
+      "[x] **定位退化** | 核查 " + BT + "share-card.js" + BT,
+      "[~] 更新 " + BT + "tokenizeInline" + BT + " | 支持嵌套语法",
+      FENCE,
+      "",
+      "| **档位** | " + BT + "留存数" + BT + " | 路径 |",
+      "| --- | --- | --- |",
+      "| **" + BT + "0.98" + BT + " 档** | 4,071 万 | " + BT + "src/orders/repo.go:142" + BT + " |",
+    ].join("\n");
+    const richEntry = { id: "rich-audit-1", role: "collie", at: "2026-12-08T08:47:00.000Z", text: richAuditText };
+    const richBlocks = parseMessageBlocks(richEntry, "mra");
+    assert.equal(richBlocks.some((b) => b.type === "heading" && b.level === 4 && b.text === "详细档位与规则"), true, "parses h5 heading cleanly without leaking #####");
+    assert.equal(richBlocks.some((b) => b.type === "callout" && b.kind === "WARNING" && b.extra === "切换阈值前请先核对"), true, "parses GFM > [!WARNING] callout block");
+    const taskListBlk = richBlocks.find((b) => b.type === "list");
+    assert.equal(taskListBlk.items.some((it) => it.marker === "☑") && taskListBlk.items.some((it) => it.marker === "☐"), true, "parses GFM task list markers cleanly");
+
+    const richBundle = resolveContextBundle({ target: richEntry, entries: [richEntry] });
+    const richModel = buildRenderModel(richBundle, {
+      contextMode: "reply-only", showEyebrow: false, hideUser: true, sanitize: true, showStamp: false, redactedIds: new Set(),
+    });
+    const richDom = buildDomCardHtml(richModel);
+    assert.equal(richDom.includes('<strong><code class="sc-inline-code">0.98</code></strong><strong> 档</strong>'), true, "DOM renders bold-wrapped 0.98 code cleanly without raw backticks");
+    assert.equal(richDom.includes("sc-callout is-warning"), true, "DOM renders styled GFM callout block");
+    assert.equal(richDom.includes("[!WARNING]"), false, "DOM never leaks raw [!WARNING] callout marker");
+    assert.equal(richDom.includes("sc-link"), true, "DOM styles markdown links cleanly");
+    assert.equal(richDom.includes("<del>"), true, "DOM renders strikethrough cleanly");
+    assert.equal(richDom.includes("10.0.0.42:8080"), false, "DOM metrics auto-sanitize masks IP");
+    assert.equal(richDom.includes(BT), false, "DOM rich card emits zero raw backticks");
+    assert.equal(richDom.includes("**"), false, "DOM rich card emits zero raw ** markers");
+
+    env.canvasDrawLogs.length = 0;
+    renderShareCanvas(richModel);
+    const richCanvasText = env.canvasDrawLogs[env.canvasDrawLogs.length - 1].texts.join("\n");
+    assert.equal(richCanvasText.includes("0.98") && richCanvasText.includes(" 档"), true, "Canvas draws bold-wrapped 0.98 code cleanly");
+    assert.equal(richCanvasText.includes("注意 · 切换阈值前请先核对"), true, "Canvas draws localized callout header");
+    assert.equal(richCanvasText.includes("定位退化"), true, "Canvas draws bold steps title without **** artifact");
+    assert.equal(richCanvasText.includes("档位") && richCanvasText.includes("留存数"), true, "Canvas table headers strip markdown cleanly");
+    assert.equal(richCanvasText.includes("⌘K"), true, "Canvas renders <kbd> pill text");
+    assert.equal(richCanvasText.includes("[!WARNING]"), false, "Canvas never draws raw [!WARNING]");
+    assert.equal(richCanvasText.includes("10.0.0.42:8080") || richCanvasText.includes("src/orders/repo.go:142"), false, "Canvas metrics & table auto-sanitize masks sensitive tokens");
+    assert.equal(richCanvasText.includes(BT), false, "Canvas rich card draws zero raw backticks");
+    assert.equal(richCanvasText.includes("**"), false, "Canvas rich card draws zero raw ** markers");
+  }
 
   // Toggle showStamp = false removes footer completely
   const noStampModel = buildRenderModel(bundle, {
@@ -725,9 +895,16 @@ function createShareEnv({ lang = "zh", theme = "light", coat = "border-collie", 
   });
   env.canvasDrawLogs.length = 0;
   renderShareCanvas(enModel);
-  const enCanvasText = env.canvasDrawLogs[env.canvasDrawLogs.length - 1].texts.join("\n");
+  const enPaintLog = env.canvasDrawLogs[env.canvasDrawLogs.length - 1];
+  const enCanvasText = enPaintLog.texts.join("\n");
   assert.equal(enCanvasText.includes("Collie · Your Personal Super Agent"), true, "Canvas renders EN brand title");
   assert.equal(enCanvasText.includes("Open-source · Local-first"), true, "Canvas renders EN brand subtitle");
+  {
+    const enTitleCall = enPaintLog.textCalls.find((t) => t.text === "Collie · Your Personal Super Agent" && t.align === "left");
+    const enUrlCall = enPaintLog.textCalls.find((t) => t.text === "github.com/lihuanyu0w0/collie" && t.align === "right");
+    assert.equal(Boolean(enTitleCall && enUrlCall), true, "EN Canvas draws both brand title and repo URL");
+    assert.equal(enTitleCall.x < enUrlCall.x, true, "EN brand title stays cleanly to the left of right-aligned repo URL");
+  }
 
   // Safari max-canvas-area clamp safety for very tall multi-message cards
   const hugeEntries = [];
@@ -1294,6 +1471,130 @@ function createShareEnv({ lang = "zh", theme = "light", coat = "border-collie", 
     tdEnv.api.init({ getContext: () => resolvedCtx, toast: () => {} });
     assert.equal(tdEnv.api.open("td-2"), true, "share-card opens cleanly with resolveShareCardContext output");
     assert.equal(tdEnv.api._test.state.contextMode, "with-q", "tdEntries-only reply preserves with-q paired question mode");
+  }
+
+  // ─── 7c. Three-level precise question pairing (reply_to -> same-topic backtrack -> reply-only fallback) ───
+  {
+    const env = createShareEnv({ lang: "zh" });
+    const { resolveContextBundle, buildRenderModel, buildDomCardHtml } = env.api._test;
+
+    // 1) Priority 1: explicit re.entry or reply_to matches exact human message even across interleaved topics
+    const p1Entries = [
+      { id: "u-a1", role: "user", topic: "Topic A", at: "2026-12-08T01:00:00.000Z", text: "Topic A 原始提问" },
+      { id: "u-b1", role: "user", topic: "Topic B", at: "2026-12-08T01:01:00.000Z", text: "Topic B 中间插话" },
+      { id: "c-b1", role: "collie", topic: "Topic B", re: { entry: "u-b1" }, at: "2026-12-08T01:02:00.000Z", text: "Topic B 回复" },
+      { id: "c-a-re", role: "collie", topic: "Topic A", re: { entry: "u-a1" }, at: "2026-12-08T01:03:00.000Z", text: "通过 re.entry 精准回复 Topic A" },
+      { id: "c-a-rt", role: "collie", topic: "Topic A", reply_to: "u-a1", at: "2026-12-08T01:04:00.000Z", text: "通过 reply_to 精准回复 Topic A" },
+      { id: "c-a-chain", role: "collie", topic: "Topic A", re: { entry: "c-a-re" }, at: "2026-12-08T01:05:00.000Z", text: "链式回复 c-a-re -> u-a1" },
+      { id: "c-missing", role: "collie", topic: "Topic A", reply_to: "u-trimmed-999", at: "2026-12-08T01:06:00.000Z", text: "显式 reply_to 指向已裁切历史消息" },
+    ];
+    assert.equal(resolveContextBundle({ target: p1Entries[3], entries: p1Entries }).withQIds.join(","), "u-a1,c-a-re", "Priority 1: re.entry matches exact human question across interleaved topic");
+    assert.equal(resolveContextBundle({ target: p1Entries[4], entries: p1Entries }).withQIds.join(","), "u-a1,c-a-rt", "Priority 1: reply_to alias matches exact human question across interleaved topic");
+    assert.equal(resolveContextBundle({ target: p1Entries[5], entries: p1Entries }).withQIds.join(","), "u-a1,c-a-chain", "Priority 1: chained Collie reply walks re.entry back to human question");
+    assert.equal(resolveContextBundle({ target: p1Entries[6], entries: p1Entries }).withQIds.join(","), "c-missing", "Priority 1: missing explicit reply_to does NOT mis-grab another user message");
+
+    // 2) Priority 2: no reply_to + explicit topic backtracks ONLY within the exact same topic (most recent human msg)
+    const p2Entries = [
+      { id: "u-a1", role: "user", topic: "顶栏优化", at: "2026-12-08T02:00:00.000Z", text: "顶栏第一问" },
+      { id: "c-a1", role: "collie", topic: "顶栏优化", re: { entry: "u-a1" }, at: "2026-12-08T02:01:00.000Z", text: "顶栏第一答" },
+      { id: "u-a2", role: "user", topic: "顶栏优化", at: "2026-12-08T02:02:00.000Z", text: "顶栏追问：再查下 Safari" },
+      { id: "u-b1", role: "user", topic: "日常巡检", at: "2026-12-08T02:03:00.000Z", text: "今天天气怎么样" },
+      { id: "c-b1", role: "collie", topic: "日常巡检", re: { entry: "u-b1" }, at: "2026-12-08T02:04:00.000Z", text: "今天晴" },
+      { id: "c-a-async", role: "collie", topic: "  顶栏优化 ", at: "2026-12-08T02:05:00.000Z", text: "异步后台汇报：Safari 顶栏已修好" },
+      { id: "c-a-worker", role: "collie", topic: "顶栏优化", re: { entry: "ev-worker-7", worker: "wk-topbar", who: "wk-topbar" }, at: "2026-12-08T02:06:00.000Z", text: "worker 完工汇报" },
+    ];
+    const p2AsyncBundle = resolveContextBundle({ target: p2Entries[5], entries: p2Entries });
+    assert.equal(p2AsyncBundle.withQIds.join(","), "u-a2,c-a-async", "Priority 2: async reply without reply_to skips Topic B and matches latest same-topic human question");
+    const p2WorkerBundle = resolveContextBundle({ target: p2Entries[6], entries: p2Entries });
+    assert.equal(p2WorkerBundle.withQIds.join(","), "u-a2,c-a-worker", "Priority 2: worker-event quote falls through to same-topic human question");
+
+    // Priority 2 also handles backbound user topic when user entry lacks direct .topic
+    const p2BackboundEntries = [
+      { id: "u-orig", role: "user", at: "2026-12-08T02:10:00.000Z", text: "帮我重构缓存层" },
+      { id: "c-ack", role: "collie", re: { entry: "u-orig" }, topic: "Cache Refactor", at: "2026-12-08T02:11:00.000Z", text: "收到，派 worker 执行" },
+      { id: "u-other", role: "user", topic: "Other Topic", at: "2026-12-08T02:12:00.000Z", text: "不相关的话题提问" },
+      { id: "c-done", role: "collie", topic: "cache refactor", at: "2026-12-08T02:13:00.000Z", text: "缓存层重构完成" },
+    ];
+    assert.equal(resolveContextBundle({ target: p2BackboundEntries[3], entries: p2BackboundEntries }).withQIds.join(","), "u-orig,c-done", "Priority 2: case-insensitive match finds backbound same-topic user question and skips Other Topic");
+
+    // 3) Priority 3a: cross-topic async broadcast / scheduled check with no same-topic user msg -> NEVER grabs other topic, defaults to reply-only
+    const p3CrossEntries = [
+      { id: "u-other", role: "user", topic: "发版讨论", at: "2026-12-08T03:00:00.000Z", text: "帮我准备明天发版清单" },
+      { id: "c-other", role: "collie", topic: "发版讨论", re: { entry: "u-other" }, at: "2026-12-08T03:01:00.000Z", text: "好的" },
+      { id: "u-prev", role: "user", topic: "午饭", at: "2026-12-08T03:02:00.000Z", text: "中午吃什么" },
+      { id: "c-cron", role: "collie", topic: "定时巡检", at: "2026-12-08T03:03:00.000Z", text: "每小时定时巡检：所有服务健康。" },
+    ];
+    const p3CrossBundle = resolveContextBundle({
+      target: p3CrossEntries[3],
+      entries: p3CrossEntries,
+      thread: { topic: "定时巡检", title: "定时巡检", list: [p3CrossEntries[3]] },
+    });
+    assert.equal(p3CrossBundle.withQIds.join(","), "c-cron", "Priority 3: cross-topic async report without matching user question never grabs previous topic's human message");
+
+    // Open modal on cross-topic async broadcast -> smoothly defaults to reply-only with disabled with-q & helpful title
+    const crossEnv = createShareEnv({ lang: "zh" });
+    crossEnv.api.init({
+      getContext: () => ({ target: p3CrossEntries[3], entries: p3CrossEntries, thread: { topic: "定时巡检", title: "定时巡检", list: [p3CrossEntries[3]] } }),
+      toast: () => {},
+    });
+    assert.equal(crossEnv.api.open("c-cron"), true, "modal opens smoothly for cross-topic async broadcast");
+    assert.equal(crossEnv.api._test.state.contextMode, "reply-only", "no-match async broadcast defaults automatically to reply-only");
+    const crossWithQBtn = crossEnv.modal.querySelector('[data-sc-ctx="with-q"]');
+    const crossReplyOnlyBtn = crossEnv.modal.querySelector('[data-sc-ctx="reply-only"]');
+    assert.equal(crossWithQBtn.disabled, true, "with-q button is cleanly disabled when no paired question exists");
+    assert.equal(crossWithQBtn.getAttribute("aria-pressed"), "false", "with-q button is not pressed");
+    assert.equal(crossWithQBtn.getAttribute("title"), "当前消息无关联提问", "disabled with-q button exposes helpful tooltip");
+    assert.equal(crossReplyOnlyBtn.getAttribute("aria-pressed"), "true", "reply-only button is active");
+    const crossDomHtml = buildDomCardHtml(buildRenderModel(p3CrossBundle, {
+      contextMode: "with-q", showEyebrow: true, hideUser: false, sanitize: false, showStamp: true, redactedIds: new Set(),
+    }));
+    assert.equal(crossDomHtml.includes("中午吃什么"), false, "unrelated previous human message never leaks into rendered card");
+    assert.equal(crossDomHtml.includes("帮我准备明天发版清单"), false, "earlier unrelated topic human message never leaks into rendered card");
+    assert.equal(crossDomHtml.includes("每小时定时巡检"), true, "target broadcast content renders cleanly");
+
+    // 4) Priority 3b: untopic scenarios (no reply_to, no topic)
+    const p3UntopicEntries = [
+      { id: "u-old-plain", role: "user", at: "2026-12-08T04:00:00.000Z", text: "很早的无话题消息" },
+      { id: "u-tagged", role: "user", topic: "架构评审", at: "2026-12-08T04:01:00.000Z", text: "架构评审的提问" },
+      { id: "c-no-topic-after-tagged", role: "collie", at: "2026-12-08T04:02:00.000Z", text: "无话题主动播报（前一条人类消息属于架构评审）" },
+      { id: "u-plain-qa", role: "user", at: "2026-12-08T04:03:00.000Z", text: "帮我算下 2+2" },
+      { id: "c-plain-qa", role: "collie", at: "2026-12-08T04:04:00.000Z", text: "等于 4" },
+      { id: "c-proactive-after-collie", role: "collie", at: "2026-12-08T04:05:00.000Z", text: "主动播报：紧接上一条 Collie 回复后，不应重复抓 u-plain-qa" },
+    ];
+    // Even if thread carries a display-only title (without thread.topic), must NOT falsely match
+    const untopicAfterTagged = resolveContextBundle({
+      target: p3UntopicEntries[2],
+      entries: p3UntopicEntries,
+      thread: { title: "无话题主动播报", list: [p3UntopicEntries[2]] },
+    });
+    assert.equal(untopicAfterTagged.withQIds.join(","), "c-no-topic-after-tagged", "untopic reply after tagged human message neither grabs tagged msg nor skips to older untopic msg");
+
+    const plainAdjacentQa = resolveContextBundle({
+      target: p3UntopicEntries[4],
+      entries: p3UntopicEntries,
+    });
+    assert.equal(plainAdjacentQa.withQIds.join(","), "u-plain-qa,c-plain-qa", "untopic reply immediately following an untopic human message still pairs cleanly");
+
+    const proactiveAfterCollie = resolveContextBundle({
+      target: p3UntopicEntries[5],
+      entries: p3UntopicEntries,
+    });
+    assert.equal(proactiveAfterCollie.withQIds.join(","), "c-proactive-after-collie", "untopic proactive broadcast after an already-answered Collie turn falls back to reply-only");
+
+    // Verify modal opens in reply-only for untopic-after-tagged and with-q for adjacent untopic Q&A
+    const untopicEnv = createShareEnv({ lang: "en" });
+    untopicEnv.api.init({
+      getContext: (id) => ({ target: p3UntopicEntries.find((x) => x.id === id), entries: p3UntopicEntries }),
+      toast: () => {},
+    });
+    assert.equal(untopicEnv.api.open("c-no-topic-after-tagged"), true, "opens untopic reply after tagged user msg");
+    assert.equal(untopicEnv.api._test.state.contextMode, "reply-only", "untopic reply after tagged user msg defaults to reply-only");
+    assert.equal(untopicEnv.modal.querySelector('[data-sc-ctx="with-q"]').getAttribute("title"), "No linked prompt for this message", "EN tooltip set on disabled with-q button");
+
+    assert.equal(untopicEnv.api.open("c-plain-qa"), true, "opens adjacent untopic Q&A reply");
+    assert.equal(untopicEnv.api._test.state.contextMode, "with-q", "adjacent untopic Q&A defaults to with-q");
+    assert.equal(untopicEnv.modal.querySelector('[data-sc-ctx="with-q"]').disabled, false, "with-q re-enables for paired Q&A");
+    assert.equal(untopicEnv.modal.querySelector('[data-sc-ctx="with-q"]').hasAttribute("title"), false, "disabled tooltip clears when with-q is enabled");
   }
 
   // ─── 8. Public-repo hygiene: zero external CDN links or unexpected URLs in share card assets ───

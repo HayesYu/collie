@@ -338,14 +338,20 @@
     const m = buildQrMatrix(text);
     const N = m.length;
     const quiet = 2;
-    let rects = "";
+    const vb = N + quiet * 2;
+    const px = vb * 2;
+    let d = "";
     for (let r = 0; r < N; r++) {
-      for (let c = 0; c < N; c++) {
-        if (m[r][c]) rects += `<rect x="${c + quiet}" y="${r + quiet}" width="1" height="1"/>`;
+      let c = 0;
+      while (c < N) {
+        if (!m[r][c]) { c++; continue; }
+        let run = 1;
+        while (c + run < N && m[r][c + run]) run++;
+        d += `M${c + quiet},${r + quiet}h${run}v1h-${run}z`;
+        c += run;
       }
     }
-    const vb = N + quiet * 2;
-    return `<svg viewBox="0 0 ${vb} ${vb}" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true">${rects}</svg>`;
+    return `<svg class="sc-qr-svg" viewBox="0 0 ${vb} ${vb}" width="${px}" height="${px}" fill="currentColor" stroke="none" stroke-width="0" shape-rendering="crispEdges" aria-hidden="true"><rect class="sc-qr-bg" x="0" y="0" width="${vb}" height="${vb}" fill="var(--sc-qr-bg, #ffffff)" stroke="none"/><path class="sc-qr-fg" d="${d}" fill="currentColor" stroke="none"/></svg>`;
   }
 
   /* ──────────────────────────────────────────────────────────────────────────
@@ -585,60 +591,112 @@
     return /(?:^|\/)[A-Za-z0-9._-]+\.[a-z0-9]{1,5}:\d+$/i.test(c) || /^(?:GET|POST|PUT|PATCH|DELETE)\s+\/\S+/.test(c);
   }
 
-  function tokenizeInline(raw, sanitize = false) {
-    const s = String(raw ?? "");
+  function tokenizeInline(raw, sanitize = false, baseStyle = null, depth = 0) {
+    const s = String(raw ?? "").replace(/<br\s*\/?>/gi, "\n");
     if (!s) return [];
+    const style = baseStyle || { bold: false, italic: false, strike: false, link: false };
     const tokens = [];
-    // Match: `code` | [image:path] | [label](url) | **bold** | __bold__ | *italic* | ~~strike~~
-    const re = /`([^`\n]+)`|\[image:([^\]]+)\]|\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)|\*\*([^*\n]+)\*\*|__([^_\n]+)__|(?<![\w*])\*([^*\n]+)\*(?![\w*])|~~([^~\n]+)~~/g;
-    let last = 0;
-    let m;
-    const pushPlain = (str, styleKind = "text") => {
+    const makeTextKind = (st) => (st.bold ? "bold" : (st.italic ? "italic" : "text"));
+    const applyStyleFlags = (tok, st) => {
+      if (st.bold) tok.bold = true;
+      if (st.italic) tok.italic = true;
+      if (st.strike) tok.strike = true;
+      if (st.link) tok.link = true;
+      return tok;
+    };
+    const pushPlain = (str, st = style) => {
       if (!str) return;
+      const kind = makeTextKind(st);
       if (!sanitize) {
-        tokens.push({ kind: styleKind, text: str });
+        tokens.push(applyStyleFlags({ kind, text: str }, st));
         return;
       }
       for (const seg of splitSensitiveSegments(str, true)) {
         if (seg.kind === "masked") tokens.push({ kind: "masked", text: "•••" });
-        else if (seg.text) tokens.push({ kind: styleKind, text: seg.text });
+        else if (seg.text) tokens.push(applyStyleFlags({ kind, text: seg.text }, st));
       }
     };
+    const pushCode = (code, st = style) => {
+      if (sanitize && isSensitiveInlineCode(code)) {
+        tokens.push({ kind: "masked", text: "•••" });
+      } else {
+        tokens.push(applyStyleFlags({ kind: "code", text: code }, st));
+      }
+    };
+    const pushNested = (inner, nextStyle) => {
+      if (!inner) return;
+      if (depth >= 3) {
+        pushPlain(inner, nextStyle);
+        return;
+      }
+      for (const tok of tokenizeInline(inner, sanitize, nextStyle, depth + 1)) {
+        tokens.push(tok);
+      }
+    };
+    // Match: `code` | <kbd>key</kbd> | [image:path] | ![alt](target) | [label](target) | ***bold+italic*** | **`code`** | **bold** | __bold__ | *italic* | ~~strike~~
+    const re = /`([^`\n]+)`|<kbd>([^<\n]+)<\/kbd>|\[image:([^\]]+)\]|!\[([^\]\n]*)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|\*\*\*([^*\n]+)\*\*\*|\*\*`([^`\n]+)`\*\*|\*\*((?:(?!\*\*).)+?)\*\*|__([^_\n]+)__|(?<![\w*])\*([^*\n]+)\*(?![\w*])|~~([^~\n]+)~~/gi;
+    let last = 0;
+    let m;
     while ((m = re.exec(s)) !== null) {
-      if (m.index > last) pushPlain(s.slice(last, m.index), "text");
+      if (m.index > last) pushPlain(s.slice(last, m.index), style);
       if (m[1] !== undefined) {
-        const code = m[1];
-        if (sanitize && isSensitiveInlineCode(code)) {
-          tokens.push({ kind: "masked", text: "•••" });
-        } else {
-          tokens.push({ kind: "code", text: code });
-        }
+        pushCode(m[1], style);
       } else if (m[2] !== undefined) {
-        const base = String(m[2]).split("/").pop() || tr("share.imageLabel", "图片");
-        tokens.push({ kind: "code", text: tr("share.imageChip", "图片 · {name}", { name: sanitize ? "•••" : base }) });
+        pushCode(m[2].trim(), style);
       } else if (m[3] !== undefined) {
-        pushPlain(m[3], "text");
-      } else if (m[5] !== undefined || m[6] !== undefined) {
-        pushPlain(m[5] ?? m[6], "bold");
-      } else if (m[7] !== undefined) {
-        pushPlain(m[7], "italic");
+        const base = String(m[3]).split("/").pop() || tr("share.imageLabel", "图片");
+        tokens.push({ kind: "code", text: tr("share.imageChip", "图片 · {name}", { name: sanitize ? "•••" : base }) });
+      } else if (m[4] !== undefined) {
+        const alt = String(m[4] || "").trim();
+        const fileBase = String(m[5] || "").split(/[?#]/)[0].split("/").pop() || tr("share.imageLabel", "图片");
+        const label = alt || fileBase;
+        tokens.push({ kind: "code", text: tr("share.imageChip", "图片 · {name}", { name: sanitize ? "•••" : label }) });
+      } else if (m[6] !== undefined) {
+        pushNested(m[6], { ...style, link: true });
       } else if (m[8] !== undefined) {
-        pushPlain(m[8], "text");
+        pushNested(m[8], { ...style, bold: true, italic: true });
+      } else if (m[9] !== undefined) {
+        pushCode(m[9], { ...style, bold: true });
+      } else if (m[10] !== undefined || m[11] !== undefined) {
+        let inner = m[10] ?? m[11];
+        if (m[10] !== undefined && s[re.lastIndex] === "*" && (inner.split("*").length - 1) % 2 === 1) {
+          inner += "*";
+          re.lastIndex++;
+        }
+        pushNested(inner, { ...style, bold: true });
+      } else if (m[12] !== undefined) {
+        pushNested(m[12], { ...style, italic: true });
+      } else if (m[13] !== undefined) {
+        pushNested(m[13], { ...style, strike: true });
       }
       last = re.lastIndex;
     }
-    if (last < s.length) pushPlain(s.slice(last), "text");
+    if (last < s.length) pushPlain(s.slice(last), style);
     return tokens;
+  }
+
+  function plainInlineText(raw, sanitize = false) {
+    return tokenizeInline(raw, sanitize).map((tok) => (tok.kind === "masked" ? "[•••]" : tok.text)).join("");
   }
 
   function renderInlineHtml(raw, sanitize = false) {
     return tokenizeInline(raw, sanitize).map((tok) => {
       if (tok.kind === "masked") return `<span class="sc-sens-mask" aria-label="masked">•••</span>`;
-      if (tok.kind === "code") return `<code class="sc-inline-code">${esc(tok.text)}</code>`;
-      if (tok.kind === "bold") return `<strong>${esc(tok.text)}</strong>`;
-      if (tok.kind === "italic") return `<em>${esc(tok.text)}</em>`;
-      return esc(tok.text);
+      let out = tok.kind === "code"
+        ? `<code class="sc-inline-code">${esc(tok.text)}</code>`
+        : esc(tok.text);
+      if (tok.link) out = `<span class="sc-link">${out}</span>`;
+      if (tok.strike) out = `<del>${out}</del>`;
+      if (tok.italic || tok.kind === "italic") out = `<em>${out}</em>`;
+      if (tok.bold || tok.kind === "bold") out = `<strong>${out}</strong>`;
+      return out;
     }).join("");
+  }
+
+  function calloutLabel(kind) {
+    const k = String(kind || "NOTE").toUpperCase();
+    const fallbacks = { NOTE: "说明", TIP: "提示", IMPORTANT: "重要", WARNING: "注意", CAUTION: "风险" };
+    return tr(`md.callout.${k}`, fallbacks[k] || "说明");
   }
 
   function renderCodeLineHtml(raw, sanitize = false) {
@@ -808,10 +866,10 @@
         continue;
       }
 
-      // Heading
-      const hm = line.match(/^\s*(#{1,4})\s+(.+?)\s*#*$/);
+      // Heading (# to ######)
+      const hm = line.match(/^\s*(#{1,6})\s+(.+?)\s*#*$/);
       if (hm) {
-        blocks.push({ type: "heading", rid: `${msgPrefix}-b${bi++}`, level: hm[1].length, text: hm[2].trim() });
+        blocks.push({ type: "heading", rid: `${msgPrefix}-b${bi++}`, level: Math.min(4, hm[1].length), text: hm[2].trim() });
         i++;
         continue;
       }
@@ -844,18 +902,33 @@
         continue;
       }
 
-      // Blockquote
+      // Blockquote or GFM Callout (> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION])
       if (/^\s*>\s?/.test(line)) {
         const qLines = [];
         while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
           qLines.push(lines[i].replace(/^\s*>\s?/, ""));
           i++;
         }
-        blocks.push({ type: "quote", rid: `${msgPrefix}-b${bi++}`, text: qLines.join("\n").trim() });
+        const firstLine = (qLines[0] || "").trim();
+        const cm = firstLine.match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s+(.*))?$/i);
+        if (cm) {
+          const kind = cm[1].toUpperCase();
+          const extra = (cm[2] || "").trim();
+          const bodyText = qLines.slice(1).join("\n").trim();
+          blocks.push({
+            type: "callout",
+            rid: `${msgPrefix}-b${bi++}`,
+            kind,
+            extra: bodyText ? extra : "",
+            text: bodyText || extra,
+          });
+        } else {
+          blocks.push({ type: "quote", rid: `${msgPrefix}-b${bi++}`, text: qLines.join("\n").trim() });
+        }
         continue;
       }
 
-      // Lists (unordered / ordered)
+      // Lists (unordered / task / ordered)
       const ulM = line.match(/^\s*[-*•]\s+(.+)$/);
       const olM = line.match(/^\s*(\d+)[.)]\s+(.+)$/);
       if (ulM || olM) {
@@ -867,10 +940,19 @@
           const cur = lines[i];
           const mItem = ordered ? cur.match(/^\s*(\d+)[.)]\s+(.+)$/) : cur.match(/^\s*[-*•]\s+(.+)$/);
           if (!mItem) break;
+          let marker = ordered ? `${mItem[1]}.` : "•";
+          let itemText = (ordered ? mItem[2] : mItem[1]).trim();
+          if (!ordered) {
+            const tm = itemText.match(/^\[([xX ])\]\s+(.+)$/);
+            if (tm) {
+              marker = (tm[1] === "x" || tm[1] === "X") ? "☑" : "☐";
+              itemText = tm[2].trim();
+            }
+          }
           items.push({
             rid: `${rid}-li${ii++}`,
-            marker: ordered ? `${mItem[1]}.` : "•",
-            text: (ordered ? mItem[2] : mItem[1]).trim(),
+            marker,
+            text: itemText,
           });
           i++;
         }
@@ -885,7 +967,7 @@
         const nxt = lines[i];
         if (!nxt.trim()) break;
         if (/^( {0,3})(`{3,}|~{3,})/.test(nxt)
-          || /^\s*#{1,4}\s+/.test(nxt)
+          || /^\s*#{1,6}\s+/.test(nxt)
           || /^\s*(?:[-*_]\s*){3,}$/.test(nxt)
           || /^\s*>\s?/.test(nxt)
           || /^\s*(?:[-*•]|\d+[.)])\s+/.test(nxt)
@@ -912,6 +994,41 @@
      ────────────────────────────────────────────────────────────────────────── */
   function entryIdOf(e) {
     return String(e?.id || "").trim();
+  }
+
+  function normalizeTopicKey(raw) {
+    if (typeof raw !== "string") return "";
+    let s = raw.replace(/[\r\n\t]+/g, " ").replace(/[\u0000-\u001F\u007F-\u009F]/g, "");
+    s = s.replace(/\s+/g, " ").trim();
+    if (!s) return "";
+    const chars = Array.from(s);
+    if (chars.length > 64) s = chars.slice(0, 64).join("").trim();
+    return s ? s.toLowerCase() : "";
+  }
+
+  function entryTopicKeyOf(e) {
+    if (!e || typeof e !== "object") return "";
+    return normalizeTopicKey(e.topic || e.topic_id || "");
+  }
+
+  function replyTargetIdOf(e) {
+    if (!e || typeof e !== "object") return "";
+    const candidates = [
+      e.re && typeof e.re === "object" ? e.re.entry : (typeof e.re === "string" ? e.re : ""),
+      e.reply_to && typeof e.reply_to === "object" ? e.reply_to.entry : e.reply_to,
+      e.in_reply_to,
+    ];
+    for (const raw of candidates) {
+      const id = String(raw || "").trim();
+      if (id) return id;
+    }
+    return "";
+  }
+
+  function isNonHumanQuote(e) {
+    const r = e?.re;
+    if (!r || typeof r !== "object") return false;
+    return !!(String(r.worker || "").trim() || String(r.kind || "").trim() === "trigger");
   }
 
   function formatHHMM(rawAt) {
@@ -949,22 +1066,100 @@
     const threadList = Array.isArray(ctx?.thread?.list)
       ? ctx.thread.list.filter((e) => e && (e.role === "user" || e.role === "collie") && entryIdOf(e))
       : [];
+    for (const e of threadList) {
+      const eid = entryIdOf(e);
+      if (eid && !byId.has(eid)) byId.set(eid, e);
+    }
+
     const pool = threadList.length >= 2 && threadList.some((e) => entryIdOf(e) === targetId)
       ? threadList
       : (allEntries.some((e) => entryIdOf(e) === targetId) ? allEntries : [target]);
 
     const tIdx = Math.max(0, pool.findIndex((e) => entryIdOf(e) === targetId));
 
-    // Mode 1: with-q
+    // Track explicit topics: direct entry topic > explicit thread topic > reply-backbound topic.
+    // Never treat display-only thread.title or ctx.topic fallback snippets as explicit topics.
+    const threadExplicitTopicKey = normalizeTopicKey(ctx?.thread?.topic || ctx?.thread?.topicKey || "");
+    const threadIdSet = new Set(threadList.map(entryIdOf));
+    const backboundTopicById = new Map();
+    const recordBackbound = (list) => {
+      for (const e of list) {
+        if (!e || isNonHumanQuote(e)) continue;
+        const tk = entryTopicKeyOf(e);
+        if (!tk) continue;
+        const pid = replyTargetIdOf(e);
+        if (!pid || backboundTopicById.has(pid)) continue;
+        const parent = byId.get(pid);
+        if (parent && !entryTopicKeyOf(parent)) {
+          backboundTopicById.set(pid, tk);
+        }
+      }
+    };
+    recordBackbound(allEntries);
+    recordBackbound(threadList);
+
+    const effectiveTopicKeyOf = (e) => {
+      if (!e || typeof e !== "object") return "";
+      const direct = entryTopicKeyOf(e);
+      if (direct) return direct;
+      const eid = entryIdOf(e);
+      if (threadExplicitTopicKey && eid && threadIdSet.has(eid)) return threadExplicitTopicKey;
+      if (eid && backboundTopicById.has(eid)) return backboundTopicById.get(eid);
+      return "";
+    };
+
+    const resolveExplicitUserParent = (entry) => {
+      if (!entry || isNonHumanQuote(entry)) return { found: null, explicitMissing: false };
+      let cur = entry;
+      const seen = new Set([entryIdOf(entry)]);
+      for (let depth = 0; depth < 16; depth++) {
+        if (!cur || isNonHumanQuote(cur)) return { found: null, explicitMissing: false };
+        const pid = replyTargetIdOf(cur);
+        if (!pid) return { found: null, explicitMissing: false };
+        if (seen.has(pid)) return { found: null, explicitMissing: false };
+        seen.add(pid);
+        const parent = byId.get(pid);
+        if (!parent) return { found: null, explicitMissing: true };
+        if (parent.role === "user") return { found: parent, explicitMissing: false };
+        cur = parent;
+      }
+      return { found: null, explicitMissing: false };
+    };
+
+    const targetTopicKey = effectiveTopicKeyOf(target);
+
+    // Mode 1: with-q (3-level precise pairing: explicit reply_to -> same-topic backtrack -> untopic adjacent fallback)
     let withQIds = [targetId];
     if (target.role === "collie") {
       let qEntry = null;
-      const reId = String(target.re?.entry || "").trim();
-      if (reId && byId.get(reId)?.role === "user") {
-        qEntry = byId.get(reId);
-      } else {
-        for (let i = tIdx - 1; i >= 0; i--) {
-          if (pool[i].role === "user") { qEntry = pool[i]; break; }
+      // Priority 1: explicit reply_to / re.entry targeting a human message (even across interleaved topics)
+      const p1 = resolveExplicitUserParent(target);
+      if (p1.found && entryIdOf(p1.found) !== targetId) {
+        qEntry = p1.found;
+      } else if (!p1.explicitMissing) {
+        if (targetTopicKey) {
+          // Priority 2: explicit topic on target — backtrack only within the exact same topic
+          const findPrevSameTopicUser = (list) => {
+            const idx = list.findIndex((e) => entryIdOf(e) === targetId);
+            if (idx <= 0) return null;
+            for (let i = idx - 1; i >= 0; i--) {
+              if (list[i].role === "user" && effectiveTopicKeyOf(list[i]) === targetTopicKey) {
+                return list[i];
+              }
+            }
+            return null;
+          };
+          qEntry = findPrevSameTopicUser(pool);
+          if (!qEntry && pool !== allEntries) {
+            qEntry = findPrevSameTopicUser(allEntries);
+          }
+        } else {
+          // Priority 3: untopic target — only pair with an immediately adjacent untopic user message;
+          // never cross a Collie reply or grab a user message belonging to another topic.
+          const prev = tIdx > 0 ? pool[tIdx - 1] : null;
+          if (prev && prev.role === "user" && !effectiveTopicKeyOf(prev)) {
+            qEntry = prev;
+          }
         }
       }
       if (qEntry && entryIdOf(qEntry) !== targetId) {
@@ -973,15 +1168,25 @@
     } else {
       let aEntry = null;
       for (let i = tIdx + 1; i < pool.length; i++) {
-        if (pool[i].role === "collie" && String(pool[i].re?.entry || "") === targetId) {
+        if (pool[i].role === "collie" && !isNonHumanQuote(pool[i]) && replyTargetIdOf(pool[i]) === targetId) {
           aEntry = pool[i];
           break;
         }
       }
       if (!aEntry) {
-        for (let i = tIdx + 1; i < pool.length; i++) {
-          if (pool[i].role === "user") break;
-          if (pool[i].role === "collie") { aEntry = pool[i]; break; }
+        if (targetTopicKey) {
+          for (let i = tIdx + 1; i < pool.length; i++) {
+            if (pool[i].role === "user" && effectiveTopicKeyOf(pool[i]) === targetTopicKey) break;
+            if (pool[i].role === "collie" && effectiveTopicKeyOf(pool[i]) === targetTopicKey) {
+              aEntry = pool[i];
+              break;
+            }
+          }
+        } else {
+          const next = tIdx + 1 < pool.length ? pool[tIdx + 1] : null;
+          if (next && next.role === "collie" && !effectiveTopicKeyOf(next) && !replyTargetIdOf(next)) {
+            aEntry = next;
+          }
         }
       }
       if (aEntry && entryIdOf(aEntry) !== targetId) {
@@ -996,10 +1201,12 @@
       winStart = Math.max(0, winEnd - MAX_MULTI_CANDIDATES);
     }
     const candidates = pool.slice(winStart, winEnd);
-    // Make sure triggering question from outside window is included if linked by re.entry
-    for (const wid of withQIds) {
+    // Make sure triggering question or linked reply from outside window is included in chronological order
+    for (let wi = 0; wi < withQIds.length; wi++) {
+      const wid = withQIds[wi];
       if (!candidates.some((e) => entryIdOf(e) === wid) && byId.has(wid)) {
-        candidates.unshift(byId.get(wid));
+        if (wi === 0 && wid !== targetId) candidates.unshift(byId.get(wid));
+        else candidates.push(byId.get(wid));
       }
     }
 
@@ -1153,18 +1360,23 @@
             blocksHtml += `<p${rCls("sc-p", b.rid)}>${renderInlineHtml(b.text, model.sanitize).replace(/\n/g, "<br>")}</p>`;
           } else if (b.type === "quote") {
             blocksHtml += `<blockquote${rCls("sc-quote", b.rid)}>${renderInlineHtml(b.text, model.sanitize).replace(/\n/g, "<br>")}</blockquote>`;
+          } else if (b.type === "callout") {
+            const cKind = String(b.kind || "NOTE").toLowerCase();
+            const headExtra = b.extra ? ` · ${renderInlineHtml(b.extra, model.sanitize)}` : "";
+            const bodyPart = b.text ? `<div class="sc-callout-body">${renderInlineHtml(b.text, model.sanitize).replace(/\n/g, "<br>")}</div>` : "";
+            blocksHtml += `<div${rCls(`sc-callout is-${cKind}`, b.rid)}><div class="sc-callout-head">${esc(calloutLabel(b.kind))}${headExtra}</div>${bodyPart}</div>`;
           } else if (b.type === "image") {
             const label = b.names.map((nm) => tr("share.imageChip", "图片 · {name}", { name: model.sanitize ? "•••" : nm })).join(" · ");
             blocksHtml += `<div${rCls("sc-chip-placeholder", b.rid)}>${esc(label)}</div>`;
           } else if (b.type === "attach") {
             blocksHtml += `<div${rCls("sc-chip-placeholder", b.rid)}>${esc(tr("share.attachChip", "附件 · {n} 个文件", { n: b.count }))}</div>`;
           } else if (b.type === "metrics") {
-            const cols = Math.min(3, Math.max(1, b.items.length));
+            const cols = b.items.length === 4 ? 2 : Math.min(3, Math.max(1, b.items.length));
             blocksHtml += `<div${rCls("sc-metrics", b.rid)} style="--sc-mcols:${cols}"><div class="sc-metrics-grid">${b.items.map((it) => `
               <div class="sc-metric">
-                <span class="sc-metric-label">${esc(it.label)}</span>
-                <span class="sc-metric-val">${esc(it.value)}</span>
-                ${it.delta ? `<span class="sc-metric-delta${it.tone ? " is-" + it.tone : ""}">${esc(it.delta)}</span>` : ""}
+                <span class="sc-metric-label">${renderInlineHtml(it.label, model.sanitize)}</span>
+                <span class="sc-metric-val">${renderInlineHtml(it.value, model.sanitize)}</span>
+                ${it.delta ? `<span class="sc-metric-delta${it.tone ? " is-" + it.tone : ""}">${renderInlineHtml(it.delta, model.sanitize)}</span>` : ""}
               </div>`).join("")}</div></div>`;
           } else if (b.type === "steps") {
             blocksHtml += `<ol class="sc-steps">${b.items.map((st) => {
@@ -1266,11 +1478,11 @@
     ctx.restore();
   }
 
-  function drawQrCanvas(ctx, x, y, size, url, pal) {
+  function drawQrCanvas(ctx, x, y, size, url, pal, scale = 2) {
     ctx.save();
     const qrBg = pal.isDark ? "#ededeb" : "#ffffff";
     const qrFg = pal.isDark ? "#141417" : "#111111";
-    roundRectPath(ctx, x, y, size, size, 6);
+    roundRectPath(ctx, x, y, size, size, 7);
     ctx.fillStyle = qrBg;
     ctx.fill();
     ctx.strokeStyle = pal.line2;
@@ -1279,16 +1491,25 @@
 
     const m = buildQrMatrix(url);
     const N = m.length;
-    const pad = 5;
-    const cell = (size - pad * 2) / N;
+    const quiet = 2;
+    const totalMods = N + quiet * 2;
+    const inner = Math.max(1, size - 2);
+    const pxScale = Math.max(1, Number(scale) || 1);
+    const modDevPx = Math.max(1, Math.floor((inner * pxScale) / totalMods));
+    const modLogical = modDevPx / pxScale;
+    const qrSpan = modLogical * N;
+    const originX = Math.round((x + (size - qrSpan) / 2) * pxScale) / pxScale;
+    const originY = Math.round((y + (size - qrSpan) / 2) * pxScale) / pxScale;
+
     ctx.fillStyle = qrFg;
     for (let r = 0; r < N; r++) {
-      for (let c = 0; c < N; c++) {
-        if (m[r][c]) {
-          const px = x + pad + c * cell;
-          const py = y + pad + r * cell;
-          ctx.fillRect(px, py, cell + 0.25, cell + 0.25);
-        }
+      let c = 0;
+      while (c < N) {
+        if (!m[r][c]) { c++; continue; }
+        let run = 1;
+        while (c + run < N && m[r][c + run]) run++;
+        ctx.fillRect(originX + c * modLogical, originY + r * modLogical, run * modLogical, modLogical);
+        c += run;
       }
     }
     ctx.restore();
@@ -1347,17 +1568,18 @@
     return out.length ? out : [""];
   }
 
-  function layoutInlineLines(ctx, rawText, maxW, fontSize, pal, sanitize, baseWeight = 400) {
-    const tokens = tokenizeInline(rawText, sanitize);
+  function layoutInlineTokens(ctx, tokens, maxW, fontSize, pal, baseWeight = 400) {
     const lines = [[]];
     let curW = 0;
 
-    const fontFor = (kind) => {
-      if (kind === "bold") return `600 ${fontSize}px ${pal.bodyFont}`;
-      if (kind === "italic") return `italic ${baseWeight} ${fontSize}px ${pal.bodyFont}`;
-      if (kind === "code") return `400 ${Math.max(11, fontSize - 1.5)}px ${pal.monoFont}`;
+    const fontFor = (tok) => {
+      const kind = tok.kind;
+      const isBold = kind === "bold" || !!tok.bold;
+      const isItalic = kind === "italic" || !!tok.italic;
+      if (kind === "code") return `${isItalic ? "italic " : ""}${isBold ? 600 : 400} ${Math.max(11, fontSize - 1.5)}px ${pal.monoFont}`;
       if (kind === "masked") return `500 ${Math.max(10, fontSize - 2.5)}px ${pal.monoFont}`;
-      return `${baseWeight} ${fontSize}px ${pal.bodyFont}`;
+      const w = isBold ? 600 : baseWeight;
+      return `${isItalic ? "italic " : ""}${w} ${fontSize}px ${pal.bodyFont}`;
     };
 
     const pushNewLine = () => {
@@ -1367,7 +1589,7 @@
 
     for (const tok of tokens) {
       if (tok.kind === "masked") {
-        ctx.font = fontFor("masked");
+        ctx.font = fontFor(tok);
         const pillW = Math.max(30, measureTextWidth(ctx, "•••") + 12);
         if (curW > 0 && curW + pillW > maxW) pushNewLine();
         lines[lines.length - 1].push({ kind: "masked", text: "•••", w: pillW });
@@ -1375,12 +1597,13 @@
         continue;
       }
       if (tok.kind === "code") {
-        ctx.font = fontFor("code");
+        const flags = { bold: !!tok.bold, italic: !!tok.italic, strike: !!tok.strike, link: !!tok.link };
+        ctx.font = fontFor(tok);
         const padX = 10;
         const fullW = measureTextWidth(ctx, tok.text) + padX;
         if (fullW <= maxW) {
           if (curW > 0 && curW + fullW > maxW) pushNewLine();
-          lines[lines.length - 1].push({ kind: "code", text: tok.text, w: fullW });
+          lines[lines.length - 1].push({ kind: "code", text: tok.text, w: fullW, ...flags });
           curW += fullW;
         } else {
           // Break ultra-long inline code token cleanly across lines
@@ -1391,7 +1614,7 @@
             if (curW + w > maxW && (chunk.length > 0 || curW > 0)) {
               if (chunk.length > 0) {
                 const cw = measureTextWidth(ctx, chunk) + padX;
-                lines[lines.length - 1].push({ kind: "code", text: chunk, w: cw });
+                lines[lines.length - 1].push({ kind: "code", text: chunk, w: cw, ...flags });
               }
               pushNewLine();
               chunk = ch;
@@ -1401,16 +1624,21 @@
           }
           if (chunk) {
             const cw = measureTextWidth(ctx, chunk) + padX;
-            lines[lines.length - 1].push({ kind: "code", text: chunk, w: cw });
+            lines[lines.length - 1].push({ kind: "code", text: chunk, w: cw, ...flags });
             curW += cw;
           }
         }
         continue;
       }
 
-      // Text / bold / italic token: char-aware wrapping supporting both CJK and Latin
-      const f = fontFor(tok.kind);
-      ctx.font = f;
+      // Text / bold / italic / strike / link token: char-aware wrapping supporting both CJK and Latin
+      const flags = {
+        bold: tok.kind === "bold" || !!tok.bold,
+        italic: tok.kind === "italic" || !!tok.italic,
+        strike: !!tok.strike,
+        link: !!tok.link,
+      };
+      ctx.font = fontFor(tok);
       const parts = tok.text.split("\n");
       for (let pi = 0; pi < parts.length; pi++) {
         if (pi > 0) pushNewLine();
@@ -1425,7 +1653,7 @@
                 const head = seg.slice(0, lastSp);
                 const tail = seg.slice(lastSp + 1) + ch;
                 const hw = measureTextWidth(ctx, head);
-                lines[lines.length - 1].push({ kind: tok.kind, text: head, w: hw });
+                lines[lines.length - 1].push({ kind: tok.kind, text: head, w: hw, ...flags });
                 pushNewLine();
                 seg = tail;
                 continue;
@@ -1433,7 +1661,7 @@
             }
             if (seg.length > 0) {
               const sw = measureTextWidth(ctx, seg);
-              lines[lines.length - 1].push({ kind: tok.kind, text: seg, w: sw });
+              lines[lines.length - 1].push({ kind: tok.kind, text: seg, w: sw, ...flags });
             }
             pushNewLine();
             seg = ch === " " ? "" : ch;
@@ -1443,12 +1671,16 @@
         }
         if (seg.length > 0) {
           const sw = measureTextWidth(ctx, seg);
-          lines[lines.length - 1].push({ kind: tok.kind, text: seg, w: sw });
+          lines[lines.length - 1].push({ kind: tok.kind, text: seg, w: sw, ...flags });
           curW += sw;
         }
       }
     }
     return lines;
+  }
+
+  function layoutInlineLines(ctx, rawText, maxW, fontSize, pal, sanitize, baseWeight = 400) {
+    return layoutInlineTokens(ctx, tokenizeInline(rawText, sanitize), maxW, fontSize, pal, baseWeight);
   }
 
   function paintInlineLines(ctx, lines, x, y, lineH, fontSize, color, pal, onDarkBubble = false, baseWeight = 400) {
@@ -1483,20 +1715,50 @@
           ctx.lineWidth = 1;
           ctx.stroke();
           ctx.fillStyle = color;
-          ctx.font = `400 ${Math.max(11, fontSize - 1.5)}px ${pal.monoFont}`;
+          ctx.font = `${seg.italic ? "italic " : ""}${seg.bold ? 600 : 400} ${Math.max(11, fontSize - 1.5)}px ${pal.monoFont}`;
           ctx.textAlign = "left";
           ctx.textBaseline = "alphabetic";
           ctx.fillText(seg.text, cx + 5, ly - 0.5);
+          if (seg.strike) {
+            ctx.strokeStyle = color;
+            ctx.globalAlpha = 0.65;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(cx + 4, ly - fontSize * 0.34);
+            ctx.lineTo(cx + seg.w - 4, ly - fontSize * 0.34);
+            ctx.stroke();
+          }
           ctx.restore();
           cx += seg.w;
         } else {
+          const isBold = seg.kind === "bold" || !!seg.bold;
+          const isItalic = seg.kind === "italic" || !!seg.italic;
+          const w = isBold ? 600 : baseWeight;
           ctx.fillStyle = color;
-          ctx.font = seg.kind === "bold"
-            ? `600 ${fontSize}px ${pal.bodyFont}`
-            : (seg.kind === "italic"
-              ? `italic ${baseWeight} ${fontSize}px ${pal.bodyFont}`
-              : `${baseWeight} ${fontSize}px ${pal.bodyFont}`);
+          ctx.font = `${isItalic ? "italic " : ""}${w} ${fontSize}px ${pal.bodyFont}`;
           ctx.fillText(seg.text, cx, ly);
+          if (seg.link) {
+            ctx.save();
+            ctx.strokeStyle = onDarkBubble ? color : pal.line2;
+            ctx.globalAlpha = onDarkBubble ? 0.55 : 1;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(cx, ly + 2);
+            ctx.lineTo(cx + seg.w, ly + 2);
+            ctx.stroke();
+            ctx.restore();
+          }
+          if (seg.strike) {
+            ctx.save();
+            ctx.strokeStyle = color;
+            ctx.globalAlpha = 0.6;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(cx, ly - fontSize * 0.34);
+            ctx.lineTo(cx + seg.w, ly - fontSize * 0.34);
+            ctx.stroke();
+            ctx.restore();
+          }
           cx += seg.w;
         }
       }
@@ -1580,6 +1842,13 @@
             const h = lines.length * lh + 4;
             ops.push({ kind: "quote", rid: b.rid, y, lh, h, lines });
             y += h + 12;
+          } else if (b.type === "callout") {
+            const lh = 20;
+            const headTxt = b.extra ? `${calloutLabel(b.kind)} · ${plainInlineText(b.extra, model.sanitize)}` : calloutLabel(b.kind);
+            const lines = b.text ? layoutInlineLines(mCtx, b.text, innerW - 28, 12.5, pal, model.sanitize, 400) : [];
+            const h = 24 + (lines.length ? lines.length * lh + 8 : 4);
+            ops.push({ kind: "callout", rid: b.rid, y, calloutKind: b.kind, headTxt, lh, h, lines });
+            y += h + 12;
           } else if (b.type === "image" || b.type === "attach") {
             const label = b.type === "image"
               ? b.names.map((nm) => tr("share.imageChip", "图片 · {name}", { name: model.sanitize ? "•••" : nm })).join(" · ")
@@ -1587,16 +1856,25 @@
             ops.push({ kind: "chip", rid: b.rid, y, label, h: 28 });
             y += 38;
           } else if (b.type === "metrics") {
-            const cols = Math.min(3, Math.max(1, b.items.length));
+            const cols = b.items.length === 4 ? 2 : Math.min(3, Math.max(1, b.items.length));
             const rows = Math.ceil(b.items.length / cols);
             const rowH = 74;
             const h = rows * rowH + 14;
-            ops.push({ kind: "metrics", rid: b.rid, y, cols, rowH, h, items: b.items });
+            const cleanItems = b.items.map((it) => ({
+              label: plainInlineText(it.label, model.sanitize),
+              value: plainInlineText(it.value, model.sanitize),
+              delta: it.delta ? plainInlineText(it.delta, model.sanitize) : "",
+              tone: it.tone,
+            }));
+            ops.push({ kind: "metrics", rid: b.rid, y, cols, rowH, h, items: cleanItems });
             y += h + 14;
           } else if (b.type === "steps") {
             const stepLayouts = b.items.map((st) => {
-              const combined = st.note ? `**${st.title}** ：${st.note}` : `**${st.title}**`;
-              const lines = layoutInlineLines(mCtx, combined, innerW - 28, 13, pal, model.sanitize, 400);
+              const titleTokens = tokenizeInline(st.title, model.sanitize, { bold: true, italic: false, strike: false, link: false });
+              const stepTokens = st.note
+                ? [...titleTokens, { kind: "text", text: " ：" }, ...tokenizeInline(st.note, model.sanitize)]
+                : titleTokens;
+              const lines = layoutInlineTokens(mCtx, stepTokens, innerW - 28, 13, pal, 400);
               const bh = Math.max(22, lines.length * 20);
               return { rid: st.rid, status: st.status, lines, h: bh };
             });
@@ -1640,11 +1918,15 @@
           } else if (b.type === "table") {
             const colCount = Math.max(1, b.headers.length);
             const colW = innerW / colCount;
-            const headH = 30;
+            const headWrapped = b.headers.map((h) => {
+              const plain = plainInlineText(h || "", model.sanitize);
+              return wrapPlainLines(mCtx, plain, Math.max(40, colW - 16), `600 11.5px ${pal.bodyFont}`);
+            });
+            const maxHeadLines = Math.max(1, ...headWrapped.map((c) => c.length));
+            const headH = Math.max(30, maxHeadLines * 16 + 12);
             const bodyRows = b.rows.map((row) => {
               const cellWrapped = b.headers.map((_, ci) => {
-                const segs = tokenizeInline(row.cells[ci] || "", model.sanitize);
-                const plain = segs.map((s) => (s.kind === "masked" ? "[•••]" : s.text)).join("");
+                const plain = plainInlineText(row.cells[ci] || "", model.sanitize);
                 return wrapPlainLines(mCtx, plain, Math.max(40, colW - 16), `400 11.5px ${pal.bodyFont}`);
               });
               const maxLines = Math.max(1, ...cellWrapped.map((c) => c.length));
@@ -1652,7 +1934,7 @@
             });
             let totalH = headH;
             for (const r of bodyRows) totalH += r.h;
-            ops.push({ kind: "table", rid: b.rid, y, headers: b.headers, colW, headH, rows: bodyRows, h: totalH });
+            ops.push({ kind: "table", rid: b.rid, y, headers: headWrapped, colW, headH, rows: bodyRows, h: totalH });
             y += totalH + 14;
           }
         }
@@ -1663,7 +1945,7 @@
 
     if (model.showStamp) {
       ops.push({ kind: "colophon", y: y + 6 });
-      y += 94;
+      y += 102;
     }
 
     const cardH = y + 24;
@@ -1831,6 +2113,36 @@
           ctx.fillStyle = pal.line2;
           ctx.fillRect(x0, oy - 11, 2.5, op.h);
           paintInlineLines(ctx, op.lines, x0 + 13, oy + 2, op.lh, 13, pal.fg2, pal, false, 400);
+        }
+      } else if (op.kind === "callout") {
+        if (redacted.has(op.rid)) {
+          drawRedactedBlockCanvas(ctx, x0, oy - 12, innerW, op.h + 2, pal);
+        } else {
+          const ck = String(op.calloutKind || "NOTE").toUpperCase();
+          const barColor = ck === "CAUTION" ? pal.danger
+            : (ck === "TIP" ? pal.ok
+              : (ck === "WARNING" ? pal.accent : pal.fg2));
+          roundRectPath(ctx, x0, oy - 10, innerW, op.h, 8);
+          ctx.fillStyle = pal.bg2;
+          ctx.fill();
+          ctx.save();
+          roundRectPath(ctx, x0, oy - 10, innerW, op.h, 8);
+          ctx.clip();
+          ctx.fillStyle = barColor;
+          ctx.fillRect(x0, oy - 10, 3, op.h);
+          ctx.restore();
+          roundRectPath(ctx, x0, oy - 10, innerW, op.h, 8);
+          ctx.strokeStyle = pal.line;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.textAlign = "left";
+          ctx.textBaseline = "alphabetic";
+          ctx.font = `600 11.5px ${pal.bodyFont}`;
+          ctx.fillStyle = barColor;
+          ctx.fillText(op.headTxt, x0 + 14, oy + 8);
+          if (op.lines.length) {
+            paintInlineLines(ctx, op.lines, x0 + 14, oy + 28, op.lh, 12.5, pal.fg2, pal, false, 400);
+          }
         }
       } else if (op.kind === "chip") {
         if (redacted.has(op.rid)) {
@@ -2008,9 +2320,10 @@
 
         ctx.font = `600 11.5px ${pal.bodyFont}`;
         ctx.fillStyle = pal.fg2;
-        op.headers.forEach((h, ci) => {
-          const t = h.length > 22 ? h.slice(0, 22) + "…" : h;
-          ctx.fillText(t, x0 + ci * op.colW + 10, oy + 11);
+        op.headers.forEach((hLines, ci) => {
+          hLines.forEach((ln, li) => {
+            ctx.fillText(ln, x0 + ci * op.colW + 10, oy + 10 + li * 16);
+          });
         });
         let ry = oy - 8 + op.headH;
         for (const row of op.rows) {
@@ -2032,33 +2345,50 @@
       } else if (op.kind === "colophon") {
         ctx.strokeStyle = pal.line;
         ctx.beginPath(); ctx.moveTo(x0, oy); ctx.lineTo(x0 + innerW, oy); ctx.stroke();
-        const cy = oy + 16;
+        const qrSize = 68;
+        const qrGap = 12;
+        const qrX = x0 + innerW - qrSize;
+        const qrY = oy + 14;
+        const textRight = qrX - qrGap;
+        const emblemSize = 30;
+        const cy = qrY + Math.round((qrSize - emblemSize) / 2);
 
-        roundRectPath(ctx, x0, cy, 34, 34, 8);
+        roundRectPath(ctx, x0, cy, emblemSize, emblemSize, 8);
         ctx.fillStyle = pal.bg2;
         ctx.fill();
         ctx.strokeStyle = pal.line2;
         ctx.stroke();
-        drawCollieMarkCanvas(ctx, x0 + 5, cy + 5, 24, pal.fg);
+        drawCollieMarkCanvas(ctx, x0 + 4, cy + 4, 22, pal.fg);
 
-        ctx.textAlign = "left";
+        drawQrCanvas(ctx, qrX, qrY, qrSize, REPO_URL, pal, layout.scale);
+
         ctx.textBaseline = "alphabetic";
-        ctx.font = `600 12.5px ${pal.bodyFont}`;
-        ctx.fillStyle = pal.fg;
-        ctx.fillText(tr("share.brandTitle", "Collie · 你的个人 Super Agent"), x0 + 44, cy + 16);
-        ctx.font = `400 11px ${pal.bodyFont}`;
-        ctx.fillStyle = pal.fg3;
-        ctx.fillText(tr("share.brandSub", "开源 · 本地优先"), x0 + 44, cy + 33);
-
-        drawQrCanvas(ctx, x0 + innerW - 56, cy - 6, 56, REPO_URL, pal);
         ctx.textAlign = "right";
-        ctx.font = `500 11px ${pal.monoFont}`;
+        ctx.font = `500 10px ${pal.monoFont}`;
         ctx.fillStyle = pal.fg2;
-        ctx.fillText(REPO_DISPLAY, x0 + innerW - 66, cy + 16);
+        const urlW = measureTextWidth(ctx, REPO_DISPLAY);
+        ctx.fillText(REPO_DISPLAY, textRight, cy + 13);
+        ctx.font = `400 10px ${pal.bodyFont}`;
+        ctx.fillStyle = pal.fg3;
+        const hintStr = tr("share.brandUrlHint", "扫码查看开源项目");
+        const hintW = measureTextWidth(ctx, hintStr);
+        ctx.fillText(hintStr, textRight, cy + 28);
+
+        const leftX = x0 + emblemSize + 10;
+        const maxLeftW = Math.max(120, textRight - Math.max(urlW, hintW) - 16 - leftX);
+        const brandTitle = tr("share.brandTitle", "Collie · 你的个人 Super Agent");
+        let titleFs = 12;
+        ctx.font = `600 ${titleFs}px ${pal.bodyFont}`;
+        while (titleFs > 10 && measureTextWidth(ctx, brandTitle) > maxLeftW) {
+          titleFs -= 0.5;
+          ctx.font = `600 ${titleFs}px ${pal.bodyFont}`;
+        }
+        ctx.textAlign = "left";
+        ctx.fillStyle = pal.fg;
+        ctx.fillText(brandTitle, leftX, cy + 13);
         ctx.font = `400 10.5px ${pal.bodyFont}`;
         ctx.fillStyle = pal.fg3;
-        ctx.fillText(tr("share.brandUrlHint", "扫码查看开源项目"), x0 + innerW - 66, cy + 33);
-        ctx.textAlign = "left";
+        ctx.fillText(tr("share.brandSub", "开源 · 本地优先"), leftX, cy + 28);
       }
     }
 
@@ -2331,11 +2661,19 @@
     const modal = getModal();
     if (!modal || !state.bundle) return;
 
+    if (state.contextMode === "with-q" && state.bundle.withQIds.length < 2) {
+      state.contextMode = "reply-only";
+    }
+
     $$("[data-sc-ctx]", modal).forEach((b) => {
       const mode = b.dataset.scCtx;
       const disabled = (mode === "with-q" && state.bundle.withQIds.length < 2)
         || (mode === "multi" && state.bundle.candidates.length < 2);
       b.disabled = disabled;
+      if (mode === "with-q") {
+        if (disabled) b.setAttribute("title", tr("share.ctxWithQEmpty", "当前消息无关联提问"));
+        else b.removeAttribute("title");
+      }
       const active = mode === state.contextMode;
       b.classList.toggle("is-active", active);
       b.setAttribute("aria-pressed", String(active));

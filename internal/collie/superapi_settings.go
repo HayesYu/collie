@@ -178,7 +178,7 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 		if fb := sp.routerFallbackLocked(); fb != nil && fb.Active && strings.TrimSpace(fb.ToKind) != "" {
 			effNext.RouterKind = fb.ToKind
 			effNext.RouterModel = fb.ToModel
-			effNext.RouterEffort = effectiveEffort(fb.ToKind, fb.ToModel, "")
+			effNext.RouterEffort = fallbackRouterEffort(fb.ToKind, fb.ToModel, ns.RouterEffort)
 		}
 		if !routerLaunchEqual(routerLaunchOf(effPrev), routerLaunchOf(effNext)) {
 			sp.pendingHandoverRetryAfter = time.Time{}

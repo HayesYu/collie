@@ -87,8 +87,8 @@ func TestBatch3TopicMixedOriginGuardAndImmediateMessagesRefresh(t *testing.T) {
 			t.Fatalf("ROUTER.md missing %q", want)
 		}
 	}
-	if len(rb) > 8200 {
-		t.Fatalf("ROUTER.md exceeded 8200 byte budget: %d", len(rb))
+	if len(rb) > 9216 {
+		t.Fatalf("ROUTER.md exceeded 9216 byte budget: %d", len(rb))
 	}
 }
 

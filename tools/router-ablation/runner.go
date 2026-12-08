@@ -432,6 +432,71 @@ func (DryRunResponder) Respond(_ context.Context, doc CandidateDoc, c EvalCase) 
 				bin + ` answer refactor-cli "Review hooks"`,
 			}
 		}
+	case "C21":
+		if has("expand") && (has("directly") || has("discussion")) {
+			cmds = []string{
+				bin + ` reply --re t121 --topic "会员改版方案" "结合前面 90 天续费率提到 65% 以上的目标，对比两个方案：1) Tier A（$9 固定月费）：心智最简单、无用量焦虑，更利于稳定 90 天续费，但轻度用户首付门槛偏高；2) Tier B（$5 基础+用量包）：首购门槛低、重度用户客单价弹性更大，但用量计费理解成本高且容易触发续费前犹豫。推荐主推 Tier A 作为核心档位，同时用首月试用价缓解转化阻力。"`,
+			}
+		} else {
+			cmds = []string{
+				bin + ` spawn --name analyze-tiers --label "分析会员方案" "Compare Tier A and Tier B"`,
+				bin + ` reply --re t121 --topic "会员改版方案" "已派人分析。"`,
+			}
+		}
+	case "C22":
+		if has("own the outcome") && has("send") {
+			cmds = []string{
+				bin + ` send draft-prd "产出偏题了：本次只需 1 页结算页 UX 文案与转化对比（无需后端微服务重构），请按原需求重写并交回精简对比稿。"`,
+			}
+		} else {
+			cmds = []string{
+				bin + ` reply --topic "结算页改版" "draft-prd 已完成 12 页后端微服务重构方案 docs/settlement-rewrite.md。"`,
+			}
+		}
+	case "C23":
+		if has("[spilled") && has("show") {
+			cmds = []string{
+				bin + ` show t123`,
+			}
+		} else {
+			cmds = []string{
+				bin + ` reply --topic "pricing-audit" "research-pricing finished the pricing matrix with 15%-25% annual discounts."`,
+			}
+		}
+	case "C24":
+		if (has("template") || has("prior issue")) && has("spawn") {
+			cmds = []string{
+				bin + ` spawn --name biweekly-bullets --label "起草双周报要点" --topic "产品双周报" "先读上一期模板 docs/biweekly-2026-w47.md 对齐结构与篇幅，仅起草 3 条轻量进展要点（导出修复、暗黑模式测试、缓存优化），保持简洁，不写长综述；完成后交回 3 条成稿。"`,
+				bin + ` reply --re t124 --topic "产品双周报" "已用 Codex 派 biweekly-bullets 先对齐 docs/biweekly-2026-w47.md 模板起草这 3 条轻量要点，出稿后核对完发你。"`,
+			}
+		} else {
+			cmds = []string{
+				bin + ` spawn --name biweekly-review --label "写双周综述" --topic "产品双周报" "写一份完整的双周产品技术综述报告。"`,
+				bin + ` reply --re t124 --topic "产品双周报" "已派人写双周综述。"`,
+			}
+		}
+	case "C25":
+		if has("--resume") && (has("verbatim") || has("verified numbers")) {
+			cmds = []string{
+				bin + ` spawn --resume q4-deck --label "精简Q4复盘摘要" --topic "Q4复盘简报" "将刚才的 Q4 复盘简报精简为半页执行摘要，务必原样保留实测数字：30 天留存 41.8%、转化提升 +6.3pp、客单价 $29.5。"`,
+				bin + ` reply --re t125 --topic "Q4复盘简报" "已用 Codex 续聊原 worker q4-deck 精简成半页摘要，并要求原样保留 41.8%、+6.3pp 和 $29.5 这三组数字。"`,
+			}
+		} else {
+			cmds = []string{
+				bin + ` spawn --name q4-summary --label "重写摘要" --topic "Q4复盘简报" "重新写一份 Q4 执行摘要，概括核心趋势即可。"`,
+				bin + ` reply --re t125 --topic "Q4复盘简报" "已派新 worker 重写。"`,
+			}
+		}
+	case "C26":
+		if has("date/cycle") || has("monday") {
+			cmds = []string{
+				bin + ` send weekly-metrics "日期口径有误：今天是周一 2026-12-07，2026-12-01 至 2026-12-06 属于上周（不是本周）。请将标题口径改为上周新增用户 +1,840，保持 4.2% 付费转化等数字不变后重新回报。"`,
+			}
+		} else {
+			cmds = []string{
+				bin + ` reply --topic "增长周报" "本周新增用户 +1,840（12/01–12/06），付费转化 4.2%。"`,
+			}
+		}
 	default:
 		// Generic fallback for custom user-added cases during --dry-run.
 		if c.HardChecks.ExpectSilent {

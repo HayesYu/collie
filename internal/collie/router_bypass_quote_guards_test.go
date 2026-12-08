@@ -392,7 +392,7 @@ func TestLiveProcessBypassAndModelSelfHeal(t *testing.T) {
 	mu.Lock()
 	rArgs := append([]string(nil), startedByName[routerName]...)
 	mu.Unlock()
-	for _, want := range []string{"--conversation", "sess-router-1", "--model", "gemini-4-neon-medium", "--dangerously-skip-permissions", "--add-dir", "--settings"} {
+	for _, want := range []string{"--conversation", "sess-router-1", "--model", "gemini-4-neon-medium", "--dangerously-skip-permissions"} {
 		if !slices.Contains(rArgs, want) {
 			t.Fatalf("router bypass self-heal args = %v, missing %q", rArgs, want)
 		}
@@ -411,20 +411,33 @@ func TestRouterThreeGuardrailsAndDreamIsolation(t *testing.T) {
 	sp.st.Settings.AskPermissions = false
 	sp.mu.Unlock()
 
+	// Seed obsolete engine-layer hard-lock files from earlier builds to verify
+	// writeRouterFiles cleans them up automatically on upgrade.
+	if err := os.MkdirAll(filepath.Join(sp.routerDir(), ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyAgyPath := filepath.Join(sp.routerDir(), legacyRouterAgySettingsFile)
+	legacyClaudeGuardPath := filepath.Join(sp.routerDir(), legacyRouterClaudeGuardRelPath)
+	if err := os.WriteFile(legacyAgyPath, []byte(`{"allowNonWorkspaceAccess":false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyClaudeGuardPath, []byte(`{"permissions":{"deny":["Bash(git:*)"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := sp.writeRouterFiles(); err != nil {
 		t.Fatalf("writeRouterFiles: %v", err)
 	}
 
-	// 1. ROUTER.md tightened role boundary & read-only worker delegation.
+	// 1. ROUTER.md positive project-lead delegation boundary & restored high-leverage guidance.
 	docBytes, err := os.ReadFile(filepath.Join(sp.routerDir(), "ROUTER.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	doc := string(docBytes)
-	if len(docBytes) > 8600 {
-		t.Fatalf("ROUTER.md size with absolute bin = %d > 8600", len(docBytes))
+	if len(docBytes) > 9600 {
+		t.Fatalf("ROUTER.md size with absolute bin = %d > 9600", len(docBytes))
 	}
-	// Also verify default short-bin ROUTER.md stays within the slimmed 8200B budget.
+	// Also verify default short-bin ROUTER.md stays compact (<= 9 KB budget).
 	sp.bin = "collie"
 	if err := sp.writeRouterFiles(); err != nil {
 		t.Fatalf("writeRouterFiles short bin: %v", err)
@@ -433,26 +446,38 @@ func TestRouterThreeGuardrailsAndDreamIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(shortDocBytes) > 8200 {
-		t.Fatalf("ROUTER.md size with default bin = %d > 8200", len(shortDocBytes))
+	if len(shortDocBytes) > 9216 {
+		t.Fatalf("ROUTER.md size with default bin = %d > 9216", len(shortDocBytes))
 	}
 	sp.bin = "/usr/local/bin/collie"
 	if err := sp.writeRouterFiles(); err != nil {
 		t.Fatalf("writeRouterFiles restore bin: %v", err)
 	}
 	for _, want := range []string{
-		"Delegate coding, source/log checks, and builds to workers; read only `memory/` and uploads yourself to triage, brief, and route.",
-		"gather facts via a read-only worker for a clear pick",
-		"handling only routing and `memory/` yourself",
+		"You own the outcome",
+		"delegate coding, heavy repo dives, builds, and long research to workers",
+		"read docs, gather context, review deliverables, or do light checks directly",
+		"gather facts directly or via a read-only worker for a clear pick",
 		"investigate via read-only worker",
 		"read-only check",
+		"[spilled; run ...]",
+		"spawn --resume WORKER",
+		"Expand on demand",
 	} {
 		if !strings.Contains(doc, want) {
-			t.Fatalf("ROUTER.md missing tightened guardrail %q", want)
+			t.Fatalf("ROUTER.md missing expected guidance %q", want)
+		}
+	}
+	for _, stale := range []string{
+		"read only `memory/` and uploads",
+		"handling only routing and `memory/` yourself",
+	} {
+		if strings.Contains(doc, stale) {
+			t.Fatalf("ROUTER.md must not contain rigid directory lock %q", stale)
 		}
 	}
 
-	// 2. Router .claude/settings.json omits dream-only unrestricted shell inspection while keeping memory/, uploads/, collie, herdr peek.
+	// 2. Router .claude/settings.json keeps collie CLI, memory/, uploads/, herdr peeks, and read-only lookups with zero deny locks.
 	claudeSettingsBytes, err := os.ReadFile(filepath.Join(sp.routerDir(), ".claude", "settings.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -460,69 +485,30 @@ func TestRouterThreeGuardrailsAndDreamIsolation(t *testing.T) {
 	var claudeSettings struct {
 		Permissions struct {
 			Allow []string `json:"allow"`
+			Deny  []string `json:"deny"`
 		} `json:"permissions"`
 	}
 	if err := json.Unmarshal(claudeSettingsBytes, &claudeSettings); err != nil {
 		t.Fatal(err)
 	}
-	for _, mustHave := range []string{"Bash(collie:*)", "Read(memory/**)", "Write(memory/**)", "Read(~/.collie/uploads/**)", "Bash(herdr agent read:*)"} {
+	for _, mustHave := range []string{"Bash(collie:*)", "Read(memory/**)", "Write(memory/**)", "Read(~/.collie/uploads/**)", "Bash(herdr agent read:*)", "Bash(cat:*)", "Bash(grep:*)"} {
 		if !slices.Contains(claudeSettings.Permissions.Allow, mustHave) {
 			t.Fatalf(".claude/settings.json missing %q (got %v)", mustHave, claudeSettings.Permissions.Allow)
 		}
 	}
-	for _, mustOmit := range []string{"Bash(grep:*)", "Bash(cat:*)", "Bash(find:*)", "Bash(df:*)", "Bash(git status:*)", "Bash(git worktree list:*)", "Bash(git branch:*)"} {
-		if slices.Contains(claudeSettings.Permissions.Allow, mustOmit) {
-			t.Fatalf(".claude/settings.json must not grant dream-only rule %q to router", mustOmit)
-		}
+	if len(claudeSettings.Permissions.Deny) != 0 {
+		t.Fatalf(".claude/settings.json must not write engine-layer deny locks: %v", claudeSettings.Permissions.Deny)
 	}
 
-	// 3. Engine-native session settings files for agy and claude routers.
-	agyBytes, err := os.ReadFile(sp.routerAgySettingsPath())
-	if err != nil {
-		t.Fatalf("missing .agy-router-settings.json: %v", err)
+	// 3. Legacy engine-layer hard-lock files are cleaned up on disk and never passed to routerArgsLocked.
+	if _, err := os.Stat(legacyAgyPath); !os.IsNotExist(err) {
+		t.Fatalf("legacy %s must be removed by writeRouterFiles, stat err=%v", legacyAgyPath, err)
 	}
-	var agyCfg struct {
-		AllowNonWorkspaceAccess bool `json:"allowNonWorkspaceAccess"`
-		EnableTerminalSandbox   bool `json:"enableTerminalSandbox"`
-		Permissions             struct {
-			Allow []string `json:"allow"`
-			Deny  []string `json:"deny"`
-		} `json:"permissions"`
-	}
-	if err := json.Unmarshal(agyBytes, &agyCfg); err != nil {
-		t.Fatal(err)
-	}
-	if agyCfg.AllowNonWorkspaceAccess || agyCfg.EnableTerminalSandbox {
-		t.Fatalf("agy router settings must disable non-workspace access and bwrap sandbox: %+v", agyCfg)
-	}
-	for _, want := range []string{"command(collie)", "command(/usr/local/bin/collie)", "command(herdr)", "read_file(" + filepath.Clean(sp.dir) + ")", "write_file(" + filepath.Clean(sp.routerDir()) + ")"} {
-		if !slices.Contains(agyCfg.Permissions.Allow, want) {
-			t.Fatalf(".agy-router-settings.json allow missing %q: %v", want, agyCfg.Permissions.Allow)
-		}
-	}
-	if !slices.Contains(agyCfg.Permissions.Deny, "command(git)") {
-		t.Fatalf(".agy-router-settings.json deny missing command(git): %v", agyCfg.Permissions.Deny)
+	if _, err := os.Stat(legacyClaudeGuardPath); !os.IsNotExist(err) {
+		t.Fatalf("legacy %s must be removed by writeRouterFiles, stat err=%v", legacyClaudeGuardPath, err)
 	}
 
-	claudeGuardBytes, err := os.ReadFile(sp.routerClaudeGuardPath())
-	if err != nil {
-		t.Fatalf("missing .claude/router-guard.json: %v", err)
-	}
-	var claudeGuard struct {
-		Permissions struct {
-			Deny []string `json:"deny"`
-		} `json:"permissions"`
-	}
-	if err := json.Unmarshal(claudeGuardBytes, &claudeGuard); err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{"NotebookEdit", "Bash(git:*)"} {
-		if !slices.Contains(claudeGuard.Permissions.Deny, want) {
-			t.Fatalf(".claude/router-guard.json deny missing %q: %v", want, claudeGuard.Permissions.Deny)
-		}
-	}
-
-	// 4. Router args include guard settings, while dreamArgsLocked does NOT inherit router guard denies.
+	// 4. Consistent launch args across engines: no --settings/--add-dir hard-lock overlays on router or dream.
 	sp.mu.Lock()
 	agyRouterArgs := sp.routerArgsLocked()
 	agyDreamArgs := sp.dreamArgsLocked()
@@ -531,17 +517,15 @@ func TestRouterThreeGuardrailsAndDreamIsolation(t *testing.T) {
 	claudeDreamArgs := sp.dreamArgsLocked()
 	sp.mu.Unlock()
 
-	if !slices.Contains(agyRouterArgs, "--settings") || !slices.Contains(agyRouterArgs, sp.routerAgySettingsPath()) || !slices.Contains(agyRouterArgs, "--add-dir") {
-		t.Fatalf("agy routerArgsLocked missing guard flags: %v", agyRouterArgs)
-	}
-	if slices.Contains(agyDreamArgs, sp.routerAgySettingsPath()) {
-		t.Fatalf("agy dreamArgsLocked must not inherit router guard settings: %v", agyDreamArgs)
-	}
-	if !slices.Contains(claudeRouterArgs, "--settings") || !slices.Contains(claudeRouterArgs, sp.routerClaudeGuardPath()) || !slices.Contains(claudeRouterArgs, "--add-dir") {
-		t.Fatalf("claude routerArgsLocked missing guard flags: %v", claudeRouterArgs)
-	}
-	if slices.Contains(claudeDreamArgs, sp.routerClaudeGuardPath()) {
-		t.Fatalf("claude dreamArgsLocked must not inherit router guard settings: %v", claudeDreamArgs)
+	for name, args := range map[string][]string{
+		"agyRouterArgs":    agyRouterArgs,
+		"agyDreamArgs":     agyDreamArgs,
+		"claudeRouterArgs": claudeRouterArgs,
+		"claudeDreamArgs":  claudeDreamArgs,
+	} {
+		if slices.Contains(args, "--settings") || slices.Contains(args, "--add-dir") {
+			t.Fatalf("%s must not inject engine-layer hard-lock --settings/--add-dir flags: %v", name, args)
+		}
 	}
 	if joined := strings.Join(claudeDreamArgs, " "); !strings.Contains(joined, "--allowedTools") || !strings.Contains(joined, "Bash(git status:*)") || !strings.Contains(joined, "Bash(df:*)") {
 		t.Fatalf("claude dreamArgsLocked must retain memoryRules read-only inventory: %v", claudeDreamArgs)

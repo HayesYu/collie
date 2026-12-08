@@ -70,7 +70,7 @@ func TestWorkerEventTopicPassthroughAndZeroBreakage(t *testing.T) {
 	watchdogTrig := sp.ingestLocked("system", mainThread, "watchdog",
 		"watchdog: worker wk-topic has shown no visible progress for 10 min while 'working'. Inspect with `collie show wk-topic`.", "", "", "wk-topic")
 	spilledTrig := sp.ingestLocked("worker", mainThread, "wk-topic",
-		"report from wk-topic:\n"+strings.Repeat("详细排查日志输出记录，", 100), "", "", "wk-topic")
+		"report from wk-topic:\n"+strings.Repeat("详细排查日志输出记录，", 300), "", "", "wk-topic")
 	// Worker-directed brief must NOT inherit worker topic on the inbound worker prompt.
 	workerBriefTrig := sp.ingestLocked("system", mainThread, routerName, "Do task body", "", "wk-topic", "wk-topic")
 	sp.mu.Unlock()
@@ -451,8 +451,8 @@ func TestRouterDocTopicAggregationGuidance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ROUTER.md: %v", err)
 	}
-	if len(rb) > 8200 {
-		t.Fatalf("ROUTER.md exceeded 8200 byte budget: %d", len(rb))
+	if len(rb) > 9216 {
+		t.Fatalf("ROUTER.md exceeded 9216 byte budget: %d", len(rb))
 	}
 	doc := string(rb)
 	for _, want := range []string{

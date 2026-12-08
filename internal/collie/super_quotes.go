@@ -552,7 +552,7 @@ func (sp *Super) quoteLocked(id string) *Quote {
 			return &Quote{
 				Entry:         e.ID,
 				Who:           "Collie",
-				Text:          clip(e.Text, 600),
+				Text:          clipQuoteRunes(e.Text, replyToQuoteClipRunes),
 				SourceLabel:   sm.Label,
 				SourceURL:     sm.URL,
 				SourceHandoff: sm.Handoff,
@@ -920,6 +920,20 @@ func (sp *Super) autoExternalSourceQuoteLocked(now time.Time, replyTopic string)
 	}
 }
 
+const (
+	// replyToQuoteClipRunes bounds the quoted earlier message text attached to a
+	// reply-to prompt (in runes, not bytes) so multi-turn CJK/English discussions
+	// retain enough context.
+	replyToQuoteClipRunes = 800
+	// silentPickTargetClipRunes bounds the referenced Collie card text (in runes)
+	// in a silent option-pick trigger envelope.
+	silentPickTargetClipRunes = 500
+)
+
+func clipQuoteRunes(s string, maxRunes int) string {
+	return clipRunesPreserveLines(strings.TrimSpace(s), maxRunes)
+}
+
 // collieQuoteLocked is a message of Collie's you answer, as a Quote.
 func (sp *Super) collieQuoteLocked(id string) *Quote {
 	if id == "" {
@@ -931,7 +945,7 @@ func (sp *Super) collieQuoteLocked(id string) *Quote {
 			return &Quote{
 				Entry:         e.ID,
 				Who:           "Collie",
-				Text:          clip(e.Text, 600),
+				Text:          clipQuoteRunes(e.Text, replyToQuoteClipRunes),
 				SourceLabel:   sm.Label,
 				SourceURL:     sm.URL,
 				SourceHandoff: sm.Handoff,
@@ -957,7 +971,7 @@ func (sp *Super) collieQuoteLocked(id string) *Quote {
 			return &Quote{
 				Entry:         e.ID,
 				Who:           "Collie",
-				Text:          clip(e.Text, 600),
+				Text:          clipQuoteRunes(e.Text, replyToQuoteClipRunes),
 				SourceLabel:   sm.Label,
 				SourceURL:     sm.URL,
 				SourceHandoff: sm.Handoff,
@@ -985,7 +999,7 @@ func (sp *Super) sayQuoteLocked(id string) *Quote {
 		return &Quote{
 			Entry:         e.ID,
 			Who:           "Collie",
-			Text:          clip(e.Text, 600),
+			Text:          clipQuoteRunes(e.Text, replyToQuoteClipRunes),
 			SourceLabel:   sm.Label,
 			SourceURL:     sm.URL,
 			SourceHandoff: sm.Handoff,

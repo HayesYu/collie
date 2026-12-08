@@ -249,9 +249,9 @@ func TestWriteRouterFilesInjectsPermissionsDefaultsAndOpenSourceClean(t *testing
 			t.Fatalf("ROUTER.md must not contain leftover %q", bad)
 		}
 	}
-	// Size guard: rendered ROUTER.md stays within the slimmed ~7–8 KB budget.
-	if len(b) > 8600 {
-		t.Fatalf("ROUTER.md size = %d bytes, expected <= 8600 bytes after slimming", len(b))
+	// Size guard: rendered ROUTER.md stays within the compact ~9 KB budget.
+	if len(b) > 9600 {
+		t.Fatalf("ROUTER.md size = %d bytes, expected <= 9600 bytes", len(b))
 	}
 
 	// 2. AskPermissions=true updates ROUTER.md permissions mode to ask-before-tool.
@@ -425,8 +425,8 @@ func TestRouterDocThinRoutingPositiveGuidance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(b) > 8200 {
-		t.Fatalf("ROUTER.md exceeded 8200 byte budget: %d", len(b))
+	if len(b) > 9216 {
+		t.Fatalf("ROUTER.md exceeded 9216 byte budget: %d", len(b))
 	}
 	doc := string(b)
 	for _, want := range []string{

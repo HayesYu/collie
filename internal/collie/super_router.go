@@ -979,14 +979,12 @@ func (sp *Super) writeRouterFiles() error {
 		}
 	}
 	sp.routerDocChanged(dir, docBytes)
-	if err := sp.writeRouterGuardFiles(dir); err != nil {
-		log.Printf("router guard files: %v", err)
-	}
-	// Claude Code asks before every shell command; the router's whole job is
-	// running the collie CLI and keeping memory/, so allow strictly that
-	// (dream-only unrestricted shell inspection lives in memoryRules/dreamArgsLocked).
+	cleanupLegacyRouterGuardFiles(dir)
+	// Claude Code asks before every shell command when AskPermissions is enabled;
+	// pre-allow collie CLI, memory/ housekeeping, and read-only peeks without
+	// adding artificial deny hard-locks that diverge from other router engines.
 	perms, _ := json.MarshalIndent(map[string]any{"permissions": map[string]any{
-		"allow": collieAllow(sp.bin, append(routerMemoryRules(dir),
+		"allow": collieAllow(sp.bin, append(memoryRules(dir),
 			// Read-only peeks at a worker's terminal.
 			"Bash(herdr agent read:*)", "Bash(herdr agent list:*)", "Bash(herdr agent get:*)", "Bash(herdr pane read:*)")...),
 	}}, "", "  ")
@@ -999,8 +997,8 @@ func (sp *Super) writeRouterFiles() error {
 }
 
 const (
-	routerAgySettingsFile    = ".agy-router-settings.json"
-	routerClaudeGuardRelPath = ".claude/router-guard.json"
+	legacyRouterAgySettingsFile    = ".agy-router-settings.json"
+	legacyRouterClaudeGuardRelPath = ".claude/router-guard.json"
 )
 
 func dedupCleanPaths(paths ...string) []string {
@@ -1027,77 +1025,18 @@ func dedupCleanPaths(paths ...string) []string {
 	return out
 }
 
-func (sp *Super) routerAgySettingsPath() string {
-	if sp == nil || sp.dir == "" {
-		return ""
+// cleanupLegacyRouterGuardFiles removes obsolete engine-layer router hard-lock
+// files written by earlier builds so upgraded installations never stay pinned
+// to stale path/tool restrictions.
+func cleanupLegacyRouterGuardFiles(dir string) {
+	if strings.TrimSpace(dir) == "" {
+		return
 	}
-	return filepath.Join(sp.routerDir(), routerAgySettingsFile)
-}
-
-func (sp *Super) routerClaudeGuardPath() string {
-	if sp == nil || sp.dir == "" {
-		return ""
+	for _, rel := range []string{legacyRouterAgySettingsFile, legacyRouterClaudeGuardRelPath} {
+		if err := os.Remove(filepath.Join(dir, rel)); err != nil && !os.IsNotExist(err) {
+			log.Printf("remove legacy router guard file %s: %v", rel, err)
+		}
 	}
-	return filepath.Join(sp.routerDir(), routerClaudeGuardRelPath)
-}
-
-// agyRouterSettings builds session-scoped Antigravity CLI settings for the
-// router: non-workspace access is confined to ~/.collie (router/, uploads/,
-// token/addr via --add-dir and read_file/write_file grants), terminal bwrap
-// sandbox is disabled so collie CLI always reads ~/.collie/token cleanly, and
-// direct git execution is denied so coding/repo inspection stays on workers.
-func agyRouterSettings(collieRoot, routerDir, bin string) map[string]any {
-	allow := []string{"command(collie)"}
-	if b := strings.TrimSpace(bin); b != "" && b != "collie" {
-		allow = append(allow, "command("+b+")")
-	}
-	allow = append(allow, "command(herdr)")
-	for _, p := range dedupCleanPaths(collieRoot) {
-		allow = append(allow, "read_file("+p+")")
-	}
-	for _, p := range dedupCleanPaths(routerDir) {
-		allow = append(allow, "write_file("+p+")")
-	}
-	return map[string]any{
-		"allowNonWorkspaceAccess": false,
-		"enableTerminalSandbox":   false,
-		"permissions": map[string]any{
-			"allow": allow,
-			"deny":  []string{"command(git)"},
-		},
-	}
-}
-
-// claudeRouterGuardSettings builds a router-only Claude Code --settings overlay
-// (never loaded by unattended dream runs) that denies direct git and notebook
-// editing while leaving memory/, uploads/, collie CLI, and herdr peeks intact.
-func claudeRouterGuardSettings() map[string]any {
-	return map[string]any{
-		"permissions": map[string]any{
-			"deny": []string{"NotebookEdit", "Bash(git:*)"},
-		},
-	}
-}
-
-func (sp *Super) writeRouterGuardFiles(dir string) error {
-	if sp == nil || sp.dir == "" || dir == "" {
-		return nil
-	}
-	agyCfg, err := json.MarshalIndent(agyRouterSettings(sp.dir, dir, sp.bin), "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(dir, routerAgySettingsFile), agyCfg, 0o600); err != nil {
-		return err
-	}
-	claudeCfg, err := json.MarshalIndent(claudeRouterGuardSettings(), "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Join(dir, ".claude"), 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dir, routerClaudeGuardRelPath), claudeCfg, 0o600)
 }
 
 // agentHardNonQuotaErrPattern matches explicit CLI/API/auth/region/gRPC/HTTP
@@ -1881,10 +1820,10 @@ func collieAllow(bin string, extra ...string) []string {
 	return append(rules, extra...)
 }
 
-// routerBaseArgsLocked builds the router's base launch flags (extra args +
-// model/effort + bypass) without router-only tool/directory guardrails so
-// unattended dream sessions can inherit the base launch config cleanly.
-func (sp *Super) routerBaseArgsLocked() []string {
+// routerArgsLocked: the extra launch flags plus the chosen model, effort, and
+// bypass flag. All router engines share the same clean launch model without
+// engine-layer tool/directory hard-locks.
+func (sp *Super) routerArgsLocked() []string {
 	st := sp.effectiveRouterSettingsLocked()
 	if sp.s != nil {
 		if p := sp.s.localStandalonePlugin(st.RouterKind); p != nil {
@@ -1894,62 +1833,6 @@ func (sp *Super) routerBaseArgsLocked() []string {
 	}
 	args := append(append([]string{}, st.RouterArgs...), modelArgs(st.RouterKind, st.RouterModel, st.RouterEffort)...)
 	return withBypass(args, st.RouterKind, st.AskPermissions)
-}
-
-func argsHaveFlag(args []string, flag string) bool {
-	prefix := flag + "="
-	for _, a := range args {
-		if a == flag || strings.HasPrefix(a, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-// routerGuardArgsLocked appends lightweight, engine-native tool/directory
-// guardrails for the router session itself (never applied to dream or workers).
-func (sp *Super) routerGuardArgsLocked(kind string, existing []string) []string {
-	if sp == nil || sp.dir == "" {
-		return nil
-	}
-	canon := kinds[strings.ToLower(strings.TrimSpace(kind))]
-	switch canon {
-	case "agy":
-		var out []string
-		for _, p := range dedupCleanPaths(sp.dir) {
-			out = append(out, "--add-dir", p)
-		}
-		if !argsHaveFlag(existing, "--settings") {
-			if p := sp.routerAgySettingsPath(); p != "" {
-				out = append(out, "--settings", p)
-			}
-		}
-		return out
-	case "claude":
-		var out []string
-		for _, p := range dedupCleanPaths(sp.dir) {
-			out = append(out, "--add-dir", p)
-		}
-		if !argsHaveFlag(existing, "--settings") {
-			if p := sp.routerClaudeGuardPath(); p != "" {
-				out = append(out, "--settings", p)
-			}
-		}
-		return out
-	default:
-		return nil
-	}
-}
-
-// routerArgsLocked: the extra launch flags plus the chosen model, effort,
-// bypass flag, and engine-native router tool/directory guardrails.
-func (sp *Super) routerArgsLocked() []string {
-	st := sp.effectiveRouterSettingsLocked()
-	args := sp.routerBaseArgsLocked()
-	if sp.s != nil && sp.s.localStandalonePlugin(st.RouterKind) != nil {
-		return args
-	}
-	return append(args, sp.routerGuardArgsLocked(st.RouterKind, args)...)
 }
 
 // relaunchRouterWithFlags losslessly relaunches a live router pane whose

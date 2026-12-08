@@ -321,7 +321,11 @@ func (sp *Super) applyRouterEngineSwitch(webKind, rawModel, rawEffort string, no
 		effort = ""
 	}
 	ns.RouterModel = model
-	ns.RouterEffort = effectiveEffort(webKind, model, effort)
+	if effort == "" {
+		ns.RouterEffort = fallbackRouterEffort(webKind, model, prev.RouterEffort)
+	} else {
+		ns.RouterEffort = effectiveEffort(webKind, model, effort)
+	}
 	// Keep the launch-snapshot bookkeeping in sync with superSaveSettings so
 	// router.pending is accurate for a pre-upgrade running router.
 	if sp.routerLaunchLocked() == nil && !routerLaunchEqual(routerLaunchOf(effPrev), routerLaunchOf(ns)) {

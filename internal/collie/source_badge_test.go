@@ -711,8 +711,8 @@ func TestSourceContextAndNativeSchemeAPI(t *testing.T) {
 		t.Fatalf("Show(%s) missing Quoted context (ok=%v):\n%s", sayCtx.Trigger, ok, shownCtx)
 	}
 
-	// Oversized user message (>700 runes) paired with source_context still preserves Quoted context and spills only the long user body.
-	bigMsg := "正文开头：" + strings.Repeat("详细需求", 220) + "正文结尾"
+	// Oversized user message (>routerInlineDeliverSpillRunes) paired with source_context still preserves Quoted context and spills only the long user body.
+	bigMsg := "正文开头：" + strings.Repeat("详细需求", 750) + "正文结尾"
 	code, raw = call("POST", "/api/super/say", map[string]any{
 		"text":           bigMsg,
 		"source_context": "Alice: background context line",

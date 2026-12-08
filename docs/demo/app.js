@@ -19539,18 +19539,20 @@
     return "";
   }
 
-  function buildSuperQuoteInfo(q, k, idx, tr, trTh, allEntries, threadInfo, knownThreadInfo) {
+  function buildSuperQuoteInfo(q, k, idx, tr, trTh, allEntries, threadInfo, knownThreadInfo, opts = null) {
+    const synthesizedTopic = !!opts?.synthesizedTopic;
     const targetId = q.entry || (q.worker ? findWorkerEventBeforeEntry(allEntries, q.worker, idx) : "");
-    const isWorkerQuote = !!(q.worker || threadInfo.workerReportOf?.has(k) || knownThreadInfo.workerReportOf?.has(k)
+    const isWorkerQuote = !synthesizedTopic && !!(q.worker || threadInfo.workerReportOf?.has(k) || knownThreadInfo.workerReportOf?.has(k)
       || (targetId && (threadInfo.byId.get(targetId)?.role === "event" || knownThreadInfo.byId.get(targetId)?.role === "event")));
-    const openRoot = !isWorkerQuote && trTh && trTh.totalCount >= 2 ? tr : "";
-    const topicTitle = openRoot ? (trTh.title || "").trim() : "";
+    const openRoot = !isWorkerQuote && trTh && (trTh.totalCount >= 2 || (synthesizedTopic && !!trTh.topic)) ? tr : "";
+    const topicTitle = openRoot ? (trTh.title || trTh.topic || "").trim() : "";
     const totalCount = openRoot ? trTh.totalCount : 0;
     const hasExplicitTopic = !!(openRoot && trTh.topic);
     return {
       q,
       targetId,
       isWorkerQuote,
+      synthesizedTopic,
       openRoot,
       topicTitle,
       totalCount,
@@ -19578,51 +19580,85 @@
       const sticky = k ? stickyRenderedQuotes.get(k) : null;
       if (!sticky || sticky.entrySig !== quoteEntrySig || !sticky.qi) return null;
       const prevQi = sticky.qi;
-      if (!prevQi.isWorkerQuote && effectiveTh && effectiveTh.totalCount >= 2) {
-        const nextQi = buildSuperQuoteInfo(prevQi.q, k, idx, effectiveTr, effectiveTh, allEntries, threadInfo, knownThreadInfo);
+      if (!prevQi.isWorkerQuote && effectiveTh && (effectiveTh.totalCount >= 2 || (prevQi.synthesizedTopic && effectiveTh.topic))) {
+        const nextQi = buildSuperQuoteInfo(prevQi.q, k, idx, effectiveTr, effectiveTh, allEntries, threadInfo, knownThreadInfo, {
+          synthesizedTopic: !!prevQi.synthesizedTopic,
+        });
         recordStickyQuote(k, quoteEntrySig, nextQi);
         return nextQi;
       }
       return prevQi;
     };
-    let q = e.re;
-    if (!q) {
-      const synTh = (trTh && trTh.topic && trTh.totalCount >= 2) ? trTh
-        : (knownTh && knownTh.topic && knownTh.totalCount >= 2) ? knownTh : null;
+    const synthesizeTopicQuote = ({ allowUntaggedMulti = false } = {}) => {
+      const eligible = (th) => !!(th && (th.topic || (allowUntaggedMulti && th.totalCount >= 2)));
+      const synTh = eligible(effectiveTh) ? effectiveTh
+        : eligible(trTh) ? trTh
+        : eligible(knownTh) ? knownTh : null;
       const synTr = synTh === knownTh ? knownTr : tr;
-      if (!synTh) return retainSticky();
+      if (!synTh) return null;
       const allowSep = afterTimeSep && e.role !== "user";
-      if (!allowSep && (lastTalkRoot === tr || (synTr && lastTalkRoot === synTr))) return retainSticky();
+      const sameTopic = !!(lastTalkRoot && (lastTalkRoot === tr || (synTr && lastTalkRoot === synTr)));
+      if (!allowSep && sameTopic) return null;
       let pos = synTh.list.indexOf(e);
       if (pos < 0 && k) pos = synTh.list.findIndex((x) => entryKey(x) === k);
       const prevInTh = pos > 0 ? synTh.list[pos - 1] : (pos === 0 && synTh.missingRoot ? synTh.missingRoot : null);
-      if (!prevInTh) return retainSticky();
+      if (!prevInTh) {
+        if (e.role !== "collie" || !synTh.topic || !lastTalkRoot || sameTopic) return null;
+        return { q: { entry: "", who: "", text: "" }, synTr, synTh };
+      }
       const prevKey = prevInTh.missing ? (prevInTh.id || "") : entryKey(prevInTh);
       const prevVisible = !!(prevKey && renderedVisibleKeys.has(prevKey));
-      if (!allowSep && prevVisible && ((prevKey === lastUser && !sinceUser) || (prevKey === lastCollie && !sinceCollie))) return retainSticky();
-      q = prevInTh.missing
+      if (!allowSep && prevVisible && ((prevKey === lastUser && !sinceUser) || (prevKey === lastCollie && !sinceCollie))) return null;
+      const sq = prevInTh.missing
         ? { entry: prevInTh.id || "", who: prevInTh.who || tx("collie.historyMsg", "历史消息"), text: String(prevInTh.text || "") }
         : {
             entry: prevInTh.id || prevKey,
             who: threadWhoLabel(prevInTh),
             text: threadEntryPlainText(prevInTh) || String(prevInTh.text || ""),
           };
+      return { q: sq, synTr, synTh };
+    };
+    let q = e.re;
+    let synthesizedTopic = false;
+    let quoteTr = effectiveTr || tr;
+    let quoteTh = effectiveTh || trTh;
+    if (!q) {
+      const syn = synthesizeTopicQuote();
+      if (!syn) return retainSticky();
+      q = syn.q;
+      quoteTr = syn.synTr || quoteTr;
+      quoteTh = syn.synTh || quoteTh;
+      synthesizedTopic = true;
     } else {
       const qEnt = q.entry ? (entryById.get(q.entry) || threadInfo.byId.get(q.entry) || knownThreadInfo.byId.get(q.entry)) : null;
-      // Suppress redundant raw worker-report top quote bars now that worker reports are hidden from main chat.
-      if (e.role === "collie" && qEnt && workerReportEvent(qEnt)) return null;
-      const targetVisible = !!(q.entry && renderedVisibleKeys.has(q.entry));
-      const workerTargetVisible = !!(!q.entry && q.worker && q.worker === lastEvent && lastEventId && renderedVisibleKeys.has(lastEventId));
-      if (targetVisible && e.role === "user" && q.entry && ((q.entry === lastCollie && !sinceCollie) || (q.entry === lastUser && !sinceUser))) return retainSticky();
-      if (!afterTimeSep) {
-        if (targetVisible && q.entry && q.entry === lastUser && !sinceUser) return retainSticky();
-        if (targetVisible && e.role === "collie" && q.entry && q.entry === lastUser && prev === "collie" && prevCollieInfo?.re?.entry === q.entry) return retainSticky();
-        if (targetVisible && q.entry && q.entry === lastCollie && !sinceCollie) return retainSticky();
-        if (targetVisible && q.entry && q.entry === lastEventId) return retainSticky();
-        if (workerTargetVisible) return retainSticky();
+      // Suppress redundant raw worker-report top quote bars now that worker reports are hidden from main chat,
+      // while falling back to a normal topic header when switching topics or after a time separator.
+      if (e.role === "collie" && qEnt && workerReportEvent(qEnt)) {
+        const syn = synthesizeTopicQuote({ allowUntaggedMulti: true });
+        if (!syn) return retainSticky();
+        q = syn.q;
+        quoteTr = syn.synTr || quoteTr;
+        quoteTh = syn.synTh || quoteTh;
+        synthesizedTopic = true;
+      } else {
+        const targetVisible = !!(q.entry && renderedVisibleKeys.has(q.entry));
+        const workerTargetVisible = !!(!q.entry && q.worker && q.worker === lastEvent && lastEventId && renderedVisibleKeys.has(lastEventId));
+        if (targetVisible && e.role === "user" && q.entry && ((q.entry === lastCollie && !sinceCollie) || (q.entry === lastUser && !sinceUser))) return retainSticky();
+        if (!afterTimeSep) {
+          if (targetVisible && q.entry && q.entry === lastUser && !sinceUser) return retainSticky();
+          if (targetVisible && e.role === "collie" && q.entry && q.entry === lastUser && prev === "collie" && prevCollieInfo?.re?.entry === q.entry) return retainSticky();
+          if (targetVisible && q.entry && q.entry === lastCollie && !sinceCollie) return retainSticky();
+          if (targetVisible && q.entry && q.entry === lastEventId) return retainSticky();
+          if (workerTargetVisible) return retainSticky();
+        }
       }
     }
-    const qi = buildSuperQuoteInfo(q, k, idx, effectiveTr || tr, effectiveTh || trTh, allEntries, threadInfo, knownThreadInfo);
+    const qi = buildSuperQuoteInfo(q, k, idx, quoteTr, quoteTh, allEntries, threadInfo, knownThreadInfo, {
+      synthesizedTopic,
+    });
+    if (!qi.openRoot && !qi.targetId && !qi.q?.worker && !(qi.q?.who || "").trim() && !plainLine(qi.q?.text || "")) {
+      return null;
+    }
     if (k) recordStickyQuote(k, quoteEntrySig, qi);
     return qi;
   }
@@ -19634,6 +19670,7 @@
     const snip = plainLine(q.text || "");
     if (openRoot) {
       const title = topicTitle || (q.who || "").trim();
+      if (!title && !snip) return "";
       const redundant = !!(title && snip && (
         isThreadPreviewRedundant(snip, title, fullTitle) ||
         (!hasExplicitTopic && normalizeThreadCompareText(snip).startsWith(normalizeThreadCompareText(title)))
@@ -19648,6 +19685,7 @@
       return `<button type="button" class="re" data-open-thread="${esc(openRoot)}" data-focus-msg="${esc(eKey)}"${gotoAttr} aria-expanded="false" title="${esc(tip)}">${body}${tail}</button>`;
     }
     const who = (q.who || "").trim();
+    if (!who && !snip) return "";
     const body = who && snip
       ? `<span class="re-who">${esc(who)}</span><span class="re-snip">${esc(snip)}</span>`
       : `<span class="${who ? "re-who" : "re-snip"}">${esc(who || snip)}</span>`;

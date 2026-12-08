@@ -897,7 +897,7 @@ function runSuite(label, appSrc) {
   ctx.globalThis = ctx;
   vm.createContext(ctx);
 
-  const hook = "\n  globalThis.__topicTest = { setSup: (s) => { sup = normSup(s); }, setState: (st) => { localState = st; state = mergedState(); }, setView: (v) => { view = v; }, resetChat: () => { older = []; pendingSays.length = 0; dismissedLocal.clear(); }, computeReplyThreads, extractThreadWorkers, computeWorkerThreadMap, renderCollieThreadsMenu, renderSuper, openThreadDrawer, syncThreadDrawer, closeThreadDrawer, getActiveThreadRoot: () => activeThreadRoot };\n})();";
+  const hook = "\n  globalThis.__topicTest = { setSup: (s) => { sup = normSup(s); }, setState: (st) => { localState = st; state = mergedState(); }, setView: (v) => { view = v; }, resetChat: () => { older = []; pendingSays.length = 0; dismissedLocal.clear(); stickyRenderedQuotes.clear(); superBodyKey = ''; superSig = ''; }, computeReplyThreads, extractThreadWorkers, computeWorkerThreadMap, renderCollieThreadsMenu, renderSuper, openThreadDrawer, syncThreadDrawer, closeThreadDrawer, getActiveThreadRoot: () => activeThreadRoot };\n})();";
   const lastIife = appSrc.lastIndexOf("})();");
   assert.ok(lastIife > 0, label + " should end with IIFE");
   const patched = appSrc.slice(0, lastIife) + hook;
@@ -1079,6 +1079,192 @@ function runSuite(label, appSrc) {
   T.renderSuper({ force: true });
   const settledRow = (getEl("#collie-threads-list").innerHTML.match(/<button[^>]*class="th-pop-item[\s\S]*?<\/button>/g) || []).find((h) => h.includes('data-th-pick="w1"')) || "";
   assert.ok(settledRow.includes("is-inactive") && !settledRow.includes('data-th-active="1"'), label + ": settled topic sinks naturally into 历史话题: " + settledRow);
+
+  // ── 4b) Cross-topic hidden worker-report fallback & single-msg named-topic interjection ──
+  // A) Cross-topic hidden worker report falls back to normal topic header (bypasses isWorkerQuote) and survives sticky/in-place count upgrades.
+  const hrEntries = [
+    { id: "hr1", role: "user", text: "排查一下插件误报", at: ts(25), topic: "插件误报排查" },
+    { id: "hr2", role: "collie", text: "已派 wk-lint 去核对规则。", at: ts(24), re: { entry: "hr1", who: "你", text: "排查一下插件误报" }, topic: "插件误报排查" },
+    { id: "hr_o1", role: "user", text: "今天天气怎么样？", at: ts(20) },
+    { id: "hr_o2", role: "collie", text: "晴转多云。", at: ts(19), re: { entry: "hr_o1", who: "你", text: "今天天气怎么样？" } },
+    { id: "hr_ev", role: "event", ref: "wk-lint", tone: "done", text: "wk-lint 回报：规则边界已修复", at: ts(15) },
+    { id: "hr3", role: "collie", text: "规则边界已修复，验证通过。", at: ts(14), re: { entry: "hr_ev", worker: "wk-lint", who: "wk-lint", text: "规则边界已修复" }, topic: "插件误报排查" },
+  ];
+  T.resetChat();
+  T.setSup({
+    router: { status: "idle", alive: true },
+    entries: hrEntries,
+    workers: [{ name: "wk-lint", kind: "codex", status: "done", ended: true, origin_entry: "hr1", topic: "插件误报排查", created_at: ts(24) }],
+  });
+  const hrInfo = T.computeReplyThreads(hrEntries);
+  assert.equal(hrInfo.workerReportOf.has("hr3"), true, label + ": hr3 is recorded in workerReportOf");
+  T.renderSuper({ force: true });
+  const hrHtml = getEl("#super-thread").innerHTML;
+  assert.ok(!hrHtml.includes('data-goto="hr_ev"') && !hrHtml.includes("wk-lint 回报：") && !hrHtml.includes('<div class="re"'), label + ": hidden worker report does not render raw event link or empty div.re");
+  assert.ok(
+    hrHtml.includes('<button type="button" class="re" data-open-thread="hr1" data-focus-msg="hr3" data-goto="hr2"') &&
+    hrHtml.includes('<span class="re-topic">插件误报排查</span><span class="re-snip">已派 wk-lint 去核对规则。</span>') &&
+    hrHtml.includes('<span class="re-tail" aria-hidden="true">3<svg'),
+    label + ": cross-topic hidden worker-report reply renders native Plan A topic header bypassing isWorkerQuote: " + hrHtml
+  );
+  // Follow-up reply in the same topic updates hr3's topic header count from 3 -> 4 in place without reverting to worker quote.
+  const hrEntries2 = [
+    ...hrEntries,
+    { id: "hr4", role: "user", text: "收到，辛苦。", at: ts(13), re: { entry: "hr3", who: "Collie", text: "规则边界已修复，验证通过。" }, topic: "插件误报排查" },
+  ];
+  T.setSup({
+    router: { status: "idle", alive: true },
+    entries: hrEntries2,
+    workers: [{ name: "wk-lint", kind: "codex", status: "done", ended: true, origin_entry: "hr1", topic: "插件误报排查", created_at: ts(24) }],
+  });
+  T.renderSuper();
+  const hrHtml2 = getEl("#super-thread").innerHTML;
+  assert.equal((hrHtml2.match(/class="re"/g) || []).length, 1, label + ": adjacent follow-up hr4 stays silent while hr3 keeps single topic header");
+  assert.ok(
+    hrHtml2.includes('<button type="button" class="re" data-open-thread="hr1" data-focus-msg="hr3" data-goto="hr2"') &&
+    hrHtml2.includes('<span class="re-tail" aria-hidden="true">4<svg'),
+    label + ": incremental refresh updates hr3 count to 4 without regressing into isWorkerQuote"
+  );
+
+  // B) Cross-topic hidden worker report in an untagged multi-msg thread also falls back cleanly to its origin thread header.
+  const huEntries = [
+    { id: "hu1", role: "user", text: "排查缓存命中率下降", at: ts(25) },
+    { id: "hu2", role: "collie", text: "已派 wk-cache 去查热点 key。", at: ts(24), re: { entry: "hu1", who: "你", text: "排查缓存命中率下降" } },
+    { id: "hu_o1", role: "user", text: "顺便问下文档在哪", at: ts(20) },
+    { id: "hu_o2", role: "collie", text: "在 docs/ 目录。", at: ts(19), re: { entry: "hu_o1", who: "你", text: "顺便问下文档在哪" } },
+    { id: "hu_ev", role: "event", ref: "wk-cache", tone: "done", text: "wk-cache 回报：找到预热缺失", at: ts(15) },
+    { id: "hu3", role: "collie", text: "已补上预热逻辑，命中率恢复正常。", at: ts(14), re: { entry: "hu_ev", worker: "wk-cache", who: "wk-cache", text: "找到预热缺失" } },
+  ];
+  T.resetChat();
+  T.setSup({
+    router: { status: "idle", alive: true },
+    entries: huEntries,
+    workers: [{ name: "wk-cache", kind: "codex", status: "done", ended: true, origin_entry: "hu1", created_at: ts(24) }],
+  });
+  T.renderSuper({ force: true });
+  const huHtml = getEl("#super-thread").innerHTML;
+  assert.ok(
+    huHtml.includes('<button type="button" class="re" data-open-thread="hu1" data-focus-msg="hu3" data-goto="hu2"') &&
+    !huHtml.includes('data-goto="hu_ev"') && !huHtml.includes("找到预热缺失") && !huHtml.includes('<div class="re"'),
+    label + ": untagged cross-topic hidden worker report falls back to origin thread header"
+  );
+
+  // C) Same-topic continuous hidden worker report stays silent (preserves main-chat breathing room).
+  const hsEntries = [
+    { id: "hs1", role: "user", text: "查下构建依赖冲突", at: ts(12), topic: "构建依赖冲突" },
+    { id: "hs2", role: "collie", text: "已派 wk-dep 去排查。", at: ts(11), re: { entry: "hs1", who: "你", text: "查下构建依赖冲突" }, topic: "构建依赖冲突" },
+    { id: "hs_ev", role: "event", ref: "wk-dep", tone: "done", text: "wk-dep 回报：锁文件已对齐", at: ts(10) },
+    { id: "hs3", role: "collie", text: "锁文件已对齐，构建恢复正常。", at: ts(9), re: { entry: "hs_ev", worker: "wk-dep", who: "wk-dep", text: "锁文件已对齐" }, topic: "构建依赖冲突" },
+  ];
+  T.resetChat();
+  T.setSup({
+    router: { status: "idle", alive: true },
+    entries: hsEntries,
+    workers: [{ name: "wk-dep", kind: "codex", status: "done", ended: true, origin_entry: "hs1", topic: "构建依赖冲突", created_at: ts(11) }],
+  });
+  T.renderSuper({ force: true });
+  const hsHtml = getEl("#super-thread").innerHTML;
+  assert.equal((hsHtml.match(/class="re"/g) || []).length, 0, label + ": same-topic continuous hidden worker report stays silent");
+
+  // D) Standalone hidden worker report without prior messages: untagged stays silent (never empty div.re), named topic surfaces light header.
+  const hdUntaggedEntries = [
+    { id: "hd1", role: "user", text: "今天吃什么？", at: ts(15) },
+    { id: "hd2", role: "collie", text: "可以吃面。", at: ts(14), re: { entry: "hd1", who: "你", text: "今天吃什么？" } },
+    { id: "hd_ev1", role: "event", ref: "wk-solo", tone: "done", text: "wk-solo 回报：清理完毕", at: ts(10) },
+    { id: "hd3", role: "collie", text: "临时目录清理完毕。", at: ts(9), re: { entry: "hd_ev1", worker: "wk-solo", who: "wk-solo", text: "清理完毕" } },
+  ];
+  T.resetChat();
+  T.setSup({
+    router: { status: "idle", alive: true },
+    entries: hdUntaggedEntries,
+    workers: [{ name: "wk-solo", kind: "codex", status: "done", ended: true, created_at: ts(11) }],
+  });
+  T.renderSuper({ force: true });
+  const hdUntaggedHtml = getEl("#super-thread").innerHTML;
+  assert.equal((hdUntaggedHtml.match(/class="re"/g) || []).length, 0, label + ": untagged standalone hidden worker report renders nothing (never empty div.re)");
+
+  const hdNamedEntries = [
+    { id: "hd1", role: "user", text: "今天吃什么？", at: ts(15) },
+    { id: "hd2", role: "collie", text: "可以吃面。", at: ts(14), re: { entry: "hd1", who: "你", text: "今天吃什么？" } },
+    { id: "hd_ev2", role: "event", ref: "wk-nightly", tone: "done", text: "wk-nightly 回报：巡检全绿", at: ts(10) },
+    { id: "hd4", role: "collie", text: "夜间巡检全绿，无异常。", at: ts(9), re: { entry: "hd_ev2", worker: "wk-nightly", who: "wk-nightly", text: "巡检全绿" } },
+  ];
+  T.resetChat();
+  T.setSup({
+    router: { status: "idle", alive: true },
+    entries: hdNamedEntries,
+    workers: [{ name: "wk-nightly", kind: "codex", status: "done", ended: true, topic: "夜间巡检", created_at: ts(11) }],
+  });
+  T.renderSuper({ force: true });
+  const hdNamedHtml = getEl("#super-thread").innerHTML;
+  assert.ok(
+    hdNamedHtml.includes('<button type="button" class="re" data-open-thread="hd4" data-focus-msg="hd4" aria-expanded="false" title="夜间巡检"><span class="re-topic">夜间巡检</span></button>') &&
+    !hdNamedHtml.includes('<div class="re"'),
+    label + ": named 1-msg hidden worker report surfaces light topic header without empty div.re: " + hdNamedHtml
+  );
+
+  // E) Single-message named topic cross-topic interjection (Collie, no e.re) + in-place upgrade + guardrails.
+  // E1: First message in empty chat stays silent.
+  T.resetChat();
+  T.setSup({
+    router: { status: "idle", alive: true },
+    entries: [{ id: "sf1", role: "collie", text: "早安，今天一切正常。", at: ts(5), topic: "晨间简报" }],
+    workers: [],
+  });
+  T.renderSuper({ force: true });
+  assert.equal((getEl("#super-thread").innerHTML.match(/class="re"/g) || []).length, 0, label + ": first message in empty chat does not sprout topic header");
+
+  // E2: Collie interjects a 1-msg named topic after another topic -> light header; consecutive same-topic reply stays silent & upgrades tail to 2.
+  const smEntries = [
+    { id: "sm1", role: "user", text: "今天吃什么？", at: ts(15) },
+    { id: "sm2", role: "collie", text: "可以吃面。", at: ts(14), re: { entry: "sm1", who: "你", text: "今天吃什么？" } },
+    { id: "sm3", role: "collie", text: "夜间构建全部通过，零告警。", at: ts(10), topic: "夜间构建巡检" },
+  ];
+  T.resetChat();
+  T.setSup({ router: { status: "idle", alive: true }, entries: smEntries, workers: [] });
+  T.renderSuper({ force: true });
+  const smHtml1 = getEl("#super-thread").innerHTML;
+  assert.equal((smHtml1.match(/class="re"/g) || []).length, 1, label + ": single-msg named topic interjection renders one light header");
+  assert.ok(
+    smHtml1.includes('<button type="button" class="re" data-open-thread="sm3" data-focus-msg="sm3" aria-expanded="false" title="夜间构建巡检"><span class="re-topic">夜间构建巡检</span></button>') &&
+    !smHtml1.includes("is-topic-header"),
+    label + ": single-msg named topic interjection uses native Plan A button without extra heavy class: " + smHtml1
+  );
+  T.openThreadDrawer("sm3", "sm3", "sm3");
+  assert.equal(T.getActiveThreadRoot(), "sm3", label + ": clicking 1-msg named topic header opens focus drawer");
+  assert.equal(tdTitle.textContent, "夜间构建巡检", label + ": 1-msg named topic drawer displays topic title");
+  T.closeThreadDrawer({ immediate: true });
+
+  // Consecutive same-topic Collie reply stays silent while sm3 upgrades its tail count to 2 in place.
+  T.setSup({
+    router: { status: "idle", alive: true },
+    entries: [
+      ...smEntries,
+      { id: "sm4", role: "collie", text: "详细耗时已归档。", at: ts(9), topic: "夜间构建巡检" },
+    ],
+    workers: [],
+  });
+  T.renderSuper();
+  const smHtml2 = getEl("#super-thread").innerHTML;
+  assert.equal((smHtml2.match(/class="re"/g) || []).length, 1, label + ": consecutive same-topic reply sm4 stays silent");
+  assert.ok(
+    smHtml2.includes('<button type="button" class="re" data-open-thread="sm3" data-focus-msg="sm3" aria-expanded="false" title="夜间构建巡检"><span class="re-topic">夜间构建巡检</span><span class="re-tail" aria-hidden="true">2<svg'),
+    label + ": sm3 upgrades in place with count tail 2 once topic grows: " + smHtml2
+  );
+
+  // E3: User starting a new named topic after another topic does not sprout a header above user's own bubble.
+  T.resetChat();
+  T.setSup({
+    router: { status: "idle", alive: true },
+    entries: [
+      { id: "su1", role: "user", text: "今天天气如何？", at: ts(15) },
+      { id: "su2", role: "collie", text: "晴天。", at: ts(14), re: { entry: "su1", who: "你", text: "今天天气如何？" } },
+      { id: "su3", role: "user", text: "帮我查下日志", at: ts(10), topic: "日志排查" },
+    ],
+    workers: [],
+  });
+  T.renderSuper({ force: true });
+  assert.equal((getEl("#super-thread").innerHTML.match(/class="re"/g) || []).length, 0, label + ": user-started 1-msg named topic stays silent");
 }
 
 for (const tgt of appTargets) {

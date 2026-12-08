@@ -41,6 +41,7 @@ type Super struct {
 	flushMu       sync.Mutex // serializes SQLite state flushes outside Super.mu
 	st            *State
 	saved         *flushCache
+	topicsCache   superTopicsCache // cached superTopicsLocked snapshot; guarded by mu
 	dirty         bool
 	dirtyGen      uint64
 	sseGen        atomic.Uint64

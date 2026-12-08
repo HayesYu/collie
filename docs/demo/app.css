@@ -11868,6 +11868,7 @@ html.is-idle .th-pop-dot.is-collie-busy {
 .th-pop-cue.is-stuck { color: var(--danger); }
 .th-pop-cue.is-opt { color: var(--attn); }
 .th-pop-cue.is-check { color: var(--fg-3); font-weight: 450; }
+.th-pop-cue.is-unread { color: var(--fg-3); color: color-mix(in oklab, var(--fg-2) 48%, var(--fg-3)); font-weight: 450; }
 .th-pop-preview {
   display: block;
   min-width: 0;

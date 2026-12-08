@@ -1115,7 +1115,9 @@
   async function fetchThreadWindowIntoCache(targetId) {
     if (!targetId || entryIdNum(targetId) <= 0) return { added: false, entries: [] };
     try {
+      const revision = sup.chat_revision;
       const r = await api(`/api/super/earlier?anchor=${encodeURIComponent(targetId)}&win=${ANCHOR_WIN_HALF}`);
+      if (revision !== sup.chat_revision) return { added: false, entries: [] };
       const batch = r.entries || [];
       if (!batch.length) return { added: false, entries: [] };
       const added = mergeTdEntries(batch);

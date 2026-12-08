@@ -590,7 +590,13 @@ func (sp *Super) quoteLocked(id string) *Quote {
 		if q := entryQuote(t.Ref, false); q != nil {
 			return q
 		}
-		if e := sp.findEntryLocked(t.Ref); e != nil && e.Role == "collie" && e.Pick != nil && e.Pick.State == "picked" && e.Pick.Text != "" {
+		e := sp.findEntryLocked(t.Ref)
+		// A task may finish after its originating message was deleted. Never
+		// reconstruct that quote from the router's original trigger payload.
+		if e == nil && isValidEntryID(t.Ref) {
+			return nil
+		}
+		if e != nil && e.Role == "collie" && e.Pick != nil && e.Pick.State == "picked" && e.Pick.Text != "" {
 			return &Quote{Entry: e.ID, Who: "你选择了", Text: "「" + e.Pick.Text + "」"}
 		}
 		return &Quote{Who: "你", Text: humanText(t.Text)}

@@ -719,6 +719,8 @@ func (sp *Super) refreshEntrySearchDoc(id string) {
 	if sp == nil || sp.db == nil || id == "" {
 		return
 	}
+	sp.searchSyncMu.Lock()
+	defer sp.searchSyncMu.Unlock()
 	sp.mu.Lock()
 	var cp *Entry
 	if e := sp.entryByIDCachedLocked(id); e != nil {

@@ -447,6 +447,7 @@
       queued_router: Number(rawSup.queued_router) || 0,
       paused: !!rawSup.paused,
     };
+    if (rawSup.chat_revision) compactSup.chat_revision = rawSup.chat_revision;
     if (rawSup.last_read_entry_id) compactSup.last_read_entry_id = String(rawSup.last_read_entry_id);
     if (Array.isArray(rawSup.topics) && rawSup.topics.length) {
       compactSup.topics = rawSup.topics.slice(0, 30).filter((t) => t && t.root_id).map((t) => {

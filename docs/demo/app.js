@@ -5300,6 +5300,14 @@
     return changed;
   }
   function normSup(s, opts = null) {
+    // A cache can outlive a restored Hub database. Only discard out-of-order
+    // revisions after the first live snapshot has established the baseline.
+    const revision = s.chat_revision || 0, previous = sup.chat_revision || 0;
+    if (liveSuperSynced && revision < previous) return sup;
+    if (!opts?.hydrating && (liveSuperSynced || hydratedFromCache) && revision !== previous) {
+      reconcileChatDeletion(s);
+      opts = { ...opts, skipSpill: true };
+    }
     s.hasPending = Array.isArray(s.pending);
     s.entries ||= []; s.workers ||= []; s.pending ||= []; s.pinned = Array.isArray(s.pinned) ? s.pinned : []; s.topics = Array.isArray(s.topics) ? s.topics : []; s.router ||= { status: "asleep" };
     s.msg_states = (s.msg_states && typeof s.msg_states === "object" && !Array.isArray(s.msg_states)) ? s.msg_states : {};
@@ -14459,10 +14467,11 @@
     try {
       let url = `/api/super/earlier?before=${encodeURIComponent(first.id)}`;
       if (untilId) url += `&until=${encodeURIComponent(untilId)}`;
+      const revision = sup.chat_revision;
       const r = await api(url);
       batch = r.entries || [];
       hasMoreOlder = batch.length ? !!(r.has_older ?? r.more) : false;
-      fetched = true;
+      fetched = revision === sup.chat_revision;
     } catch (e) { toast(e.message, "attn"); }
     clearTimeout(olderRowTimer);
     olderRowTimer = 0;
@@ -14508,8 +14517,9 @@
     let added = false, reattached = false;
     let finalSnap = null;
     try {
+      const revision = sup.chat_revision;
       const r = await api(`/api/super/earlier?after=${encodeURIComponent(last.id)}&limit=${ANCHOR_WIN_PAGE}`);
-      if (anchorWin) {
+      if (revision === sup.chat_revision && anchorWin) {
         const batch = r.entries || [];
         const hasMoreNewer = batch.length ? !!(r.has_newer ?? r.more) : false;
         if (keepPos && scroller) {
@@ -14570,8 +14580,9 @@
     olderBgFetch = true;
     let ok = false;
     try {
+      const revision = sup.chat_revision;
       const r = await api(`/api/super/earlier?anchor=${encodeURIComponent(targetId)}&win=${ANCHOR_WIN_HALF}`);
-      if (isCanceled?.()) return false;
+      if (revision !== sup.chat_revision || isCanceled?.()) return false;
       const batch = r.entries || [];
       const inPlaceEntries = Array.isArray(r.inplace_entries) ? r.inplace_entries : [];
       if (batch.length && batch.some((x) => x?.id === targetId)) {
@@ -50894,6 +50905,107 @@
   const pinActBtn = (id, on) => `<button type="button" class="pin-btn${on ? " on" : ""}" data-pin="${esc(id)}" aria-pressed="${!!on}" title="${esc(on ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住"))}" aria-label="${esc(on ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住"))}">${ICON_PIN}</button>`;
   const shareActBtn = (id) => `<button type="button" class="share-btn" data-share="${esc(id)}" title="${esc(tx("share.btnTitle", "生成分享图"))}" aria-label="${esc(tx("share.btnTitle", "生成分享图"))}">${ICON_SHARE}</button>`;
   const focusActBtn = (id, rootId) => rootId ? `<button type="button" class="focus-btn" data-open-thread="${esc(rootId)}" data-focus-msg="${esc(id)}" aria-expanded="false" title="${esc(tx("collie.focusThread", "话题专注"))}" aria-label="${esc(tx("collie.focusThread", "话题专注"))}">${ICON_TOPIC}</button>` : "";
+  // A deleted message may still be in an earlier page, a quoted reply or a
+  // pending touch-scroll batch. Never spill it back into the new live window.
+  function reconcileChatDeletion(s) {
+    pendingOlderCommit = null;
+    stickyRenderedQuotes.clear();
+    _lastRenderedSuperEntries = null;
+    const contiguous = (sup.chat_revision || 0) + 1 === s.chat_revision && s.deleted_entries?.length;
+    const gone = new Set(s.deleted_entries || []);
+    if (!contiguous) {
+      exitAnchorWindowToTail();
+      olderMore = null;
+    } else {
+      const clean = entries => (entries || []).filter(e => !gone.has(e.id)).map(e =>
+        gone.has(e.re?.entry) ? { ...e, re: null, in_place: false } : e);
+      older = clean(older);
+      tdEntries = clean(tdEntries);
+      if (anchorWin) {
+        anchorWin.entries = clean(anchorWin.entries);
+        anchorWin.inPlaceEntries = clean(anchorWin.inPlaceEntries);
+        if (!anchorWin.entries.length) exitAnchorWindowToTail();
+      }
+      invalidateEntryCaches();
+    }
+    if (replyTo && (!contiguous || gone.has(replyTo.entry))) setReply(null);
+    if (activeThreadRoot && (!contiguous || gone.has(activeThreadRoot))) closeThreadDrawer({ dismissAll: true });
+    closeSuperSearchFn?.(false);
+    hideSearchPanel();
+    searchQuery = "";
+    searchHits = [];
+    searchFlat = [];
+    $("#super-search-list")?.replaceChildren();
+  }
+  function deleteChatBtn(e) {
+    if (globalThis.__collieDemo || !/^e\d+$/.test(e.id) || (e.thread && e.thread !== "chat:main")) return "";
+    const title = esc(tx("collie.deleteMessage", "删除此消息"));
+    return `<button type="button" class="delete-chat-btn" data-delete-chat="${esc(e.id)}" title="${title}" aria-label="${title}" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7"/></svg></button>`;
+  }
+  function chatDeleteError(err) {
+    switch (err.status) {
+      case 404: return tx("collie.deleteMissing", "消息不存在或不属于主对话");
+      case 409: return tx("collie.deleteChanged", "本轮消息已变化，请重新确认");
+      case 500: return tx("collie.deleteFailed", "删除失败，请重试");
+      default: return err.message;
+    }
+  }
+  async function confirmChatDelete(id) {
+    if (document.querySelector(".chat-delete")) return;
+    const dialog = document.createElement("dialog");
+    dialog.className = "chat-delete";
+    dialog.setAttribute("aria-labelledby", "chat-delete-title");
+    dialog.innerHTML = `<h2 id="chat-delete-title">${esc(tx("collie.deleteTitle", "从主对话删除"))}</h2>
+      <label><input type="radio" name="scope" value="message" checked> ${esc(tx("collie.deleteMessage", "删除此消息"))}</label>
+      <label hidden><input type="radio" name="scope" value="turn"> <span></span></label>
+      <ul></ul><p>${esc(tx("collie.deleteNote", "所有设备的主对话都会同步删除，无法撤销。尚未投递的消息将取消发送，已派发的任务会继续运行。文件、记忆和原始会话会保留。"))}</p>
+      <footer><button type="button" autofocus>${esc(tx("common.cancel", "取消"))}</button>
+      <button type="button" class="confirm" disabled>${esc(tx("collie.deleteConfirm", "确认删除"))}</button></footer>`;
+    dialog.addEventListener("close", () => dialog.remove(), { once: true });
+    dialog.querySelector("footer button").onclick = () => dialog.close();
+    document.body.append(dialog);
+    dialog.showModal();
+    const confirm = dialog.querySelector(".confirm");
+    const turn = dialog.querySelector('[value="turn"]');
+    const list = dialog.querySelector("ul");
+    const remove = body => api("/api/chat/delete", { body });
+    try {
+      const { ids, items } = await remove({ id, scope: "preview" });
+      if (!dialog.open) return;
+      if (ids.length > 1) {
+        turn.parentElement.hidden = false;
+        turn.nextElementSibling.textContent = tx("collie.deleteTurn", "删除本轮对话（{n} 条）", { n: ids.length });
+      }
+      const preview = () => {
+        list.replaceChildren();
+        for (const item of items) {
+          if (!turn.checked && item.id !== id) continue;
+          const li = document.createElement("li");
+          const who = item.role === "user" ? tx("common.you", "你") : item.role === "event" ? tx("collie.taskCard", "任务动态") : "Collie";
+          li.textContent = who + " · " + (item.text || item.id);
+          list.append(li);
+        }
+      };
+      dialog.onchange = preview;
+      preview();
+      confirm.disabled = false;
+      confirm.onclick = async () => {
+        for (const control of dialog.querySelectorAll("button, input")) control.disabled = true;
+        dialog.oncancel = ev => ev.preventDefault();
+        try {
+          await remove(turn.checked ? { id, scope: "turn", ids } : { id, scope: "message" });
+          dialog.close();
+          // SSE usually arrives first. Reconcile immediately on a quiet connection too.
+          try { applyLiveSuper(await api("/api/super")); } catch {}
+        } catch (err) {
+          dialog.close();
+          toast(chatDeleteError(err), "attn");
+        }
+      };
+    } catch (err) {
+      if (dialog.open) { dialog.close(); toast(chatDeleteError(err), "attn"); }
+    }
+  }
   const msgActs = (e, at, pinned = false, focusRoot = "", claps = 0, copyOpenTarget = null, downvoted = false, dvNote = false) => e.id ? `<div class="msg-acts">
       ${copyOpenTarget ? renderCopyOpenBtnHtml(e.id, copyOpenTarget, "main") : ""}
       ${clapActBtn(e.id, claps)}
@@ -50905,12 +51017,14 @@
       ${shareActBtn(e.id)}
       ${focusActBtn(e.id, focusRoot)}
       ${pinActBtn(e.id, pinned)}
+      ${deleteChatBtn(e)}
       ${at ? `<span class="t">${esc(sepTime(at))}</span>` : ""}</div>` : "";
   // Under your own message, at its right edge: when you said it, focus-thread, copy, and pin.
   const mineActs = (e, at, pinned = false, focusRoot = "") => e.id ? `<div class="msg-acts">${at ? `<span class="t">${esc(sepTime(at))}</span>` : ""}
       ${focusActBtn(e.id, focusRoot)}
       <button type="button" class="copy-btn" data-copy="${esc(e.id)}" title="${esc(tx("common.copy", "复制"))}" aria-label="${esc(tx("common.copy", "复制"))}">${ICON_COPY}${ICON_COPY_OK}</button>
-      ${pinActBtn(e.id, pinned)}</div>` : "";
+      ${pinActBtn(e.id, pinned)}
+      ${deleteChatBtn(e)}</div>` : "";
   function copyTextSync(t) {
     // Sync textarea fallback (works on HTTP LAN & inside showModal dialogs).
     const ta = Object.assign(document.createElement("textarea"), { value: t });
@@ -51151,6 +51265,8 @@
       handleDownvoteNoteClick(dvn.dataset.dvNote || "");
       return;
     }
+    const del = ev.target.closest("button[data-delete-chat]");
+    if (del) { ev.preventDefault(); confirmChatDelete(del.dataset.deleteChat); return; }
     const pb = ev.target.closest(".pin-btn[data-pin]");
     if (pb) { ev.preventDefault(); togglePin(pb.dataset.pin); return; }
     const coBtn = ev.target.closest("[data-copy-open]");
@@ -58886,7 +59002,9 @@
   async function fetchThreadWindowIntoCache(targetId) {
     if (!targetId || entryIdNum(targetId) <= 0) return { added: false, entries: [] };
     try {
+      const revision = sup.chat_revision;
       const r = await api(`/api/super/earlier?anchor=${encodeURIComponent(targetId)}&win=${ANCHOR_WIN_HALF}`);
+      if (revision !== sup.chat_revision) return { added: false, entries: [] };
       const batch = r.entries || [];
       if (!batch.length) return { added: false, entries: [] };
       const added = mergeTdEntries(batch);
@@ -71719,7 +71837,7 @@
         hydratedFromCache = true;
         userScrolledSinceCacheHydrate = false;
         collieUserGestureSinceHydrate = false;
-        sup = normSup(snap.sup, { skipSpill: true });
+        sup = normSup(snap.sup, { skipSpill: true, hydrating: true });
         if (snap.state) setLocalState(snap.state);
         cachedUnreadFirstId = computeUnreadInfo(sup.entries, readCursorId).firstUnreadId || "";
         syncCollieNotifyWatermark(sup.entries, false);

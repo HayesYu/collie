@@ -964,10 +964,11 @@
     try {
       let url = `/api/super/earlier?before=${encodeURIComponent(first.id)}`;
       if (untilId) url += `&until=${encodeURIComponent(untilId)}`;
+      const revision = sup.chat_revision;
       const r = await api(url);
       batch = r.entries || [];
       hasMoreOlder = batch.length ? !!(r.has_older ?? r.more) : false;
-      fetched = true;
+      fetched = revision === sup.chat_revision;
     } catch (e) { toast(e.message, "attn"); }
     clearTimeout(olderRowTimer);
     olderRowTimer = 0;
@@ -1013,8 +1014,9 @@
     let added = false, reattached = false;
     let finalSnap = null;
     try {
+      const revision = sup.chat_revision;
       const r = await api(`/api/super/earlier?after=${encodeURIComponent(last.id)}&limit=${ANCHOR_WIN_PAGE}`);
-      if (anchorWin) {
+      if (revision === sup.chat_revision && anchorWin) {
         const batch = r.entries || [];
         const hasMoreNewer = batch.length ? !!(r.has_newer ?? r.more) : false;
         if (keepPos && scroller) {
@@ -1075,8 +1077,9 @@
     olderBgFetch = true;
     let ok = false;
     try {
+      const revision = sup.chat_revision;
       const r = await api(`/api/super/earlier?anchor=${encodeURIComponent(targetId)}&win=${ANCHOR_WIN_HALF}`);
-      if (isCanceled?.()) return false;
+      if (revision !== sup.chat_revision || isCanceled?.()) return false;
       const batch = r.entries || [];
       const inPlaceEntries = Array.isArray(r.inplace_entries) ? r.inplace_entries : [];
       if (batch.length && batch.some((x) => x?.id === targetId)) {

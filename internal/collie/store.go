@@ -221,13 +221,15 @@ type EntryReaction struct {
 
 // Entry is one line of the human-facing super-agent conversation.
 type Entry struct {
-	ID     string    `json:"id"`
-	Role   string    `json:"role"` // user | collie | event
-	Thread string    `json:"thread"`
-	Text   string    `json:"text"`
-	At     time.Time `json:"at"`
-	Ref    string    `json:"ref,omitempty"`
-	Tone   string    `json:"tone,omitempty"` // event flavour: spawn | done | blocked | info | error | quota-switch
+	// TurnOrigin links an unquoted reply to one unambiguous source without rendering a quote.
+	TurnOrigin string    `json:"turn_origin,omitempty"`
+	ID         string    `json:"id"`
+	Role       string    `json:"role"` // user | collie | event
+	Thread     string    `json:"thread"`
+	Text       string    `json:"text"`
+	At         time.Time `json:"at"`
+	Ref        string    `json:"ref,omitempty"`
+	Tone       string    `json:"tone,omitempty"` // event flavour: spawn | done | blocked | info | error | quota-switch
 	// What a reply is about, when Collie said (collie reply --re): copied at
 	// the time, so it still reads right after the original is trimmed away.
 	Re *Quote `json:"re,omitempty"`
@@ -763,6 +765,7 @@ func (s Settings) autoUpdateEnabled() bool {
 }
 
 type State struct {
+	ChatRevision    int                `json:"chat_revision,omitempty"`
 	Seq             int                `json:"seq"`
 	Triggers        []*Trigger         `json:"triggers"`
 	Threads         map[string]*Thread `json:"threads"`

@@ -111,10 +111,6 @@
       : ' alt=""';
     return `<img src="${esc(a)}"${alt}${avatarIsRasterSrc(a) ? ' class="av-bitmap"' : ""}>`;
   }
-  // Wrapped avatar for Pals list rows (stable 30px circle layout).
-  function peerAvatarSpanHTML(p) {
-    return `<span class="pm-peer-av">${peerAvatarImgHTML(p, p && p.name)}</span>`;
-  }
   function collieRowAvatarHTML(e) {
     const ref = String(e && e.ref || "");
     if (e && e.tone === "peer-note") {
@@ -1026,7 +1022,6 @@
   const hubMarks = (h) => ["!" + h.key, "%21" + h.key];
   const hubOf = (text) => hubs.find((h) => hubMarks(h).some((m) => text.includes(m))) || null;
   const untag = (text, h) => hubMarks(h).reduce((t, m) => t.split(m).join(""), text);
-  const hubName = (k) => hubs.find((h) => h.key === k)?.name || "";
   function routeReq(path, body, hub) {
     const b = body === undefined ? undefined : JSON.stringify(body);
     const h = hub || hubOf(path + (b || ""));
@@ -3524,7 +3519,6 @@
   }
   var lastSSEActivityAt = 0, lastFocusProbeAt = 0, sseWatchdogTimer = 0;
   const SSE_ZOMBIE_MS = 35000;
-  const SSE_FOCUS_STALE_MS = 35000;
   const SSE_FOCUS_THROTTLE_MS = 3000;
   function ensureSSEWatchdog() {
     if (sseWatchdogTimer) return;
@@ -5853,7 +5847,6 @@
     };
   }
   // ───────────────────────────── sidebar
-  const ICON_SIDE_CLOSE = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>`;
   function formatSidebarTodo(todo) {
     if (!todo || typeof todo !== "object") return null;
     const total = Number(todo.total) || 0;
@@ -6006,12 +5999,6 @@
   };
   const isCollieOwned = (v) => v.name === ROUTER || isWorker(v.name);
 
-  // "09:00", "明天 09:00", "11月24日 09:00".
-  function whenShort(at) {
-    const d = new Date(at), hm = d.toTimeString().slice(0, 5);
-    const days = Math.round((new Date(d).setHours(0, 0, 0, 0) - new Date().setHours(0, 0, 0, 0)) / 864e5);
-    return days === 0 ? hm : days === 1 ? tx("common.tomorrowTime", "明天 {hm}", { hm }) : tx("common.monthDayTime", "{m}月{d}日 {hm}", { m: d.getMonth() + 1, d: d.getDate(), hm });
-  }
   function formatAutoNavSub(s) {
     const intSum = s?.integrations_summary || {};
     const peerSum = s?.peers_summary || null;
@@ -6352,7 +6339,6 @@
   let activeCollieRestore = null;
   let collieLayoutLock = null;
   let activeJump = null;
-  let scrollTrackRAF = 0;
   const INITIAL_ANCHOR_MS = 2500;
   let collieInitialAnchor = null;
   let collieStickBottom = true;
@@ -7656,11 +7642,6 @@
     if (chpOptimisticTimer) { clearTimeout(chpOptimisticTimer); chpOptimisticTimer = 0; }
     chpOptimisticHandover = false;
   }
-  // Which model Collie itself runs with, next to its status.
-  function isRouterBusy(r = sup.router) {
-    if (!r) return false;
-    return ["working", "starting", "dreaming", "blocked"].includes(r.status) || !!r.handover || !!r.dreaming;
-  }
   function renderRouterPendingBars(onBeforeCollieMutate) {
     const r = sup.router || {};
     if (!(r.alive && r.pending)) chpPendingModelName = "";
@@ -8010,10 +7991,6 @@
       if ((alias && GLYPHS[alias]) || (raw && pluginById.has(raw))) return k;
     }
     return kinds[0];
-  }
-  function chpHeadEngineGlyph(r) {
-    const k = chpHeadEngineKind(r);
-    return k ? engineGlyph(k) : "";
   }
   function chpHeadEffort(r) {
     r = r || {};
@@ -10997,16 +10974,6 @@
     if (!Array.isArray(reactions) || !reactions.length) return "";
     return reactions.map((r) => `${r.kind}:${r.by}:${r.implicitSilentAck ? 1 : 0}:${r.canAskReply ? 1 : 0}:${r.note || ""}`).join("|");
   }
-  function renderSilentAckSlotHtml(entryId = "", opts = null) {
-    const noted = tx("collie.silentAck.noted", "已记下");
-    const aria = tx("collie.silentAck.aria", "Collie 已静默记下");
-    const enterAttr = opts?.entering ? ' data-ack-enter="1"' : "";
-    const idAttr = entryId ? ` data-silent-ack="${esc(entryId)}"` : "";
-    const askHtml = entryId
-      ? `<span class="ack-ask-wrap"><button type="button" class="ms-act ack-ask-btn" data-msg-ask-reply="${esc(entryId)}" tabindex="-1"${opts?.asking ? " disabled" : ""}>${esc(opts?.asking ? tx("collie.silentAck.asking", "已提醒…") : tx("collie.silentAck.askReply", "让它回一句"))}</button><span class="ms-sep ack-ask-sep" aria-hidden="true">·</span></span>`
-      : "";
-    return `<div class="silent-ack-slot${entryId ? " has-ask-reply" : ""}" data-msg-state="silent_ack">${askHtml}<button type="button" class="silent-ack"${idAttr}${enterAttr} title="${esc(noted)}" aria-label="${esc(aria)}" aria-expanded="false"><span class="ack-reveal-txt">${esc(noted)}</span>${ICON_SILENT_PAW}</button></div>`;
-  }
   function computeMsgStateContext(entries, opts = null) {
     const inDrawer = !!opts?.inDrawer;
     const atBottom = opts?.atBottom !== undefined ? !!opts.atBottom : true;
@@ -11604,104 +11571,10 @@
     else hostEl.appendChild(nextEl);
     return { layoutChanged: true };
   }
-  function renderMsgStateSlotHtml(ms, opts = null) {
-    if (!ms) return "";
-    const id = ms.entryId || "";
-    if (ms.kind === "silent_ack") {
-      return renderSilentAckSlotHtml(id, { entering: !!opts?.entering, asking: !!ms.busy });
-    }
-    if (ms.kind === "queued") {
-      const reason = ms.reason || "";
-      if (reason === "paused") {
-        const lbl = tx("collie.msgState.paused", "已暂停");
-        const actLbl = ms.busy ? tx("collie.msgState.resuming", "恢复中…") : tx("collie.msgState.resume", "恢复投递");
-        return `<div class="silent-ack-slot is-msg-state" data-msg-state="queued" data-msg-reason="paused"><span class="msg-state is-queued is-paused">${ICON_MSG_PAW}<span class="ms-txt">${esc(lbl)}</span><span class="ms-sep" aria-hidden="true">·</span><button type="button" class="ms-act" data-msg-resume="1"${ms.busy ? " disabled" : ""}>${esc(actLbl)}</button></span></div>`;
-      }
-      const lbl = userQueuedStateLabel(reason);
-      const reasonAttr = reason ? ` data-msg-reason="${esc(reason)}"` : "";
-      const clsExtra = reason ? ` is-${esc(reason)}` : "";
-      return `<div class="silent-ack-slot is-msg-state" data-msg-state="queued"${reasonAttr}><span class="msg-state is-queued${clsExtra}">${ICON_MSG_PAW}<span class="ms-txt">${esc(lbl)}</span></span></div>`;
-    }
-    if (ms.kind === "processing") {
-      const retrying = ms.reason === "retrying";
-      const aria = retrying
-        ? tx("collie.msgState.retryingAria", "Collie 正在重试")
-        : tx("collie.msgState.processingAria", "Collie 正在处理");
-      if (retrying) {
-        const lbl = tx("collie.msgState.retrying", "重试中");
-        return `<div class="silent-ack-slot is-msg-state" data-msg-state="processing" data-msg-reason="retrying"><span class="msg-state is-processing is-retrying" role="status" aria-label="${esc(aria)}" title="${esc(aria)}">${ICON_MSG_PAW_BREATH}<span class="ms-txt">${esc(lbl)}</span></span></div>`;
-      }
-      return `<div class="silent-ack-slot is-msg-state" data-msg-state="processing"><span class="msg-state is-processing is-paw-only" role="status" aria-label="${esc(aria)}" title="${esc(aria)}">${ICON_MSG_PAW_BREATH}</span></div>`;
-    }
-    if (ms.kind === "missed") {
-      const lbl = tx("collie.msgState.missed", "未处理");
-      const actLbl = ms.busy ? tx("collie.msgState.resending", "重送中…") : tx("collie.msgState.resend", "重送");
-      const reasonAttr = ms.reason ? ` data-msg-reason="${esc(ms.reason)}"` : "";
-      return `<div class="silent-ack-slot is-msg-state" data-msg-state="missed"${reasonAttr}><span class="msg-state is-missed" role="status"><span class="ms-txt">${esc(lbl)}</span><span class="ms-sep" aria-hidden="true">·</span><button type="button" class="ms-act" data-msg-resend="${esc(id)}"${ms.busy ? " disabled" : ""}>${esc(actLbl)}</button></span></div>`;
-    }
-    return "";
-  }
-  function patchMsgStateSlotInPlace(hostEl, curSlot, ms, insertBeforeEl = null) {
-    if (!hostEl) return { layoutChanged: false };
-    if (!ms) {
-      if (curSlot && curSlot.parentNode === hostEl) {
-        hostEl.removeChild(curSlot);
-        return { layoutChanged: true };
-      }
-      return { layoutChanged: false };
-    }
-    const nextSig = msgStateSlotSig(ms);
-    if (curSlot && curSlot._msSig === nextSig) {
-      return { layoutChanged: false };
-    }
-    if (ms.kind === "silent_ack" && curSlot) {
-      const ackBtn = curSlot.querySelector?.(".silent-ack");
-      if (ackBtn) {
-        if (ms.entryId && ackBtn.dataset) ackBtn.dataset.silentAck = ms.entryId;
-        const noted = tx("collie.silentAck.noted", "已记下");
-        const aria = tx("collie.silentAck.aria", "Collie 已静默记下");
-        if (ackBtn.title !== noted) ackBtn.title = noted;
-        if (ackBtn.getAttribute?.("aria-label") !== aria) ackBtn.setAttribute?.("aria-label", aria);
-        const txt = ackBtn.querySelector?.(".ack-reveal-txt");
-        if (txt && txt.textContent !== noted) txt.textContent = noted;
-        const askBtn = curSlot.querySelector?.(".ack-ask-btn");
-        if (askBtn && ms.entryId) {
-          if (askBtn.dataset) askBtn.dataset.msgAskReply = ms.entryId;
-          const askLbl = ms.busy ? tx("collie.silentAck.asking", "已提醒…") : tx("collie.silentAck.askReply", "让它回一句");
-          if (askBtn.textContent !== askLbl) askBtn.textContent = askLbl;
-          askBtn.disabled = !!ms.busy;
-          curSlot._msSig = nextSig;
-          return { layoutChanged: false };
-        }
-      }
-    }
-    if (ms.kind === "processing" && !ms.reason && curSlot && curSlot.dataset?.msgState === "processing" && !curSlot.dataset?.msgReason) {
-      const span = curSlot.querySelector?.(".msg-state.is-processing.is-paw-only");
-      if (span) {
-        const aria = tx("collie.msgState.processingAria", "Collie 正在处理");
-        if (span.title !== aria) span.title = aria;
-        if (span.getAttribute?.("aria-label") !== aria) span.setAttribute?.("aria-label", aria);
-        curSlot._msSig = nextSig;
-        return { layoutChanged: false };
-      }
-    }
-    const entering = ms.kind === "silent_ack" && typeof isSilentAckEntering === "function" && isSilentAckEntering(ms.entryId || "");
-    const nextEl = parseSuperNode(renderMsgStateSlotHtml(ms, { entering }));
-    if (!nextEl) return { layoutChanged: false };
-    nextEl._msSig = nextSig;
-    if (curSlot && curSlot.parentNode === hostEl) {
-      hostEl.replaceChild(nextEl, curSlot);
-      return { layoutChanged: false };
-    }
-    if (insertBeforeEl && insertBeforeEl.parentNode === hostEl) hostEl.insertBefore(nextEl, insertBeforeEl);
-    else hostEl.appendChild(nextEl);
-    return { layoutChanged: true };
-  }
   const ICON_CHECK_BOX = `<svg class="reply-ack-box" viewBox="0 0 24 24" aria-hidden="true"><rect x="4.5" y="4.5" width="15" height="15" rx="4.5"/></svg>`;
   const ICON_ACK_DONE = `<svg class="reply-ack-done-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
   const ICON_SEND_UP = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>`;
   const ICON_CLOSE_MINI = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>`;
-  const ICON_SPLIT_MINI = `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M13 4v16"/></svg>`;
   const ICON_DOC_MINI = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h4"/></svg>`;
   function entryPendingNow(allEntries, idx, id, pendIds = null) {
     if (!id) return false;
@@ -12446,14 +12319,6 @@
     const lines = cleanThreadLines(text);
     if (lines.length) return lines[0];
     const rawText = String(text || "");
-    if (/\[image:[^\]]+\]/.test(rawText)) return tx("collie.imageMsg", "图片消息");
-    if (/^[ \t]{0,3}(?:`{3,}|~{3,})/m.test(rawText)) return tx("collie.codeSnippet", "代码片段");
-    return stripThreadMarkdownLine(plainLine(rawText));
-  }
-  function collapseThreadMarkdown(text) {
-    const rawText = String(text || "");
-    const lines = cleanThreadLines(rawText);
-    if (lines.length) return lines.join(" ").replace(/\s+/g, " ").trim();
     if (/\[image:[^\]]+\]/.test(rawText)) return tx("collie.imageMsg", "图片消息");
     if (/^[ \t]{0,3}(?:`{3,}|~{3,})/m.test(rawText)) return tx("collie.codeSnippet", "代码片段");
     return stripThreadMarkdownLine(plainLine(rawText));
@@ -33633,9 +33498,6 @@
       searching,
     };
   }
-  function memoryHTML(r, query = "") {
-    return renderMemoryHTML(r, query).html;
-  }
 
   function snapshotOpenMemoryKeys(root) {
     const out = new Set();
@@ -40728,8 +40590,6 @@
   const isKnownAgentPane = (paneId, v = find(paneId), w = findWorkerForPane(paneId, v)) =>
     !!((v && v.is_agent) || isActiveWorker(w));
   const isMetaPending = (v) => !v && !state.ok && !(state.agents?.length || state.shells?.length);
-  const isBootingPane = (paneId, v = find(paneId), w = findWorkerForPane(paneId, v)) =>
-    isBootingAgentWorker({ supW: w, livePane: v, liveAgent: v?.is_agent ? v : null });
   const isShell = () => { const v = find(current); return !!v && !isKnownAgentPane(current, v); };
   let shellMode = null; // a shell's own pick; never overwrites the agent default
   let detailPeekMode = "";
@@ -47400,9 +47260,6 @@
   function tlInterruptIconSvg() {
     return `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke-dasharray="24 6" opacity=".58"/><path d="M8 5.2v3.3"/><circle cx="8" cy="10.8" r=".75" fill="currentColor" stroke="none"/></svg>`;
   }
-  function tlStackIconSvg() {
-    return `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="4.2" r="1.2" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/><circle cx="8" cy="11.8" r="1.2" fill="currentColor" stroke="none"/></svg>`;
-  }
   function tlShortenPath(raw, cwd, home) {
     const s = String(raw || "").trim();
     if (!s) return "";
@@ -50751,7 +50608,6 @@
   const thumbMeta = new Map(); // path -> { size, machine, path }
   const thumbDims = new Map(); // path -> { w, h } natural dimensions to keep 0px layout stability on redraws
   const decodedThumbs = new Set(); // path or URL already decoded -> zero fade delay on redraws
-  const IMG_RUN = /(?:\[image:~\/\.collie\/images\/[0-9a-f]+\.(?:png|jpe?g|gif|webp|svg)\]\n?)+/gi;
   function revealDecodedImg(img, key = "") {
     if (!img) return;
     if (key) decodedThumbs.add(key);
@@ -50835,7 +50691,6 @@
     return cls + (src ? ` src="${src}"` : "") + (dim ? ` width="${dim.w}" height="${dim.h}"` : "");
   };
   const thumbBtn = (p) => `<button type="button" class="thumb" data-img="${esc(p)}" aria-label="${esc(tx("file.viewImgTip", "查看大图 {name}", { name: p.split("/").pop() || tx("lb.image", "图片") }))}"><img alt="" decoding="async"${thumbImgAttrs(p)}></button>`;
-  const withImages = (html) => html.includes("[image:") ? html.replace(IMG_RUN, (run) => `<span class="thumbs">${run.replace(IMG_TOKEN, (_, p) => thumbBtn(p))}</span>`) : html;
   async function loadThumb(img) {
     const p = img?.parentElement?.dataset?.img;
     if (!p) return;
@@ -54844,7 +54699,6 @@
   };
   // The widest the panel may be: unified with #thread-drawer and #worker-drawer (#t12811).
   const fileMax = () => drawerDragMaxW();
-  const fileWideW = () => drawerWideW();
   let paneTimer = 0;
   function syncFileWidenUI() {
     if (!fvWidenBtn) return;
@@ -56386,7 +56240,7 @@
   const NOTES_TABS = ["threads", "notes", "pins"], NOTES_REF_KEYS = ["plans", "files", "timers"];
   const NP_ICON_EXPAND = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 20H4v-6M20 4l-6.5 6.5M4 20l6.5-6.5"/></svg>';
   const NP_ICON_SHRINK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 14h6v6M20 10h-6V4M14 10l6.5-6.5M10 14l-6.5 6.5"/></svg>';
-  const notesPane = $("#notes-pane"), notesScrim = $("#notes-scrim"), notesBtn = $("#open-notes-btn"), notesBtnDot = $("#open-notes-dot");
+  const notesPane = $("#notes-pane"), notesScrim = $("#notes-scrim"), notesBtn = $("#open-notes-btn");
   const npTabsEl = $("#np-tabs"), npTabThreadsBtn = $("#np-tab-threads"), npTabNotesBtn = $("#np-tab-notes"), npTabPinsBtn = $("#np-tab-pins");
   const npSecTasksEl = $("#np-sec-tasks"), npPanelThreadsEl = $("#np-panel-threads"), npPanelTasksEl = $("#np-panel-tasks"), npPanelPinsEl = $("#np-panel-pins");
   const npTasksMoreEl = $("#np-tasks-more"), npThreadsMoreEl = $("#np-threads-more"), npPinsMoreEl = $("#np-pins-more");
@@ -56394,7 +56248,7 @@
   const npSecPlansEl = $("#np-sec-plans"), npPlansCountEl = $("#np-plans-count"), npPlansMoreEl = $("#np-plans-more");
   const npPlansListEl = $("#np-plans-list"), npPlansTreeEl = $("#np-plans-tree"), npPlansGroupsEl = $("#np-plans-groups"), npPlansFootEl = $("#np-plans-foot");
   const npDateEl = $("#np-date"), npHeadEl = $("#np-head"), npBodyEl = $("#np-body"), npRefEl = $("#np-ref");
-  const thHeadDot = $("#collie-threads-dot"), thPopList = $("#collie-threads-list");
+  const thPopList = $("#collie-threads-list");
 
   function normalizeNotesTab(v) { return (v === "notes" || v === "threads" || v === "pins") ? v : "threads"; }
   const normalizeSidePanePref = (v) => (v === "notes" || v === "threads" || v === "pins" || v === "none") ? v : "";
@@ -58330,9 +58184,6 @@
     }
     setAppDrawerW(px);
   };
-  const threadAvail = () => drawerAvail();
-  const threadWideW = () => drawerWideW();
-  const threadMax = () => drawerMaxW();
   const threadDragMax = () => drawerDragMaxW();
   function syncThreadWideUI() {
     const activeWide = !!(activeThreadRoot && drawerWide && isDesktopDrawerViewport());
@@ -60386,9 +60237,6 @@
   let wdHeaderRawModel = "";
   let wdHeaderEffort = "";
   let wdHeaderModelInfo = null;
-  function wdEngineShortLabel(kind) {
-    return engineDisplayName(kind);
-  }
   function wdShortErrText(err) {
     const first = String(err || "").split(/\r?\n/)[0].replace(/\s+/g, " ").trim();
     if (!first) return "";
@@ -60420,7 +60268,6 @@
     setAppDrawerW(px);
   };
   const workerMax = () => drawerDragMaxW();
-  const workerWideW = () => drawerWideW();
   function syncWorkerWidenUI() {
     const desktop = isDesktopDrawerViewport();
     const on = !!(activeWorkerKey && drawerWide && desktop);
@@ -60903,9 +60750,6 @@
     if (isKnownAgentWorker()) return false;
     return true;
   }
-  function supportsWdMoreAnchor() {
-    return supportsNativeAnchorPositioning();
-  }
   function isWdPopOpen(pop) {
     return !!(pop && (pop.matches?.(":popover-open") || pop.classList?.contains(":popover-open") || pop.classList?.contains("is-open")));
   }
@@ -61370,23 +61214,6 @@
     wdThreadEl._fresh = true;
     wdThreadEl._trackedAtBottom = true;
     wdLastLive = null; wdShowRaw = false;
-  }
-  function resetWdChat() {
-    if (!wdThreadEl) return;
-    clearTimeout(wdSkelTimer);
-    wdSkelTimer = 0;
-    wdThreadEl.innerHTML = "";
-    wdThreadEl.classList.remove("asking");
-    if (wdLiveEl) {
-      wdLiveEl.hidden = true;
-      wdLiveEl.classList?.remove("is-working");
-      wdLiveEl.innerHTML = "";
-      wdLiveEl._html = "";
-      wdLiveEl._lastTail = "";
-      wdLiveEl._paneId = "";
-      wdLiveEl._prevLiveStatus = "";
-    }
-    resetWdChatStateOnly();
   }
   function resetWdScreen() {
     wdScreenSeq++;
@@ -65243,16 +65070,6 @@
     }
     return out.join("\n");
   }
-  function sanitizeSvgCssText(css, scopeId = "s_inline") {
-    const norm = normalizeSvgCss(css);
-    const keyframeMap = new Map();
-    const state = { hasMotion: false };
-    if (norm.includes("{")) {
-      collectKeyframesFromCss(norm, scopeId, keyframeMap);
-      return sanitizeSvgStyleSheet(norm, scopeId, keyframeMap, state, 0);
-    }
-    return sanitizeSvgDeclarations(norm, scopeId, keyframeMap, false, state);
-  }
   function serializeSvgForExport(svgRaw) {
     let out = String(svgRaw || "");
     if (!out.includes("xmlns=")) {
@@ -67014,7 +66831,6 @@
   const CODE_FOLD_HEAD = 14;
   const ICON_MD_COPY = `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>`;
   const ICON_MD_CHEV = `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>`;
-  const ICON_TASK_CHECK = `<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" aria-hidden="true"><path d="M2.5 6.2 5 8.7 9.5 3.6"/></svg>`;
   const ICON_TASK_BOX_DONE = `<svg class="md-task-svg" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="13" height="13" rx="4" fill="currentColor"/><path d="M4.6 8.2 6.9 10.5 11.4 5.6" fill="none" stroke="var(--md-task-chk, var(--bg))" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   const ICON_TASK_BOX_TODO = `<svg class="md-task-svg" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="13" height="13" rx="4" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>`;
   const CALLOUT_META = {

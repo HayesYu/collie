@@ -18,11 +18,6 @@
     if (chpOptimisticTimer) { clearTimeout(chpOptimisticTimer); chpOptimisticTimer = 0; }
     chpOptimisticHandover = false;
   }
-  // Which model Collie itself runs with, next to its status.
-  function isRouterBusy(r = sup.router) {
-    if (!r) return false;
-    return ["working", "starting", "dreaming", "blocked"].includes(r.status) || !!r.handover || !!r.dreaming;
-  }
   function renderRouterPendingBars(onBeforeCollieMutate) {
     const r = sup.router || {};
     if (!(r.alive && r.pending)) chpPendingModelName = "";
@@ -372,10 +367,6 @@
       if ((alias && GLYPHS[alias]) || (raw && pluginById.has(raw))) return k;
     }
     return kinds[0];
-  }
-  function chpHeadEngineGlyph(r) {
-    const k = chpHeadEngineKind(r);
-    return k ? engineGlyph(k) : "";
   }
   function chpHeadEffort(r) {
     r = r || {};

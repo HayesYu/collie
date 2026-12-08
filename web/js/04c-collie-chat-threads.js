@@ -39,14 +39,6 @@
     if (/^[ \t]{0,3}(?:`{3,}|~{3,})/m.test(rawText)) return tx("collie.codeSnippet", "代码片段");
     return stripThreadMarkdownLine(plainLine(rawText));
   }
-  function collapseThreadMarkdown(text) {
-    const rawText = String(text || "");
-    const lines = cleanThreadLines(rawText);
-    if (lines.length) return lines.join(" ").replace(/\s+/g, " ").trim();
-    if (/\[image:[^\]]+\]/.test(rawText)) return tx("collie.imageMsg", "图片消息");
-    if (/^[ \t]{0,3}(?:`{3,}|~{3,})/m.test(rawText)) return tx("collie.codeSnippet", "代码片段");
-    return stripThreadMarkdownLine(plainLine(rawText));
-  }
   function threadCleanText(e) {
     const t = threadEntryPlainText(e);
     const line = firstCleanThreadLine(t);

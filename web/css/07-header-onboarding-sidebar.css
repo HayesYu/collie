@@ -989,8 +989,7 @@
   flex: none;
 }
 .onb-shell .dot.sm { width: 7px; height: 7px; }
-.onb-shell .dot.err,
-.onb-dot-err { background: var(--danger); }
+.onb-shell .dot.err { background: var(--danger); }
 
 .engine-models-bar {
   display: flex;

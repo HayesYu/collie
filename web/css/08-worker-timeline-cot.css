@@ -673,19 +673,15 @@
 }
 @media (pointer: coarse) {
   .tl-cap-head,
-  .tl-done-sum,
-  .tl-earlier-sum,
   .tl-step-sum {
     min-block-size: 36px;
     align-items: center;
   }
-  .tl-step-sum,
-  .tl-earlier-sum {
+  .tl-step-sum {
     padding-top: 7px;
     padding-bottom: 7px;
   }
-  .tl-step:not(:last-child)::before,
-  .tl-earlier::before {
+  .tl-step:not(:last-child)::before {
     top: 18px;
   }
   .copy-mini {
@@ -1835,58 +1831,6 @@ a.msg-worker-row:focus-visible {
   align-items: center;
   gap: 8px;
   padding-top: 2px;
-}
-
-/* Part B #3: Top-left semantic "+" light menu (reuses .menu tokens, fixed positioning, 0 reflow) */
-.menu.plus-menu {
-  position: fixed;
-  right: auto;
-  top: 0;
-  left: 0;
-  z-index: var(--z-plus-menu);
-  min-width: 244px;
-  max-width: min(296px, calc(100vw - 20px));
-  padding: 6px;
-  transform-origin: top left;
-}
-.menu.plus-menu[hidden] { display: none; }
-.menu.plus-menu hr {
-  border: 0;
-  border-top: 1px solid var(--line);
-  margin: 5px 4px;
-}
-.menu.plus-menu .plus-item {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  width: 100%;
-  padding: 8px 10px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  text-align: left;
-  cursor: pointer;
-  color: var(--fg);
-  transition: background-color 120ms ease;
-}
-.menu.plus-menu .plus-item:hover,
-.menu.plus-menu .plus-item:focus-visible {
-  background: var(--bg-2);
-  outline: none;
-}
-.menu.plus-menu .plus-title {
-  font-size: 13px;
-  font-weight: 500;
-  line-height: 1.35;
-  color: var(--fg);
-}
-.menu.plus-menu .plus-item.is-primary-item .plus-title {
-  font-weight: 560;
-}
-.menu.plus-menu .plus-sub {
-  font-size: 11.5px;
-  line-height: 1.35;
-  color: var(--fg-3);
 }
 
 @media (max-width: 760px) {

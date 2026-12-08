@@ -520,32 +520,6 @@
   margin-right: 4px;
   transform: translateX(0);
 }
-.silent-ack-slot .ack-ask-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 0;
-  opacity: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  pointer-events: none;
-  margin-right: 0;
-  color: var(--fg-3);
-  font-size: 11.5px;
-  line-height: 1.3;
-  letter-spacing: .01em;
-  transform: translateX(4px);
-  transition: max-width .24s var(--ease-out-expo, cubic-bezier(.22, 1, .36, 1)), opacity .2s ease, margin-right .24s var(--ease-out-expo, cubic-bezier(.22, 1, .36, 1)), transform .24s var(--ease-out-expo, cubic-bezier(.22, 1, .36, 1));
-}
-.silent-ack-slot.has-ask-reply:hover .ack-ask-wrap,
-.silent-ack-slot.has-ask-reply:focus-within .ack-ask-wrap,
-.silent-ack-slot.has-ask-reply.is-revealed .ack-ask-wrap {
-  max-width: 132px;
-  opacity: .92;
-  pointer-events: auto;
-  margin-right: 4px;
-  transform: translateX(0);
-}
 .msg-state {
   display: inline-flex;
   align-items: center;
@@ -1220,19 +1194,6 @@
   margin-left: 4px;
   transform: translateX(0);
 }
-:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot:not(.is-receipt-react) .ack-ask-wrap {
-  flex-direction: row-reverse;
-  margin-right: 0;
-  margin-left: 0;
-  transform: translateX(-4px);
-}
-:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot.has-ask-reply:not(.is-receipt-react):hover .ack-ask-wrap,
-:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot.has-ask-reply:not(.is-receipt-react):focus-within .ack-ask-wrap,
-:is(.td-content, .reply-receipt-wrap) > .silent-ack-slot.has-ask-reply:not(.is-receipt-react).is-revealed .ack-ask-wrap {
-  margin-right: 0;
-  margin-left: 4px;
-  transform: translateX(0);
-}
 @media (pointer: coarse) {
   .msg-state .ms-act,
   .silent-ack-slot .ms-act,
@@ -1285,7 +1246,6 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .silent-ack, .silent-ack .ack-paw, .silent-ack .react-svg, .silent-ack .ack-reveal-txt,
-  .silent-ack-slot .ack-ask-wrap,
   .silent-ack-slot:is(.is-corner-paw, .is-td-inline),
   .silent-ack-slot.is-receipt-react,
   .silent-ack-slot .mine-ack-pop,

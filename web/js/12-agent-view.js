@@ -159,8 +159,6 @@
   const isKnownAgentPane = (paneId, v = find(paneId), w = findWorkerForPane(paneId, v)) =>
     !!((v && v.is_agent) || isActiveWorker(w));
   const isMetaPending = (v) => !v && !state.ok && !(state.agents?.length || state.shells?.length);
-  const isBootingPane = (paneId, v = find(paneId), w = findWorkerForPane(paneId, v)) =>
-    isBootingAgentWorker({ supW: w, livePane: v, liveAgent: v?.is_agent ? v : null });
   const isShell = () => { const v = find(current); return !!v && !isKnownAgentPane(current, v); };
   let shellMode = null; // a shell's own pick; never overwrites the agent default
   let detailPeekMode = "";

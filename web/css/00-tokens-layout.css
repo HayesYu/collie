@@ -151,7 +151,6 @@
   --z-drawer: 48;
   --z-sheet: 50;
   --z-modal: 60;
-  --z-plus-menu: 64;
   --z-toast: 65;
   --z-picker-scrim: 69;
   --z-picker: 70;
@@ -1430,7 +1429,6 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
 .side-full { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; contain: layout style; }
 .side-rail { display: none; contain: layout style; }
 .side-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 12px 10px 10px 10px; }
-.side-head-acts { display: inline-flex; align-items: center; gap: 4px; flex: none; }
 .brand-wrap { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
 .brand-toggle {
   position: relative; display: grid; place-items: center;

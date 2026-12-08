@@ -543,9 +543,6 @@
     }
     setAppDrawerW(px);
   };
-  const threadAvail = () => drawerAvail();
-  const threadWideW = () => drawerWideW();
-  const threadMax = () => drawerMaxW();
   const threadDragMax = () => drawerDragMaxW();
   function syncThreadWideUI() {
     const activeWide = !!(activeThreadRoot && drawerWide && isDesktopDrawerViewport());

@@ -556,16 +556,6 @@
     if (!Array.isArray(reactions) || !reactions.length) return "";
     return reactions.map((r) => `${r.kind}:${r.by}:${r.implicitSilentAck ? 1 : 0}:${r.canAskReply ? 1 : 0}:${r.note || ""}`).join("|");
   }
-  function renderSilentAckSlotHtml(entryId = "", opts = null) {
-    const noted = tx("collie.silentAck.noted", "已记下");
-    const aria = tx("collie.silentAck.aria", "Collie 已静默记下");
-    const enterAttr = opts?.entering ? ' data-ack-enter="1"' : "";
-    const idAttr = entryId ? ` data-silent-ack="${esc(entryId)}"` : "";
-    const askHtml = entryId
-      ? `<span class="ack-ask-wrap"><button type="button" class="ms-act ack-ask-btn" data-msg-ask-reply="${esc(entryId)}" tabindex="-1"${opts?.asking ? " disabled" : ""}>${esc(opts?.asking ? tx("collie.silentAck.asking", "已提醒…") : tx("collie.silentAck.askReply", "让它回一句"))}</button><span class="ms-sep ack-ask-sep" aria-hidden="true">·</span></span>`
-      : "";
-    return `<div class="silent-ack-slot${entryId ? " has-ask-reply" : ""}" data-msg-state="silent_ack">${askHtml}<button type="button" class="silent-ack"${idAttr}${enterAttr} title="${esc(noted)}" aria-label="${esc(aria)}" aria-expanded="false"><span class="ack-reveal-txt">${esc(noted)}</span>${ICON_SILENT_PAW}</button></div>`;
-  }
   function computeMsgStateContext(entries, opts = null) {
     const inDrawer = !!opts?.inDrawer;
     const atBottom = opts?.atBottom !== undefined ? !!opts.atBottom : true;
@@ -1163,104 +1153,10 @@
     else hostEl.appendChild(nextEl);
     return { layoutChanged: true };
   }
-  function renderMsgStateSlotHtml(ms, opts = null) {
-    if (!ms) return "";
-    const id = ms.entryId || "";
-    if (ms.kind === "silent_ack") {
-      return renderSilentAckSlotHtml(id, { entering: !!opts?.entering, asking: !!ms.busy });
-    }
-    if (ms.kind === "queued") {
-      const reason = ms.reason || "";
-      if (reason === "paused") {
-        const lbl = tx("collie.msgState.paused", "已暂停");
-        const actLbl = ms.busy ? tx("collie.msgState.resuming", "恢复中…") : tx("collie.msgState.resume", "恢复投递");
-        return `<div class="silent-ack-slot is-msg-state" data-msg-state="queued" data-msg-reason="paused"><span class="msg-state is-queued is-paused">${ICON_MSG_PAW}<span class="ms-txt">${esc(lbl)}</span><span class="ms-sep" aria-hidden="true">·</span><button type="button" class="ms-act" data-msg-resume="1"${ms.busy ? " disabled" : ""}>${esc(actLbl)}</button></span></div>`;
-      }
-      const lbl = userQueuedStateLabel(reason);
-      const reasonAttr = reason ? ` data-msg-reason="${esc(reason)}"` : "";
-      const clsExtra = reason ? ` is-${esc(reason)}` : "";
-      return `<div class="silent-ack-slot is-msg-state" data-msg-state="queued"${reasonAttr}><span class="msg-state is-queued${clsExtra}">${ICON_MSG_PAW}<span class="ms-txt">${esc(lbl)}</span></span></div>`;
-    }
-    if (ms.kind === "processing") {
-      const retrying = ms.reason === "retrying";
-      const aria = retrying
-        ? tx("collie.msgState.retryingAria", "Collie 正在重试")
-        : tx("collie.msgState.processingAria", "Collie 正在处理");
-      if (retrying) {
-        const lbl = tx("collie.msgState.retrying", "重试中");
-        return `<div class="silent-ack-slot is-msg-state" data-msg-state="processing" data-msg-reason="retrying"><span class="msg-state is-processing is-retrying" role="status" aria-label="${esc(aria)}" title="${esc(aria)}">${ICON_MSG_PAW_BREATH}<span class="ms-txt">${esc(lbl)}</span></span></div>`;
-      }
-      return `<div class="silent-ack-slot is-msg-state" data-msg-state="processing"><span class="msg-state is-processing is-paw-only" role="status" aria-label="${esc(aria)}" title="${esc(aria)}">${ICON_MSG_PAW_BREATH}</span></div>`;
-    }
-    if (ms.kind === "missed") {
-      const lbl = tx("collie.msgState.missed", "未处理");
-      const actLbl = ms.busy ? tx("collie.msgState.resending", "重送中…") : tx("collie.msgState.resend", "重送");
-      const reasonAttr = ms.reason ? ` data-msg-reason="${esc(ms.reason)}"` : "";
-      return `<div class="silent-ack-slot is-msg-state" data-msg-state="missed"${reasonAttr}><span class="msg-state is-missed" role="status"><span class="ms-txt">${esc(lbl)}</span><span class="ms-sep" aria-hidden="true">·</span><button type="button" class="ms-act" data-msg-resend="${esc(id)}"${ms.busy ? " disabled" : ""}>${esc(actLbl)}</button></span></div>`;
-    }
-    return "";
-  }
-  function patchMsgStateSlotInPlace(hostEl, curSlot, ms, insertBeforeEl = null) {
-    if (!hostEl) return { layoutChanged: false };
-    if (!ms) {
-      if (curSlot && curSlot.parentNode === hostEl) {
-        hostEl.removeChild(curSlot);
-        return { layoutChanged: true };
-      }
-      return { layoutChanged: false };
-    }
-    const nextSig = msgStateSlotSig(ms);
-    if (curSlot && curSlot._msSig === nextSig) {
-      return { layoutChanged: false };
-    }
-    if (ms.kind === "silent_ack" && curSlot) {
-      const ackBtn = curSlot.querySelector?.(".silent-ack");
-      if (ackBtn) {
-        if (ms.entryId && ackBtn.dataset) ackBtn.dataset.silentAck = ms.entryId;
-        const noted = tx("collie.silentAck.noted", "已记下");
-        const aria = tx("collie.silentAck.aria", "Collie 已静默记下");
-        if (ackBtn.title !== noted) ackBtn.title = noted;
-        if (ackBtn.getAttribute?.("aria-label") !== aria) ackBtn.setAttribute?.("aria-label", aria);
-        const txt = ackBtn.querySelector?.(".ack-reveal-txt");
-        if (txt && txt.textContent !== noted) txt.textContent = noted;
-        const askBtn = curSlot.querySelector?.(".ack-ask-btn");
-        if (askBtn && ms.entryId) {
-          if (askBtn.dataset) askBtn.dataset.msgAskReply = ms.entryId;
-          const askLbl = ms.busy ? tx("collie.silentAck.asking", "已提醒…") : tx("collie.silentAck.askReply", "让它回一句");
-          if (askBtn.textContent !== askLbl) askBtn.textContent = askLbl;
-          askBtn.disabled = !!ms.busy;
-          curSlot._msSig = nextSig;
-          return { layoutChanged: false };
-        }
-      }
-    }
-    if (ms.kind === "processing" && !ms.reason && curSlot && curSlot.dataset?.msgState === "processing" && !curSlot.dataset?.msgReason) {
-      const span = curSlot.querySelector?.(".msg-state.is-processing.is-paw-only");
-      if (span) {
-        const aria = tx("collie.msgState.processingAria", "Collie 正在处理");
-        if (span.title !== aria) span.title = aria;
-        if (span.getAttribute?.("aria-label") !== aria) span.setAttribute?.("aria-label", aria);
-        curSlot._msSig = nextSig;
-        return { layoutChanged: false };
-      }
-    }
-    const entering = ms.kind === "silent_ack" && typeof isSilentAckEntering === "function" && isSilentAckEntering(ms.entryId || "");
-    const nextEl = parseSuperNode(renderMsgStateSlotHtml(ms, { entering }));
-    if (!nextEl) return { layoutChanged: false };
-    nextEl._msSig = nextSig;
-    if (curSlot && curSlot.parentNode === hostEl) {
-      hostEl.replaceChild(nextEl, curSlot);
-      return { layoutChanged: false };
-    }
-    if (insertBeforeEl && insertBeforeEl.parentNode === hostEl) hostEl.insertBefore(nextEl, insertBeforeEl);
-    else hostEl.appendChild(nextEl);
-    return { layoutChanged: true };
-  }
   const ICON_CHECK_BOX = `<svg class="reply-ack-box" viewBox="0 0 24 24" aria-hidden="true"><rect x="4.5" y="4.5" width="15" height="15" rx="4.5"/></svg>`;
   const ICON_ACK_DONE = `<svg class="reply-ack-done-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
   const ICON_SEND_UP = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>`;
   const ICON_CLOSE_MINI = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>`;
-  const ICON_SPLIT_MINI = `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M13 4v16"/></svg>`;
   const ICON_DOC_MINI = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h4"/></svg>`;
   function entryPendingNow(allEntries, idx, id, pendIds = null) {
     if (!id) return false;

@@ -1,5 +1,4 @@
   // ───────────────────────────── sidebar
-  const ICON_SIDE_CLOSE = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>`;
   function formatSidebarTodo(todo) {
     if (!todo || typeof todo !== "object") return null;
     const total = Number(todo.total) || 0;
@@ -152,12 +151,6 @@
   };
   const isCollieOwned = (v) => v.name === ROUTER || isWorker(v.name);
 
-  // "09:00", "明天 09:00", "11月24日 09:00".
-  function whenShort(at) {
-    const d = new Date(at), hm = d.toTimeString().slice(0, 5);
-    const days = Math.round((new Date(d).setHours(0, 0, 0, 0) - new Date().setHours(0, 0, 0, 0)) / 864e5);
-    return days === 0 ? hm : days === 1 ? tx("common.tomorrowTime", "明天 {hm}", { hm }) : tx("common.monthDayTime", "{m}月{d}日 {hm}", { m: d.getMonth() + 1, d: d.getDate(), hm });
-  }
   function formatAutoNavSub(s) {
     const intSum = s?.integrations_summary || {};
     const peerSum = s?.peers_summary || null;
@@ -498,7 +491,6 @@
   let activeCollieRestore = null;
   let collieLayoutLock = null;
   let activeJump = null;
-  let scrollTrackRAF = 0;
   const INITIAL_ANCHOR_MS = 2500;
   let collieInitialAnchor = null;
   let collieStickBottom = true;

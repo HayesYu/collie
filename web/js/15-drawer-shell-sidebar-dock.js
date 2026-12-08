@@ -1724,7 +1724,6 @@
   };
   // The widest the panel may be: unified with #thread-drawer and #worker-drawer (#t12811).
   const fileMax = () => drawerDragMaxW();
-  const fileWideW = () => drawerWideW();
   let paneTimer = 0;
   function syncFileWidenUI() {
     if (!fvWidenBtn) return;

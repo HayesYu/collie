@@ -127,9 +127,6 @@
   let wdHeaderRawModel = "";
   let wdHeaderEffort = "";
   let wdHeaderModelInfo = null;
-  function wdEngineShortLabel(kind) {
-    return engineDisplayName(kind);
-  }
   function wdShortErrText(err) {
     const first = String(err || "").split(/\r?\n/)[0].replace(/\s+/g, " ").trim();
     if (!first) return "";
@@ -161,7 +158,6 @@
     setAppDrawerW(px);
   };
   const workerMax = () => drawerDragMaxW();
-  const workerWideW = () => drawerWideW();
   function syncWorkerWidenUI() {
     const desktop = isDesktopDrawerViewport();
     const on = !!(activeWorkerKey && drawerWide && desktop);
@@ -644,9 +640,6 @@
     if (isKnownAgentWorker()) return false;
     return true;
   }
-  function supportsWdMoreAnchor() {
-    return supportsNativeAnchorPositioning();
-  }
   function isWdPopOpen(pop) {
     return !!(pop && (pop.matches?.(":popover-open") || pop.classList?.contains(":popover-open") || pop.classList?.contains("is-open")));
   }
@@ -1111,23 +1104,6 @@
     wdThreadEl._fresh = true;
     wdThreadEl._trackedAtBottom = true;
     wdLastLive = null; wdShowRaw = false;
-  }
-  function resetWdChat() {
-    if (!wdThreadEl) return;
-    clearTimeout(wdSkelTimer);
-    wdSkelTimer = 0;
-    wdThreadEl.innerHTML = "";
-    wdThreadEl.classList.remove("asking");
-    if (wdLiveEl) {
-      wdLiveEl.hidden = true;
-      wdLiveEl.classList?.remove("is-working");
-      wdLiveEl.innerHTML = "";
-      wdLiveEl._html = "";
-      wdLiveEl._lastTail = "";
-      wdLiveEl._paneId = "";
-      wdLiveEl._prevLiveStatus = "";
-    }
-    resetWdChatStateOnly();
   }
   function resetWdScreen() {
     wdScreenSeq++;

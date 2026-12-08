@@ -1741,7 +1741,6 @@
   const thumbMeta = new Map(); // path -> { size, machine, path }
   const thumbDims = new Map(); // path -> { w, h } natural dimensions to keep 0px layout stability on redraws
   const decodedThumbs = new Set(); // path or URL already decoded -> zero fade delay on redraws
-  const IMG_RUN = /(?:\[image:~\/\.collie\/images\/[0-9a-f]+\.(?:png|jpe?g|gif|webp|svg)\]\n?)+/gi;
   function revealDecodedImg(img, key = "") {
     if (!img) return;
     if (key) decodedThumbs.add(key);
@@ -1825,7 +1824,6 @@
     return cls + (src ? ` src="${src}"` : "") + (dim ? ` width="${dim.w}" height="${dim.h}"` : "");
   };
   const thumbBtn = (p) => `<button type="button" class="thumb" data-img="${esc(p)}" aria-label="${esc(tx("file.viewImgTip", "查看大图 {name}", { name: p.split("/").pop() || tx("lb.image", "图片") }))}"><img alt="" decoding="async"${thumbImgAttrs(p)}></button>`;
-  const withImages = (html) => html.includes("[image:") ? html.replace(IMG_RUN, (run) => `<span class="thumbs">${run.replace(IMG_TOKEN, (_, p) => thumbBtn(p))}</span>`) : html;
   async function loadThumb(img) {
     const p = img?.parentElement?.dataset?.img;
     if (!p) return;

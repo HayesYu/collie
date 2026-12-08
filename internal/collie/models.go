@@ -104,7 +104,7 @@ func agyRejectsEffort(model string) bool {
 // CLI arguments.
 func effectiveEffort(kind, model, effort string) string {
 	effort = strings.TrimSpace(effort)
-	if effort == "" {
+	if effort == "" || strings.EqualFold(effort, "default") {
 		return ""
 	}
 	canon := kinds[kind]
@@ -120,6 +120,40 @@ func effectiveEffort(kind, model, effort string) string {
 		}
 	}
 	return effort
+}
+
+var effortDowngradeOrder = map[string][]string{
+	"ultra":  {"max", "xhigh", "high", "medium", "low"},
+	"max":    {"xhigh", "high", "medium", "low"},
+	"xhigh":  {"high", "medium", "low"},
+	"high":   {"medium", "low"},
+	"medium": {"low"},
+}
+
+// alignEffortToChoices matches rawEffort against an explicit allow-list of
+// thinking effort levels, stepping down along effortDowngradeOrder when a
+// higher tier isn't supported by the target engine/plugin.
+func alignEffortToChoices(choices []string, rawEffort string) string {
+	rawEffort = strings.TrimSpace(rawEffort)
+	if rawEffort == "" || strings.EqualFold(rawEffort, "default") || len(choices) == 0 {
+		return ""
+	}
+	low := strings.ToLower(rawEffort)
+	for _, c := range choices {
+		c = strings.TrimSpace(c)
+		if c != "" && strings.EqualFold(c, low) {
+			return c
+		}
+	}
+	for _, cand := range effortDowngradeOrder[low] {
+		for _, c := range choices {
+			c = strings.TrimSpace(c)
+			if c != "" && strings.EqualFold(c, cand) {
+				return c
+			}
+		}
+	}
+	return ""
 }
 
 // fallbackRouterEffort carries prevEffort across an engine/model switch or

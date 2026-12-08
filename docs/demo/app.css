@@ -20047,6 +20047,7 @@ a.url.entity-pill .ep-ref { font-weight: 550; color: var(--fg); font-variant-num
 .chp-pop .eff-opt:active { transform: scale(.97); }
 .chp-pop .eff-opt[aria-pressed="true"] { background: var(--st-tint-strong); color: var(--fg); font-weight: 550; }
 .chp-pop .eff-opt.is-saving { opacity: .6; cursor: progress; }
+.chp-pop .eff-opt:disabled { opacity: .55; cursor: default; pointer-events: none; }
 
 /* ── Context meter + handover action ────────────────────────────────── */
 .chp-pop .ctx-box { padding: 2px 6px 4px; }

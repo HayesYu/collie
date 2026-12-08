@@ -7736,6 +7736,7 @@
   let chpReposRaf = 0;
   let chpEngines = null, chpEnginesLoaded = false;
   let chpEnginePreview = "", chpPreviewInfo = null, chpPreviewKind = "", chpPreviewModel = "";
+  let chpPreviewEffort = "", chpPreviewEffortTouched = false;
   let chpPreviewLoading = false, chpPreviewErr = false, chpPreviewSeq = 0;
   let chpEngineSaving = false, chpRestoringPrimary = false, chpEngineErr = "", chpEngineBusyForce = false, chpEngineMenuOpen = false;
   function chpFocusEl(el) {
@@ -7836,16 +7837,39 @@
     }
     return typeof r.model === "string" ? r.model : "";
   }
+  const CHP_EFFORT_DOWNGRADE = {
+    ultra: ["max", "xhigh", "high", "medium", "low"],
+    max: ["xhigh", "high", "medium", "low"],
+    xhigh: ["high", "medium", "low"],
+    high: ["medium", "low"],
+    medium: ["low"],
+  };
+  function chpAlignEffort(rawEffort, choices) {
+    if (!Array.isArray(choices) || choices.length === 0) return "";
+    const norm = normalizeEffortValue(rawEffort);
+    if (!norm) return "";
+    const exact = choices.find((c) => normalizeEffortValue(c) === norm);
+    if (exact) return exact;
+    const chain = CHP_EFFORT_DOWNGRADE[norm];
+    if (chain) {
+      for (const cand of chain) {
+        const hit = choices.find((c) => normalizeEffortValue(c) === cand);
+        if (hit) return hit;
+      }
+    }
+    return "";
+  }
   // Thinking effort picked in the header popover: saved settings win (an empty
-  // string means 默认), the live router value is only the fallback before the
-  // first /api/super/settings refresh or when the settings snapshot drifted.
+  // string or omitted omitempty field means 默认), the live router value is only
+  // the fallback before the first /api/super/settings refresh or when the
+  // settings snapshot drifted.
   function chpResolvedEffort(r = sup.router) {
     r = r || {};
-    if (chpUseSettingsBase(r) && chpSettingsBase && typeof chpSettingsBase.router_effort === "string") {
-      return chpSettingsBase.router_effort.trim().toLowerCase();
+    if (chpUseSettingsBase(r)) {
+      return normalizeEffortValue(typeof chpSettingsBase.router_effort === "string" ? chpSettingsBase.router_effort : "");
     }
     const raw = ((chpSettingsBase && chpSettingsBase.router_effort) || r.effort || "");
-    return String(raw || "").trim().toLowerCase();
+    return normalizeEffortValue(raw);
   }
   function chpCurrentKind() {
     const r = sup.router || {};
@@ -8379,18 +8403,25 @@
       </button>`;
     }).join("");
 
-    // Thinking effort: a compact segmented control under the model list. It is
-    // skipped entirely when the selected engine/model exposes no effort levels
-    // (cursor, effort-suffixed agy/pi models, or a catalog without efforts).
-    const effortChoices = preview ? [] : (typeof effortsFor === "function" ? effortsFor(info, kindKey, checkedId) : []);
-    const curEffort = chpResolvedEffort(r);
+    // Thinking effort: a compact segmented control under the model list. Shown
+    // in both live and cross-engine preview states, and skipped entirely when
+    // the selected engine/model exposes no effort levels (cursor,
+    // effort-suffixed agy/pi models, or a catalog without efforts).
+    const previewKindKey = chpPreviewKind || (preview ? chpKindKey(chpEnginePreview) : "");
+    const effortChoices = typeof effortsFor === "function"
+      ? (preview
+        ? (chpPreviewInfo ? effortsFor(chpPreviewInfo, previewKindKey, chpPreviewModel) : [])
+        : effortsFor(info, kindKey, checkedId))
+      : [];
+    const curEffort = preview ? chpAlignEffort(chpPreviewEffort, effortChoices) : chpResolvedEffort(r);
     const pickedEffort = effortChoices.includes(curEffort) ? curEffort : "";
     const effortHtml = effortChoices.length === 0 ? "" : (() => {
       const opts = [["", tx("common.default", "默认")], ...effortChoices.map((e) => [e, EFFORT_LABEL[e] || e])];
+      const effAttr = preview ? "data-preview-effort" : "data-pick-effort";
       const btns = opts.map(([val, label]) => {
         const checked = val === pickedEffort;
-        const saving = chpEffortSaving === val;
-        return `<button type="button" class="eff-opt${saving ? " is-saving" : ""}" aria-pressed="${checked}" data-pick-effort="${esc(val)}">${esc(label)}</button>`;
+        const saving = !preview && chpEffortSaving === val;
+        return `<button type="button" class="eff-opt${saving ? " is-saving" : ""}" aria-pressed="${checked}" ${effAttr}="${esc(val)}"${preview && chpEngineSaving ? " disabled" : ""}>${esc(label)}</button>`;
       }).join("");
       return `
       <div class="pop-sec pop-sec-effort">
@@ -8597,10 +8628,11 @@
       chpEnginesLoaded ? 1 : 0,
       (chpEngines || []).map((e) => e.kind + (e.installed ? "1" : "0")).join(","),
       chpEngineMenuOpen ? 1 : 0,
-      chpEnginePreview, chpPreviewKind, chpPreviewModel,
+      chpEnginePreview, chpPreviewKind, chpPreviewModel, chpPreviewEffort,
       chpPreviewLoading ? 1 : 0, chpPreviewErr ? 1 : 0,
       (chpPreviewInfo && chpPreviewInfo.default) || "",
-      ((chpPreviewInfo && chpPreviewInfo.models) || []).map((m) => m.id + ":" + (m.label || "")).join(","),
+      ((chpPreviewInfo && chpPreviewInfo.efforts) || []).join(","),
+      ((chpPreviewInfo && chpPreviewInfo.models) || []).map((m) => m.id + ":" + (m.label || "") + ":" + ((m.efforts || []).join("/"))).join(","),
       chpEngineSaving ? 1 : 0, chpEngineErr, chpEngineBusyForce ? 1 : 0,
       sup.paused ? 1 : 0, chpMaintOpen ? 1 : 0,
       typeof updateFlow !== "undefined" ? `${updateFlow.phase}:${updateFlow.index}/${updateFlow.total}:${updateFlow.canceling ? 1 : 0}:${updateFlow.pending?.version || ""}:${updateFlow.pending?.reason || ""}:${updateFlow.pending?.download_state || ""}:${updateFlow.pending?.router_blocked ? 1 : 0}` : "",
@@ -8617,6 +8649,8 @@
         activeSel = `[data-pick-model="${chpCssEsc(activeEl.dataset.pickModel)}"]`;
       } else if (activeEl.dataset && activeEl.dataset.pickEffort !== undefined) {
         activeSel = `[data-pick-effort="${chpCssEsc(activeEl.dataset.pickEffort)}"]`;
+      } else if (activeEl.dataset && activeEl.dataset.previewEffort !== undefined) {
+        activeSel = `[data-preview-effort="${chpCssEsc(activeEl.dataset.previewEffort)}"]`;
       } else if (activeEl.dataset && activeEl.dataset.previewModel !== undefined) {
         activeSel = `[data-preview-model="${chpCssEsc(activeEl.dataset.previewModel)}"]`;
       } else if (activeEl.dataset && activeEl.dataset.engineMenuToggle !== undefined) {
@@ -8957,10 +8991,14 @@
     if (kind === cur) { chpCancelEnginePreview(); return; }
     if (chpEnginePreview === kind && !force) return;
     const seq = ++chpPreviewSeq;
+    const prevTouched = force && chpPreviewEffortTouched;
+    const prevEffort = force ? chpPreviewEffort : "";
     chpEnginePreview = kind;
     chpPreviewInfo = null;
     chpPreviewKind = "";
     chpPreviewModel = "";
+    chpPreviewEffort = "";
+    chpPreviewEffortTouched = false;
     chpPreviewLoading = true;
     chpPreviewErr = false;
     chpEngineErr = "";
@@ -8976,6 +9014,12 @@
       chpPreviewInfo = info || { models: [], default: "" };
       chpPreviewKind = key;
       chpPreviewModel = (info && info.default) || "";
+      const previewEfforts = typeof effortsFor === "function"
+        ? effortsFor(chpPreviewInfo, key, chpPreviewModel)
+        : [];
+      const seedEffort = prevTouched ? prevEffort : chpResolvedEffort(sup.router);
+      chpPreviewEffort = chpAlignEffort(seedEffort, previewEfforts);
+      chpPreviewEffortTouched = prevTouched;
       chpPreviewErr = !hasModelCatalog(chpPreviewInfo);
     } catch {
       if (chpEnginePreview !== kind) return;
@@ -8983,6 +9027,8 @@
       chpPreviewInfo = { models: [], efforts: [] };
       chpPreviewKind = key;
       chpPreviewModel = "";
+      chpPreviewEffort = "";
+      chpPreviewEffortTouched = false;
       chpPreviewErr = true;
     } finally {
       if (seq === chpPreviewSeq) chpPreviewLoading = false;
@@ -8994,6 +9040,35 @@
   function chpPickPreviewModel(id) {
     if (chpEngineSaving || !chpEnginePreview) return;
     chpPreviewModel = id || "";
+    const previewKey = chpPreviewKind || chpKindKey(chpEnginePreview);
+    const previewEfforts = chpPreviewInfo && typeof effortsFor === "function"
+      ? effortsFor(chpPreviewInfo, previewKey, chpPreviewModel)
+      : [];
+    if (previewEfforts.length > 0) {
+      const baseEffort = chpPreviewEffortTouched ? chpPreviewEffort : (chpPreviewEffort || chpResolvedEffort(sup.router));
+      chpPreviewEffort = chpAlignEffort(baseEffort, previewEfforts);
+    }
+    chpEngineErr = "";
+    chpEngineBusyForce = false;
+    chpPopSig = "";
+    renderCollieHeadPop();
+  }
+
+  function chpPickPreviewEffort(effort) {
+    if (chpEngineSaving || !chpEnginePreview) return;
+    const norm = normalizeEffortValue(effort);
+    const previewKey = chpPreviewKind || chpKindKey(chpEnginePreview);
+    const previewEfforts = chpPreviewInfo && typeof effortsFor === "function"
+      ? effortsFor(chpPreviewInfo, previewKey, chpPreviewModel)
+      : [];
+    if (norm) {
+      const hit = previewEfforts.find((c) => normalizeEffortValue(c) === norm);
+      if (!hit) return;
+      chpPreviewEffort = hit;
+    } else {
+      chpPreviewEffort = "";
+    }
+    chpPreviewEffortTouched = true;
     chpEngineErr = "";
     chpEngineBusyForce = false;
     chpPopSig = "";
@@ -9007,6 +9082,8 @@
     chpPreviewInfo = null;
     chpPreviewKind = "";
     chpPreviewModel = "";
+    chpPreviewEffort = "";
+    chpPreviewEffortTouched = false;
     chpPreviewLoading = false;
     chpPreviewErr = false;
     chpEngineErr = "";
@@ -9021,6 +9098,12 @@
     if (chpEngineSaving || !chpEnginePreview) return;
     const kind = chpEnginePreview;
     const model = chpPreviewModel || "";
+    const previewKey = chpPreviewKind || chpKindKey(kind);
+    const previewEfforts = chpPreviewInfo && typeof effortsFor === "function"
+      ? effortsFor(chpPreviewInfo, previewKey, model)
+      : [];
+    const effort = chpAlignEffort(chpPreviewEffort, previewEfforts);
+    const explicitDefault = chpPreviewEffortTouched && previewEfforts.length > 0 && effort === "";
     const force = !!(opts && opts.force);
     chpEngineSaving = true;
     chpEngineErr = "";
@@ -9028,9 +9111,9 @@
     renderCollieHeadPop();
     try {
       chpCancelSettingsRefresh();
-      const body = force
-        ? { kind, model, effort: "", confirm: true, force: true }
-        : { kind, model, effort: "", confirm: true };
+      const body = { kind, model, effort, confirm: true };
+      if (explicitDefault) body.effort_explicit = true;
+      if (force) body.force = true;
       const res = await api("/api/super/router/engine", {
         method: "POST",
         body,
@@ -9044,6 +9127,8 @@
       chpPreviewInfo = null;
       chpPreviewKind = "";
       chpPreviewModel = "";
+      chpPreviewEffort = "";
+      chpPreviewEffortTouched = false;
       chpPreviewLoading = false;
       chpPreviewErr = false;
       chpEngineErr = "";
@@ -9056,6 +9141,9 @@
       chpModelsErr = false;
       chpPopSig = "";
       ensureChpEngines(true);
+      const nextEffort = (res && res.settings && typeof res.settings === "object")
+        ? normalizeEffortValue(res.settings.router_effort || "")
+        : effort;
       if (res && res.mode === "handover") {
         chpStartOptimisticHandover();
         if (typeof res.pct === "number" && sup.router) sup.router.context = res.pct;
@@ -9063,9 +9151,11 @@
         sup.router.kind = chpKindKey(switchedKind);
         sup.router.quota_kind = "";
         sup.router.model = model;
+        sup.router.effort = nextEffort;
         sup.router.pending = res && res.mode === "restart" ? false : !!sup.router.alive;
       }
       if (res && res.settings && typeof res.settings === "object") {
+        cacheSettingsData(res, true);
         chpSyncSettingsBase(res.settings, sup.router);
       }
       renderCollieHead();
@@ -9260,6 +9350,8 @@
       }
       const previewModel = e.target.closest("[data-preview-model]");
       if (previewModel && pop.contains(previewModel)) { chpPickPreviewModel(previewModel.dataset.previewModel || ""); return; }
+      const previewEff = e.target.closest("[data-preview-effort]");
+      if (previewEff && pop.contains(previewEff) && !previewEff.disabled) { chpPickPreviewEffort(previewEff.dataset.previewEffort || ""); return; }
       const engCancel = e.target.closest("[data-engine-cancel]");
       if (engCancel && pop.contains(engCancel) && !engCancel.disabled) { chpCancelEnginePreview(); return; }
       const engConfirm = e.target.closest("[data-engine-confirm]");

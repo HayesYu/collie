@@ -164,11 +164,12 @@ func (s *Server) superRouterEngines(w http.ResponseWriter, r *http.Request) {
 }
 
 type switchRouterEngineRequest struct {
-	Kind    string `json:"kind"`
-	Model   string `json:"model"`
-	Effort  string `json:"effort"`
-	Confirm bool   `json:"confirm"`
-	Force   bool   `json:"force,omitempty"`
+	Kind           string `json:"kind"`
+	Model          string `json:"model"`
+	Effort         string `json:"effort"`
+	EffortExplicit bool   `json:"effort_explicit,omitempty"`
+	Confirm        bool   `json:"confirm"`
+	Force          bool   `json:"force,omitempty"`
 }
 
 // superSwitchRouterEngine persists a cross-engine router choice and then
@@ -241,7 +242,7 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 		// new engine; idle/done -> memory handover first.
 	}
 
-	res := sp.applyRouterEngineSwitch(webKind, body.Model, body.Effort, time.Now())
+	res := sp.applyRouterEngineSwitchWithOptions(webKind, body.Model, body.Effort, body.EffortExplicit, plugin, time.Now())
 	if res.integrations != nil && len(res.resolvedSwitchIDs) > 0 {
 		sum := "已切至 " + sp.formatRouterTargetLabel(webKind, res.model)
 		for _, rid := range res.resolvedSwitchIDs {
@@ -320,6 +321,10 @@ type routerEngineSwitchResult struct {
 }
 
 func (sp *Super) applyRouterEngineSwitch(webKind, rawModel, rawEffort string, now time.Time) routerEngineSwitchResult {
+	return sp.applyRouterEngineSwitchWithOptions(webKind, rawModel, rawEffort, false, nil, now)
+}
+
+func (sp *Super) applyRouterEngineSwitchWithOptions(webKind, rawModel, rawEffort string, effortExplicit bool, plugin *AgentPluginSpec, now time.Time) routerEngineSwitchResult {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	prev := sp.st.Settings
@@ -332,14 +337,25 @@ func (sp *Super) applyRouterEngineSwitch(webKind, rawModel, rawEffort string, no
 	if !modelNameRe.MatchString(model) {
 		model = ""
 	}
-	effort := strings.TrimSpace(rawEffort)
-	if !modelNameRe.MatchString(effort) {
+	rawEffortTrim := strings.TrimSpace(rawEffort)
+	explicitDefault := strings.EqualFold(rawEffortTrim, "default")
+	effort := rawEffortTrim
+	if explicitDefault || !modelNameRe.MatchString(effort) {
 		effort = ""
 	}
 	ns.RouterModel = model
-	if effort == "" {
-		ns.RouterEffort = fallbackRouterEffort(webKind, model, prev.RouterEffort)
-	} else {
+	switch {
+	case plugin != nil && !plugin.supportsEffort():
+		ns.RouterEffort = ""
+	case effortExplicit && effort == "", explicitDefault:
+		ns.RouterEffort = ""
+	case effort == "":
+		if plugin != nil && len(plugin.Efforts) > 0 {
+			ns.RouterEffort = alignEffortToChoices(plugin.Efforts, prev.RouterEffort)
+		} else {
+			ns.RouterEffort = fallbackRouterEffort(webKind, model, prev.RouterEffort)
+		}
+	default:
 		ns.RouterEffort = effectiveEffort(webKind, model, effort)
 	}
 	// Keep the launch-snapshot bookkeeping in sync with superSaveSettings so

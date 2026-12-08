@@ -23,6 +23,8 @@ const assert = require("assert");
 
 const app = require("./scripts/web-bundle.cjs").readWebAppJS();
 const css = require("./scripts/web-bundle.cjs").readWebAppCSS();
+const demoApp = fs.readFileSync("docs/demo/app.js", "utf8");
+const demoI18nSrc = fs.readFileSync("docs/demo/i18n.js", "utf8");
 const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
 const engGo = fs.readFileSync("internal/collie/engine_switch.go", "utf8");
 const apiGo = fs.readFileSync("internal/collie/superapi.go", "utf8");
@@ -40,6 +42,9 @@ const NEW_KEYS = [
   "collie.head.engineConfirm",
   "collie.head.engineSwitching",
   "collie.head.engineSwitched",
+  "collie.head.engineForceConfirm",
+  "collie.head.engineForceHint",
+  "collie.head.engineForceSwitched",
   "collie.head.engineSwitchFailed",
   "collie.head.engineErrInvalid",
   "collie.head.engineErrNotInstalled",
@@ -49,7 +54,10 @@ const NEW_KEYS = [
 // ─── 1. Frontend API contract (unchanged by the dropdown redesign) ──────
 assert.ok(app.includes('api("/api/super/engines")'), "ensureChpEngines must GET /api/super/engines");
 assert.ok(app.includes('api("/api/super/router/engine", {'), "chpConfirmEngineSwitch must POST /api/super/router/engine");
-assert.ok(app.includes("body: { kind, model, effort: \"\", confirm: true }"), "switch POST must send kind/model/effort and explicit confirm:true");
+assert.ok(app.includes('{ kind, model, effort: "", confirm: true }'), "switch POST must send kind/model/effort and explicit confirm:true");
+assert.ok(app.includes('{ kind, model, effort: "", confirm: true, force: true }'), "forced switch POST must send force:true alongside confirm:true");
+assert.ok(demoApp.includes('data-engine-force="1"') && demoApp.includes('{ kind, model, effort: "", confirm: true, force: true }'), "docs/demo/app.js must stay synced with force-switch flow");
+assert.strictEqual(demoI18nSrc, i18nSrc, "docs/demo/i18n.js must stay synced with web/i18n.js");
 assert.ok(app.includes(WARN_ZH), "app.js inline default must carry the exact mandated Chinese warning");
 assert.ok(i18nSrc.includes('"collie.head.engineSwitchConfirm": "' + WARN_ZH + '"'), "zh i18n must carry the exact mandated warning wording");
 
@@ -363,6 +371,7 @@ assert.ok(hx.indexOf("<img src=x") === -1, "raw markup must not survive into the
 // ─── 7. Go route + handler wiring (backend contract unchanged) ───────────
 assert.ok(apiGo.includes('api("GET /api/super/engines", s.superRouterEngines)'), "superapi must register GET /api/super/engines");
 assert.ok(apiGo.includes('api("POST /api/super/router/engine", s.superSwitchRouterEngine)'), "superapi must register POST /api/super/router/engine");
+assert.match(engGo, /Force\s+bool\s+\x60json:"force,omitempty"\x60/, "switchRouterEngineRequest must expose optional force field");
 assert.ok(engGo.includes("func (s *Server) superRouterEngines"), "engine_switch.go must implement superRouterEngines");
 assert.ok(engGo.includes("func (s *Server) superSwitchRouterEngine"), "engine_switch.go must implement superSwitchRouterEngine");
 assert.ok(engGo.includes('var routerEngineWebKinds = []string{"claude", "codex", "antigravity", "cursor"}'), "router engine web kinds must include claude/codex/antigravity/cursor");
@@ -381,6 +390,302 @@ console.log("engine dropdown contract ok (" + NEW_KEYS.length + " i18n keys, ext
 	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("engine switch frontend contract failed: %v\n%s", err, string(out))
+	}
+	t.Logf("%s", strings.TrimSpace(string(out)))
+}
+
+// TestWebForceEngineSwitchBusyEscapeVM exercises the real bundled web/app.js
+// and docs/demo/app.js inside a Node VM to verify progressive disclosure of the
+// force-switch escape action: zero UI noise in normal state and on non-busy
+// guards, instant upgrade to force-switch on 409 router_busy, force:true POST
+// resubmission, and clean state reset on cancel/preview change/completion.
+func TestWebForceEngineSwitchBusyEscapeVM(t *testing.T) {
+	t.Parallel()
+	requireNode(t)
+	script := `
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert/strict");
+
+const webAppSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
+const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
+const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
+
+async function runSuite(label, appSrc) {
+  function makeClassList() {
+    const set = new Set();
+    return {
+      add: (...cs) => cs.forEach((c) => c && set.add(c)),
+      remove: (...cs) => cs.forEach((c) => set.delete(c)),
+      toggle: (c, f) => { const on = f === undefined ? !set.has(c) : !!f; if (on) set.add(c); else set.delete(c); return on; },
+      contains: (c) => set.has(c),
+      toString: () => [...set].join(" "),
+    };
+  }
+  function makeEl(id = "") {
+    const listeners = new Map();
+    const attrs = new Map();
+    const styles = new Map();
+    const el = {
+      id, tagName: "DIV", value: "", textContent: "", innerHTML: "",
+      hidden: false, disabled: false, checked: false, open: false,
+      className: "", title: "",
+      style: {
+        setProperty(k, v) { styles.set(k, String(v)); },
+        getPropertyValue(k) { return styles.get(k) || ""; },
+        removeProperty(k) { styles.delete(k); },
+      },
+      dataset: {}, classList: makeClassList(), children: [], selectedOptions: [], options: [],
+      scrollTop: 0, scrollHeight: 200, clientHeight: 200, scrollWidth: 400, clientWidth: 400,
+      offsetWidth: 400, offsetHeight: 60, offsetParent: {}, isConnected: true,
+      _rect: { top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 },
+      _qs: {}, _qsa: {}, _focused: 0,
+      _popoverOpen: false,
+      showPopover() { el._popoverOpen = true; },
+      hidePopover() { el._popoverOpen = false; },
+      matches(sel) { return sel === ":popover-open" ? el._popoverOpen : false; },
+      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+      removeEventListener(type, fn) { const l = listeners.get(type); if (!l) return; const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); },
+      querySelector(sel) { if (el._qs[sel]) return el._qs[sel]; const c = makeEl(id + ":" + sel); el._qs[sel] = c; return c; },
+      querySelectorAll(sel) { return el._qsa[sel] || []; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? ""; },
+      removeAttribute(k) { attrs.delete(k); },
+      hasAttribute(k) { return attrs.has(k); },
+      closest() { return null; }, contains(node) { return node === el || Object.values(el._qs).includes(node); },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (!n) continue;
+          n.parentNode = el;
+          el.children.push(n);
+        }
+        el.firstElementChild = el.children[0] || null;
+      },
+      remove() {
+        if (el.parentNode && Array.isArray(el.parentNode.children)) {
+          const i = el.parentNode.children.indexOf(el);
+          if (i >= 0) el.parentNode.children.splice(i, 1);
+          el.parentNode.firstElementChild = el.parentNode.children[0] || null;
+        }
+      },
+      after() {}, focus() { el._focused++; }, click() {}, scrollIntoView() {},
+      showModal() { el.open = true; }, close() { el.open = false; },
+      getBoundingClientRect() { return el._rect; },
+    };
+    return el;
+  }
+
+  const bySel = new Map();
+  function getEl(sel) {
+    if (!bySel.has(sel)) {
+      const el = makeEl(sel);
+      el.parentElement = makeEl(sel + ":parent");
+      bySel.set(sel, el);
+    }
+    return bySel.get(sel);
+  }
+  for (const [formSel, inputSel] of [["#super-composer", "#super-input"], ["#composer", "#input"], ["#x-composer", "#x-input"], ["#td-composer", "#td-input"]]) {
+    const f = getEl(formSel);
+    f._qs["textarea"] = getEl(inputSel);
+    f._qs[".send"] = formSel === "#td-composer" ? getEl("#td-send") : makeEl(formSel + " .send");
+    f._qs[".files"] = makeEl(formSel + " .files");
+    f._qs[".attach"] = makeEl(formSel + " .attach");
+    f._qs['input[type="file"]'] = makeEl(formSel + " input[type=file]");
+  }
+  getEl("#re-draft")._qs[".re-t"] = makeEl("#re-draft .re-t");
+  getEl("#re-draft")._qs["button"] = makeEl("#re-draft button");
+
+  const docListeners = new Map();
+  const storage = new Map();
+  const doc = {
+    documentElement: makeEl("html"),
+    body: makeEl("body"),
+    hidden: false,
+    activeElement: null,
+    hasFocus: () => true,
+    ariaNotify() {},
+    createElement: (tag) => makeEl(tag),
+    getElementById: (id) => getEl("#" + id),
+    querySelector: (sel) => (sel === "dialog[open]" ? null : getEl(sel)),
+    querySelectorAll: () => [],
+    addEventListener(type, fn) { if (!docListeners.has(type)) docListeners.set(type, []); docListeners.get(type).push(fn); },
+    removeEventListener() {},
+    dispatch(type, ev = {}) {
+      const e = { type, target: makeEl("doc-target"), defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {}, composedPath: () => [], ...ev };
+      for (const fn of [...(docListeners.get(type) || [])]) fn(e);
+      return e;
+    },
+  };
+
+  const enginePosts = [];
+  let nextEngineResp = { ok: true, status: 202, data: { ok: true, mode: "restart", switched: true, kind: "codex", current: "codex", settings: { router_kind: "codex", router_model: "gpt-5.4" } } };
+  let superResp = {
+    router: { alive: true, status: "working", kind: "claude", model: "claude-sonnet-4-5", pending: false, handover: false, context: 0 },
+    entries: [], pending: [], pinned: [], workers: [],
+  };
+
+  const ctx = {
+    console, Math, Date, JSON, Set, Map, RegExp, Error, Promise, URL, URLSearchParams, Object, Array, Number, String, Boolean,
+    Intl: { DateTimeFormat: function () { return { resolvedOptions: () => ({ locale: "zh-CN" }) }; } },
+    setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {}, queueMicrotask,
+    requestAnimationFrame: (fn) => { fn(Date.now()); return 1; },
+    cancelAnimationFrame() {},
+    document: doc,
+    location: { hash: "#/collie", origin: "http://127.0.0.1:7788", href: "http://127.0.0.1:7788/#/collie", pathname: "/", search: "" },
+    history: { state: null, pushState() {}, replaceState() {}, back() {} },
+    navigator: { language: "zh-CN", languages: ["zh-CN"], platform: "MacIntel", clipboard: { writeText: async () => {} } },
+    isSecureContext: true, innerWidth: 1200, innerHeight: 900,
+    visualViewport: { height: 900, offsetTop: 0, addEventListener() {} },
+    CSS: { escape: (s) => String(s), supports: () => true },
+    HTMLDialogElement: { prototype: {} },
+    Blob, Uint8Array, TextEncoder, atob, AbortController,
+    crypto: { randomUUID: () => "force-switch-uuid" },
+    performance: { now: () => 0 },
+    Event: class Event { constructor(t) { this.type = t; } },
+    CustomEvent: class CustomEvent { constructor(t, d) { this.type = t; this.detail = d?.detail; } },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    IntersectionObserver: class { observe() {} disconnect() {} },
+    EventSource: class { addEventListener() {} close() {} },
+    Notification: class { static permission = "default"; static async requestPermission() { return "default"; } },
+    localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => storage.set(k, String(v)), removeItem: (k) => storage.delete(k) },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    getSelection: () => ({ isCollapsed: true, toString: () => "" }),
+    confirm: () => true,
+    addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
+    fetch: async (url, init = {}) => {
+      const u = String(url);
+      const body = init.body ? JSON.parse(init.body) : null;
+      if (u === "/api/super/engines") {
+        return { ok: true, status: 200, json: async () => ({ engines: [{ kind: "claude", label: "Claude", installed: true }, { kind: "codex", label: "Codex", installed: true }, { kind: "antigravity", label: "Antigravity", installed: true }], current: "claude" }) };
+      }
+      if (u.startsWith("/api/models")) {
+        return { ok: true, status: 200, json: async () => ({ default: "gpt-5.4", models: [{ id: "gpt-5.4", label: "GPT-5.4" }, { id: "gpt-5.3", label: "GPT-5.3" }] }) };
+      }
+      if (u === "/api/super/settings") {
+        return { ok: true, status: 200, json: async () => ({ settings: { router_kind: "claude", router_model: "claude-sonnet-4-5" } }) };
+      }
+      if (u === "/api/super/router/engine") {
+        enginePosts.push(body);
+        const r = nextEngineResp;
+        return { ok: r.ok, status: r.status, json: async () => r.data };
+      }
+      if (u === "/api/super") {
+        return { ok: true, status: 200, json: async () => superResp };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+  };
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+
+  vm.runInNewContext(i18nSrc, ctx, { filename: "web/i18n.js" });
+  const marker = "  boot();\n})();";
+  const instrumented = appSrc.replace(
+    marker,
+    "  globalThis.__test = { setSup: (s) => { sup = normSup(s); }, setChpOpen: (v) => { chpOpen = !!v; }, ensureChpEngines, chpChooseEngine, chpPickPreviewModel, chpCancelEnginePreview, chpConfirmEngineSwitch, renderCollieHeadPop, getRouter: () => sup.router, getBusyForce: () => chpEngineBusyForce };\n})();"
+  );
+  vm.runInNewContext(instrumented, ctx, { filename: label });
+  const T = ctx.__test;
+  const pop = getEl("#collie-head-pop");
+  const confirmEl = makeEl("confirm-btn");
+  pop._qs["[data-engine-confirm]"] = confirmEl;
+  const toasts = getEl("#toasts");
+
+  T.setSup(superResp);
+  T.setChpOpen(true);
+  await T.ensureChpEngines(true);
+  await T.chpChooseEngine("codex");
+
+  // 1) Normal preview state: zero force UI noise
+  assert.ok(pop.innerHTML.includes("切换引擎将交接并重启新会话（记忆自动保留）"), label + ": normal preview shows handover warning");
+  assert.ok(pop.innerHTML.includes("确认切换"), label + ": normal preview shows confirm label");
+  assert.ok(!pop.innerHTML.includes("data-engine-force"), label + ": normal preview must NOT render data-engine-force");
+  assert.ok(!pop.innerHTML.includes("不等了，强制切换"), label + ": normal preview must NOT show force label");
+  assert.ok(!pop.innerHTML.includes("跳过当前轮交接"), label + ": normal preview must NOT show force hint");
+  assert.equal(T.getBusyForce(), false);
+
+  // 2) Non-busy guards (handover_in_progress / hub_updating) must NOT expose force-switch
+  for (const [status, code] of [[409, "handover_in_progress"], [503, "hub_updating"]]) {
+    nextEngineResp = { ok: false, status, data: { error: code, code } };
+    await T.chpConfirmEngineSwitch();
+    assert.equal(T.getBusyForce(), false, label + ": " + code + " must NOT activate force escape");
+    assert.ok(!pop.innerHTML.includes("data-engine-force"), label + ": " + code + " must NOT render data-engine-force");
+    assert.ok(!pop.innerHTML.includes("不等了，强制切换"), label + ": " + code + " must NOT render force label");
+  }
+
+  // 3) 409 router_busy progressively reveals force-switch escape in confirm card
+  enginePosts.length = 0;
+  toasts.children.length = 0;
+  confirmEl._focused = 0;
+  nextEngineResp = { ok: false, status: 409, data: { error: "collie is still answering", code: "router_busy" } };
+  await T.chpConfirmEngineSwitch();
+  assert.equal(enginePosts.length, 1, label + ": initial attempt sends 1 POST");
+  assert.deepEqual(enginePosts[0], { kind: "codex", model: "gpt-5.4", effort: "", confirm: true }, label + ": normal confirm omits force");
+  assert.equal(T.getBusyForce(), true, label + ": router_busy activates force escape");
+  assert.ok(pop.innerHTML.includes('data-engine-force="1"'), label + ": router_busy adds data-engine-force=1");
+  assert.ok(pop.innerHTML.includes('aria-describedby="chp-eng-force-hint"'), label + ": upgraded button links force hint via aria-describedby");
+  assert.ok(pop.innerHTML.includes("跳过当前轮交接，直接重启并切换"), label + ": router_busy renders short force explanation");
+  assert.ok(pop.innerHTML.includes("不等了，强制切换"), label + ": router_busy upgrades confirm button label");
+  assert.ok(confirmEl._focused >= 1, label + ": router_busy focuses upgraded force-switch button");
+
+  // 4) Picking another preview model or switching target engine clears force state back to normal
+  T.chpPickPreviewModel("gpt-5.3");
+  assert.equal(T.getBusyForce(), false, label + ": picking preview model clears force escape");
+  assert.ok(!pop.innerHTML.includes("data-engine-force"), label + ": picking preview model restores normal confirm");
+  await T.chpConfirmEngineSwitch(); // trigger router_busy again on gpt-5.3
+  assert.equal(T.getBusyForce(), true);
+  await T.chpChooseEngine("antigravity");
+  assert.equal(T.getBusyForce(), false, label + ": choosing another engine clears force escape");
+  T.chpCancelEnginePreview();
+  await T.chpChooseEngine("codex");
+  assert.equal(T.getBusyForce(), false);
+
+  // 5) Re-trigger router_busy and click upgraded [data-engine-confirm data-engine-force="1"] via DOM delegation
+  enginePosts.length = 0;
+  toasts.children.length = 0;
+  nextEngineResp = { ok: false, status: 409, data: { error: "busy", code: "router_busy" } };
+  await T.chpConfirmEngineSwitch();
+  assert.equal(T.getBusyForce(), true);
+
+  nextEngineResp = {
+    ok: true, status: 202,
+    data: { ok: true, switched: true, mode: "restart", kind: "codex", current: "codex", settings: { router_kind: "codex", router_model: "gpt-5.4" } },
+  };
+  superResp = {
+    router: { alive: true, status: "idle", kind: "codex", model: "gpt-5.4", pending: false, handover: false, context: 0 },
+    entries: [], pending: [], pinned: [], workers: [],
+  };
+  confirmEl.dataset = { engineConfirm: "", engineForce: "1" };
+  confirmEl.disabled = false;
+  confirmEl.closest = (sel) => (sel === "[data-engine-confirm]" ? confirmEl : null);
+  doc.dispatch("click", { target: confirmEl });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(enginePosts.length, 2, label + ": clicking force button submits second POST");
+  assert.deepEqual(enginePosts[1], { kind: "codex", model: "gpt-5.4", effort: "", confirm: true, force: true }, label + ": forced click sends force:true");
+  assert.equal(T.getBusyForce(), false, label + ": successful force switch clears busy-force flag");
+  assert.equal(T.getRouter().kind, "codex", label + ": router kind updates to codex");
+  assert.equal(T.getRouter().pending, false, label + ": mode=restart does not leave router.pending stuck true");
+  assert.ok(!pop.innerHTML.includes("chp-eng-confirm"), label + ": successful force switch exits preview confirm card");
+  const lastToast = toasts.children[toasts.children.length - 1];
+  assert.ok(lastToast && lastToast.dataset.msg.includes("已强制切换到 Codex"), label + ": shows force-switched toast, got " + (lastToast && lastToast.dataset.msg));
+}
+
+(async () => {
+  await runSuite("web/app.js", webAppSrc);
+  await runSuite("docs/demo/app.js", demoAppSrc);
+  console.log("force engine switch busy-escape VM ok (web/app.js + docs/demo/app.js)");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
+	if err != nil {
+		t.Fatalf("force engine switch VM test failed: %v\n%s", err, string(out))
 	}
 	t.Logf("%s", strings.TrimSpace(string(out)))
 }

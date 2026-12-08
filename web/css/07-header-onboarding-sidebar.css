@@ -180,6 +180,7 @@
 .chp-pop .pop-sec-models:has(.model-opt:nth-child(3)) { --chp-list-min: 116px; }
 .chp-pop .pop-sec-models:has(.chp-fallback-bar) { --chp-extra-min: 46px; }
 .chp-pop .pop-sec-models:has(.chp-eng-confirm) { --chp-extra-min: 118px; }
+.chp-pop .pop-sec-models:has(.chp-eng-queued) { --chp-extra-min: 118px; }
 .chp-pop .pop-sec-models:has(.model-list-state) { --chp-state-min: 30px; }
 .chp-pop .pop-sec-ctx { flex: none; }
 .chp-pop .pop-sec-label {
@@ -710,6 +711,50 @@
 .chp-pop .chp-eng-confirm-primary:hover {
   background: color-mix(in srgb, var(--fg) 88%, var(--bg));
   border-color: var(--fg);
+}
+
+/* Inline queued cross-engine switch card (shown while router finishes current turn) */
+.chp-eng-queued {
+  flex: none;
+  margin: 0 6px 8px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.chp-eng-queued-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.chp-eng-queued-head .dot.sm.working {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  background: var(--fg);
+  border-radius: 50%;
+  box-shadow: none;
+}
+.chp-eng-queued-head .dot.sm.working::after { content: none; animation: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .chp-eng-queued-head .dot.sm.working { animation: chp-head-dot-breathe 1.6s ease-in-out infinite; }
+}
+.chp-eng-queued-title {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--fg);
+  min-width: 0;
+}
+.chp-eng-queued-target {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--fg-2);
+  word-break: break-word;
 }
 
 /* #t16604 Style A: centered frameless onboarding */

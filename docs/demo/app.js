@@ -7738,7 +7738,7 @@
   let chpEnginePreview = "", chpPreviewInfo = null, chpPreviewKind = "", chpPreviewModel = "";
   let chpPreviewEffort = "", chpPreviewEffortTouched = false;
   let chpPreviewLoading = false, chpPreviewErr = false, chpPreviewSeq = 0;
-  let chpEngineSaving = false, chpRestoringPrimary = false, chpEngineErr = "", chpEngineBusyForce = false, chpEngineMenuOpen = false;
+  let chpEngineSaving = false, chpEngineCanceling = false, chpRestoringPrimary = false, chpEngineErr = "", chpEngineBusyForce = false, chpEngineMenuOpen = false;
   function chpFocusEl(el) {
     if (el && typeof el.focus === "function" && !el.disabled) {
       try { el.focus({ preventScroll: true }); } catch { try { el.focus(); } catch {} }
@@ -8006,8 +8006,33 @@
     }
     return friendlyModelDisplay(id, { effort: sepEffort, keepEffortInName: keepEff }).name;
   }
+  function chpQueuedSwitch(r = sup.router) {
+    const ps = r && r.pending_switch;
+    return ps && typeof ps === "object" && typeof ps.kind === "string" && ps.kind ? ps : null;
+  }
+  function chpQueuedSwitchSig(ps) {
+    if (!ps) return "";
+    return [ps.kind || "", ps.label || "", ps.model || "", ps.effort || "", ps.effort_explicit ? 1 : 0, ps.queued_at || ""].join("~");
+  }
+  function chpQueuedSwitchTarget(ps, r = sup.router) {
+    if (!ps || !ps.kind) return "";
+    const parts = [];
+    const engName = (ps.label && String(ps.label).trim()) || chpEngineLabel(ps.kind);
+    if (engName) parts.push(engName);
+    const eff = normalizeEffortValue(ps.effort || "");
+    const modelLbl = ps.model ? chpResolveModelLabel(ps.model, r, { primaryKind: ps.kind, effort: eff }) : "";
+    if (modelLbl) parts.push(modelLbl);
+    const effLbl = eff ? chpHeadEffortLabel(eff) : "";
+    if (effLbl) {
+      const escRe = (s) => new RegExp("\\(" + s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\)\\s*$", "i");
+      const inModel = modelLbl && (escRe(eff).test(modelLbl) || (effLbl !== eff && escRe(effLbl).test(modelLbl)));
+      if (!inModel) parts.push(effLbl);
+    }
+    return parts.join(" · ");
+  }
   function chpHeadEngineKind(r) {
-    const kinds = chpCandidateKinds(r);
+    const ps = !(r && (r.handover || chpOptimisticHandover)) ? chpQueuedSwitch(r) : null;
+    const kinds = chpCandidateKinds(r, ps ? ps.kind : "");
     if (!kinds.length) return "";
     for (const k of kinds) {
       const raw = String(k || "").trim().toLowerCase();
@@ -8019,6 +8044,7 @@
   function chpHeadEffort(r) {
     r = r || {};
     if (r.alive && r.pending) return "";
+    if (!(r.handover || chpOptimisticHandover) && chpQueuedSwitch(r)) return "";
     const raw = r.alive
       ? (typeof r.effort === "string" ? r.effort : (chpUseSettingsBase(r) ? chpSettingsBase.router_effort : ""))
       : ((chpUseSettingsBase(r) && typeof chpSettingsBase.router_effort === "string" ? chpSettingsBase.router_effort : "") || r.effort || "");
@@ -8041,6 +8067,11 @@
   }
   function chpHeadModelText(r) {
     r = r || {};
+    const ps = !(r.handover || chpOptimisticHandover) ? chpQueuedSwitch(r) : null;
+    if (ps) {
+      const target = chpQueuedSwitchTarget(ps, r);
+      if (target) return tx("collie.head.engineQueuedSub", "本轮后切至 {target}", { target });
+    }
     if (r.alive && r.pending) {
       const pendingName = chpPendingTargetName(r);
       if (pendingName) {
@@ -8102,7 +8133,8 @@
     );
     const effortText = effortLabel && !effortInLabel ? `· ${effortLabel}` : "";
     const dotCls = st.warn ? "warn" : st.dot;
-    const sig = [curLang(), dotCls, barText, engHtml, engName, modelText, rawModelId, effortText, st.active ? 1 : 0, st.warn ? 1 : 0, st.pct, chpOpen ? 1 : 0].join("|");
+    const queuedSw = !(r.handover || chpOptimisticHandover) ? chpQueuedSwitch(r) : null;
+    const sig = [curLang(), dotCls, barText, engHtml, engName, modelText, rawModelId, effortText, chpQueuedSwitchSig(queuedSw), st.active ? 1 : 0, st.warn ? 1 : 0, st.pct, chpOpen ? 1 : 0].join("|");
     if (sig !== chpSig) {
       chpSig = sig;
       dot.className = "dot sm " + dotCls;
@@ -8120,7 +8152,7 @@
       }
       if (modelEl) {
         modelEl.textContent = modelText;
-        modelEl.title = rawModelId && rawModelId !== modelText ? rawModelId : "";
+        modelEl.title = queuedSw ? modelText : (rawModelId && rawModelId !== modelText ? rawModelId : "");
         modelEl.hidden = !modelText;
       }
       if (effortEl) {
@@ -8430,11 +8462,12 @@
       </div>`;
     })();
 
+    const queuedSwitch = !preview && !handoverActive ? chpQueuedSwitch(r) : null;
     const engineList = Array.isArray(chpEngines) ? chpEngines : [];
     const engineSlotHtml = chpEngineDropdownHtml({
       engines: engineList,
       cur: curWeb,
-      preview: chpEnginePreview,
+      preview: chpEnginePreview || (queuedSwitch ? queuedSwitch.kind : ""),
       open: chpEngineMenuOpen,
       ariaLabel: tx("collie.head.engineSwitchAria", "切换 Collie 引擎"),
       triggerName: chpEngineLabel(curWeb),
@@ -8442,6 +8475,20 @@
       staticText: tx("collie.head.engine", "引擎 · {engine}", { engine }),
       iconOf: engineGlyph,
     });
+
+    const queuedSwitchBarHtml = queuedSwitch ? `
+        <div class="chp-eng-queued" role="status" aria-live="polite">
+          <div class="chp-eng-queued-head">
+            <span class="dot sm working" aria-hidden="true"></span>
+            <span class="chp-eng-queued-title">${esc(tx("collie.head.engineQueuedTitle", "已排队 · 本轮结束后自动切换"))}</span>
+          </div>
+          <div class="chp-eng-queued-target">${esc(tx("collie.head.engineQueuedTarget", "目标：{target}", { target: chpQueuedSwitchTarget(queuedSwitch, r) }))}</div>
+          ${chpEngineErr ? `<div class="chp-eng-confirm-err" role="alert">${esc(chpEngineErr)}</div>` : ""}
+          <div class="chp-eng-confirm-acts">
+            <button type="button" class="pop-btn chp-eng-confirm-cancel" data-engine-queue-cancel${chpEngineSaving || chpEngineCanceling ? " disabled" : ""}>${esc(chpEngineCanceling ? tx("collie.head.engineQueueCanceling", "取消中…") : tx("collie.head.engineQueueCancel", "取消排队"))}</button>
+            <button type="button" class="pop-btn chp-eng-confirm-primary" data-engine-queue-force${chpEngineSaving || chpEngineCanceling ? " disabled" : ""}>${esc(chpEngineSaving ? tx("collie.head.engineSwitching", "正在切换…") : tx("collie.head.engineForceConfirm", "不等了，强制切换"))}</button>
+          </div>
+        </div>` : "";
 
     const confirmBarHtml = preview ? `
         <div class="chp-eng-confirm" role="alertdialog" aria-labelledby="chp-eng-confirm-title">
@@ -8570,6 +8617,7 @@
           <span class="pop-sec-hint">${preview ? "" : esc(modelHint)}</span>
         </div>
         ${fallbackBarHtml}
+        ${queuedSwitchBarHtml}
         ${confirmBarHtml}
         <div class="model-list" role="radiogroup" aria-label="${esc(preview ? tx("collie.head.enginePreviewAria", "预览目标引擎的模型") : tx("collie.head.modelAria", "选择 Collie 模型"))}">
           ${modelRowsHtml}
@@ -8633,7 +8681,8 @@
       (chpPreviewInfo && chpPreviewInfo.default) || "",
       ((chpPreviewInfo && chpPreviewInfo.efforts) || []).join(","),
       ((chpPreviewInfo && chpPreviewInfo.models) || []).map((m) => m.id + ":" + (m.label || "") + ":" + ((m.efforts || []).join("/"))).join(","),
-      chpEngineSaving ? 1 : 0, chpEngineErr, chpEngineBusyForce ? 1 : 0,
+      chpEngineSaving ? 1 : 0, chpEngineCanceling ? 1 : 0, chpEngineErr, chpEngineBusyForce ? 1 : 0,
+      chpQueuedSwitchSig(chpQueuedSwitch(r)),
       sup.paused ? 1 : 0, chpMaintOpen ? 1 : 0,
       typeof updateFlow !== "undefined" ? `${updateFlow.phase}:${updateFlow.index}/${updateFlow.total}:${updateFlow.canceling ? 1 : 0}:${updateFlow.pending?.version || ""}:${updateFlow.pending?.reason || ""}:${updateFlow.pending?.download_state || ""}:${updateFlow.pending?.router_blocked ? 1 : 0}` : "",
       typeof outdatedOnlineMachines === "function" ? outdatedOnlineMachines().length : 0,
@@ -8661,6 +8710,10 @@
         activeSel = "[data-engine-confirm]";
       } else if (activeEl.hasAttribute && activeEl.hasAttribute("data-engine-cancel")) {
         activeSel = "[data-engine-cancel]";
+      } else if (activeEl.hasAttribute && activeEl.hasAttribute("data-engine-queue-cancel")) {
+        activeSel = "[data-engine-queue-cancel]";
+      } else if (activeEl.hasAttribute && activeEl.hasAttribute("data-engine-queue-force")) {
+        activeSel = "[data-engine-queue-force]";
       } else if (activeEl.hasAttribute && activeEl.hasAttribute("data-models-retry")) {
         activeSel = "[data-models-retry]";
       } else if (activeEl.hasAttribute && activeEl.hasAttribute("data-handover-btn")) {
@@ -8985,10 +9038,14 @@
   }
 
   async function chpChooseEngine(kind, opts = {}) {
-    if (chpEngineSaving || !kind) return;
+    if (chpEngineSaving || chpEngineCanceling || !kind) return;
     const force = !!opts?.refresh;
     const cur = chpCurrentWebKind();
-    if (kind === cur) { chpCancelEnginePreview(); return; }
+    if (kind === cur) {
+      if (chpEnginePreview) chpCancelEnginePreview();
+      if (chpQueuedSwitch(sup.router)) chpCancelQueuedEngineSwitch();
+      return;
+    }
     if (chpEnginePreview === kind && !force) return;
     const seq = ++chpPreviewSeq;
     const prevTouched = force && chpPreviewEffortTouched;
@@ -9094,8 +9151,63 @@
     chpFocusEl(pop?.querySelector?.("[data-engine-menu-toggle]"));
   }
 
+  function chpApplyEngineSwitchSuccess(res, kind, model, effort, force) {
+    const switchedKind = (res && res.kind) || kind;
+    // Leave preview mode and drop the old catalog cache; the pop re-renders
+    // with the new engine's live model list.
+    chpPreviewSeq++;
+    chpEnginePreview = "";
+    chpPreviewInfo = null;
+    chpPreviewKind = "";
+    chpPreviewModel = "";
+    chpPreviewEffort = "";
+    chpPreviewEffortTouched = false;
+    chpPreviewLoading = false;
+    chpPreviewErr = false;
+    chpEngineErr = "";
+    chpEngineBusyForce = false;
+    chpEngineSaving = false;
+    chpEngineCanceling = false;
+    chpEngineMenuOpen = false;
+    chpModelsInfo = null;
+    chpModelsKind = "";
+    chpModelsLoading = false;
+    chpModelsErr = false;
+    chpPopSig = "";
+    ensureChpEngines(true);
+    const nextEffort = (res && res.settings && typeof res.settings === "object")
+      ? normalizeEffortValue(res.settings.router_effort || "")
+      : effort;
+    if (sup.router) sup.router.pending_switch = null;
+    if (res && res.mode === "handover") {
+      chpStartOptimisticHandover();
+      if (typeof res.pct === "number" && sup.router) sup.router.context = res.pct;
+    } else if (sup.router) {
+      sup.router.kind = chpKindKey(switchedKind);
+      sup.router.quota_kind = "";
+      sup.router.model = model;
+      sup.router.effort = nextEffort;
+      sup.router.pending = res && res.mode === "restart" ? false : !!sup.router.alive;
+    }
+    if (res && res.settings && typeof res.settings === "object") {
+      cacheSettingsData(res, true);
+      chpSyncSettingsBase(res.settings, sup.router);
+    }
+    renderCollieHead();
+    renderCollieHeadPop();
+    renderRouterPendingBars();
+    syncQuotaContext();
+    ensureChpPopData(chpKindKey(switchedKind), { refreshSettings: false }).then(() => {
+      if (chpOpen) { chpPopSig = ""; renderCollieHeadPop(); }
+    }).catch(() => {});
+    toast(force && res && res.mode === "restart"
+      ? tx("collie.head.engineForceSwitched", "已强制切换到 {engine}，正在直接重启新会话", { engine: chpEngineLabel(switchedKind) })
+      : tx("collie.head.engineSwitched", "已切换到 {engine}，记忆自动保留，正在开启新会话", { engine: chpEngineLabel(switchedKind) }));
+    api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
+  }
+
   async function chpConfirmEngineSwitch(opts = {}) {
-    if (chpEngineSaving || !chpEnginePreview) return;
+    if (chpEngineSaving || chpEngineCanceling || !chpEnginePreview) return;
     const kind = chpEnginePreview;
     const model = chpPreviewModel || "";
     const previewKey = chpPreviewKind || chpKindKey(kind);
@@ -9119,56 +9231,60 @@
         body,
       });
       chpCancelSettingsRefresh();
-      const switchedKind = (res && res.kind) || kind;
-      // Leave preview mode and drop the old catalog cache; the pop re-renders
-      // with the new engine's live model list.
-      chpPreviewSeq++;
-      chpEnginePreview = "";
-      chpPreviewInfo = null;
-      chpPreviewKind = "";
-      chpPreviewModel = "";
-      chpPreviewEffort = "";
-      chpPreviewEffortTouched = false;
-      chpPreviewLoading = false;
-      chpPreviewErr = false;
-      chpEngineErr = "";
-      chpEngineBusyForce = false;
-      chpEngineSaving = false;
-      chpEngineMenuOpen = false;
-      chpModelsInfo = null;
-      chpModelsKind = "";
-      chpModelsLoading = false;
-      chpModelsErr = false;
-      chpPopSig = "";
-      ensureChpEngines(true);
-      const nextEffort = (res && res.settings && typeof res.settings === "object")
-        ? normalizeEffortValue(res.settings.router_effort || "")
-        : effort;
-      if (res && res.mode === "handover") {
-        chpStartOptimisticHandover();
-        if (typeof res.pct === "number" && sup.router) sup.router.context = res.pct;
-      } else if (sup.router) {
-        sup.router.kind = chpKindKey(switchedKind);
-        sup.router.quota_kind = "";
-        sup.router.model = model;
-        sup.router.effort = nextEffort;
-        sup.router.pending = res && res.mode === "restart" ? false : !!sup.router.alive;
+      if (res && (res.queued || res.mode === "queued")) {
+        const ps = (res.pending_switch && typeof res.pending_switch === "object")
+          ? res.pending_switch
+          : { kind, label: chpEngineLabel(kind), model, effort, effort_explicit: explicitDefault };
+        chpPreviewSeq++;
+        chpEnginePreview = "";
+        chpPreviewInfo = null;
+        chpPreviewKind = "";
+        chpPreviewModel = "";
+        chpPreviewEffort = "";
+        chpPreviewEffortTouched = false;
+        chpPreviewLoading = false;
+        chpPreviewErr = false;
+        chpEngineErr = "";
+        chpEngineBusyForce = false;
+        chpEngineSaving = false;
+        chpEngineMenuOpen = false;
+        if (sup.router) sup.router.pending_switch = ps;
+        if (res.settings && typeof res.settings === "object") {
+          cacheSettingsData(res, true);
+          chpSyncSettingsBase(res.settings, sup.router);
+        }
+        chpPopSig = "";
+        renderCollieHead();
+        renderCollieHeadPop();
+        renderRouterPendingBars();
+        toast(tx("collie.head.engineQueuedToast", "已排队，本轮结束后自动切换到 {target}", { target: chpQueuedSwitchTarget(ps, sup.router) }));
+        api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
+        return;
       }
-      if (res && res.settings && typeof res.settings === "object") {
-        cacheSettingsData(res, true);
-        chpSyncSettingsBase(res.settings, sup.router);
+      if (res && res.mode === "canceled") {
+        chpPreviewSeq++;
+        chpEnginePreview = "";
+        chpPreviewInfo = null;
+        chpPreviewKind = "";
+        chpPreviewModel = "";
+        chpPreviewEffort = "";
+        chpPreviewEffortTouched = false;
+        chpPreviewLoading = false;
+        chpPreviewErr = false;
+        chpEngineErr = "";
+        chpEngineBusyForce = false;
+        chpEngineSaving = false;
+        chpEngineMenuOpen = false;
+        if (sup.router) sup.router.pending_switch = null;
+        chpPopSig = "";
+        renderCollieHead();
+        renderCollieHeadPop();
+        renderRouterPendingBars();
+        toast(tx("collie.head.engineQueueCanceled", "已取消排队的引擎切换"));
+        api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
+        return;
       }
-      renderCollieHead();
-      renderCollieHeadPop();
-      renderRouterPendingBars();
-      syncQuotaContext();
-      ensureChpPopData(chpKindKey(switchedKind), { refreshSettings: false }).then(() => {
-        if (chpOpen) { chpPopSig = ""; renderCollieHeadPop(); }
-      }).catch(() => {});
-      toast(force && res && res.mode === "restart"
-        ? tx("collie.head.engineForceSwitched", "已强制切换到 {engine}，正在直接重启新会话", { engine: chpEngineLabel(switchedKind) })
-        : tx("collie.head.engineSwitched", "已切换到 {engine}，记忆自动保留，正在开启新会话", { engine: chpEngineLabel(switchedKind) }));
-      api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
+      chpApplyEngineSwitchSuccess(res, kind, model, effort, force);
     } catch (err) {
       chpEngineSaving = false;
       chpEngineBusyForce = !!(err && err.code === "router_busy");
@@ -9178,6 +9294,72 @@
       if (chpEngineBusyForce && chpOpen) {
         chpFocusEl(chpPopEl()?.querySelector?.("[data-engine-confirm]"));
       }
+      toast(chpEngineErr, "attn");
+      api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
+    }
+  }
+
+  async function chpCancelQueuedEngineSwitch() {
+    if (chpEngineCanceling || chpEngineSaving) return;
+    chpEngineCanceling = true;
+    chpEngineErr = "";
+    chpPopSig = "";
+    renderCollieHeadPop();
+    try {
+      const res = await api("/api/super/router/engine/cancel", {
+        method: "POST",
+        body: {},
+      });
+      chpEngineCanceling = false;
+      chpEngineErr = "";
+      if (sup.router) sup.router.pending_switch = null;
+      if (res && res.settings && typeof res.settings === "object") {
+        cacheSettingsData(res, true);
+        chpSyncSettingsBase(res.settings, sup.router);
+      }
+      chpPopSig = "";
+      renderCollieHead();
+      renderCollieHeadPop();
+      renderRouterPendingBars();
+      toast(tx("collie.head.engineQueueCanceled", "已取消排队的引擎切换"));
+      api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
+    } catch (err) {
+      chpEngineCanceling = false;
+      chpEngineErr = tx("collie.head.engineQueueCancelFailed", "取消排队失败，请稍后重试") + ((err && err.message) ? "：" + err.message : "");
+      chpPopSig = "";
+      renderCollieHeadPop();
+      toast(chpEngineErr, "attn");
+      api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
+    }
+  }
+
+  async function chpForceQueuedEngineSwitch() {
+    if (chpEngineSaving || chpEngineCanceling) return;
+    const ps = chpQueuedSwitch(sup.router);
+    if (!ps) return;
+    const kind = ps.kind;
+    const model = ps.model || "";
+    const effort = normalizeEffortValue(ps.effort || "");
+    const explicitDefault = !!ps.effort_explicit && effort === "";
+    chpEngineSaving = true;
+    chpEngineErr = "";
+    chpPopSig = "";
+    renderCollieHeadPop();
+    try {
+      chpCancelSettingsRefresh();
+      const body = { kind, model, effort, confirm: true, force: true };
+      if (explicitDefault) body.effort_explicit = true;
+      const res = await api("/api/super/router/engine", {
+        method: "POST",
+        body,
+      });
+      chpCancelSettingsRefresh();
+      chpApplyEngineSwitchSuccess(res, kind, model, effort, true);
+    } catch (err) {
+      chpEngineSaving = false;
+      chpEngineErr = chpEngineErrText(err && err.code, err);
+      chpPopSig = "";
+      renderCollieHeadPop();
       toast(chpEngineErr, "attn");
       api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
     }
@@ -9357,6 +9539,16 @@
       const engConfirm = e.target.closest("[data-engine-confirm]");
       if (engConfirm && pop.contains(engConfirm) && !engConfirm.disabled) {
         chpConfirmEngineSwitch({ force: engConfirm.dataset?.engineForce === "1" || chpEngineBusyForce });
+        return;
+      }
+      const engQueueCancel = e.target.closest("[data-engine-queue-cancel]");
+      if (engQueueCancel && pop.contains(engQueueCancel) && !engQueueCancel.disabled) {
+        chpCancelQueuedEngineSwitch();
+        return;
+      }
+      const engQueueForce = e.target.closest("[data-engine-queue-force]");
+      if (engQueueForce && pop.contains(engQueueForce) && !engQueueForce.disabled) {
+        chpForceQueuedEngineSwitch();
         return;
       }
       const retryModels = e.target.closest("[data-models-retry]");

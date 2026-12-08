@@ -68,6 +68,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/router/restart", s.superRestartRouter)
 	api("GET /api/super/engines", s.superRouterEngines)
 	api("POST /api/super/router/engine", s.superSwitchRouterEngine)
+	api("POST /api/super/router/engine/cancel", s.superCancelSwitchRouterEngine)
 	api("POST /api/super/router/recover", s.superRecoverRouter)
 	api("GET /api/super/onboarding", s.superOnboarding)
 	api("POST /api/super/onboarding/detect", s.superOnboardingDetect)
@@ -202,6 +203,9 @@ type routerView struct {
 	FallbackActive bool   `json:"fallback_active,omitempty"`
 	PrimaryKind    string `json:"primary_kind,omitempty"`
 	PrimaryModel   string `json:"primary_model,omitempty"`
+	// PendingSwitch is non-nil while a cross-engine switch is queued behind an
+	// active router turn and will automatically hand over once the turn settles.
+	PendingSwitch *PendingEngineSwitchView `json:"pending_switch,omitempty"`
 }
 
 type routerSilentAckState struct {
@@ -378,6 +382,9 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 		v.Router.FallbackActive = true
 		v.Router.PrimaryKind = normalizeRouterWebKind(sp.st.Settings.RouterKind)
 		v.Router.PrimaryModel = sp.st.Settings.RouterModel
+	}
+	if ps := sp.pendingEngineSwitch; ps != nil {
+		v.Router.PendingSwitch = ps.view()
 	}
 	if v.Router.Alive {
 		if run := sp.routerRunLocked(); run != nil {
@@ -610,6 +617,7 @@ func (s *Server) superRecoverRouter(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sp.mu.Lock()
+		sp.pendingEngineSwitch = nil
 		respSettings := sp.settingsSnapshotLocked()
 		sp.mu.Unlock()
 		writeJSON(w, http.StatusAccepted, map[string]any{

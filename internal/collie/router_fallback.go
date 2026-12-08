@@ -471,6 +471,8 @@ func (sp *Super) handleRouterQuotaExhausted(ctx context.Context, pane, rawErr st
 	sp.cancelRouterRetryLocked()
 	sp.mu.Unlock()
 
+	log.Printf("router quota exhausted (%s/%s, reset=%q): rawErr=%q", curKind, curModel, reset.Text, clip(oneLine(rawErr), 240))
+
 	var qSnap QuotaSnapshot
 	hasQuota := false
 	if sp != nil && sp.s != nil && sp.s.quota != nil {

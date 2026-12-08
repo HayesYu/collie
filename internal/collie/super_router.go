@@ -1100,11 +1100,28 @@ func (sp *Super) writeRouterGuardFiles(dir string) error {
 	return os.WriteFile(filepath.Join(dir, routerClaudeGuardRelPath), claudeCfg, 0o600)
 }
 
-const agentFatalErrPattern = `\bapi error:\s*\d{3}\b|^[\W]*(?:⚠|■|⎿)?\s*api error\s*[:：]|(?:please\s+)?(?:run|type|use)\s+/login\b|login\s+(?:reached\s+its\s+time\s+limit|timed?\s*out|expired)\b|invalid api key|not\s+signed\s+in|not\s+logged\s+in|not\s+authenticated|\bunauthenticated\b|authentication\s+(?:required|failed|timed?\s*out)|please\s+(?:sign|log)\s*in|select\s+login\s+method|launch\s+the\s+cli\s+without\s+arguments\s+to\s+sign\s+in|failed_precondition|user\s+location\s+is\s+not\s+supported(?:\s+for\s+the\s+api\s+use)?|location\s+is\s+not\s+supported|region\s+is\s+not\s+supported|unsupported\s+region|not\s+available\s+in\s+your\s+(?:country|region)|country,\s*region,\s*or\s*territory\s+not\s+supported|quota\s+(?:reached|exceeded|exhausted|limit)|exceeded\s+your(?:\s+\w+){0,2}\s+quota|\binsufficient[_\s-]+quota\b|usage\s+limit|spending\s+limit|billing\s+limit|(?:daily|weekly|monthly|5[\s-]*hour)\s+limit|limit\s+reached|hit\s+your(?:\s+\w+){0,2}\s+limit|reached\s+your(?:\s+\w+){0,2}\s+limit|rate.?limit(ed)?\b|overloaded|unauthori[sz]ed|credit\s+balance|insufficient\s+(?:balance|credits?)|out\s+of\s+credits?|unexpected status \d{3}|rpc error\s+-32000\b|has no llm config\b|no provider is configured\b|未登录|登录(?:超时|已?过期|已?失效|态已?(?:失效|过期)|状态已?(?:失效|过期))|请重新登录|额度已?(?:用完|耗尽|满|不足|达到上限)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足|当前(?:网络出口落在了该引擎不支持的)?地区不支持|所在地区不支持`
+// agentHardNonQuotaErrPattern matches explicit CLI/API/auth/region/gRPC/HTTP
+// crash markers that are unambiguous errors regardless of surrounding quota
+// discussion phrasing.
+const agentHardNonQuotaErrPattern = `\bapi error:\s*\d{3}\b|^[\W]*(?:⚠|■|⎿)?\s*api error\s*[:：]|(?:please\s+)?(?:run|type|use)\s+/login\b|login\s+(?:reached\s+its\s+time\s+limit|timed?\s*out|expired)\b|invalid api key|not\s+signed\s+in|not\s+logged\s+in|not\s+authenticated|\bunauthenticated\b|authentication\s+(?:required|failed|timed?\s*out)|please\s+(?:sign|log)\s*in|select\s+login\s+method|launch\s+the\s+cli\s+without\s+arguments\s+to\s+sign\s+in|failed_precondition|user\s+location\s+is\s+not\s+supported(?:\s+for\s+the\s+api\s+use)?|location\s+is\s+not\s+supported|region\s+is\s+not\s+supported|unsupported\s+region|not\s+available\s+in\s+your\s+(?:country|region)|country,\s*region,\s*or\s*territory\s+not\s+supported|\bresource_exhausted\b|\b429\s+too\s+many\s+requests\b|overloaded|unauthori[sz]ed|unexpected status \d{3}|rpc error\s+-32000\b|has no llm config\b|no provider is configured\b|未登录|登录(?:超时|已?过期|已?失效|态已?(?:失效|过期)|状态已?(?:失效|过期))|请重新登录|当前(?:网络出口落在了该引擎不支持的)?地区不支持|所在地区不支持`
+
+// agentQuotaErrPattern matches explicit quota, credit, and rate-limit
+// exhaustion banners while avoiding bare status nouns ("weekly limit",
+// "usage limit", "credit balance") without exhaustion predicates.
+const agentQuotaErrPattern = `quota\s+(?:reached|exceeded|exhausted)|quota\s+limit\s+(?:reached|exceeded|exhausted|hit)|exceeded\s+your(?:\s+[\w-]+){0,3}\s+quota|\binsufficient[_\s-]+quota\b|(?:usage|spending|billing|daily|weekly|monthly|5[\s-]*hour)\s+limit\s+(?:reached|exceeded|exhausted|hit)|limit\s+reached|(?:hit|reached)\s+your(?:\s+[\w-]+){0,3}\s+limit|rate.?limit(?:ed|\s*(?:reached|exceeded)|_error)\b|credit\s+balance(?:\s+is)?\s+(?:too\s+low|exhausted|depleted|insufficient|empty|zero|0)\b|insufficient\s+(?:balance|credits?)|out\s+of\s+credits?|额度已?(?:用完|耗尽|满|不足|达到上限)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足`
+
+const agentFatalErrPattern = agentHardNonQuotaErrPattern + `|` + agentQuotaErrPattern
+
+// agentHardNonQuotaErrRe matches explicit non-quota API, auth, region, gRPC,
+// and HTTP status failures regardless of line prefix.
+var agentHardNonQuotaErrRe = regexp.MustCompile(`(?i)(` + agentHardNonQuotaErrPattern + `)`)
 
 // agentFatalErrRe matches explicit API, auth, quota, and HTTP status failures
 // from an agent CLI regardless of line prefix.
 var agentFatalErrRe = regexp.MustCompile(`(?i)(` + agentFatalErrPattern + `)`)
+
+// agentErrPrefixRe matches explicit CLI error prefixes at the start of a line.
+var agentErrPrefixRe = regexp.MustCompile(`(?i)^[\W]*(⚠|■|error\b|error:|agent\s+executor\s+error\b|rpc\s+error\b|grpc\s+error\b)`)
 
 // agentErrRe matches what an agent CLI prints when it can't run (the API
 // refused, the login expired, the quota ran out), not Collie's own words about
@@ -1120,14 +1137,32 @@ var agentWarnRe = regexp.MustCompile(`(?i)^[\W]*⚠(?:[\s:：\-—–·•|│\[
 // still be caught even when prefixed by "⚠ Warning" (e.g. "⚠ Warning: API Error: 529 overloaded"
 // or a "└ unexpected status 429 ..." continuation), while preventing broad prose
 // in agentFatalErrRe from overriding non-fatal warnings.
-var agentWarnHardAPIErrRe = regexp.MustCompile(`(?i)(?:\bapi error:\s*\d{3}\b|^[\W]*(?:⚠|■|⎿|└|├|│|╰|┃)?\s*api error\s*[:：]|unexpected status\s+\d{3}\b|rpc error\s+-32000\b)`)
+var agentWarnHardAPIErrRe = regexp.MustCompile(`(?i)(?:\bapi error:\s*\d{3}\b|^[\W]*(?:⚠|■|⎿|└|├|│|╰|┃)?\s*api error\s*[:：]|unexpected status\s+\d{3}\b|rpc error\s+-32000\b|\bresource_exhausted\b)`)
+
+// routerThinkingLineRe matches CLI thinking/reasoning chrome lines that must
+// never be read as fatal agent errors even when discussing quotas or limits.
+var routerThinkingLineRe = regexp.MustCompile(`^(?:○\s*Thought\b|[✻✶✳✢·]\s*Thinking\b)`)
+
+// routerQuotaProseVetoRe matches English/Chinese availability, remaining, or
+// percentage-status wording on an unprefixed line so normal quota analysis
+// prose ("Gemini weekly limit at 67% remaining", "Claude quota reached; Gemini
+// remains available") never triggers a fatal router error.
+var routerQuotaProseVetoRe = regexp.MustCompile(`(?i)(?:\b(?:remaining|remains?\s+available|available|left|approaching|healthy|plenty)\b|\bat\s+[1-9]\d*(?:\.\d+)?%|\b[1-9]\d*(?:\.\d+)?%\s*(?:remaining|left|available|used|free)\b|(?:仍|还|依然)可用|剩余)`)
+
+// routerAssistantFatalLeadRe matches fatal CLI error banners that appear right
+// after an assistant bullet (e.g. "● Gemini quota reached." or "● Please run /login ..."),
+// distinguishing them from normal assistant narrative prose ("● Checked status: ...").
+var routerAssistantFatalLeadRe = regexp.MustCompile(`(?i)^(?:(?:third[\s-]*party|gemini|claude|gpt|openai|model|account|plan|individual)\s+)?quota\s+(?:reached|exceeded|exhausted)\b`)
 
 // isAgentErrLine reports whether a single terminal line looks like a fatal
-// agent/API error rather than normal output, tool JSON stdout, or a non-fatal
-// CLI warning.
+// agent/API error rather than normal output, thinking chrome, tool JSON stdout,
+// quota-status discussion prose, or a non-fatal CLI warning.
 func isAgentErrLine(line string) bool {
 	l := strings.TrimSpace(line)
 	if l == "" {
+		return false
+	}
+	if routerThinkingLineRe.MatchString(l) {
 		return false
 	}
 	if looksLikeToolJSONLine(stripToolOutputPrefix(l)) {
@@ -1136,10 +1171,59 @@ func isAgentErrLine(line string) bool {
 	if agentWarnRe.MatchString(l) {
 		return agentWarnHardAPIErrRe.MatchString(l)
 	}
-	if agentFatalErrRe.MatchString(l) {
+	if agentHardNonQuotaErrRe.MatchString(l) || agentErrPrefixRe.MatchString(l) {
 		return true
 	}
-	return agentErrRe.MatchString(l)
+	if !agentFatalErrRe.MatchString(l) {
+		return false
+	}
+	if workerHardQuotaNegEnRe.MatchString(l) ||
+		(workerHardQuotaNegZhRe.MatchString(l) && !workerHardQuotaExplicitZhRe.MatchString(l)) ||
+		routerQuotaProseVetoRe.MatchString(l) {
+		return false
+	}
+	return true
+}
+
+func hasRouterAssistantBullet(trimmed string) bool {
+	if trimmed == "" || isToolCallHeaderLine(trimmed) {
+		return false
+	}
+	for _, p := range []string{"●", "⏺", "✦", "•"} {
+		if strings.HasPrefix(trimmed, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRouterNormalAssistantLine(trimmed string) bool {
+	if !hasRouterAssistantBullet(trimmed) {
+		return false
+	}
+	body := trimWorkerErrorLine(trimmed)
+	if body == "" {
+		return false
+	}
+	if agentHardNonQuotaErrRe.MatchString(body) || agentErrPrefixRe.MatchString(body) {
+		return false
+	}
+	if (workerSummaryLeadRe.MatchString(body) || routerAssistantFatalLeadRe.MatchString(body)) &&
+		!workerHardQuotaNegEnRe.MatchString(body) &&
+		!(workerHardQuotaNegZhRe.MatchString(body) && !workerHardQuotaExplicitZhRe.MatchString(body)) &&
+		!routerQuotaProseVetoRe.MatchString(body) {
+		return false
+	}
+	return true
+}
+
+func isRouterPromptChromeLine(trimmed string) bool {
+	for _, p := range []string{"❯", "›", "─", "✻", "○", "●", "⏺", "✦", "•"} {
+		if strings.HasPrefix(trimmed, p) {
+			return true
+		}
+	}
+	return codexFooterStopRe.MatchString(trimmed)
 }
 
 func isWarnContinuation(s string) bool {
@@ -1152,16 +1236,50 @@ func isWarnContinuation(s string) bool {
 }
 
 // routerScreenError scans the router's recent screen output after our last
-// prompt and returns the first fatal agent/API error block, skipping tool
-// output, code/diff lines, and non-fatal CLI warnings with their continuation lines.
+// prompt (and after the last normal assistant reply block) and returns the
+// first fatal agent/API error block, skipping tool output, code/diff lines,
+// thinking chrome, and non-fatal CLI warnings with their continuation lines.
 func routerScreenError(screen string) string {
-	lines := strings.Split(screen, "\n")
+	lines := strings.Split(strings.ReplaceAll(screen, "\r\n", "\n"), "\n")
 	// Only look at what the agent printed after our prompt, never at the event text itself.
 	start := 0
 	for i, l := range lines {
 		if strings.Contains(l, "collie reply") || strings.Contains(l, " reply`") || strings.Contains(l, "only when the human needs a response") || strings.Contains(l, "yourself.") || strings.Contains(l, routerRetryMark) || strings.HasPrefix(strings.TrimSpace(l), "> [collie]") {
 			start = i + 1
 		}
+	}
+	// Prefer scanning only the tail after the last normal assistant reply block
+	// so stale errors from earlier on screen or wrapped prose inside a completed
+	// assistant reply cannot trigger false fatal/quota errors.
+	lastReply := -1
+	for i := start; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if isRouterNormalAssistantLine(trimmed) {
+			lastReply = i
+		}
+	}
+	if lastReply >= start {
+		tailStart := lastReply + 1
+		for j := lastReply + 1; j < len(lines); j++ {
+			raw := lines[j]
+			next := strings.TrimSpace(raw)
+			if next == "" {
+				break
+			}
+			// Only absorb indented wrapped continuation lines belonging to the
+			// assistant reply paragraph; stop immediately on chrome, tool output,
+			// or explicit CLI/API error lines.
+			if raw == strings.TrimLeft(raw, " \t") {
+				break
+			}
+			if isRouterPromptChromeLine(next) || isToolCallHeaderLine(next) || isToolOutputLine(next) ||
+				hasExplicitErrorPrefix(next) || strings.HasPrefix(next, "⎿") ||
+				agentHardNonQuotaErrRe.MatchString(next) || agentErrPrefixRe.MatchString(next) {
+				break
+			}
+			tailStart = j + 1
+		}
+		start = tailStart
 	}
 	formatErrBlock := func(idx int, first string) string {
 		// Messages wrap in the terminal: keep following lines of the same block.
@@ -1184,7 +1302,7 @@ func routerScreenError(screen string) string {
 			continue
 		}
 		if isCollieRelayOrMetaLine(l) || isToolCallHeaderLine(l) || isDetectorSourceOrGrepLine(l) ||
-			isToolOutputLine(l) || isCodeOrDiffLine(l) {
+			isToolOutputLine(l) || isCodeOrDiffLine(l) || routerThinkingLineRe.MatchString(l) {
 			continue
 		}
 		if agentWarnRe.MatchString(l) && !agentWarnHardAPIErrRe.MatchString(l) {

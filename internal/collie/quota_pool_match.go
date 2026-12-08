@@ -35,12 +35,36 @@ var (
 	// quotaSwitchSuggestionRe strips remediation advice ("Please switch to Gemini
 	// models", "use Claude instead", "请切换至 Gemini 模型") before attributing a
 	// quota error message to a specific sub-pool.
-	quotaSwitchSuggestionRe = regexp.MustCompile(`(?i)(?:\b(?:please\s+)?(?:switch\s+to|try\s+using|use|fall(?:ing)?\s+back\s+to)\s+[^.!?\n;。！？；]+|(?:请)?(?:切换(?:至|到)|切到|改用)\s*[^.!?\n;。！？；]+)`)
+	quotaSwitchSuggestionRe = regexp.MustCompile(`(?i)(?:\b(?:please\s+)?(?:switch\s+to|try\s+using|use|fall(?:ing)?\s+back\s+to)\s+[^.!?\n;。！？；,，:：]+|(?:请)?(?:切换(?:至|到)|切到|改用)\s*[^.!?\n;。！？；,，:：]+)`)
 	quotaThirdPartyErrRe    = regexp.MustCompile(`(?i)(?:\bthird[\s-]*party\b|第三方(?:模型)?(?:额度|配额)?)`)
 	quotaGeminiErrRe        = regexp.MustCompile(`(?i)\bgemini\b`)
 	quotaClaudeErrRe        = regexp.MustCompile(`(?i)\b(?:claude|opus|sonnet|haiku|anthropic)\b`)
 	quotaGPTErrRe           = regexp.MustCompile(`(?i)\b(?:gpt(?:-[a-z0-9.]+)?|openai|o[134](?:-[a-z0-9.]+)?)\b`)
 	quotaSparkErrRe         = regexp.MustCompile(`(?i)\b(?:codex[\s-]*spark|spark)\b`)
+
+	// quotaClauseExhaustedRe requires an explicit exhaustion predicate in the
+	// same clause as a model/family mention before attributing exhaustion to
+	// that sub-pool.
+	quotaClauseExhaustedRe = regexp.MustCompile(`(?i)(?:` +
+		`\b(?:quota|limit)(?:\s+(?:for|of)\s+[a-z0-9._/-]+(?:\s+[a-z0-9._/-]+)?)?(?:\s+limit)?\s+(?:(?:is|has\s+been|has)\s+)?(?:reached|exceeded|exhausted|depleted|full|hit)\b|` +
+		`\bquota\s+limit\b|` +
+		`\b(?:reached|exceeded|exhausted|depleted|hit)\s+(?:(?:your|the)\s+)?(?:[a-z0-9._/-]+\s+){0,4}(?:quota|limit|credits?)\b|` +
+		`\binsufficient[_\s-]+(?:quota|credits?|balance)\b|` +
+		`\bout\s+of\s+(?:[a-z0-9._/-]+\s+){0,2}(?:quota|credits?)\b|` +
+		`\bcredit\s+balance(?:\s+is)?\s+too\s+low\b|` +
+		`\b(?:usage|spending|billing|daily|weekly|monthly|5[\s-]*hour)\s+limit\b|` +
+		`(?:额度|配额)(?:已|已经)?(?:用完|耗尽|满|不足|达到上限|超限|触顶)|` +
+		`已达到.{0,24}(?:额度|配额|用量)上限|` +
+		`(?:余额|积分)不足` +
+		`)`)
+
+	// quotaClauseNonExhaustedRe excludes clauses describing availability,
+	// remaining capacity, switching, fallback, or active usage rather than
+	// exhaustion of the mentioned model/pool.
+	quotaClauseNonExhaustedRe = regexp.MustCompile(`(?i)(?:` +
+		`\b(?:available|remains?|remaining|left|switch(?:ing|ed)?|fall(?:ing)?[\s-]*back|fallback|using)\b|` +
+		`(?:仍|还|依然)可用|剩余|切换|改用|回退` +
+		`)`)
 )
 
 type quotaModelDescriptor struct {
@@ -777,6 +801,93 @@ func stripQuotaSwitchSuggestion(msg string) string {
 	return strings.TrimSpace(quotaSwitchSuggestionRe.ReplaceAllString(msg, " "))
 }
 
+type quotaErrorClause struct {
+	low  string
+	slug string
+}
+
+// splitQuotaErrorClauses splits an error banner into sentence/clause fragments
+// on . ; , 。；， ! ！ ? ？ \n \r — while keeping decimal model versions (e.g.
+// "gpt-5.4", "4.6") intact.
+func splitQuotaErrorClauses(msg string) []string {
+	var clauses []string
+	var buf strings.Builder
+	flush := func() {
+		if s := strings.TrimSpace(buf.String()); s != "" {
+			clauses = append(clauses, s)
+		}
+		buf.Reset()
+	}
+	runes := []rune(msg)
+	for i, r := range runes {
+		switch r {
+		case ';', ',', '。', '；', '，', '!', '！', '?', '？', '\n', '\r', '—':
+			flush()
+		case '.':
+			if i > 0 && i+1 < len(runes) && runes[i-1] >= '0' && runes[i-1] <= '9' && runes[i+1] >= '0' && runes[i+1] <= '9' {
+				buf.WriteRune(r)
+			} else {
+				flush()
+			}
+		default:
+			buf.WriteRune(r)
+		}
+	}
+	flush()
+	return clauses
+}
+
+// extractQuotaExhaustionClauses returns only those clauses that contain an
+// explicit quota/limit exhaustion predicate and do NOT carry availability,
+// switching, fallback, or usage context (e.g. "Gemini remains available" or
+// "using Gemini").
+func extractQuotaExhaustionClauses(msg string) []quotaErrorClause {
+	cleaned := stripQuotaSwitchSuggestion(msg)
+	rawClauses := splitQuotaErrorClauses(cleaned)
+	var blamed []quotaErrorClause
+	for _, c := range rawClauses {
+		low := strings.ToLower(strings.TrimSpace(c))
+		if low == "" {
+			continue
+		}
+		if !quotaClauseExhaustedRe.MatchString(low) || quotaClauseNonExhaustedRe.MatchString(low) {
+			continue
+		}
+		blamed = append(blamed, quotaErrorClause{
+			low:  low,
+			slug: canonicalQuotaSlug(low),
+		})
+	}
+	return blamed
+}
+
+func clausesMatchRegex(clauses []quotaErrorClause, re *regexp.Regexp) bool {
+	for _, c := range clauses {
+		if re.MatchString(c.low) {
+			return true
+		}
+	}
+	return false
+}
+
+func clausesBlameModelOrScope(clauses []quotaErrorClause, model, base string, scopes []string) bool {
+	for _, c := range clauses {
+		if msgMentionsModelOrScope(c.low, c.slug, model, base, scopes) {
+			return true
+		}
+	}
+	return false
+}
+
+func clausesBlameOtherPoolScopes(clauses []quotaErrorClause, activeDesc quotaModelDescriptor, otherScopes []string) bool {
+	for _, c := range clauses {
+		if msgBlamesOtherPoolScopes(c.low, c.slug, activeDesc, otherScopes) {
+			return true
+		}
+	}
+	return false
+}
+
 func msgMentionsModelOrScope(msgCauseLow, msgCauseSlug, model, base string, scopes []string) bool {
 	if msgCauseLow == "" {
 		return false
@@ -888,19 +999,21 @@ func quotaErrorMatchesActivePool(
 	activeDesc := parseQuotaModelDescriptor(model, true)
 	base := activeDesc.baseSlug
 
-	// Strip remediation hints ("Please switch to Gemini models") before deciding
-	// which model/sub-pool the error message actually blames.
-	causeLow := strings.ToLower(stripQuotaSwitchSuggestion(msg))
-	causeSlug := canonicalQuotaSlug(causeLow)
+	// Strip remediation hints and split into exhaustion-blaming clauses so
+	// availability/fallback mentions ("Gemini remains available", "using Gemini")
+	// never falsely implicate the healthy active sub-pool.
+	blamedClauses := extractQuotaExhaustionClauses(msg)
 
 	// 1) Explicit cross-sub-pool conflict check (works even without a snapshot).
 	if canon == "agy" && model != "" {
 		activeIsGemini := strings.Contains(modelLow, "gemini")
 		activeIsThirdParty := !activeIsGemini && isThirdPartyModelHint(modelLow)
-		blamesGemini := quotaGeminiErrRe.MatchString(causeLow)
-		blamesThirdParty := quotaThirdPartyErrRe.MatchString(causeLow) ||
-			quotaClaudeErrRe.MatchString(causeLow) ||
-			quotaGPTErrRe.MatchString(causeLow)
+		blamesGemini := clausesMatchRegex(blamedClauses, quotaGeminiErrRe) ||
+			(activeIsGemini && clausesBlameModelOrScope(blamedClauses, model, base, nil))
+		blamesThirdParty := clausesMatchRegex(blamedClauses, quotaThirdPartyErrRe) ||
+			clausesMatchRegex(blamedClauses, quotaClaudeErrRe) ||
+			clausesMatchRegex(blamedClauses, quotaGPTErrRe) ||
+			(activeIsThirdParty && clausesBlameModelOrScope(blamedClauses, model, base, nil))
 
 		if activeIsGemini && blamesThirdParty && !blamesGemini {
 			return false
@@ -911,15 +1024,15 @@ func quotaErrorMatchesActivePool(
 	}
 	if canon == "codex" && model != "" {
 		activeIsSpark := strings.Contains(modelLow, "spark")
-		blamesSpark := quotaSparkErrRe.MatchString(causeLow)
-		if !activeIsSpark && blamesSpark && !msgMentionsModelOrScope(causeLow, causeSlug, model, base, nil) {
+		blamesSpark := clausesMatchRegex(blamedClauses, quotaSparkErrRe)
+		if !activeIsSpark && blamesSpark && !clausesBlameModelOrScope(blamedClauses, model, base, nil) {
 			return false
 		}
 	}
 
 	// 2) Fresh snapshot cross-sub-pool check: if the active pool is healthy
-	// (>=20%) while another pool on the same engine is at 0% and the error does
-	// not explicitly name the active model/pool, downgrade to normal retry.
+	// (>=20%) while another pool on the same engine is at 0% and no exhaustion
+	// clause explicitly blames the active model/pool, downgrade to normal retry.
 	if !hasQuota {
 		return true
 	}
@@ -934,17 +1047,18 @@ func quotaErrorMatchesActivePool(
 	}
 
 	activeScopes := collectQuotaPoolScopes(ag, ag.Pools[curPoolIdx])
-	mentionsActive := msgMentionsModelOrScope(causeLow, causeSlug, model, base, activeScopes)
+	blamesActive := clausesBlameModelOrScope(blamedClauses, model, base, activeScopes)
 
-	// Also reject if the error explicitly names another pool's scopes while not
-	// naming the active model/pool (generalized multi-pool protection).
-	if !mentionsActive {
+	// Also reject if an exhaustion clause explicitly blames another pool's scopes
+	// while no exhaustion clause blames the active model/pool (generalized
+	// multi-pool protection).
+	if !blamesActive {
 		for idx, p := range ag.Pools {
 			if idx == curPoolIdx {
 				continue
 			}
 			otherScopes := collectQuotaPoolScopes(ag, p)
-			if len(otherScopes) > 0 && msgBlamesOtherPoolScopes(causeLow, causeSlug, activeDesc, otherScopes) {
+			if len(otherScopes) > 0 && clausesBlameOtherPoolScopes(blamedClauses, activeDesc, otherScopes) {
 				return false
 			}
 		}
@@ -963,7 +1077,7 @@ func quotaErrorMatchesActivePool(
 			break
 		}
 	}
-	if otherExhausted && !mentionsActive {
+	if otherExhausted && !blamesActive {
 		return false
 	}
 	return true

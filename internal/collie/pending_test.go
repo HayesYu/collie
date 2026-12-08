@@ -370,9 +370,12 @@ func TestReplyCheckPersistencePendingAndFourResolutions(t *testing.T) {
 	// offline actions (login re-test, approval continuation) to a one-tap --opt button
 	// that clears the todo and wakes the router.
 	for _, want := range []string{
+		"Updates/FYIs (acks/thanks/conclusions/patrols): neither `--opt` nor `--check`",
 		"neither `--opt` nor `--check`",
 		"`--check` (exclusive with `--opt`)",
 		"pure offline wrap-ups",
+		"human acts off-chat: paste draft/offline step",
+		"`--check` if standalone outbound draft",
 		"verify/continue",
 		`"Done — check/continue"`,
 		"(「已办好，继续」)",
@@ -381,9 +384,14 @@ func TestReplyCheckPersistencePendingAndFourResolutions(t *testing.T) {
 			t.Fatalf("routerDoc missing --check/--opt follow-up guidance %q", want)
 		}
 	}
-	// The old wording wrongly grouped manual login under silent --check.
-	if strings.Contains(routerDoc, "approving a ticket, manual login") {
-		t.Fatalf("routerDoc must not present manual login as a --check-only example")
+	// The old wording wrongly grouped manual login under silent --check or left standalone --check overly broad.
+	for _, bad := range []string{
+		"approving a ticket, manual login",
+		"(`--check` if standalone).",
+	} {
+		if strings.Contains(routerDoc, bad) {
+			t.Fatalf("routerDoc must not contain old overly broad --check wording %q", bad)
+		}
 	}
 
 	// Persistence across SQLite saveState/loadState and /api/super/earlier, plus 7-day cutoff.

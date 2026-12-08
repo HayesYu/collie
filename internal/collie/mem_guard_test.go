@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -100,7 +101,8 @@ func TestReadHostMemoryCrossPlatform(t *testing.T) {
 			case "sysctl":
 				return []byte(strconv.FormatUint(32*herdrGiB, 10) + "\n"), nil
 			case "vm_stat":
-				// 16384-byte pages (Apple Silicon): free 131072 (2 GiB) + inactive 131072 (2 GiB) + spec 65536 (1 GiB) = 5 GiB
+				// 16384-byte pages (Apple Silicon): free 131072 (2 GiB) + inactive 131072 (2 GiB)
+				// + spec 65536 (1 GiB) + purgeable 65536 (1 GiB) = 6 GiB
 				return []byte(strings.Join([]string{
 					"Mach Virtual Memory Statistics: (page size of 16384 bytes)",
 					"Pages free:                              131072.",
@@ -108,6 +110,7 @@ func TestReadHostMemoryCrossPlatform(t *testing.T) {
 					"Pages inactive:                          131072.",
 					"Pages speculative:                        65536.",
 					"Pages wired down:                        200000.",
+					"Pages purgeable:                          65536.",
 				}, "\n")), nil
 			default:
 				return nil, errors.New("unexpected command")
@@ -117,8 +120,45 @@ func TestReadHostMemoryCrossPlatform(t *testing.T) {
 		if !ok {
 			t.Fatal("readHostMemory() = false on darwin, want true")
 		}
-		if s.TotalBytes != 32*herdrGiB || s.AvailableBytes != 5*herdrGiB || s.OS != "darwin" {
+		if s.TotalBytes != 32*herdrGiB || s.AvailableBytes != 6*herdrGiB || s.OS != "darwin" {
 			t.Fatalf("unexpected darwin sample: %+v", s)
+		}
+
+		// 16 GiB macOS with purgeable cache stays Normal instead of false Warning.
+		raw16 := strings.Join([]string{
+			"Mach Virtual Memory Statistics: (page size of 16384 bytes)",
+			"Pages free:                               16384.", // 256 MiB
+			"Pages inactive:                           65536.", // 1.0 GiB
+			"Pages speculative:                         8192.", // 128 MiB
+			"Pages purgeable:                          65536.", // 1.0 GiB -> total 2.375 GiB (14.8%)
+		}, "\n")
+		s16, ok := parseDarwinVMStat(raw16, 16*herdrGiB)
+		if !ok || s16.AvailableBytes != (256+1024+128+1024)*herdrMiB {
+			t.Fatalf("16 GiB darwin vm_stat with purgeable unexpected: ok=%v sample=%+v", ok, s16)
+		}
+		th16, _ := calcMemThresholds(16*herdrGiB, "")
+		if cand := classifyMemCandidate(memLevelNormal, s16.AvailableBytes, th16); cand != memLevelNormal {
+			t.Fatalf("16 GiB darwin sample with purgeable (%s) classified as %s, want normal", formatBytesIEC(s16.AvailableBytes), cand)
+		}
+
+		// Sum exceeding total physical RAM (and huge overflow values) must clamp cleanly to memTotal.
+		rawExceed := strings.Join([]string{
+			"Mach Virtual Memory Statistics: (page size of 16384 bytes)",
+			"Pages free:                              600000.",
+			"Pages inactive:                          600000.",
+			"Pages purgeable:                         400000.",
+		}, "\n")
+		sClamp, ok := parseDarwinVMStat(rawExceed, 16*herdrGiB)
+		if !ok || sClamp.AvailableBytes != 16*herdrGiB {
+			t.Fatalf("exceeded vm_stat did not clamp to memTotal: ok=%v sample=%+v", ok, sClamp)
+		}
+		rawOverflow := "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages purgeable: " + strconv.FormatUint(math.MaxUint64, 10) + ".\n"
+		sOverflow, ok := parseDarwinVMStat(rawOverflow, 16*herdrGiB)
+		if !ok || sOverflow.AvailableBytes != 16*herdrGiB {
+			t.Fatalf("overflow vm_stat did not clamp to memTotal: ok=%v sample=%+v", ok, sOverflow)
+		}
+		if _, ok := parseDarwinVMStat("Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages wired down: 1000.\n", 16*herdrGiB); ok {
+			t.Fatal("vm_stat without any reclaimable page counts should fail open")
 		}
 	})
 }
@@ -128,7 +168,7 @@ func TestMemGuardThresholdsHysteresisAndConfirmation(t *testing.T) {
 	// 1) Threshold calculation across small (6–16 GiB), large (>=32 GiB), and COLLIE_MEM_WARN_PCT overrides.
 	// Every host size must maintain strict ordering: 0 < CritEnter < CritExit <= WarnEnter < WarnExit < Total.
 	for _, hostGiB := range []uint64{4, 6, 8, 10, 12, 13, 16, 20, 24, 32, 64, 128, 256} {
-		for _, env := range []string{"", "5%", "10%", "25%"} {
+		for _, env := range []string{"", "1%", "5%", "10%", "25%", "95%"} {
 			total := hostGiB * herdrGiB
 			th, ok := calcMemThresholds(total, env)
 			if !ok {
@@ -139,16 +179,28 @@ func TestMemGuardThresholdsHysteresisAndConfirmation(t *testing.T) {
 			}
 		}
 	}
+	// 16 GiB desktop host: relaxed 10% WarnEnter (~1.6 GiB) / ~13.1% WarnExit (~2.1 GiB)
+	// avoids chronic false positives under browser + IM while retaining 1 GiB Critical floor.
 	th16, ok := calcMemThresholds(16*herdrGiB, "")
-	if !ok || th16.WarnEnter != pctBytes(16*herdrGiB, 15.0) || th16.CritEnter != 2*herdrGiB || th16.CritExit <= th16.CritEnter || th16.CritExit > th16.WarnEnter {
-		t.Fatalf("16 GiB thresholds unexpected: %+v (ok=%v)", th16, ok)
+	if !ok || th16.WarnEnter != pctBytes(16*herdrGiB, 10.0) ||
+		th16.WarnExit != th16.WarnEnter+memHysteresisMinGap ||
+		th16.CritEnter != 1*herdrGiB ||
+		th16.CritExit <= th16.CritEnter || th16.CritExit > th16.WarnEnter {
+		t.Fatalf("16 GiB desktop thresholds unexpected: %+v (ok=%v)", th16, ok)
 	}
-	// 12 GiB: WarnEnter=2 GiB, CritEnter strictly below WarnEnter (no overlap!).
+	// 12 GiB desktop host: WarnEnter=1.5 GiB floor, CritEnter=1 GiB strictly below WarnEnter.
 	th12, _ := calcMemThresholds(12*herdrGiB, "")
-	if th12.WarnEnter != 2*herdrGiB || th12.CritEnter >= th12.WarnEnter {
+	if th12.WarnEnter != memWarnFloorDesktop || th12.CritEnter != 1*herdrGiB || th12.CritEnter >= th12.WarnEnter {
 		t.Fatalf("12 GiB small-host separation mismatch: %+v", th12)
 	}
-	// 256 GiB: exact 15% warn, 8% crit enter, 12% crit exit.
+	// 24 GiB (>16 GiB) and 256 GiB hosts keep unchanged 15% warn / 19% warnExit / 8% crit / 12% critExit.
+	th24, _ := calcMemThresholds(24*herdrGiB, "")
+	if th24.WarnEnter != pctBytes(24*herdrGiB, 15.0) ||
+		th24.WarnExit != pctBytes(24*herdrGiB, 19.0) ||
+		th24.CritEnter != 2*herdrGiB ||
+		th24.CritExit != pctBytes(24*herdrGiB, 12.0) {
+		t.Fatalf("24 GiB thresholds unexpected: %+v", th24)
+	}
 	th256, _ := calcMemThresholds(256*herdrGiB, "")
 	if th256.WarnEnter != pctBytes(256*herdrGiB, 15.0) ||
 		th256.CritEnter != pctBytes(256*herdrGiB, 8.0) ||
@@ -160,24 +212,29 @@ func TestMemGuardThresholdsHysteresisAndConfirmation(t *testing.T) {
 		t.Fatalf("COLLIE_MEM_WARN_PCT=25%% got WarnEnter=%s, want 25 GiB", formatBytesIEC(thOverride.WarnEnter))
 	}
 
-	// 16 GiB recovery from Critical at 2.6 GiB (>= CritExit 2.2G, > WarnEnter 2.4G, < WarnExit 3.04G)
+	// 16 GiB recovery from Critical at ~1.8 GiB (>= CritExit 1.44G, > WarnEnter 1.60G, < WarnExit 2.10G)
 	// MUST step down into Warning rather than skipping WarnExit straight to Normal!
 	st16 := &machineMemState{}
 	t0 := time.Now()
 	s16 := func(mib uint64) HostMemorySample {
 		return HostMemorySample{TotalBytes: 16 * herdrGiB, AvailableBytes: mib * herdrMiB}
 	}
-	st16.recordSample(s16(1500), t0, "")
-	if _, lvl, _ := st16.recordSample(s16(1500), t0.Add(15*time.Second), ""); lvl != memLevelCritical {
-		t.Fatalf("16G critical setup got %s, want critical", lvl)
+	// Typical 16 GiB desktop headroom (2.2 GiB = 13.75%) stays Normal.
+	st16.recordSample(s16(2250), t0, "")
+	if _, lvl, _ := st16.recordSample(s16(2250), t0.Add(15*time.Second), ""); lvl != memLevelNormal {
+		t.Fatalf("16G at 2.2 GiB should stay normal, got %s", lvl)
 	}
-	st16.recordSample(s16(2662), t0.Add(30*time.Second), "") // ~2.6 GiB
-	if _, lvl, _ := st16.recordSample(s16(2662), t0.Add(45*time.Second), ""); lvl != memLevelWarning {
-		t.Fatalf("16G recovery at 2.6 GiB skipped WarnExit hysteresis: got %s, want warning", lvl)
+	st16.recordSample(s16(800), t0.Add(30*time.Second), "")
+	if _, lvl, _ := st16.recordSample(s16(800), t0.Add(45*time.Second), ""); lvl != memLevelCritical {
+		t.Fatalf("16G critical setup (<1 GiB) got %s, want critical", lvl)
 	}
-	st16.recordSample(s16(3500), t0.Add(60*time.Second), "") // ~3.4 GiB >= WarnExit
-	if _, lvl, _ := st16.recordSample(s16(3500), t0.Add(75*time.Second), ""); lvl != memLevelNormal {
-		t.Fatalf("16G recovery at 3.4 GiB got %s, want normal", lvl)
+	st16.recordSample(s16(1843), t0.Add(60*time.Second), "") // ~1.8 GiB
+	if _, lvl, _ := st16.recordSample(s16(1843), t0.Add(75*time.Second), ""); lvl != memLevelWarning {
+		t.Fatalf("16G recovery at 1.8 GiB skipped WarnExit hysteresis: got %s, want warning", lvl)
+	}
+	st16.recordSample(s16(2300), t0.Add(90*time.Second), "") // ~2.25 GiB >= WarnExit (2.10 GiB)
+	if _, lvl, _ := st16.recordSample(s16(2300), t0.Add(105*time.Second), ""); lvl != memLevelNormal {
+		t.Fatalf("16G recovery at 2.25 GiB got %s, want normal", lvl)
 	}
 
 	// 2) State machine: 2-sample confirmation, spike rejection, Warning->Critical, and hysteresis.
@@ -1053,15 +1110,37 @@ func TestMemGuardP2HygieneAndRetroactiveOOMAdj(t *testing.T) {
 		t.Fatalf("missing MemTotal must fail open, got %+v", s)
 	}
 
-	// P2-2b: sustained Warning across >15m refreshes human alert WITHOUT re-waking Router.
+	// P2-2b: sustained Critical across >15m refreshes human alert WITHOUT re-waking Router,
+	// while sustained Warning with 0 eligible workers stays completely silent.
 	now := time.Now().UTC().Truncate(time.Second)
 	_, sp := newWorkerGCTestEnv(t, &gcMockNode{}, nil)
 	warnSample := HostMemorySample{TotalBytes: 64 * herdrGiB, AvailableBytes: 7 * herdrGiB}
 	sp.memGuard.readHostFn = func() (HostMemorySample, bool) { return warnSample, true }
 	sp.evaluateMachineMemory(context.Background(), "", "hub", nil, map[string]bool{"": true}, now)
 	sp.evaluateMachineMemory(context.Background(), "", "hub", nil, map[string]bool{"": true}, now.Add(15*time.Second))
-	// 20 minutes later, still Warning (no level change): human alert repeats once, Router trigger stays 1!
 	sp.evaluateMachineMemory(context.Background(), "", "hub", nil, map[string]bool{"": true}, now.Add(20*time.Minute))
+	sp.mu.Lock()
+	warnEntries, warnTrigs := 0, 0
+	for _, e := range sp.st.Entries {
+		if e.Ref == memGuardRef {
+			warnEntries++
+		}
+	}
+	for _, tr := range sp.st.Triggers {
+		if tr.From == memGuardRef {
+			warnTrigs++
+		}
+	}
+	sp.mu.Unlock()
+	if warnEntries != 0 || warnTrigs != 0 {
+		t.Fatalf("sustained Warning with 0 workers must stay silent, got entries=%d trigs=%d", warnEntries, warnTrigs)
+	}
+	// Escalating to Critical with 0 workers alerts on transition & refreshes after 15m without re-waking Router.
+	critSample := HostMemorySample{TotalBytes: 64 * herdrGiB, AvailableBytes: 3 * herdrGiB}
+	sp.memGuard.readHostFn = func() (HostMemorySample, bool) { return critSample, true }
+	sp.evaluateMachineMemory(context.Background(), "", "hub", nil, map[string]bool{"": true}, now.Add(21*time.Minute))
+	sp.evaluateMachineMemory(context.Background(), "", "hub", nil, map[string]bool{"": true}, now.Add(21*time.Minute+15*time.Second))
+	sp.evaluateMachineMemory(context.Background(), "", "hub", nil, map[string]bool{"": true}, now.Add(40*time.Minute))
 	sp.mu.Lock()
 	entries, trigs := 0, 0
 	for _, e := range sp.st.Entries {
@@ -1076,7 +1155,7 @@ func TestMemGuardP2HygieneAndRetroactiveOOMAdj(t *testing.T) {
 	}
 	sp.mu.Unlock()
 	if entries != 2 || trigs != 1 {
-		t.Fatalf("sustained Warning expected 2 human alerts & 1 Router hint, got entries=%d trigs=%d", entries, trigs)
+		t.Fatalf("sustained Critical expected 2 human alerts & 1 Router hint, got entries=%d trigs=%d", entries, trigs)
 	}
 
 	// P2-5: retroactive oom_score_adj=+500 for pre-existing local Linux managed workers only.
@@ -1123,4 +1202,207 @@ func TestMemGuardP2HygieneAndRetroactiveOOMAdj(t *testing.T) {
 	if readAdj(6003) != 0 {
 		t.Fatalf("manual worker oom_score_adj must remain 0, got %d", readAdj(6003))
 	}
+}
+
+func TestMemGuardWarningSilenceCooldownAndCritical(t *testing.T) {
+	resetHistoryForTest(t)
+
+	countAlerts := func(sp *Super) (entries, notifies, trigs int) {
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
+		for _, e := range sp.st.Entries {
+			if e.Ref == memGuardRef {
+				entries++
+			}
+		}
+		notifies = len(sp.notifyBuf)
+		for _, tr := range sp.st.Triggers {
+			if tr.From == memGuardRef {
+				trigs++
+			}
+		}
+		return entries, notifies, trigs
+	}
+
+	waitHibernated := func(t *testing.T, sp *Super, name string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			sp.mu.Lock()
+			done := !sp.gc.running && sp.st.Workers[name] != nil && sp.st.Workers[name].Ended
+			sp.mu.Unlock()
+			if done {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for emergency GC of %s", name)
+	}
+
+	t.Run("warning_zero_workers_silent_until_actual_hibernation", func(t *testing.T) {
+		// Anchor simulated timestamps in the past so maybeRunEmergencyWorkerGC's
+		// background hibernateWorker(time.Now()) re-verification sees idle >=2m.
+		now := time.Now().UTC().Truncate(time.Second).Add(-6 * time.Hour)
+		local := &gcMockNode{panes: []gcMockPane{
+			{name: "wk-busy", paneID: "w1:p1", wsID: "w1", kind: "claude", status: "working", sess: "s1", screen: "Working"},
+		}}
+		_, sp := newWorkerGCTestEnv(t, local, nil)
+		sp.st.Settings.NotifyWebhook = "http://127.0.0.1:1/noop"
+		sp.st.Workers = map[string]*Worker{
+			"wk-busy": {Name: "wk-busy", Kind: "claude", PaneID: "w1:p1", WorkspaceID: "w1", CreatedBy: "collie", CreatedAt: now.Add(-10 * time.Minute), Status: "working", Session: "s1"},
+		}
+		ctx := context.Background()
+		live, answered, _ := sp.liveAgentsWithStatus(ctx)
+
+		// 16 GiB host drops to 1.4 GiB (<10% WarnEnter=1.6 GiB, >1.0 GiB CritEnter).
+		warn16 := HostMemorySample{TotalBytes: 16 * herdrGiB, AvailableBytes: 1433 * herdrMiB}
+		sp.memGuard.readHostFn = func() (HostMemorySample, bool) { return warn16, true }
+
+		// Enter Warning and stay in Warning for 4 hours with 0 eligible idle workers: must stay 100% silent.
+		for _, off := range []time.Duration{0, 15 * time.Second, 15 * time.Minute, 30 * time.Minute, 2 * time.Hour, 4 * time.Hour} {
+			sp.evaluateMachineMemory(ctx, "", "hub", live, answered, now.Add(off))
+		}
+		if e, n, tr := countAlerts(sp); e != 0 || n != 0 || tr != 0 {
+			t.Fatalf("Warning with n==0 must stay completely silent, got entries=%d notifies=%d trigs=%d", e, n, tr)
+		}
+
+		// Once wk-busy becomes idle >=2m during the same Warning episode, emergency GC selects 1 worker
+		// and emits 1 chat alert + 1 notification + 1 Router hint (no missed transition notice).
+		idleAt := now.Add(4*time.Hour + 1*time.Minute)
+		local.mu.Lock()
+		local.panes[0].status = "idle"
+		local.panes[0].screen = "> "
+		local.mu.Unlock()
+		sp.mu.Lock()
+		sp.st.Workers["wk-busy"].Status = "idle"
+		sp.st.Workers["wk-busy"].IdleSince = &idleAt
+		sp.mu.Unlock()
+
+		live2, answered2, _ := sp.liveAgentsWithStatus(ctx)
+		sp.evaluateMachineMemory(ctx, "", "hub", live2, answered2, now.Add(4*time.Hour+5*time.Minute))
+		waitHibernated(t, sp, "wk-busy")
+		if e, n, tr := countAlerts(sp); e != 1 || n != 1 || tr != 1 {
+			t.Fatalf("first actual hibernation in Warning got entries=%d notifies=%d trigs=%d, want 1/1/1", e, n, tr)
+		}
+	})
+
+	t.Run("sustained_warning_no_15m_spam_uses_2h_cooldown_and_transitions", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Second).Add(-6 * time.Hour)
+		local := &gcMockNode{}
+		_, sp := newWorkerGCTestEnv(t, local, nil)
+		sp.st.Settings.NotifyWebhook = "http://127.0.0.1:1/noop"
+		sp.st.Workers = map[string]*Worker{}
+		ctx := context.Background()
+
+		addIdleWorker := func(name, wsID string, evalAt time.Time) {
+			paneID := wsID + ":p1"
+			idleAt := evalAt.Add(-5 * time.Minute)
+			local.mu.Lock()
+			local.panes = append(local.panes, gcMockPane{
+				name: name, paneID: paneID, wsID: wsID, kind: "claude", status: "idle", sess: "sess-" + name, screen: "> ",
+			})
+			local.mu.Unlock()
+			sp.mu.Lock()
+			sp.st.Workers[name] = &Worker{
+				Name: name, Kind: "claude", PaneID: paneID, WorkspaceID: wsID,
+				CreatedBy: "collie", CreatedAt: evalAt.Add(-15 * time.Minute),
+				Status: "idle", IdleSince: &idleAt, Session: "sess-" + name,
+			}
+			sp.mu.Unlock()
+		}
+
+		warnSample := HostMemorySample{TotalBytes: 64 * herdrGiB, AvailableBytes: 7 * herdrGiB}
+		okSample := HostMemorySample{TotalBytes: 64 * herdrGiB, AvailableBytes: 24 * herdrGiB}
+		sp.memGuard.readHostFn = func() (HostMemorySample, bool) { return warnSample, true }
+
+		// 1) Enter Warning at t+15s with wk-1 idle >=2m -> hibernates wk-1, emits 1 alert + 1 Router hint.
+		addIdleWorker("wk-1", "w1", now.Add(15*time.Second))
+		live, answered, _ := sp.liveAgentsWithStatus(ctx)
+		sp.evaluateMachineMemory(ctx, "", "hub", live, answered, now)
+		sp.evaluateMachineMemory(ctx, "", "hub", live, answered, now.Add(15*time.Second))
+		waitHibernated(t, sp, "wk-1")
+		if e, _, tr := countAlerts(sp); e != 1 || tr != 1 {
+			t.Fatalf("initial Warning transition got entries=%d trigs=%d, want 1/1", e, tr)
+		}
+
+		// 2) Sustained Warning at +20m and +1h50m (well past old 15m cooldown, still < 2h):
+		//    emergency GC still hibernates wk-2 & wk-3, but chat alerts stay at 1 (no 15m spam!).
+		for idx, off := range []time.Duration{20 * time.Minute, 110 * time.Minute} {
+			name := "wk-" + strconv.Itoa(idx+2)
+			ws := "w" + strconv.Itoa(idx+2)
+			ts := now.Add(off)
+			addIdleWorker(name, ws, ts)
+			lv, ans, _ := sp.liveAgentsWithStatus(ctx)
+			sp.evaluateMachineMemory(ctx, "", "hub", lv, ans, ts)
+			waitHibernated(t, sp, name)
+		}
+		if e, _, tr := countAlerts(sp); e != 1 || tr != 1 {
+			t.Fatalf("sustained Warning within 2h cooldown spammed: entries=%d trigs=%d, want 1/1", e, tr)
+		}
+
+		// 3) Past 2h cooldown with 0 eligible workers -> still silent!
+		lvEmpty, ansEmpty, _ := sp.liveAgentsWithStatus(ctx)
+		sp.evaluateMachineMemory(ctx, "", "hub", lvEmpty, ansEmpty, now.Add(2*time.Hour+5*time.Minute))
+		if e, _, tr := countAlerts(sp); e != 1 || tr != 1 {
+			t.Fatalf("past 2h cooldown with n==0 must stay silent: entries=%d trigs=%d, want 1/1", e, tr)
+		}
+
+		// 4) Past 2h cooldown with newly idle wk-4 -> emits 1 human alert (entries=2), Router stays 1!
+		t4 := now.Add(2*time.Hour + 6*time.Minute)
+		addIdleWorker("wk-4", "w4", t4)
+		lv4, ans4, _ := sp.liveAgentsWithStatus(ctx)
+		sp.evaluateMachineMemory(ctx, "", "hub", lv4, ans4, t4)
+		waitHibernated(t, sp, "wk-4")
+		if e, _, tr := countAlerts(sp); e != 2 || tr != 1 {
+			t.Fatalf("past 2h cooldown with n>0 got entries=%d trigs=%d, want 2/1", e, tr)
+		}
+
+		// 5) Recover to Normal (2 samples) then re-enter Warning (new transition) with wk-5 ->
+		//    emits new alert (entries=3) + new Router hint (trigs=2).
+		sp.memGuard.readHostFn = func() (HostMemorySample, bool) { return okSample, true }
+		sp.evaluateMachineMemory(ctx, "", "hub", lvEmpty, ansEmpty, now.Add(2*time.Hour+10*time.Minute))
+		sp.evaluateMachineMemory(ctx, "", "hub", lvEmpty, ansEmpty, now.Add(2*time.Hour+11*time.Minute))
+
+		t5 := now.Add(2*time.Hour + 15*time.Minute)
+		addIdleWorker("wk-5", "w5", t5)
+		lv5, ans5, _ := sp.liveAgentsWithStatus(ctx)
+		sp.memGuard.readHostFn = func() (HostMemorySample, bool) { return warnSample, true }
+		sp.evaluateMachineMemory(ctx, "", "hub", lv5, ans5, t5.Add(-15*time.Second))
+		sp.evaluateMachineMemory(ctx, "", "hub", lv5, ans5, t5)
+		waitHibernated(t, sp, "wk-5")
+		if e, _, tr := countAlerts(sp); e != 3 || tr != 2 {
+			t.Fatalf("new Warning transition after recovery got entries=%d trigs=%d, want 3/2", e, tr)
+		}
+	})
+
+	t.Run("critical_still_alerts_and_circuit_breaks_with_zero_workers_on_16g", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Second)
+		_, sp := newWorkerGCTestEnv(t, &gcMockNode{}, nil)
+		sp.nowFn = func() time.Time { return now.Add(20 * time.Second) }
+		sp.st.Settings.NotifyWebhook = "http://127.0.0.1:1/noop"
+
+		// 16 GiB desktop host drops to 800 MiB (< 1 GiB CritEnter) with 0 workers.
+		crit16 := HostMemorySample{TotalBytes: 16 * herdrGiB, AvailableBytes: 800 * herdrMiB}
+		sp.memGuard.readHostFn = func() (HostMemorySample, bool) { return crit16, true }
+		sp.evaluateMachineMemory(context.Background(), "", "hub", nil, map[string]bool{"": true}, now)
+		sp.evaluateMachineMemory(context.Background(), "", "hub", nil, map[string]bool{"": true}, now.Add(15*time.Second))
+
+		if e, _, tr := countAlerts(sp); e != 1 || tr != 1 {
+			t.Fatalf("Critical with n==0 must still alert immediately: entries=%d trigs=%d, want 1/1", e, tr)
+		}
+		sp.mu.Lock()
+		var critEntry *Entry
+		for _, e := range sp.st.Entries {
+			if e.Ref == memGuardRef && e.Tone == "error" && e.Check {
+				critEntry = e
+			}
+		}
+		sp.mu.Unlock()
+		if critEntry == nil {
+			t.Fatal("expected high-priority Critical alert entry (tone=error, check=true) on 16 GiB host")
+		}
+		if _, _, err := sp.SpawnWithTopic("claude", sp.dir, "blocked", mainThread, "wk-crit16", "", routerName, "", "", "", false, "", "", ""); err == nil {
+			t.Fatal("expected SpawnWithTopic to be circuit-broken on Critical 16 GiB host")
+		}
+	})
 }

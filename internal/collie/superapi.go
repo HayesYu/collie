@@ -225,6 +225,8 @@ type superView struct {
 	Pinned []PinnedItem `json:"pinned"`
 	// Topics: compact summaries for recent chat:main topics extending before Entries[0].
 	Topics []SuperTopicView `json:"topics,omitempty"`
+	// WaitingTimers: earliest next_run per topic for active one-shot main-chat timers.
+	WaitingTimers []WaitingTimerView `json:"waiting_timers,omitempty"`
 	// MsgStates maps entry_id -> live lifecycle state (queued | processing | missed)
 	// for unclosed active human chat:main messages. Replied messages are omitted.
 	MsgStates map[string]MsgStateView `json:"msg_states,omitempty"`
@@ -467,6 +469,7 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 		return v.Workers[i].PaneID < v.Workers[j].PaneID
 	})
 	v.Follow = sp.followLocked()
+	v.WaitingTimers = sp.activeWaitingTimersViewLocked()
 	for _, t := range sp.st.Timers {
 		if t.Enabled {
 			v.TimersCount++

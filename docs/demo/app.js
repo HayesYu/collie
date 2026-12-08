@@ -57978,9 +57978,22 @@
       if (Array.isArray(t.pending_ids) && t.pending_ids.length) h = fnvHashStr(h, t.pending_ids.join(","));
       if (t.pending_kind) h = fnvHashStr(h, t.pending_kind);
       if (t.router_busy) h = Math.imul(h ^ 1, 16777619);
+      if (t.has_waiting_timer) h = Math.imul(h ^ 2, 16777619);
+      if (t.waiting_timer_next_run) h = fnvHashStr(h, t.waiting_timer_next_run);
       if (Array.isArray(t.workers) && t.workers.length) h = fnvHashStr(h, t.workers.join(","));
     }
     return `${topics.length}:${h >>> 0}`;
+  }
+  function waitingTimersFingerprint(timers) {
+    if (!Array.isArray(timers) || !timers.length) return "0";
+    let h = 2166136261;
+    for (let i = 0; i < timers.length; i++) {
+      const t = timers[i];
+      if (!t) continue;
+      h = fnvHashStr(h, t.topic || "");
+      h = fnvHashStr(h, t.next_run || "");
+    }
+    return `${timers.length}:${h >>> 0}`;
   }
   var _nbTopicStuckRows = 0, _nbTopicPendingRows = 0, _nbTopicUnreadRows = 0, tdFocusSeq = 0;
   function findThreadPendingTarget(th, allEntries, pendIds, idxByEntry, byId, pendById) {
@@ -58046,7 +58059,8 @@
     const pendKey = `${sup.hasPending ? 1 : 0}:${pendList.map((p) => `${p.id}:${pendingKindOf(p)}`).join(",")}:${dismissedLocal.size ? [...dismissedLocal].join(",") : ""}`;
     const decayBucket = _hasAnyTopicCursorUnread ? Math.floor(Date.now() / 60000) : 0;
     const srvTopics = Array.isArray(sup.topics) ? sup.topics : [];
-    const rowsKey = `${entriesFingerprint(entries)}|${workerStateFingerprint()}|${pendKey}|ms:${msgStatesFingerprint(sup.msg_states)}|tp:${supTopicsFingerprint(srvTopics)}|tr:${_topicReadGen}|rc:${readCursorId || ""}|db:${decayBucket}`;
+    const srvWaitingTimers = Array.isArray(sup.waiting_timers) ? sup.waiting_timers : [];
+    const rowsKey = `${entriesFingerprint(entries)}|${workerStateFingerprint()}|${pendKey}|ms:${msgStatesFingerprint(sup.msg_states)}|tp:${supTopicsFingerprint(srvTopics)}|wt:${waitingTimersFingerprint(srvWaitingTimers)}|tr:${_topicReadGen}|rc:${readCursorId || ""}|db:${decayBucket}`;
     const fullInputSig = `${curLang()}|${rowsKey}|${activeThreadRoot || ""}|${dayBounds()}`;
     if (fullInputSig === _thPopInputSig) return;
     _thPopInputSig = fullInputSig;
@@ -58066,6 +58080,30 @@
         if (entries[i]?.id) byId.set(entries[i].id, entries[i]);
       }
       const wCtx = makeWorkerExtractCtx(entries);
+      const waitingByTopicKey = new Map();
+      const pickEarlierTime = (a, b) => {
+        if (!a) return b || "";
+        if (!b) return a;
+        const ta = +new Date(a), tb = +new Date(b);
+        if (Number.isFinite(ta) && Number.isFinite(tb)) return tb < ta ? b : a;
+        return a;
+      };
+      for (let i = 0; i < srvWaitingTimers.length; i++) {
+        const wt = srvWaitingTimers[i];
+        if (!wt) continue;
+        const tk = normalizeTopicKey(cleanTopicText(wt.topic));
+        const nr = typeof wt.next_run === "string" ? wt.next_run : "";
+        if (!tk || !nr) continue;
+        waitingByTopicKey.set(tk, pickEarlierTime(waitingByTopicKey.get(tk), nr));
+      }
+      const rowTierOf = (hasBlockedWorker, pending, unread, isStub, hasActiveWorker, hasCollieBusy, hasWaitingTimer) => (
+        hasBlockedWorker ? 0
+          : pending ? 1
+            : (unread && !isStub) ? 2
+              : (hasActiveWorker || hasCollieBusy) ? 3
+                : hasWaitingTimer ? 4
+                  : !isStub ? 5 : 6
+      );
       allRows = [];
       let anyCursorUnread = false;
       for (const th of (info?.allThreads || info?.threads)?.values() || []) {
@@ -58078,14 +58116,16 @@
         const hasBlockedWorker = stuckWorkers.length > 0;
         const hasActiveWorker = activeWorkers.length > 0;
         const hasCollieBusy = !!(th.list && th.list.some((m) => m?.id && isEntryCollieProcessing(m.id))) || !!(th.rootId && isEntryCollieProcessing(th.rootId));
+        const waitingTimerNextRun = (th.topicKey && waitingByTopicKey.get(th.topicKey)) || "";
+        const hasWaitingTimer = !!waitingTimerNextRun;
         const hasTopicLike = th.totalCount >= 2 || !!th.topic;
-        const inProgress = hasActiveWorker || pending || (hasCollieBusy && hasTopicLike);
+        const inProgress = hasActiveWorker || pending || (hasCollieBusy && hasTopicLike) || hasWaitingTimer;
         const cursorUnread = isTopicCursorUnread(th);
         if (cursorUnread) anyCursorUnread = true;
         const unread = cursorUnread && isTopicVisuallyUnread(th);
         const isStub = th.totalCount < 3 && !inProgress;
         if (th.totalCount < 3 && !inProgress && !unread && !th.topic) continue;
-        const tier = hasBlockedWorker ? 0 : (pending ? 1 : (unread && !isStub ? 2 : ((hasActiveWorker || hasCollieBusy) ? 3 : (!isStub ? 4 : 5))));
+        const tier = rowTierOf(hasBlockedWorker, pending, unread, isStub, hasActiveWorker, hasCollieBusy, hasWaitingTimer);
         const urgentTargetId = hasBlockedWorker
           ? (findWorkerMsgInThread(th, stuckWorkers.map((w) => w.name), wCtx.workerByName) || pendInfo.id || entryKey(th.latest) || th.rootId)
           : (pendInfo.id || entryKey(th.latest) || th.rootId);
@@ -58103,6 +58143,8 @@
           hasActiveWorker,
           hasBlockedWorker,
           hasCollieBusy,
+          hasWaitingTimer,
+          waitingTimerNextRun,
           inProgress,
         });
       }
@@ -58159,6 +58201,11 @@
           const stPendingKind = (stRawKind === "opt" || stRawKind === "check") ? stRawKind : "";
           const stActiveWorkers = collectActiveTopicWorkers(st, stTk);
           const stCollieBusy = !!st.router_busy || !!(st.root_id && isEntryCollieProcessing(st.root_id)) || !!(st.latest_id && isEntryCollieProcessing(st.latest_id));
+          const stWaitingNextRun = pickEarlierTime(
+            typeof st.waiting_timer_next_run === "string" ? st.waiting_timer_next_run : "",
+            (stTk && waitingByTopicKey.get(stTk)) || "",
+          );
+          const stHasWaitingTimer = !!st.has_waiting_timer || !!stWaitingNextRun;
           if (existing) {
             if (stPendingKind && (!existing.pending || (stPendingKind === "opt" && existing.pendingKind !== "opt"))) {
               existing.pending = true;
@@ -58174,11 +58221,15 @@
               existing.hasBlockedWorker = existing.activeWorkers.some(isWorkerStuckStatus);
             }
             if (stCollieBusy) existing.hasCollieBusy = true;
-            existing.inProgress = existing.hasActiveWorker || existing.pending || !!existing.hasCollieBusy;
+            if (stHasWaitingTimer) {
+              existing.hasWaitingTimer = true;
+              existing.waitingTimerNextRun = pickEarlierTime(existing.waitingTimerNextRun, stWaitingNextRun);
+            }
+            existing.inProgress = existing.hasActiveWorker || existing.pending || !!existing.hasCollieBusy || !!existing.hasWaitingTimer;
             const effTotal = Math.max(existing.th.totalCount || 0, Number(st.total_count) || 0);
             existing.hasTopic = existing.hasTopic || !!topicStr || effTotal >= 2;
             existing.isStub = effTotal < 3 && !existing.inProgress;
-            existing.tier = existing.hasBlockedWorker ? 0 : (existing.pending ? 1 : (existing.unread && !existing.isStub ? 2 : ((existing.hasActiveWorker || existing.hasCollieBusy) ? 3 : (!existing.isStub ? 4 : 5))));
+            existing.tier = rowTierOf(existing.hasBlockedWorker, existing.pending, existing.unread, existing.isStub, existing.hasActiveWorker, existing.hasCollieBusy, existing.hasWaitingTimer);
             if (existing.hasBlockedWorker) {
               const stNames = existing.activeWorkers.filter(isWorkerStuckStatus).map((w) => w.name);
               existing.urgentTargetId = findWorkerMsgInThread(existing.th, stNames, wCtx.workerByName) || existing.pendingTargetId || entryKey(existing.th.latest) || existing.th.rootId;
@@ -58215,13 +58266,15 @@
           const hasBlockedWorker = stActiveWorkers.some(isWorkerStuckStatus);
           const hasActiveWorker = stActiveWorkers.length > 0;
           const hasCollieBusy = stCollieBusy;
-          const inProgress = hasActiveWorker || pending || hasCollieBusy;
+          const hasWaitingTimer = stHasWaitingTimer;
+          const waitingTimerNextRun = stWaitingNextRun;
+          const inProgress = hasActiveWorker || pending || hasCollieBusy || hasWaitingTimer;
           const cursorUnread = isTopicCursorUnread(th);
           if (cursorUnread) anyCursorUnread = true;
           const unread = cursorUnread && isTopicVisuallyUnread(th);
           const isStub = totalCount < 3 && !inProgress;
           if (totalCount < 3 && !inProgress && !unread && !topicStr) continue;
-          const tier = hasBlockedWorker ? 0 : (pending ? 1 : (unread && !isStub ? 2 : ((hasActiveWorker || hasCollieBusy) ? 3 : (!isStub ? 4 : 5))));
+          const tier = rowTierOf(hasBlockedWorker, pending, unread, isStub, hasActiveWorker, hasCollieBusy, hasWaitingTimer);
           const row = {
             th,
             tier,
@@ -58236,6 +58289,8 @@
             hasActiveWorker,
             hasBlockedWorker,
             hasCollieBusy,
+            hasWaitingTimer,
+            waitingTimerNextRun,
             inProgress,
           };
           allRows.push(row);
@@ -58268,7 +58323,7 @@
     syncNotebookPendingIndicators();
     const shownActive = activeRows.slice(0, 20);
     const shownInactive = inactiveRows.slice(0, Math.max(0, 30 - shownActive.length));
-    const rowSigOf = ({ th, tier, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, activeWorkers, hasBlockedWorker, hasCollieBusy, inProgress }) => [
+    const rowSigOf = ({ th, tier, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, activeWorkers, hasBlockedWorker, hasCollieBusy, hasWaitingTimer, waitingTimerNextRun, inProgress }) => [
       th.rootId,
       tier,
       isStub ? 1 : 0,
@@ -58286,6 +58341,8 @@
       activeWorkers.length,
       hasBlockedWorker ? 1 : 0,
       hasCollieBusy ? 1 : 0,
+      hasWaitingTimer ? 1 : 0,
+      waitingTimerNextRun || "",
       inProgress ? 1 : 0,
     ];
     // Stable DOM signature: intentionally excludes notesExpanded so CSS 0fr -> 1fr runs without DOM rebuild.
@@ -58310,20 +58367,39 @@
       if (done) done();
       return;
     }
-    const renderRow = ({ th, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, hasBlockedWorker, hasCollieBusy, inProgress }, foldPreview) => {
+    const renderRow = ({ th, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, hasActiveWorker, hasBlockedWorker, hasCollieBusy, hasWaitingTimer, waitingTimerNextRun, inProgress }, foldPreview) => {
       const isAct = activeThreadRoot === th.rootId, stuck = !!hasBlockedWorker;
-      const dotCls = stuck ? "is-stuck" : pending ? "is-attn" : hasCollieBusy ? "is-collie-busy" : unread ? "is-unread" : inProgress ? "" : "is-idle";
+      const waitingNextText = hasWaitingTimer && waitingTimerNextRun ? when(waitingTimerNextRun) : "";
+      const waitingCueActive = !!hasWaitingTimer && !stuck && !pending && !hasCollieBusy && !hasActiveWorker;
+      const dotCls = stuck ? "is-stuck" : pending ? "is-attn" : hasCollieBusy ? "is-collie-busy" : unread ? "is-unread" : hasActiveWorker ? "" : hasWaitingTimer ? "is-waiting" : inProgress ? "" : "is-idle";
       const urgentCue = notebookUrgentCue(stuck, pendingKind);
       const cue = urgentCue || (unread && !inProgress && !pending && !stuck && !hasCollieBusy
         ? { kind: "unread", label: tx("notes.unreadCue", "未读") }
-        : null);
-      const srPrefix = urgentCue ? urgentCue.prefix : hasCollieBusy ? tx("notes.collieBusyPrefix", "Collie 处理中，") : unread ? tx("notes.unreadPrefix", "未读，") : "";
+        : (waitingCueActive
+          ? {
+              kind: "waiting",
+              label: waitingNextText
+                ? tx("notes.waitingAtCue", "等待 {time}", { time: waitingNextText })
+                : tx("notes.waitingCue", "等待中"),
+            }
+          : null));
+      const srPrefix = urgentCue
+        ? urgentCue.prefix
+        : hasCollieBusy
+          ? tx("notes.collieBusyPrefix", "Collie 处理中，")
+          : unread
+            ? tx("notes.unreadPrefix", "未读，")
+            : waitingCueActive
+              ? (waitingNextText
+                ? tx("notes.waitingAtPrefix", "等待定时 {time}，", { time: waitingNextText })
+                : tx("notes.waitingPrefix", "等待定时，"))
+              : "";
       const dotHtml = `<span class="th-pop-dot${dotCls ? " " + dotCls : ""}" aria-hidden="true"></span>${srPrefix ? `<span class="visually-hidden">${esc(srPrefix)}</span>` : ""}`;
       const cueHtml = cue ? `<span class="th-pop-cue is-${cue.kind}" aria-hidden="true">${esc(cue.label)}</span>` : "";
       const previewInner = th.preview ? `<div class="th-pop-preview" title="${esc(th.preview)}">${esc(th.preview)}</div>` : "";
       const previewHtml = previewInner ? (foldPreview ? `<div class="np-fold" style="--stagger: 35ms"><div class="np-fold-inner">${previewInner}</div></div>` : previewInner) : "";
-      const cls = `th-pop-item${isAct ? " active" : ""}${stuck ? " is-stuck" : ""}${pending ? ` is-pending is-pending-${pendingKind}` : ""}${hasCollieBusy && !pending && !stuck ? " is-collie-busy" : ""}${unread && !pending && !stuck ? " is-unread" : ""}${(inProgress || (unread && !isStub)) ? " is-active" : " is-inactive"}`;
-      return `<button type="button" class="${cls}" role="listitem" data-th-pick="${esc(th.rootId)}" data-th-latest="${esc(entryKey(th.latest))}" data-th-focus="${esc(urgentTargetId || entryKey(th.latest))}"${hasTopic ? ' data-th-has-topic="1"' : ""}${stuck ? ' data-th-stuck="1"' : ""}${pending ? ` data-th-pending="1" data-th-pending-kind="${pendingKind}"` : ""}${hasCollieBusy ? ' data-th-collie-busy="1"' : ""}${unread ? ' data-th-unread="1"' : ""}${inProgress ? ' data-th-active="1"' : ""}${isStub ? ' data-th-stub="1"' : ""}>
+      const cls = `th-pop-item${isAct ? " active" : ""}${stuck ? " is-stuck" : ""}${pending ? ` is-pending is-pending-${pendingKind}` : ""}${hasCollieBusy && !pending && !stuck ? " is-collie-busy" : ""}${unread && !pending && !stuck ? " is-unread" : ""}${waitingCueActive && !unread ? " is-waiting" : ""}${(inProgress || (unread && !isStub)) ? " is-active" : " is-inactive"}`;
+      return `<button type="button" class="${cls}" role="listitem" data-th-pick="${esc(th.rootId)}" data-th-latest="${esc(entryKey(th.latest))}" data-th-focus="${esc(urgentTargetId || entryKey(th.latest))}"${hasTopic ? ' data-th-has-topic="1"' : ""}${stuck ? ' data-th-stuck="1"' : ""}${pending ? ` data-th-pending="1" data-th-pending-kind="${pendingKind}"` : ""}${hasCollieBusy ? ' data-th-collie-busy="1"' : ""}${hasWaitingTimer ? ' data-th-waiting="1"' : ""}${waitingTimerNextRun ? ` data-th-waiting-next="${esc(waitingTimerNextRun)}"` : ""}${unread ? ' data-th-unread="1"' : ""}${inProgress ? ' data-th-active="1"' : ""}${isStub ? ' data-th-stub="1"' : ""}>
         <div class="th-pop-main${cueHtml ? " has-cue" : ""}">${dotHtml}<div class="th-pop-title" title="${esc(th.fullTitle || th.title)}">${esc(th.title)}</div>${cueHtml}</div>
         ${previewHtml}
       </button>`;

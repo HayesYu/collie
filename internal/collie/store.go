@@ -669,6 +669,7 @@ type Timer struct {
 	Spec      string     `json:"spec"` // "in 30m" | "every 2h" | "daily 09:00" | "weekdays 09:00" | "weekly mon,thu 09:00" | "at 2026-11-18 09:00"
 	Thread    string     `json:"thread"`
 	Target    string     `json:"target,omitempty"` // worker name; empty = router
+	Topic     string     `json:"topic,omitempty"`
 	Text      string     `json:"text"`
 	NextRun   time.Time  `json:"next_run"`
 	LastRun   *time.Time `json:"last_run,omitempty"`
@@ -986,6 +987,22 @@ func parseSpec(spec string, now time.Time) (time.Time, error) {
 		return t, nil
 	}
 	return time.Time{}, fmt.Errorf("unknown spec %q", f[0])
+}
+
+// isOneShotSpec reports whether spec is a non-recurring one-shot timer
+// ("in ..." or "at ...").
+func isOneShotSpec(spec string) bool {
+	f := strings.Fields(strings.TrimSpace(spec))
+	if len(f) < 2 {
+		return false
+	}
+	return f[0] == "in" || f[0] == "at"
+}
+
+// isActiveOneShotTimer reports whether t is an enabled one-shot timer with a
+// scheduled next run time.
+func isActiveOneShotTimer(t *Timer) bool {
+	return t != nil && t.Enabled && !t.NextRun.IsZero() && isOneShotSpec(t.Spec)
 }
 
 var weekdayNames = map[string]time.Weekday{"sun": time.Sunday, "mon": time.Monday, "tue": time.Tuesday, "wed": time.Wednesday, "thu": time.Thursday, "fri": time.Friday, "sat": time.Saturday}

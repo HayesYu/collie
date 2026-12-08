@@ -133,9 +133,15 @@ func (s *Server) superAddTimer(w http.ResponseWriter, r *http.Request) {
 		Text   string `json:"text"`
 		Thread string `json:"thread"`
 		Target string `json:"target"`
+		Topic  string `json:"topic"`
 		Owner  string `json:"owner"`
 	}
 	if !decode(w, r, &body) {
+		return
+	}
+	topic, _, err := normalizeTopicInput(body.Topic)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
 	next, err := parseSpec(body.Spec, time.Now())
@@ -152,8 +158,11 @@ func (s *Server) superAddTimer(w http.ResponseWriter, r *http.Request) {
 	}
 	sp := s.sup
 	sp.mu.Lock()
+	if topic == "" && (body.Owner == "" || isRouterCreatedBy(body.Owner)) {
+		topic = sp.captureActiveTurnTopicLocked(body.Thread)
+	}
 	t := &Timer{ID: sp.st.nextID("m"), Spec: strings.TrimSpace(body.Spec), Thread: body.Thread, Target: body.Target,
-		Text: body.Text, NextRun: next, Enabled: true, Owner: body.Owner}
+		Topic: topic, Text: body.Text, NextRun: next, Enabled: true, Owner: body.Owner}
 	sp.st.Timers = append(sp.st.Timers, t)
 	sp.changedLocked()
 	sp.mu.Unlock()

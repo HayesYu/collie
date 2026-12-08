@@ -858,6 +858,112 @@ func (sp *Super) captureDeliveredReplyOriginLocked(thread, replyTopic string) st
 	return ref.ID
 }
 
+// captureActiveTurnTopicLocked resolves the single unambiguous topic of the
+// Router's active delivered turn on thread. It returns "" whenever there is no
+// active turn, any trigger belongs to a different thread or has no topic, or
+// the batch spans multiple distinct topics (matched via cleanTopic +
+// normalizeTopicKey).
+func (sp *Super) captureActiveTurnTopicLocked(thread string) string {
+	if sp == nil || sp.st == nil || len(sp.routerTurnTriggers) == 0 {
+		return ""
+	}
+	wantThread := normalizeThreadID(thread)
+	var uniqueKey, uniqueDisplay string
+	for _, tid := range sp.routerTurnTriggers {
+		t := sp.findTriggerLocked(tid)
+		if t == nil || t.Status == "ignored" {
+			continue
+		}
+		if t.Source == "router" {
+			continue
+		}
+		if len(t.Targets) > 0 && !contains(t.Targets, routerName) {
+			continue
+		}
+		if t.Source == "system" && !strings.HasPrefix(t.From, "routine:") && t.From != "watchdog" {
+			continue
+		}
+		if normalizeThreadID(t.Thread) != wantThread {
+			return ""
+		}
+		tp := cleanTopic(t.Topic)
+		if tp == "" && (t.Source == "worker" || (t.Source == "system" && t.From == "watchdog")) {
+			tp = sp.workerEventTopicLocked(t.Source, t.From, t.Ref)
+		}
+		if tp == "" {
+			if eid := sp.entryOriginFromTriggerLocked(t, 0); eid != "" {
+				if e := sp.findEntryLocked(eid); e != nil {
+					tp = sp.effectiveEntryTopicDisplayLocked(e)
+				}
+			}
+		}
+		if tp == "" {
+			return ""
+		}
+		tk := normalizeTopicKey(tp)
+		if tk == "" {
+			return ""
+		}
+		if uniqueKey == "" {
+			uniqueKey = tk
+			uniqueDisplay = tp
+		} else if tk != uniqueKey {
+			return ""
+		}
+	}
+	return uniqueDisplay
+}
+
+// WaitingTimerView summarizes the earliest active one-shot waiting timer for a
+// main-chat topic so both in-window and off-window topics render a quiet
+// waiting indicator.
+type WaitingTimerView struct {
+	Topic   string    `json:"topic"`
+	NextRun time.Time `json:"next_run"`
+}
+
+func (sp *Super) activeWaitingTimersByTopicLocked() map[string]WaitingTimerView {
+	if sp == nil || sp.st == nil || len(sp.st.Timers) == 0 {
+		return nil
+	}
+	var byTopic map[string]WaitingTimerView
+	for _, t := range sp.st.Timers {
+		if !isActiveOneShotTimer(t) || normalizeThreadID(t.Thread) != mainThread {
+			continue
+		}
+		tp := cleanTopic(t.Topic)
+		tk := normalizeTopicKey(tp)
+		if tp == "" || tk == "" {
+			continue
+		}
+		if byTopic == nil {
+			byTopic = make(map[string]WaitingTimerView)
+		}
+		prev, ok := byTopic[tk]
+		if !ok || t.NextRun.Before(prev.NextRun) || (t.NextRun.Equal(prev.NextRun) && tp < prev.Topic) {
+			byTopic[tk] = WaitingTimerView{Topic: tp, NextRun: t.NextRun}
+		}
+	}
+	return byTopic
+}
+
+func (sp *Super) activeWaitingTimersViewLocked() []WaitingTimerView {
+	byTopic := sp.activeWaitingTimersByTopicLocked()
+	if len(byTopic) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(byTopic))
+	for tk := range byTopic {
+		keys = append(keys, tk)
+	}
+	sort.Strings(keys)
+	out := make([]WaitingTimerView, 0, len(keys))
+	for _, tk := range keys {
+		out = append(out, byTopic[tk])
+	}
+	return out
+}
+
 // SuperTopicView carries lightweight metadata for chat:main topics that extend
 // before the truncated first-screen window (superView.Entries), so the web UI's
 // Notebook "Topics" tab and pending/unread dots stay complete even when the
@@ -875,8 +981,10 @@ type SuperTopicView struct {
 	PendingIDs  []string  `json:"pending_ids,omitempty"`
 	PendingKind string    `json:"pending_kind,omitempty"` // "opt" | "check" | "later"
 	Workers     []string  `json:"workers,omitempty"`
-	HasInPlace  bool      `json:"has_in_place,omitempty"`
-	RouterBusy  bool      `json:"router_busy,omitempty"`
+	HasInPlace          bool      `json:"has_in_place,omitempty"`
+	RouterBusy          bool      `json:"router_busy,omitempty"`
+	HasWaitingTimer     bool      `json:"has_waiting_timer,omitempty"`
+	WaitingTimerNextRun time.Time `json:"waiting_timer_next_run,omitempty"`
 }
 
 func peerThreadKeyGo(raw string) string {
@@ -930,9 +1038,12 @@ type superTopicsCacheKey struct {
 	workersXor      uint64
 	pendingLen      int
 	pendingDigest   uint64
-	processingCount int
-	processingSum   uint64
-	processingXor   uint64
+	processingCount    int
+	processingSum      uint64
+	processingXor      uint64
+	waitingTimersCount int
+	waitingTimersSum   uint64
+	waitingTimersXor   uint64
 }
 
 // superTopicsCache stores the latest immutable []SuperTopicView computed under
@@ -1177,6 +1288,35 @@ func (sp *Super) superTopicsCacheKeyLocked(cutStart int, pending []PendingItem, 
 		key.processingXor ^= mixHash64(ph)
 	}
 
+	// 5. Active one-shot waiting timers fingerprint (order-independent over main-chat topic timers).
+	var thdr [20]byte
+	for _, t := range sp.st.Timers {
+		if !isActiveOneShotTimer(t) || normalizeThreadID(t.Thread) != mainThread {
+			continue
+		}
+		tp := cleanTopic(t.Topic)
+		tk := normalizeTopicKey(tp)
+		if tp == "" || tk == "" {
+			continue
+		}
+		key.waitingTimersCount++
+		h.Reset()
+		var tzOff uint32
+		if t.NextRun.Location() != time.UTC {
+			_, off := t.NextRun.Zone()
+			tzOff = uint32(int32(off))
+		}
+		binary.LittleEndian.PutUint64(thdr[0:8], uint64(t.NextRun.Unix()))
+		binary.LittleEndian.PutUint32(thdr[8:12], uint32(t.NextRun.Nanosecond()))
+		binary.LittleEndian.PutUint32(thdr[12:16], tzOff)
+		binary.LittleEndian.PutUint32(thdr[16:20], uint32(len(tk)))
+		_, _ = h.Write(thdr[:])
+		_, _ = h.WriteString(tk)
+		th := h.Sum64()
+		key.waitingTimersSum += th
+		key.waitingTimersXor ^= mixHash64(th)
+	}
+
 	return key
 }
 
@@ -1221,6 +1361,7 @@ func (sp *Super) superTopicsWithIndexLocked(now time.Time, cutStart int, pending
 	sort.Strings(workerNames)
 
 	activeWorkers := map[string]bool{}
+	waitingTimersByTopic := sp.activeWaitingTimersByTopicLocked()
 	workerTopicByName := map[string]string{}
 	workerOriginByName := map[string]string{}
 	type originTopicMeta struct {
@@ -1738,6 +1879,15 @@ func (sp *Super) superTopicsWithIndexLocked(now time.Time, cutStart int, pending
 		}
 		sort.Strings(workers)
 
+		hasWaitingTimer := false
+		var waitingTimerNextRun time.Time
+		if g.topicKey != "" {
+			if wt, ok := waitingTimersByTopic[g.topicKey]; ok {
+				hasWaitingTimer = true
+				waitingTimerNextRun = wt.NextRun
+			}
+		}
+
 		totalCount := len(g.list)
 		if g.missingRoot {
 			totalCount++
@@ -1745,9 +1895,9 @@ func (sp *Super) superTopicsWithIndexLocked(now time.Time, cutStart int, pending
 		isRecent24h := !latest.At.IsZero() && now.Sub(latest.At) <= superTopicsWindow24
 		isInOld200 := latestIdx >= old200Floor
 		// Match frontend filter: keep >=3 msg, pending, active worker, active router turn,
-		// explicit topic, or recent Collie replies that may still carry an unread dot.
-		passesShapeFilter := !(totalCount < 3 && len(pendingIDs) == 0 && !hasActiveWorker && !hasRouterBusy && g.topic == "" && latest.Role != "collie")
-		if passesShapeFilter && len(pendingIDs) == 0 && !hasActiveWorker && !hasRouterBusy && !isInOld200 && !latest.At.IsZero() {
+		// active one-shot waiting timer, explicit topic, or recent Collie replies that may still carry an unread dot.
+		passesShapeFilter := !(totalCount < 3 && len(pendingIDs) == 0 && !hasActiveWorker && !hasRouterBusy && !hasWaitingTimer && g.topic == "" && latest.Role != "collie")
+		if passesShapeFilter && len(pendingIDs) == 0 && !hasActiveWorker && !hasRouterBusy && !hasWaitingTimer && !isInOld200 && !latest.At.IsZero() {
 			cutoff := latest.At.Add(superTopicsWindow24)
 			if isRecent24h {
 				if !hasValidUntil || cutoff.Before(validUntil) {
@@ -1761,7 +1911,7 @@ func (sp *Super) superTopicsWithIndexLocked(now time.Time, cutStart int, pending
 				}
 			}
 		}
-		if len(pendingIDs) == 0 && !hasActiveWorker && !hasRouterBusy && !isRecent24h && !isInOld200 {
+		if len(pendingIDs) == 0 && !hasActiveWorker && !hasRouterBusy && !hasWaitingTimer && !isRecent24h && !isInOld200 {
 			continue
 		}
 		if !passesShapeFilter {
@@ -1784,31 +1934,35 @@ func (sp *Super) superTopicsWithIndexLocked(now time.Time, cutStart int, pending
 			preview = topicEntrySummaryText(latest, 100)
 		}
 
-		tier := 3
+		tier := 4
 		if pendingKind == "opt" || pendingKind == "check" {
 			tier = 0
 		} else if hasActiveWorker || hasRouterBusy {
 			tier = 1
-		} else if totalCount >= 3 || pendingKind == "later" {
+		} else if hasWaitingTimer {
 			tier = 2
+		} else if totalCount >= 3 || pendingKind == "later" {
+			tier = 3
 		}
 
 		out = append(out, scoredTopic{
 			view: SuperTopicView{
-				RootID:      g.rootID,
-				LatestID:    latest.ID,
-				LatestAt:    latest.At,
-				LatestRole:  latest.Role,
-				Topic:       g.topic,
-				Title:       title,
-				Preview:     preview,
-				TotalCount:  totalCount,
-				ReplyCount:  max(0, totalCount-1),
-				PendingIDs:  slices.Clip(pendingIDs),
-				PendingKind: pendingKind,
-				Workers:     slices.Clip(workers),
-				HasInPlace:  hasInPlace,
-				RouterBusy:  hasRouterBusy,
+				RootID:              g.rootID,
+				LatestID:            latest.ID,
+				LatestAt:            latest.At,
+				LatestRole:          latest.Role,
+				Topic:               g.topic,
+				Title:               title,
+				Preview:             preview,
+				TotalCount:          totalCount,
+				ReplyCount:          max(0, totalCount-1),
+				PendingIDs:          slices.Clip(pendingIDs),
+				PendingKind:         pendingKind,
+				Workers:             slices.Clip(workers),
+				HasInPlace:          hasInPlace,
+				RouterBusy:          hasRouterBusy,
+				HasWaitingTimer:     hasWaitingTimer,
+				WaitingTimerNextRun: waitingTimerNextRun,
 			},
 			tier:      tier,
 			latestAt:  latest.At,

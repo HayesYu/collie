@@ -1450,6 +1450,19 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 			if trig := sp.findTriggerLocked(tid); trig != nil {
 				if ttp := cleanTopic(trig.Topic); ttp != "" {
 					effectiveTopic = ttp
+					if trig.Source == "timer" && cleanTopic(e.Topic) == "" {
+						e.Topic = ttp
+					}
+				}
+			}
+		}
+	}
+	if effectiveTopic == "" && strings.TrimSpace(reID) == "" && strings.TrimSpace(effReID) == "" {
+		if trig := sp.uniquePureTimerTurnTriggerLocked(); trig != nil && trig.Source == "timer" {
+			if ttp := cleanTopic(trig.Topic); ttp != "" {
+				effectiveTopic = ttp
+				if cleanTopic(e.Topic) == "" {
+					e.Topic = ttp
 				}
 			}
 		}
@@ -1510,9 +1523,10 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 	if strings.TrimSpace(eCopy.feishuWorkerLabel) == "" && effectiveWorkerLabel != "" {
 		eCopy.feishuWorkerLabel = effectiveWorkerLabel
 	}
+	wroteTopic := tp != "" || cleanTopic(e.Topic) != ""
 	dir := sp.dir
 	sp.mu.Unlock()
-	if tp != "" && dir != "" {
+	if wroteTopic && dir != "" {
 		sp.writeMessages()
 	}
 	if instant && sp.integrations != nil {

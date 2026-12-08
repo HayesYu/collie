@@ -272,7 +272,7 @@ collie stop <worker>                                         # 停止 worker
 collie show [--screen [--lines N] [--source S]] <id|worker>  # 取回被截断内容或读取远端/本机 worker 实时屏幕
 collie list                                                  # 查看 worker、线程与定时器
 collie search [--scope S] [--limit 10] [--thread T] [--json] <query>  # 检索历史对话、worker、主题、记忆与文件
-collie timer add [--thread T] [--to worker] "<时间表达式>" "内容"
+collie timer add [--thread T] [--to worker] [--topic "话题"] "<时间表达式>" "内容"
 collie timer ls | rm <id>
 collie memory export [file.zip]                              # 导出 Router 记忆为 ZIP
 collie memory import [--replace] <file.zip>                  # 合并或覆盖导入记忆 ZIP

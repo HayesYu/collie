@@ -1042,7 +1042,11 @@ func cliTimer(args []string) error {
 			if t.Enabled {
 				state = "next " + t.NextRun.Format("01-02 15:04")
 			}
-			fmt.Printf("%-5s %-18s %-18s → %s  %s\n", t.ID, t.Spec, state, orStr(t.Target, "router"), clip(t.Text, 70))
+			topicTag := ""
+			if tp := cleanTopic(t.Topic); tp != "" {
+				topicTag = " [" + tp + "]"
+			}
+			fmt.Printf("%-5s %-18s %-18s → %s%s  %s\n", t.ID, t.Spec, state, orStr(t.Target, "router"), topicTag, clip(t.Text, 70))
 		}
 		return nil
 	case "rm", "delete":
@@ -1075,23 +1079,32 @@ func parseTimerAdd(args []string) (map[string]any, error) {
 	fs := flag.NewFlagSet("timer add", flag.ContinueOnError)
 	thread := fs.String("thread", mainThread, "thread the timer fires into")
 	to := fs.String("to", "", "worker to wake (default: router)")
+	topic := fs.String("topic", "", "short fixed topic title for thread grouping")
 	reordered := reorderKnownFlagsFirst(args,
-		map[string]bool{"thread": true, "to": true},
+		map[string]bool{"thread": true, "to": true, "topic": true},
 		map[string]bool{"h": true, "help": true},
 	)
 	if err := fs.Parse(reordered); err != nil {
 		return nil, err
 	}
-	if fs.NArg() < 2 {
-		return nil, fmt.Errorf(`usage: collie timer add [--thread T] [--to worker] "<every 2h | daily 09:00 | weekdays 09:00 | weekly mon,thu 09:00 | in 30m | at 2026-11-18 09:00>" <text>`)
+	tp, _, err := normalizeTopicInput(*topic)
+	if err != nil {
+		return nil, err
 	}
-	return map[string]any{
+	if fs.NArg() < 2 {
+		return nil, fmt.Errorf(`usage: collie timer add [--thread T] [--to worker] [--topic "title"] "<every 2h | daily 09:00 | weekdays 09:00 | weekly mon,thu 09:00 | in 30m | at 2026-11-18 09:00>" <text>`)
+	}
+	body := map[string]any{
 		"spec":   fs.Arg(0),
 		"text":   strings.Join(fs.Args()[1:], " "),
 		"thread": *thread,
 		"target": *to,
 		"owner":  by(),
-	}, nil
+	}
+	if tp != "" {
+		body["topic"] = tp
+	}
+	return body, nil
 }
 
 func cliHook(args []string) error {
@@ -1985,7 +1998,7 @@ Progressive L2/L3 loading: keep ` + "`notes/<topic>.md`" + ` a quick-reference c
   - **Default model**: Strictly respect the human's default agent/model/effort from settings ({{WKIND}}): omit ` + "`--kind`" + `/` + "`--model`" + `/` + "`--effort`" + `; Only pass if set by human/` + "`memory/instructions.md`" + ` or unavailable or actually failed on that host. NEVER override or upgrade to another (especially costlier) model for subjective quality preferences in ` + "`notes/agents.md`" + `.
   - **Dispatch**: dispatch directly; name engine (` + "`Codex`" + `/` + "`Claude`" + `/` + "`Gemini`" + `) naturally (no parentheses); hint once early they can switch per task; save corrections to ` + "`memory/instructions.md`" + `.
 - ` + "`send W \"text\"`" + ` | ` + "`answer W C`" + ` | ` + "`stop W`" + ` (` + "`spawn --resume WORKER [--label L] \"next\"`" + `) | ` + "`subscribe W T`" + ` (` + "`chat:main`" + ` is yours) | ` + "`show ID`" + ` (full ` + "`[spilled]`" + ` ` + "`t123`" + `/` + "`e123`" + `/worker/thread; prefer over ` + "`list`" + `: machines/workers/threads/timers).
-- ` + "`{{BIN}} timer add [--to WORKER] [--thread T] \"<spec>\" \"text\"`" + ` (` + "`timer ls|rm ID`" + `).
+- ` + "`{{BIN}} timer add [--to WORKER] [--thread T] [--topic \"t\"] \"<spec>\" \"text\"`" + ` (` + "`timer ls|rm ID`" + `).
 - Live screen (local & remote): ` + "`show --screen WORKER --source visible --lines 80`" + ` / ` + "`recent-unwrapped`" + ` (idle).
 - ` + "`search [--scope all|chat|worker|topic|memory|file] \"q\"`" + `: recall past chat, archived workers, old notes & dreams; verify live code/releases via a read-only repo worker.
 - Other (` + "`<cmd> --help`" + `): ` + "`react`" + `, ` + "`feishu reply`" + `, ` + "`forge comment`" + `, ` + "`peer`" + ` (Collie's Pals), ` + "`pair`" + `, ` + "`update --check`" + `, ` + "`memory`" + `, ` + "`hook`" + `.

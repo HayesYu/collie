@@ -139,7 +139,7 @@ func (sp *Super) effectiveRouterSettingsLocked() Settings {
 	if fb := sp.routerFallbackLocked(); fb != nil && fb.Active && strings.TrimSpace(fb.ToKind) != "" {
 		st.RouterKind = fb.ToKind
 		st.RouterModel = fb.ToModel
-		st.RouterEffort = effectiveEffort(fb.ToKind, fb.ToModel, "")
+		st.RouterEffort = fallbackRouterEffort(fb.ToKind, fb.ToModel, st.RouterEffort)
 	}
 	return st
 }
@@ -835,7 +835,11 @@ func (sp *Super) ApplyQuotaSwitchRecovery(ctx context.Context, entryID string, o
 		effort = ""
 	}
 	ns.RouterModel = model
-	ns.RouterEffort = effectiveEffort(webKind, model, effort)
+	if effort == "" {
+		ns.RouterEffort = fallbackRouterEffort(webKind, model, prev.RouterEffort)
+	} else {
+		ns.RouterEffort = effectiveEffort(webKind, model, effort)
+	}
 	sp.st.Settings = ns
 	sp.clearRouterFallbackLocked()
 	sp.routerErr = nil

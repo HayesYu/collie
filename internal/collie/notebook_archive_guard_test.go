@@ -60,13 +60,13 @@ func TestNotebookArchiveGuardPrompts(t *testing.T) {
 		}
 	}
 
-	// 3) ROUTER.md enforces conservative archive redlines while staying strictly under 8200 bytes.
+	// 3) ROUTER.md enforces conservative archive redlines while staying strictly under 9216 bytes (~9 KB).
 	routerBytes, err := os.ReadFile(filepath.Join(sp.routerDir(), "ROUTER.md"))
 	if err != nil {
 		t.Fatalf("read ROUTER.md: %v", err)
 	}
-	if len(routerBytes) > 8200 {
-		t.Fatalf("ROUTER.md grew too large (%d bytes > 8200)", len(routerBytes))
+	if len(routerBytes) > 9216 {
+		t.Fatalf("ROUTER.md grew too large (%d bytes > 9216)", len(routerBytes))
 	}
 	routerText := string(routerBytes)
 	for _, want := range []string{

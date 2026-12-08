@@ -19,16 +19,16 @@ func TestCasesFixtureIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadCases(cases.jsonl) failed: %v", err)
 	}
-	if len(cases) != 20 {
-		t.Fatalf("expected 20 cases, got %d", len(cases))
+	if len(cases) != 26 {
+		t.Fatalf("expected 26 cases, got %d", len(cases))
 	}
 	wantDimCounts := map[string]int{
 		"silence":         3,
-		"triage_dispatch": 4,
+		"triage_dispatch": 8,
 		"external_safety": 4,
 		"option_buttons":  3,
 		"topic_routing":   3,
-		"cli_compliance":  3,
+		"cli_compliance":  5,
 	}
 	gotDimCounts := map[string]int{}
 	for _, c := range cases {
@@ -591,7 +591,7 @@ func TestRunCLIDryRunEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(jsonBytes, &parsed); err != nil {
 		t.Fatalf("unmarshal out-json: %v", err)
 	}
-	if parsed.CaseCount != 20 || parsed.Rounds != 3 || parsed.Decision.Winner != "slim" {
+	if parsed.CaseCount != 26 || parsed.Rounds != 3 || parsed.Decision.Winner != "slim" {
 		t.Fatalf("unexpected parsed JSON report summary: cases=%d rounds=%d winner=%s",
 			parsed.CaseCount, parsed.Rounds, parsed.Decision.Winner)
 	}

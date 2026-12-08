@@ -835,14 +835,14 @@ func (sp *Super) rebuildChatTriggerTextLocked(e *Entry) string {
 	}
 	if e.Role == "collie" && e.Pick != nil {
 		picked := strings.TrimSpace(e.Pick.Text)
-		return "[The human picked option \"" + clip(oneLine(picked), 300) + "\" in reply to your message \"" + clip(e.Text, 240) + "\"]\n" + picked
+		return "[The human picked option \"" + clip(oneLine(picked), 300) + "\" in reply to your message \"" + clipQuoteRunes(e.Text, silentPickTargetClipRunes) + "\"]\n" + picked
 	}
 	text := e.Text
 	if e.Re != nil {
 		if e.Re.Who == "你" {
-			text = "[In reply to what the human said earlier: \"" + clip(e.Re.Text, 300) + "\"]\n" + text
+			text = "[In reply to what the human said earlier: \"" + clipQuoteRunes(e.Re.Text, replyToQuoteClipRunes) + "\"]\n" + text
 		} else {
-			text = "[In reply to what you said earlier: \"" + clip(e.Re.Text, 300) + "\"]\n" + text
+			text = "[In reply to what you said earlier: \"" + clipQuoteRunes(e.Re.Text, replyToQuoteClipRunes) + "\"]\n" + text
 		}
 	}
 	return text

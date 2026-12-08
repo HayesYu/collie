@@ -35,13 +35,17 @@ const (
 	// size (e.g. 512K/1M models) so rotation triggers at min(RotatePct%, 150K).
 	routerRotateMaxTokens = 150000
 
-	// Default / short-TTL prompt-cache profile for engines whose prompt cache
+	// Short-TTL / default idle rotation profile for engines whose prompt cache
 	// expires within minutes (such as 5-minute Anthropic API/Bedrock/Vertex
-	// caches, OpenAI Codex default 5–10m caches, or unrecognized engines
-	// without verified long-cache retention).
-	routerIdleDefaultCacheTTL              = 5 * time.Minute
-	routerIdleDefaultCacheRotateTokens     = 48000
+	// caches, OpenAI Codex, Cursor, or unrecognized engines without verified
+	// long-cache retention). Enforcing >= 30m idle and >= 80K tokens avoids
+	// silent mid-conversation amnesia during active multi-turn collaboration.
+	routerIdleDefaultCacheTTL              = 30 * time.Minute
+	routerIdleDefaultCacheRotateTokens     = 80000
 	routerIdleClaudeShortCacheRotateTokens = 80000
+	// routerIdleActiveHumanProtectWindow blocks unflushed silent rotation while
+	// the human has been actively conversing within this window.
+	routerIdleActiveHumanProtectWindow = 30 * time.Minute
 	// Minimum context growth above a freshly sampled startup baseline before
 	// idle cold-cache rotation triggers (effectiveMin = max(floor, baseline+30K, baseline*1.5)).
 	routerIdleBaselineMinGrowthTokens = 30000
@@ -121,8 +125,8 @@ func idleColdCacheMinTTLForKind(kind string) time.Duration {
 // idleColdCacheFloorTokens returns the fallback floor token threshold for an
 // idle cold-cache policy when a session's startup baseline has not been
 // sampled (e.g. Hub restarted and adopted an already-running session) or is
-// small: 100K for long-TTL (>= 60m), 80K for short-TTL Claude sessions, and
-// 48K for all other short-TTL engines.
+// small: 100K for long-TTL (>= 60m) and 80K for all short-TTL engines
+// (Codex, non-1h Claude, Cursor, custom short-TTL plugins).
 func idleColdCacheFloorTokens(kind string, ttl time.Duration) int {
 	if ttl >= routerIdleLongCacheTTL {
 		return routerIdleLongCacheRotateTokens
@@ -131,6 +135,13 @@ func idleColdCacheFloorTokens(kind string, ttl time.Duration) int {
 		return routerIdleClaudeShortCacheRotateTokens
 	}
 	return routerIdleDefaultCacheRotateTokens
+}
+
+func clampShortIdleTTL(ttl time.Duration) time.Duration {
+	if ttl < routerIdleDefaultCacheTTL {
+		return routerIdleDefaultCacheTTL
+	}
+	return ttl
 }
 
 // effectiveIdleColdCacheMinTokens computes the adaptive context-size threshold
@@ -157,18 +168,20 @@ func effectiveIdleColdCacheMinTokens(floorMin, baselineTokens int) int {
 // idleColdCachePolicyForSession resolves the idle cold-cache rotation policy
 // (TTL and floor token threshold) for a router session.
 //   - declaredTTL > 0 (from an agent plugin manifest `cache_ttl` or override):
-//     takes precedence over heuristic defaults (100K floor when declaredTTL >= 60m,
-//     80K floor for Claude sessions, otherwise 48K).
+//     enforces at least routerIdleDefaultCacheTTL (30m) and 100K floor when
+//     >= 60m (80K otherwise).
 //   - antigravity (agy): always uses the 60m / 100K long-cache profile.
 //   - claude: checks observed transcript cache TTL first (subscription Claude
 //     Code logs ephemeral_1h_input_tokens), then explicit settings/env, falling
-//     back to the 5m / 80K short-TTL Claude floor (API key / Bedrock / Vertex).
-//   - codex and all other engines: use the conservative 5m / 48K default.
+//     back to the 30m / 80K short-TTL floor (API key / Bedrock / Vertex).
+//   - codex and all other engines: use the relaxed 30m / 80K default so active
+//     multi-turn discussions are never silently dropped after brief pauses.
 func idleColdCachePolicyForSession(kind string, u ctxUsage, claudeCfg claudeSettings, declaredTTL time.Duration) idleColdCachePolicy {
 	if declaredTTL > 0 {
+		ttl := clampShortIdleTTL(declaredTTL)
 		return idleColdCachePolicy{
-			ttl:       declaredTTL,
-			minTokens: idleColdCacheFloorTokens(kind, declaredTTL),
+			ttl:       ttl,
+			minTokens: idleColdCacheFloorTokens(kind, ttl),
 		}
 	}
 	switch normalizeRouterLiveKind(strings.ToLower(strings.TrimSpace(kind))) {
@@ -182,9 +195,7 @@ func idleColdCachePolicyForSession(kind string, u ctxUsage, claudeCfg claudeSett
 		if ttl >= routerIdleLongCacheTTL {
 			return longIdleColdCachePolicy
 		}
-		if ttl <= 0 {
-			ttl = routerIdleDefaultCacheTTL
-		}
+		ttl = clampShortIdleTTL(ttl)
 		return idleColdCachePolicy{
 			ttl:       ttl,
 			minTokens: routerIdleClaudeShortCacheRotateTokens,
@@ -580,14 +591,127 @@ func (sp *Super) checkHandoverAt(ctx context.Context, live map[string]liveAgent,
 	sp.setActiveHandover(hNew)
 }
 
+func (sp *Super) queuedTriggerEntryIDsLocked() map[string]bool {
+	if sp == nil || sp.st == nil {
+		return nil
+	}
+	var out map[string]bool
+	for _, t := range sp.st.Triggers {
+		if t == nil || t.Entry == "" {
+			continue
+		}
+		if t.Status == "queued" || sp.routerDelivering[t.ID] {
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[t.Entry] = true
+		}
+	}
+	return out
+}
+
+// hasRecentHumanInteractionLocked reports whether a prior human message
+// (excluding entries belonging to triggers currently queued/delivering to wake
+// the router) occurred within window of now. Caller holds sp.mu.
+func (sp *Super) hasRecentHumanInteractionLocked(now time.Time, window time.Duration) bool {
+	if sp == nil || sp.st == nil || window <= 0 {
+		return false
+	}
+	if now.IsZero() {
+		now = sp.now()
+	}
+	cutoff := now.Add(-window)
+	exclude := sp.queuedTriggerEntryIDsLocked()
+	for i := len(sp.st.Entries) - 1; i >= 0; i-- {
+		e := sp.st.Entries[i]
+		if e == nil {
+			continue
+		}
+		if !e.At.IsZero() && e.At.Before(cutoff) {
+			return false
+		}
+		if e.Role != "user" {
+			continue
+		}
+		if e.ID != "" && exclude[e.ID] {
+			continue
+		}
+		if !e.At.IsZero() {
+			return true
+		}
+	}
+	if sp.db != nil && len(sp.st.Entries) >= 600 {
+		if oldest := sp.st.Entries[0]; oldest != nil && !oldest.At.IsZero() && !oldest.At.Before(cutoff) {
+			rows, err := sp.db.Query(`SELECT data FROM entries WHERE at >= ? ORDER BY n DESC LIMIT 100`, cutoff.Unix())
+			if err == nil {
+				defer rows.Close()
+				for rows.Next() {
+					var raw string
+					if rows.Scan(&raw) != nil {
+						continue
+					}
+					var e Entry
+					if json.Unmarshal([]byte(raw), &e) != nil || e.Role != "user" || e.At.IsZero() || e.At.Before(cutoff) {
+						continue
+					}
+					if e.ID != "" && exclude[e.ID] {
+						continue
+					}
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// hasUnresolvedPendingApprovalLocked reports whether there is an open approval
+// token (pending or activated-not-yet-used), a queued trigger carrying an
+// approval token, or an unanswered --opt decision card awaiting confirmation.
+// Caller holds sp.mu.
+func (sp *Super) hasUnresolvedPendingApprovalLocked(now time.Time) bool {
+	if sp == nil || sp.st == nil {
+		return false
+	}
+	if now.IsZero() {
+		now = sp.now()
+	}
+	sp.ensureApprovalTokensLoadedLocked()
+	for _, rec := range sp.approvalTokens {
+		if rec == nil {
+			continue
+		}
+		if rec.Status != approvalStatusPending && rec.Status != approvalStatusActive {
+			continue
+		}
+		if !rec.ExpiresAt.IsZero() && !rec.ExpiresAt.After(now) {
+			continue
+		}
+		return true
+	}
+	for _, t := range sp.st.Triggers {
+		if t != nil && t.Status == "queued" && strings.TrimSpace(t.ApprovalToken) != "" {
+			return true
+		}
+	}
+	for _, p := range sp.pendingLocked(now) {
+		if len(p.Options) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // maybeRotateIdleColdRouter checks whether an idle router about to be woken
 // has exceeded its engine-specific prompt-cache TTL and context-size threshold
-// (see idleColdCachePolicyForSession). When true, it performs a lightweight
-// session rotation (refreshing memory/messages.md, archiving the previous
-// session as unflushed, recording a one-shot startup pointer to that session's
-// transcript, and restarting fresh without sending an expensive cold-cache
-// flush prompt to the old session) and returns true so queued triggers wait
-// for the fresh router session.
+// (see idleColdCachePolicyForSession) outside the active-conversation
+// protection window (no recent human turn within 30m and no unresolved pending
+// approval / open --opt card). When true, it performs a lightweight session
+// rotation (refreshing memory/messages.md, archiving the previous session as
+// unflushed, recording a one-shot startup pointer + deterministic <=3KB recent
+// conversation snapshot, and restarting fresh without sending an expensive
+// cold-cache flush prompt to the old session) and returns true so queued
+// triggers wait for the fresh router session.
 func (sp *Super) maybeRotateIdleColdRouter(ctx context.Context, live map[string]liveAgent, routerStale bool, now time.Time) bool {
 	a, alive := live[routerName]
 	if !alive || a.Kind == "" || a.LaunchPending {
@@ -606,6 +730,10 @@ func (sp *Super) maybeRotateIdleColdRouter(ctx context.Context, live map[string]
 		sp.mu.Unlock()
 		return false
 	}
+	if sp.hasRecentHumanInteractionLocked(now, routerIdleActiveHumanProtectWindow) || sp.hasUnresolvedPendingApprovalLocked(now) {
+		sp.mu.Unlock()
+		return false
+	}
 	idleSince := sp.routerIdleSince
 	launched := sp.routerLaunchAt
 	if idleSince.IsZero() {
@@ -621,7 +749,7 @@ func (sp *Super) maybeRotateIdleColdRouter(ctx context.Context, live map[string]
 	}
 	minTTL := idleColdCacheMinTTLForKind(kind)
 	if declaredTTL > 0 {
-		minTTL = declaredTTL
+		minTTL = clampShortIdleTTL(declaredTTL)
 	}
 	if idleDur < minTTL || (!launched.IsZero() && now.Sub(launched) < minTTL) {
 		return false
@@ -642,6 +770,8 @@ func (sp *Super) maybeRotateIdleColdRouter(ctx context.Context, live map[string]
 	sp.routerUsage = u
 	if (!launched.IsZero() && now.Sub(launched) < policy.ttl) ||
 		!shouldRotateIdleColdCacheWithBaseline(kind, u, at, idleDur, claudeCfg, declaredTTL, baseline) ||
+		sp.hasRecentHumanInteractionLocked(now, routerIdleActiveHumanProtectWindow) ||
+		sp.hasUnresolvedPendingApprovalLocked(now) ||
 		sp.st.Settings.Paused || sp.isHubUpdatingLocked() || sp.handover != nil || sp.dream != nil || sp.routerLaunching {
 		sp.mu.Unlock()
 		return false
@@ -665,18 +795,15 @@ func (sp *Super) maybeRotateIdleColdRouter(ctx context.Context, live map[string]
 		sp.s.remember(e)
 		ref = "h:" + e.ID
 	}
-	var prevPtr *routerUnflushedPrev
-	if trPath != "" || sess != "" || ref != "" {
-		prevPtr = &routerUnflushedPrev{
-			Kind:       kind,
-			Session:    sess,
-			HistoryRef: ref,
-			Transcript: trPath,
-		}
-		sp.mu.Lock()
-		sp.routerPrevUnflushed = prevPtr
-		sp.mu.Unlock()
+	prevPtr := &routerUnflushedPrev{
+		Kind:       kind,
+		Session:    sess,
+		HistoryRef: ref,
+		Transcript: trPath,
 	}
+	sp.mu.Lock()
+	sp.routerPrevUnflushed = prevPtr
+	sp.mu.Unlock()
 	if err := sp.restartRouter(ctx, true); err != nil {
 		if prevPtr != nil {
 			sp.mu.Lock()

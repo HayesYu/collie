@@ -705,11 +705,11 @@ func TestColdStartMemoryPathsResolvedAndOpenSourceClean(t *testing.T) {
 			}
 		}
 
-		// routerMemoryRules allows both symlinked and resolved physical paths for Claude Code.
-		rules := routerMemoryRules(sp.routerDir())
+		// memoryRules allows both symlinked and resolved physical paths for Claude Code.
+		rules := memoryRules(sp.routerDir())
 		wantResolvedRule := "Read(//" + strings.TrimPrefix(realRouterDir, "/") + "/memory/**)"
 		if !slices.Contains(rules, wantResolvedRule) {
-			t.Fatalf("routerMemoryRules missing resolved symlink rule %q (got %v)", wantResolvedRule, rules)
+			t.Fatalf("memoryRules missing resolved symlink rule %q (got %v)", wantResolvedRule, rules)
 		}
 	})
 

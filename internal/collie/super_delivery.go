@@ -509,8 +509,9 @@ func replace(list []string, from, to string) []string {
 }
 
 const (
-	defaultDeliverSpillRunes     = 700
-	workerBriefDeliverSpillRunes = 6000
+	defaultDeliverSpillRunes      = 700
+	routerInlineDeliverSpillRunes = 2800
+	workerBriefDeliverSpillRunes  = 6000
 	// workerBriefFooterHeading is the plain heading that starts the local
 	// collaboration notes appended after the task body of every Worker's
 	// first brief. It is the stable anchor for the oversized-brief spill
@@ -520,6 +521,34 @@ const (
 	// the footer heading.
 	workerBriefFooterMarker = "\n\n" + workerBriefFooterHeading
 )
+
+// deliverSpillLimit returns the per-trigger inline rune budget before spilling
+// behind `collie show <id>`:
+//   - Worker initial briefs: 6000 runes.
+//   - High-locality router events (human chat, substantive worker reports, and
+//     worker BLOCKED dialogs — never candidate webhooks): 2800 runes so long
+//     product requirements and worker summaries arrive inline without a round-trip.
+//   - Low-locality / noisy events (candidate webhooks, external webhooks,
+//     timers, routine system pings): 700 runes to keep router context compact.
+func deliverSpillLimit(target string, t *Trigger) int {
+	if t == nil {
+		return defaultDeliverSpillRunes
+	}
+	if target != routerName && t.Source == "system" {
+		return workerBriefDeliverSpillRunes
+	}
+	if target == routerName && t.Action != "candidate" {
+		switch t.Source {
+		case "chat", "worker":
+			return routerInlineDeliverSpillRunes
+		case "system":
+			if strings.Contains(t.Text, "is BLOCKED") {
+				return routerInlineDeliverSpillRunes
+			}
+		}
+	}
+	return defaultDeliverSpillRunes
+}
 
 // workerBriefFooterIndex locates the trailing collaboration notes footer
 // appended by workerBrief. Matching from the end and validating the footer's
@@ -543,11 +572,8 @@ func workerBriefFooterIndex(text string) int {
 func formatTriggerBody(target string, t *Trigger, bin string) string {
 	bin = orStr(strings.TrimSpace(bin), "collie")
 	text := strings.TrimSpace(strings.ToValidUTF8(t.Text, "\ufffd"))
-	limit := defaultDeliverSpillRunes
+	limit := deliverSpillLimit(target, t)
 	isWorkerSystem := target != routerName && t.Source == "system"
-	if isWorkerSystem {
-		limit = workerBriefDeliverSpillRunes
-	}
 	body := text
 	runes := []rune(text)
 	if len(runes) > limit {

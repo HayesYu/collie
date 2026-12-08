@@ -478,8 +478,8 @@ func TestRouterDocSearchGuidanceAndReadmeSync(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ROUTER.md: %v", err)
 	}
-	if len(b) > 8200 {
-		t.Fatalf("ROUTER.md exceeded 8200 byte budget: %d", len(b))
+	if len(b) > 9216 {
+		t.Fatalf("ROUTER.md exceeded 9216 byte budget: %d", len(b))
 	}
 	doc := string(b)
 	for _, want := range []string{

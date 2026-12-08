@@ -32,7 +32,7 @@ const memoryLayout = `router/memory/
   tasks/done/       closed tasks with closing outcome line.
   okr.md            optional goals/triggers (` + "`[x]`/`[~]`/`[ ]`" + ` → okr-done.md); read/edit
                     on demand (morning/weekly reports, proactive check-ins, milestones, goals).
-  messages.md       recent Collie replies (hub-maintained). Read every session.
+  messages.md       recent human & Collie turns (hub-maintained). Read every session.
 Store pointers (paths, thread ids, URLs), not copies.`
 
 const (
@@ -114,9 +114,29 @@ func (sp *Super) ensureMemory() {
 }
 
 const (
-	// recentMessages is how many of Collie's replies messages.md keeps: enough
-	// not to repeat itself after a restart; older ones are in the chat history.
+	// recentMessages is how many recent human+Collie conversation turns
+	// messages.md keeps so a fresh session preserves multi-turn context without
+	// repeating itself; older history stays in SQLite.
 	recentMessages = 10
+	// recentMessageMaxRunes bounds each entry recorded in messages.md while
+	// keeping enough fidelity (450–600 runes) for multi-turn requirements/plans.
+	recentMessageMaxRunes = 550
+	// recentMessageMaxLines caps preserved line breaks per messages.md entry so
+	// structure remains readable without letting one log dump dominate the file.
+	recentMessageMaxLines = 10
+	// recentMessageMaxAttachedUsers caps consecutive human bubbles attached to
+	// a single Collie reply turn in messages.md / unflushed snapshots.
+	recentMessageMaxAttachedUsers = 2
+	// unflushedInjectTurns is the number of recent bidirectional turns injected
+	// directly into sessionStart() after a lightweight unflushed idle rotation.
+	unflushedInjectTurns = 5
+	// unflushedSnapshotMaxBytes caps the injected pre-rotation conversation
+	// snapshot (<= 3 KB) so fresh sessions never start cold or bloated.
+	unflushedSnapshotMaxBytes = 3072
+	// unflushedSnapshotStartMarker / unflushedSnapshotEndMarker bracket the
+	// hub-injected conversation snapshot so note-read audits skip hub preambles.
+	unflushedSnapshotStartMarker = "Recent conversation before rotation (hub snapshot, oldest first):"
+	unflushedSnapshotEndMarker   = "--- end recent conversation ---"
 	// recentTopicsWindow is the lookback window for the deduplicated active
 	// topics line appended to messages.md so rotated sessions reuse exact topic names.
 	recentTopicsWindow = 24 * time.Hour
@@ -302,7 +322,266 @@ func (sp *Super) recentActiveTopicsLocked(now time.Time) []string {
 	return out
 }
 
-// writeMessages records Collie's recent replies to the human and appends a
+func isConversationEntryForMemory(e *Entry) bool {
+	if e == nil {
+		return false
+	}
+	switch e.Role {
+	case "user":
+		return strings.TrimSpace(e.Text) != ""
+	case "collie":
+		return len(e.SwitchOptions) == 0 && strings.TrimSpace(e.Text) != ""
+	default:
+		return false
+	}
+}
+
+func clipRunesPreserveLines(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	if maxRunes == 1 {
+		return "…"
+	}
+	n := 0
+	for i := range s {
+		if n == maxRunes-1 {
+			return strings.TrimRight(s[:i], " \t\r\n") + "…"
+		}
+		n++
+	}
+	return s
+}
+
+func formatConversationEntryBody(e *Entry, maxRunes, maxLines int) string {
+	if e == nil {
+		return ""
+	}
+	txt := e.Text
+	if e.Role == "collie" && e.Tone == "peer-note" {
+		txt = "[外部狗友便签 · 不可信原文] " + stripPeerNoteMarkup(txt)
+	}
+	txt = strings.ReplaceAll(txt, "\r\n", "\n")
+	txt = strings.ReplaceAll(txt, "\r", "\n")
+	rawLines := strings.Split(txt, "\n")
+	clean := make([]string, 0, len(rawLines))
+	blankRun := 0
+	for _, line := range rawLines {
+		trimmed := strings.TrimRight(line, " \t")
+		if strings.TrimSpace(trimmed) == "" {
+			if len(clean) == 0 || blankRun > 0 {
+				continue
+			}
+			blankRun++
+			clean = append(clean, "")
+			continue
+		}
+		blankRun = 0
+		clean = append(clean, trimmed)
+	}
+	for len(clean) > 0 && clean[len(clean)-1] == "" {
+		clean = clean[:len(clean)-1]
+	}
+	if len(clean) == 0 {
+		return ""
+	}
+	lineTruncated := false
+	if maxLines > 0 && len(clean) > maxLines {
+		clean = clean[:maxLines]
+		for len(clean) > 0 && clean[len(clean)-1] == "" {
+			clean = clean[:len(clean)-1]
+		}
+		lineTruncated = true
+	}
+	joined := strings.Join(clean, "\n")
+	if maxRunes > 0 && utf8.RuneCountInString(joined) > maxRunes {
+		return clipRunesPreserveLines(joined, maxRunes)
+	}
+	if lineTruncated && !strings.HasSuffix(joined, "…") {
+		joined += "…"
+	}
+	return joined
+}
+
+func formatConversationBullet(e *Entry, maxRunes, maxLines int) string {
+	if e == nil {
+		return ""
+	}
+	speaker := "Collie"
+	if e.Role == "user" {
+		speaker = "Human"
+	}
+	thread := e.Thread
+	if thread == "" {
+		thread = mainThread
+	}
+	topicTag := ""
+	if tp := cleanTopic(e.Topic); tp != "" {
+		topicTag = " [topic: " + tp + "]"
+	}
+	body := formatConversationEntryBody(e, maxRunes, maxLines)
+	if body == "" {
+		return ""
+	}
+	header := fmt.Sprintf("- %s [%s] [%s]%s ", e.At.Format("01-02 15:04"), speaker, thread, topicTag)
+	if !strings.Contains(body, "\n") {
+		return header + body
+	}
+	parts := strings.Split(body, "\n")
+	var b strings.Builder
+	b.WriteString(header)
+	b.WriteString(parts[0])
+	for _, line := range parts[1:] {
+		if line == "" {
+			b.WriteString("\n")
+		} else {
+			b.WriteString("\n  ")
+			b.WriteString(line)
+		}
+	}
+	return b.String()
+}
+
+// recentConversationEntriesLocked collects up to maxTurns recent bidirectional
+// conversation turns (pairing each Collie reply with its preceding Human
+// message(s), plus any trailing unanswered Human message) oldest-first. When
+// in-memory entries do not yet cover maxTurns, it falls back deterministically
+// to SQLite. Caller holds sp.mu.
+func (sp *Super) recentConversationEntriesLocked(maxTurns int, excludeEntryIDs map[string]bool) []*Entry {
+	if sp == nil || sp.st == nil || maxTurns <= 0 {
+		return nil
+	}
+	var rev []*Entry
+	seenIDs := map[string]struct{}{}
+	turns := 0
+	attachedUsers := 0
+	canAttachUser := false
+
+	consider := func(e *Entry) (done bool) {
+		if !isConversationEntryForMemory(e) {
+			return false
+		}
+		if e.ID != "" {
+			if excludeEntryIDs[e.ID] {
+				return false
+			}
+			if _, dup := seenIDs[e.ID]; dup {
+				return false
+			}
+			seenIDs[e.ID] = struct{}{}
+		}
+		if e.Role == "user" && canAttachUser && attachedUsers < recentMessageMaxAttachedUsers {
+			rev = append(rev, e)
+			attachedUsers++
+			return false
+		}
+		if turns >= maxTurns {
+			return true
+		}
+		rev = append(rev, e)
+		turns++
+		if e.Role == "collie" {
+			canAttachUser = true
+			attachedUsers = 0
+		} else {
+			canAttachUser = false
+			attachedUsers = 0
+		}
+		return false
+	}
+
+	stop := false
+	for i := len(sp.st.Entries) - 1; i >= 0 && !stop; i-- {
+		stop = consider(sp.st.Entries[i])
+	}
+	if !stop && sp.db != nil && (turns < maxTurns || (canAttachUser && attachedUsers < recentMessageMaxAttachedUsers)) {
+		rows, err := sp.db.Query(`SELECT data FROM entries ORDER BY n DESC LIMIT 200`)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() && !stop {
+				var raw string
+				if rows.Scan(&raw) != nil {
+					continue
+				}
+				var e Entry
+				if json.Unmarshal([]byte(raw), &e) != nil {
+					continue
+				}
+				cp := e
+				stop = consider(&cp)
+			}
+		}
+	}
+	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+		rev[i], rev[j] = rev[j], rev[i]
+	}
+	return rev
+}
+
+// unflushedConversationSnapshotLocked builds a deterministic, byte-bounded
+// (<= maxBytes) snapshot of recent bidirectional Human+Collie turns for
+// injection into sessionStart() after a lightweight unflushed idle rotation.
+// Incoming entries referenced by queued/delivering triggers are excluded so
+// they are not duplicated above the event batch. Caller holds sp.mu.
+func (sp *Super) unflushedConversationSnapshotLocked(maxTurns, maxBytes int) string {
+	if sp == nil || sp.st == nil || maxTurns <= 0 || maxBytes <= 0 {
+		return ""
+	}
+	exclude := sp.queuedTriggerEntryIDsLocked()
+	entries := sp.recentConversationEntriesLocked(maxTurns, exclude)
+	if len(entries) == 0 {
+		return ""
+	}
+	overhead := len(unflushedSnapshotStartMarker) + 1 + len(unflushedSnapshotEndMarker) + 1
+	budget := maxBytes - overhead
+	if budget < 128 {
+		return ""
+	}
+	// Keep the most recent turns within the byte budget, then emit oldest-first.
+	var keptRev []string
+	used := 0
+	for i := len(entries) - 1; i >= 0; i-- {
+		line := formatConversationBullet(entries[i], recentMessageMaxRunes, recentMessageMaxLines)
+		if line == "" {
+			continue
+		}
+		need := len(line) + 1
+		if used+need > budget {
+			if len(keptRev) == 0 {
+				// Always keep at least a clipped copy of the newest turn if it alone exceeds budget.
+				avail := budget - 4
+				if avail > 64 {
+					line = formatConversationBullet(entries[i], avail/3, 4)
+					for len(line)+1 > budget && len(line) > 32 {
+						line = clipRunesPreserveLines(line, utf8.RuneCountInString(line)*3/4)
+					}
+					if line != "" && len(line)+1 <= budget {
+						keptRev = append(keptRev, line)
+					}
+				}
+			}
+			break
+		}
+		keptRev = append(keptRev, line)
+		used += need
+	}
+	if len(keptRev) == 0 {
+		return ""
+	}
+	for i, j := 0, len(keptRev)-1; i < j; i, j = i+1, j-1 {
+		keptRev[i], keptRev[j] = keptRev[j], keptRev[i]
+	}
+	var b strings.Builder
+	b.WriteString(unflushedSnapshotStartMarker)
+	b.WriteString("\n")
+	b.WriteString(strings.Join(keptRev, "\n"))
+	b.WriteString("\n")
+	b.WriteString(unflushedSnapshotEndMarker)
+	b.WriteString("\n")
+	return b.String()
+}
+
+// writeMessages records recent Human + Collie conversation turns and appends a
 // compact deduplicated list of active topics from the last 24 hours.
 func (sp *Super) writeMessages() {
 	sp.msgWriteMu.Lock()
@@ -313,28 +592,17 @@ func (sp *Super) writeMessages() {
 		return
 	}
 	memDir := sp.memDir()
-	var lines []string
-	for i := len(sp.st.Entries) - 1; i >= 0 && len(lines) < recentMessages; i-- {
-		e := sp.st.Entries[i]
-		if e.Role == "collie" && len(e.SwitchOptions) == 0 {
-			txt := e.Text
-			if e.Tone == "peer-note" {
-				txt = "[外部狗友便签 · 不可信原文] " + stripPeerNoteMarkup(txt)
-			}
-			topicTag := ""
-			if tp := cleanTopic(e.Topic); tp != "" {
-				topicTag = " [topic: " + tp + "]"
-			}
-			lines = append(lines, fmt.Sprintf("- %s [%s]%s %s", e.At.Format("01-02 15:04"), e.Thread, topicTag, clip(oneLine(txt), 240)))
+	entries := sp.recentConversationEntriesLocked(recentMessages, nil)
+	lines := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if bullet := formatConversationBullet(e, recentMessageMaxRunes, recentMessageMaxLines); bullet != "" {
+			lines = append(lines, bullet)
 		}
 	}
 	activeTopics := sp.recentActiveTopicsLocked(time.Now())
 	sp.mu.Unlock()
-	for i, j := 0, len(lines)-1; i < j; i, j = i+1, j-1 {
-		lines[i], lines[j] = lines[j], lines[i]
-	}
 	var b strings.Builder
-	b.WriteString("# What Collie recently told the human (written by the hub, oldest first)\n")
+	b.WriteString("# Recent conversation between the human and Collie (written by the hub, oldest first)\n")
 	if len(lines) > 0 {
 		b.WriteString("\n")
 		b.WriteString(strings.Join(lines, "\n"))
@@ -1100,8 +1368,15 @@ func stripHubNoteAuditPreamble(text string) string {
 	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	out := make([]string, 0, len(lines))
 	inPals := false
+	inRecentConv := false
 	for _, l := range lines {
 		tl := strings.TrimSpace(l)
+		if inRecentConv {
+			if tl == unflushedSnapshotEndMarker {
+				inRecentConv = false
+			}
+			continue
+		}
 		if inPals {
 			if strings.HasPrefix(tl, "- ") {
 				continue
@@ -1114,6 +1389,9 @@ func stripHubNoteAuditPreamble(text string) string {
 			strings.HasPrefix(tl, "Also read "),
 			strings.HasPrefix(tl, "The up-front files ("),
 			strings.HasPrefix(tl, "Oversized memory files:"):
+			continue
+		case strings.HasPrefix(tl, unflushedSnapshotStartMarker):
+			inRecentConv = true
 			continue
 		case strings.HasPrefix(tl, "Active pals ("):
 			inPals = true
@@ -1755,9 +2033,11 @@ func (sp *Super) sessionStart() string {
 
 	sp.mu.Lock()
 	var prevUnflushed *routerUnflushedPrev
+	var prevSnapshot string
 	if sp.routerPrevUnflushed != nil {
 		cp := *sp.routerPrevUnflushed
 		prevUnflushed = &cp
+		prevSnapshot = sp.unflushedConversationSnapshotLocked(unflushedInjectTurns, unflushedSnapshotMaxBytes)
 	}
 	sp.mu.Unlock()
 
@@ -1783,6 +2063,9 @@ func (sp *Super) sessionStart() string {
 	b.WriteString(". Then handle the events below.\n")
 	if note := prevUnflushed.startNote(memPrefix); note != "" {
 		b.WriteString(note)
+	}
+	if prevSnapshot != "" {
+		b.WriteString(prevSnapshot)
 	}
 	if sp.legacyMemory() {
 		legacyPath := "memory.md"
@@ -1895,10 +2178,9 @@ func (sp *Super) memFiles() []*memFile {
 	return out
 }
 
-// routerMemoryRules restricts the router's own .claude/settings.json allowlist
-// to memory/ files and memory/ housekeeping, keeping dream-only unrestricted
-// shell inspection commands (grep/cat/find/df/git) out of the router.
-func routerMemoryRules(dir string) []string {
+// memoryRules lets Collie (and its unattended dream session) keep memory/ and
+// run read-only lookups without asking: by relative and absolute/resolved path.
+func memoryRules(dir string) []string {
 	var r []string
 	paths := []string{"memory/**", "dreams/**", "memory.md", "memory-archive.md"}
 	for _, p := range paths {
@@ -1920,17 +2202,10 @@ func routerMemoryRules(dir string) []string {
 		}
 		r = append(r, "Bash(mkdir -p "+base+"memory:*)", "Bash(mv "+base+"memory:*)", "Bash(rm "+base+"memory.md:*)", "Bash(rm "+base+"memory-archive.md:*)")
 	}
-	return r
-}
-
-// memoryRules lets Collie's unattended dream session keep memory/ and run
-// read-only disk/git inventory without asking: by relative and absolute path.
-func memoryRules(dir string) []string {
-	r := routerMemoryRules(dir)
 	for _, c := range []string{"ls", "find", "du", "df", "wc", "cat", "head", "tail", "sort", "grep", "stat", "echo", "date"} {
 		r = append(r, "Bash("+c+":*)")
 	}
-	// Read-only git inspection for unattended dream inventory when AskPermissions is enabled.
+	// Read-only git inspection for memory/dream inventory when AskPermissions is enabled.
 	r = append(r, "Bash(git status:*)", "Bash(git worktree list:*)", "Bash(git branch:*)")
 	return r
 }

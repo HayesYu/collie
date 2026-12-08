@@ -439,9 +439,9 @@ func TestRouterDocCalmContractAndByteBudget(t *testing.T) {
 	}
 	doc := string(b)
 
-	// Strictly disciplined prompt size after router-slim (down from ~12.6–13.4 KB baseline).
-	if len(b) > 8200 {
-		t.Fatalf("ROUTER.md grew too large (%d bytes > 8200)", len(b))
+	// Strictly disciplined prompt size (~9 KB budget while retaining project-lead guidance).
+	if len(b) > 9216 {
+		t.Fatalf("ROUTER.md grew too large (%d bytes > 9216)", len(b))
 	}
 	for _, want := range []string{
 		"Keep turns light",
@@ -449,7 +449,7 @@ func TestRouterDocCalmContractAndByteBudget(t *testing.T) {
 		"`tasks/<slug>.md`",
 		"worthwhile one-tap next step",
 		"read-only worker",
-		"handling only routing and `memory/` yourself",
+		"You own the outcome",
 		"`--opt`",
 		"patrol side-work",
 		"**Ask first**",

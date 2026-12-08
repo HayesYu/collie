@@ -1182,9 +1182,14 @@ func (sp *Super) workerShowSignals(w *Worker, isLocal bool, lastActive time.Time
 
 // Show renders any object by id with links to related ids (chain of recall).
 func (sp *Super) Show(id string) (string, bool) {
+	rawID := strings.TrimSpace(id)
+	cleanID := strings.TrimPrefix(rawID, "#")
+	if rawID == "" {
+		return "", false
+	}
 	sp.mu.Lock()
 	var b strings.Builder
-	if t := sp.st.trigger(id); t != nil {
+	if t := sp.findTriggerLocked(cleanID); t != nil {
 		fmt.Fprintf(&b, "trigger %s\nsource: %s  thread: %s  from: %s  at: %s  status: %s  action: %s\n", t.ID, t.Source, t.Thread, t.From, t.At.Format(time.RFC3339), t.Status, t.Action)
 		if lbl := cleanSourceLabel(t.SourceLabel); lbl != "" {
 			fmt.Fprintf(&b, "via: %s\n", lbl)
@@ -1199,6 +1204,9 @@ func (sp *Super) Show(id string) (string, bool) {
 		if t.Ref != "" {
 			fmt.Fprintf(&b, "ref: %s\n", t.Ref)
 		}
+		if t.Entry != "" {
+			fmt.Fprintf(&b, "entry: %s\n", t.Entry)
+		}
 		if tok := strings.TrimSpace(t.ApprovalToken); tok != "" {
 			fmt.Fprintf(&b, "approval_token: %s\n", tok)
 		}
@@ -1209,21 +1217,57 @@ func (sp *Super) Show(id string) (string, bool) {
 		sp.mu.Unlock()
 		return b.String(), true
 	}
-	if th := sp.st.Threads[id]; th != nil {
+	if isValidEntryID(cleanID) {
+		if e := sp.findEntryLocked(cleanID); e != nil {
+			fmt.Fprintf(&b, "entry %s\nrole: %s  thread: %s  at: %s", e.ID, e.Role, orStr(e.Thread, mainThread), e.At.Format(time.RFC3339))
+			if e.Channel != "" {
+				fmt.Fprintf(&b, "  channel: %s", e.Channel)
+			}
+			if e.Tone != "" {
+				fmt.Fprintf(&b, "  tone: %s", e.Tone)
+			}
+			b.WriteString("\n")
+			if lbl := cleanSourceLabel(e.SourceLabel); lbl != "" {
+				fmt.Fprintf(&b, "via: %s\n", lbl)
+			}
+			if tp := cleanTopic(e.Topic); tp != "" {
+				fmt.Fprintf(&b, "topic: %s\n", tp)
+			}
+			if e.Ref != "" {
+				fmt.Fprintf(&b, "ref: %s\n", e.Ref)
+			}
+			if e.Re != nil && (e.Re.Entry != "" || e.Re.Text != "") {
+				fmt.Fprintf(&b, "in_reply_to: %s (%s): %s\n", e.Re.Entry, e.Re.Who, oneLine(e.Re.Text))
+			}
+			if len(e.Files) > 0 {
+				fmt.Fprintf(&b, "files: %s\n", strings.Join(e.Files, ", "))
+			}
+			if len(e.Options) > 0 {
+				fmt.Fprintf(&b, "options: %s\n", strings.Join(e.Options, " | "))
+			}
+			if e.Pick != nil {
+				fmt.Fprintf(&b, "pick: %s (%s)\n", e.Pick.State, oneLine(e.Pick.Text))
+			}
+			fmt.Fprintf(&b, "\n%s\n", e.Text)
+			sp.mu.Unlock()
+			return b.String(), true
+		}
+	}
+	if th := sp.st.Threads[rawID]; th != nil {
 		fmt.Fprintf(&b, "thread %s\nsubscribers: %s\nrecent triggers:\n", th.ID, strings.Join(th.Subscribers, ", "))
 		ids := th.Triggers
 		if len(ids) > 15 {
 			ids = ids[len(ids)-15:]
 		}
 		for _, tid := range ids {
-			if t := sp.st.trigger(tid); t != nil {
+			if t := sp.findTriggerLocked(tid); t != nil {
 				fmt.Fprintf(&b, "  #%s %s %s: %s\n", t.ID, t.At.Format("01-02 15:04"), t.Source, clip(firstLine(t.Text), 90))
 			}
 		}
 		sp.mu.Unlock()
 		return b.String(), true
 	}
-	w := sp.st.Workers[id]
+	w := sp.st.Workers[rawID]
 	if w == nil {
 		sp.mu.Unlock()
 		return "", false

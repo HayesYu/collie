@@ -1442,6 +1442,9 @@ func (sp *Super) dispatchTickDeliveries(ctx context.Context, live map[string]liv
 			continue // events wait for local herdr recovery, ack retry/handoff, fresh session, or hub restart
 		}
 		a, alive := live[target]
+		if target == routerName && sp.hasPendingEngineSwitch() && (!alive || isRouterDeadStatus(a.Status) || a.Status == "idle" || a.Status == "done" || routerStale) {
+			continue // let finalizeTickMaintenance drain the queued engine switch before starting a new turn on the old engine
+		}
 		if !alive {
 			if target == routerName {
 				sp.ensureRouter(ctx)

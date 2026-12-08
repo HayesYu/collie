@@ -533,25 +533,38 @@ func TestSuperSwitchRouterEngineForceBusyEscape(t *testing.T) {
 	sp.st.Settings.RouterKind = "claude"
 	sp.st.Settings.RouterModel = "claude-sonnet-4-5"
 
-	// 1) Busy router without force (omitted and force:false) -> 409 router_busy; settings untouched.
+	// 1) Busy router without force (omitted and force:false) -> 202 queued (settings untouched until idle).
 	for _, payload := range []string{
 		`{"kind":"codex","model":"gpt-5.4","confirm":true}`,
 		`{"kind":"codex","model":"gpt-5.4","confirm":true,"force":false}`,
 	} {
 		rec := engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine", payload)
-		if rec.Code != http.StatusConflict || decodeEngineBody(t, rec)["code"] != "router_busy" {
-			t.Fatalf("payload %s = %d %s, want 409 router_busy", payload, rec.Code, rec.Body.String())
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("payload %s = %d %s, want 202 queued", payload, rec.Code, rec.Body.String())
+		}
+		qBody := decodeEngineBody(t, rec)
+		if qBody["queued"] != true || qBody["mode"] != "queued" || qBody["switched"] != false {
+			t.Fatalf("payload %s response = %#v, want queued=true mode=queued switched=false", payload, qBody)
 		}
 		sp.mu.Lock()
 		got := sp.st.Settings
+		ps := sp.pendingEngineSwitch
 		sp.mu.Unlock()
 		if got.RouterKind != "claude" || got.RouterModel != "claude-sonnet-4-5" {
-			t.Fatalf("settings mutated on router_busy rejection: %+v", got)
+			t.Fatalf("settings mutated while queued behind busy router: %+v", got)
 		}
+		if ps == nil || ps.Kind != "codex" || ps.Model != "gpt-5.4" {
+			t.Fatalf("pendingEngineSwitch = %+v, want codex/gpt-5.4", ps)
+		}
+	}
+	// Clear queue before testing busy guards below.
+	rec := engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine/cancel", `{}`)
+	if rec.Code != http.StatusOK || decodeEngineBody(t, rec)["canceled"] != true {
+		t.Fatalf("cancel queued switch = %d %s, want 200 canceled=true", rec.Code, rec.Body.String())
 	}
 
 	// 2) force:true without confirm:true still returns 409 confirm_required.
-	rec := engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
 		`{"kind":"codex","model":"gpt-5.4","confirm":false,"force":true}`)
 	if rec.Code != http.StatusConflict || decodeEngineBody(t, rec)["code"] != "confirm_required" {
 		t.Fatalf("force without confirm = %d %s, want 409 confirm_required", rec.Code, rec.Body.String())
@@ -815,6 +828,357 @@ func TestSuperSwitchRouterEngineEffortHandling(t *testing.T) {
 	if got.RouterKind != "plugin-plain" || got.RouterEffort != "" {
 		t.Fatalf("plain plugin persisted = (%q, %q), want (plugin-plain, \"\")", got.RouterKind, got.RouterEffort)
 	}
+
+	waitRouterFilesSettled(t, sp.dir)
+}
+
+func TestSuperSwitchRouterEngineBusyQueueLifecycle(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "herdr.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var (
+		mu            sync.Mutex
+		routerAlive   = true
+		routerStatus  = "working"
+		routerKind    = "claude"
+		promptFail    = false
+		promptTargets []string
+		closedWS      []string
+	)
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				dec := json.NewDecoder(conn)
+				enc := json.NewEncoder(conn)
+				for {
+					var req struct {
+						ID     string         `json:"id"`
+						Method string         `json:"method"`
+						Params map[string]any `json:"params"`
+					}
+					if err := dec.Decode(&req); err != nil {
+						return
+					}
+					switch req.Method {
+					case "agent.list":
+						mu.Lock()
+						al, st, rk := routerAlive, routerStatus, routerKind
+						mu.Unlock()
+						var agents []map[string]any
+						if al {
+							agents = []map[string]any{{
+								"pane_id":      "w1:p1",
+								"name":         routerName,
+								"agent":        rk,
+								"agent_status": st,
+								"ready":        true,
+							}}
+						}
+						_ = enc.Encode(map[string]any{"id": req.ID, "ok": true, "result": map[string]any{"agents": agents}})
+					case "agent.prompt":
+						target, _ := req.Params["target"].(string)
+						mu.Lock()
+						fail := promptFail
+						if !fail {
+							promptTargets = append(promptTargets, target)
+						}
+						mu.Unlock()
+						if fail {
+							_ = enc.Encode(map[string]any{"id": req.ID, "ok": false, "error": map[string]any{"code": "rpc_err", "message": "prompt failed"}})
+						} else {
+							_ = enc.Encode(map[string]any{"id": req.ID, "ok": true, "result": map[string]any{}})
+						}
+					case "pane.get":
+						_ = enc.Encode(map[string]any{
+							"id": req.ID, "ok": true,
+							"result": map[string]any{"pane": map[string]any{"pane_id": "w1:p1", "workspace_id": "ws-router-1"}},
+						})
+					case "workspace.list":
+						_ = enc.Encode(map[string]any{
+							"id": req.ID, "ok": true,
+							"result": map[string]any{"workspaces": []map[string]any{{"workspace_id": "ws-router-1", "label": routerLabel}}},
+						})
+					case "workspace.close":
+						wsID, _ := req.Params["workspace_id"].(string)
+						mu.Lock()
+						closedWS = append(closedWS, wsID)
+						mu.Unlock()
+						_ = enc.Encode(map[string]any{"id": req.ID, "ok": true, "result": map[string]any{}})
+					case "workspace.create":
+						_ = enc.Encode(map[string]any{
+							"id": req.ID, "ok": false,
+							"error": map[string]any{"code": "test_stop", "message": "test stub"},
+						})
+					default:
+						_ = enc.Encode(map[string]any{"id": req.ID, "ok": true, "result": map[string]any{}})
+					}
+				}
+			}(c)
+		}
+	}()
+
+	srv, sp := newHandoverTestSuper(t)
+	srv.herdr = newHerdr(sockPath, "test-hub", dir)
+	srv.engineLookup = engineTestLookup("agy", "claude", "codex", "cursor-agent")
+	sp.mu.Lock()
+	sp.st.Settings.RouterKind = "claude"
+	sp.st.Settings.RouterModel = "claude-opus-4-6"
+	sp.st.Settings.RouterEffort = "high"
+	sp.mu.Unlock()
+
+	// 1) Busy switch queues cleanly with effort preserved and surfaces in superState snapshot.
+	rec := engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5.4","effort":"low","confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("queue switch = %d %s, want 202", rec.Code, rec.Body.String())
+	}
+	body := decodeEngineBody(t, rec)
+	if body["queued"] != true || body["mode"] != "queued" || body["current"] != "claude" || body["kind"] != "codex" {
+		t.Fatalf("queue response = %#v", body)
+	}
+	snap := srv.superState(t.Context())
+	if snap.Router.PendingSwitch == nil || snap.Router.PendingSwitch.Kind != "codex" || snap.Router.PendingSwitch.Model != "gpt-5.4" || snap.Router.PendingSwitch.Effort != "low" {
+		t.Fatalf("superState PendingSwitch = %+v, want codex/gpt-5.4/low", snap.Router.PendingSwitch)
+	}
+
+	// 2) Subsequent switch while queued overwrites target (last-write-wins), preserving effort_explicit.
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"antigravity","model":"claude-sonnet-4-6","effort":"","effort_explicit":true,"confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("overwrite switch = %d %s, want 202", rec.Code, rec.Body.String())
+	}
+	snap = srv.superState(t.Context())
+	if snap.Router.PendingSwitch == nil || snap.Router.PendingSwitch.Kind != "antigravity" || snap.Router.PendingSwitch.Model != "claude-sonnet-4-6" || snap.Router.PendingSwitch.Effort != "" || !snap.Router.PendingSwitch.EffortExplicit {
+		t.Fatalf("overwritten PendingSwitch = %+v, want antigravity/claude-sonnet-4-6/explicit-default", snap.Router.PendingSwitch)
+	}
+
+	// 3) Switching back to the currently running engine while busy cancels the queue.
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"claude","model":"","confirm":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("same-engine cancel = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	body = decodeEngineBody(t, rec)
+	if body["canceled"] != true || body["queued"] != false || body["mode"] != "canceled" {
+		t.Fatalf("same-engine cancel response = %#v", body)
+	}
+	if srv.superState(t.Context()).Router.PendingSwitch != nil {
+		t.Fatal("PendingSwitch must be nil after same-engine cancel")
+	}
+
+	// 4) Dedicated cancel endpoint and cancel:true flag both cancel cleanly and are idempotent.
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5.4","effort":"medium","confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("re-queue = %d %s", rec.Code, rec.Body.String())
+	}
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine/cancel", `{}`)
+	if rec.Code != http.StatusOK || decodeEngineBody(t, rec)["canceled"] != true {
+		t.Fatalf("cancel endpoint = %d %s, want canceled=true", rec.Code, rec.Body.String())
+	}
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine/cancel", `{}`)
+	if rec.Code != http.StatusOK || decodeEngineBody(t, rec)["canceled"] != false {
+		t.Fatalf("idempotent cancel = %d %s, want canceled=false", rec.Code, rec.Body.String())
+	}
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5.4","effort":"low","confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("queue before cancel flag = %d", rec.Code)
+	}
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine", `{"cancel":true}`)
+	if rec.Code != http.StatusOK || decodeEngineBody(t, rec)["canceled"] != true {
+		t.Fatalf("cancel:true flag = %d %s, want canceled=true", rec.Code, rec.Body.String())
+	}
+
+	// 5) Busy -> enqueue -> turn finishes (idle) -> checkHandoverAt seamlessly runs handover with effort preserved.
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5.4","effort":"low","confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("queue for idle drain = %d %s", rec.Code, rec.Body.String())
+	}
+	liveWorking, _ := sp.liveAgents(t.Context())
+	sp.checkHandoverAt(t.Context(), liveWorking, false, time.Now())
+	sp.mu.Lock()
+	if sp.pendingEngineSwitch == nil || sp.handover != nil || sp.st.Settings.RouterKind != "claude" {
+		sp.mu.Unlock()
+		t.Fatalf("switch fired prematurely while busy: pending=%+v handover=%+v kind=%q", sp.pendingEngineSwitch, sp.handover, sp.st.Settings.RouterKind)
+	}
+	sp.mu.Unlock()
+
+	mu.Lock()
+	routerStatus = "idle"
+	mu.Unlock()
+	liveIdle, _ := sp.liveAgents(t.Context())
+	sp.checkHandoverAt(t.Context(), liveIdle, false, time.Now())
+	sp.mu.Lock()
+	gotSettings := sp.st.Settings
+	gotHandover := sp.handover
+	gotPending := sp.pendingEngineSwitch
+	sp.handover = nil
+	sp.mu.Unlock()
+	if gotPending != nil {
+		t.Fatalf("PendingSwitch not cleared after auto-handover: %+v", gotPending)
+	}
+	if gotHandover == nil {
+		t.Fatal("auto-drain on idle router must start handover")
+	}
+	if gotSettings.RouterKind != "codex" || gotSettings.RouterModel != "gpt-5.4" || gotSettings.RouterEffort != "low" {
+		t.Fatalf("auto-drained settings = (%q, %q, %q), want (codex, gpt-5.4, low)", gotSettings.RouterKind, gotSettings.RouterModel, gotSettings.RouterEffort)
+	}
+	mu.Lock()
+	if len(promptTargets) != 1 {
+		mu.Unlock()
+		t.Fatalf("promptTargets = %v, want 1 handover prompt", promptTargets)
+	}
+	mu.Unlock()
+
+	// 6) Explicit default (effort_explicit: true) survives queueing and clears previous RouterEffort on auto-drain.
+	sp.mu.Lock()
+	sp.st.Settings.RouterKind = "claude"
+	sp.st.Settings.RouterModel = "claude-opus-4-6"
+	sp.st.Settings.RouterEffort = "high"
+	sp.mu.Unlock()
+	mu.Lock()
+	routerKind = "claude"
+	routerStatus = "working"
+	mu.Unlock()
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5.4","effort":"","effort_explicit":true,"confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("queue explicit default = %d %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	routerStatus = "idle"
+	mu.Unlock()
+	liveIdle, _ = sp.liveAgents(t.Context())
+	sp.checkHandoverAt(t.Context(), liveIdle, false, time.Now())
+	sp.mu.Lock()
+	gotSettings = sp.st.Settings
+	sp.handover = nil
+	sp.mu.Unlock()
+	if gotSettings.RouterKind != "codex" || gotSettings.RouterModel != "gpt-5.4" || gotSettings.RouterEffort != "" {
+		t.Fatalf("explicit-default auto-drain settings = (%q, %q, %q), want (codex, gpt-5.4, \"\")", gotSettings.RouterKind, gotSettings.RouterModel, gotSettings.RouterEffort)
+	}
+
+	// 7) Handover RPC failure clears queue and leaves original settings uncorrupted (never jams).
+	sp.mu.Lock()
+	sp.st.Settings.RouterKind = "claude"
+	sp.st.Settings.RouterModel = "claude-opus-4-6"
+	sp.st.Settings.RouterEffort = "high"
+	sp.mu.Unlock()
+	mu.Lock()
+	routerStatus = "working"
+	promptFail = true
+	mu.Unlock()
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5.4","effort":"low","confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("queue before failure = %d", rec.Code)
+	}
+	mu.Lock()
+	routerStatus = "idle"
+	mu.Unlock()
+	liveIdle, _ = sp.liveAgents(t.Context())
+	sp.checkHandoverAt(t.Context(), liveIdle, false, time.Now())
+	sp.mu.Lock()
+	if sp.pendingEngineSwitch != nil || sp.handover != nil || sp.st.Settings.RouterKind != "claude" || sp.st.Settings.RouterEffort != "high" {
+		sp.mu.Unlock()
+		t.Fatalf("failed auto-drain corrupted or stuck state: pending=%+v handover=%+v settings=%+v", sp.pendingEngineSwitch, sp.handover, sp.st.Settings)
+	}
+	sp.mu.Unlock()
+
+	// 8) Force switch while queued clears pendingEngineSwitch and restarts immediately.
+	mu.Lock()
+	promptFail = false
+	routerStatus = "working"
+	mu.Unlock()
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5.4","effort":"medium","confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("queue before force = %d", rec.Code)
+	}
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5.4","effort":"medium","confirm":true,"force":true}`)
+	if rec.Code != http.StatusAccepted || decodeEngineBody(t, rec)["mode"] != "restart" {
+		t.Fatalf("force switch while queued = %d %s, want 202 restart", rec.Code, rec.Body.String())
+	}
+	waitRouterLaunchDone(t, sp)
+	sp.mu.Lock()
+	if sp.pendingEngineSwitch != nil || sp.st.Settings.RouterKind != "codex" || sp.st.Settings.RouterEffort != "medium" {
+		sp.mu.Unlock()
+		t.Fatalf("force switch did not clear queue or persist target: pending=%+v settings=%+v", sp.pendingEngineSwitch, sp.st.Settings)
+	}
+	sp.mu.Unlock()
+
+	// 9) Router dies while queued -> auto-drain triggers direct RestartRouter and clears queue.
+	sp.mu.Lock()
+	sp.st.Settings.RouterKind = "claude"
+	sp.st.Settings.RouterEffort = "high"
+	sp.mu.Unlock()
+	mu.Lock()
+	routerKind = "claude"
+	routerStatus = "working"
+	closedBefore := len(closedWS)
+	mu.Unlock()
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5.4","effort":"xhigh","confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("queue before router crash = %d", rec.Code)
+	}
+	mu.Lock()
+	routerAlive = false
+	mu.Unlock()
+	liveDown, _ := sp.liveAgents(t.Context())
+	sp.checkHandoverAt(t.Context(), liveDown, false, time.Now())
+	waitRouterLaunchDone(t, sp)
+	sp.mu.Lock()
+	if sp.pendingEngineSwitch != nil || sp.st.Settings.RouterKind != "codex" || sp.st.Settings.RouterEffort != "xhigh" {
+		sp.mu.Unlock()
+		t.Fatalf("down-router auto-drain state = pending:%+v settings:%+v", sp.pendingEngineSwitch, sp.st.Settings)
+	}
+	sp.mu.Unlock()
+	mu.Lock()
+	if len(closedWS) <= closedBefore {
+		mu.Unlock()
+		t.Fatal("down-router auto-drain must invoke RestartRouter")
+	}
+	mu.Unlock()
+
+	// 10) Concurrent queue / overwrite / cancel / snapshot race check.
+	mu.Lock()
+	routerAlive = true
+	routerStatus = "working"
+	mu.Unlock()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			switch idx % 3 {
+			case 0:
+				_ = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+					`{"kind":"codex","model":"gpt-5.4","effort":"low","confirm":true}`)
+			case 1:
+				_ = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine/cancel", `{}`)
+			default:
+				_ = srv.superState(t.Context())
+			}
+		}(i)
+	}
+	wg.Wait()
 
 	waitRouterFilesSettled(t, sp.dir)
 }

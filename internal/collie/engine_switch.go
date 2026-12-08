@@ -170,19 +170,177 @@ type switchRouterEngineRequest struct {
 	EffortExplicit bool   `json:"effort_explicit,omitempty"`
 	Confirm        bool   `json:"confirm"`
 	Force          bool   `json:"force,omitempty"`
+	Cancel         bool   `json:"cancel,omitempty"`
+}
+
+// PendingEngineSwitchView is the JSON summary of a queued cross-engine switch
+// waiting for the active router turn to finish, surfaced via /api/super SSE
+// snapshots and POST /api/super/router/engine responses.
+type PendingEngineSwitchView struct {
+	Kind           string    `json:"kind"`
+	Label          string    `json:"label,omitempty"`
+	Model          string    `json:"model,omitempty"`
+	Effort         string    `json:"effort,omitempty"`
+	EffortExplicit bool      `json:"effort_explicit,omitempty"`
+	QueuedAt       time.Time `json:"queued_at,omitempty"`
+}
+
+type pendingEngineSwitch struct {
+	Kind           string
+	Label          string
+	Model          string
+	Effort         string
+	EffortExplicit bool
+	QueuedAt       time.Time
+	seq            uint64
+}
+
+func (p *pendingEngineSwitch) view() *PendingEngineSwitchView {
+	if p == nil || p.Kind == "" {
+		return nil
+	}
+	return &PendingEngineSwitchView{
+		Kind:           p.Kind,
+		Label:          p.Label,
+		Model:          p.Model,
+		Effort:         p.Effort,
+		EffortExplicit: p.EffortExplicit,
+		QueuedAt:       p.QueuedAt,
+	}
+}
+
+func targetEngineLabel(webKind string, plugin *AgentPluginSpec) string {
+	if plugin != nil && strings.TrimSpace(plugin.Label) != "" {
+		return strings.TrimSpace(plugin.Label)
+	}
+	if canon, ok := kinds[webKind]; ok && agentNames[canon] != "" {
+		return agentNames[canon]
+	}
+	return webKind
+}
+
+func normalizeRouterSwitchTarget(webKind, rawModel, rawEffort string, effortExplicit bool, plugin *AgentPluginSpec) (model, effort string, explicit bool) {
+	model = strings.TrimSpace(rawModel)
+	if !modelNameRe.MatchString(model) {
+		model = ""
+	}
+	rawEffortTrim := strings.TrimSpace(rawEffort)
+	explicitDefault := strings.EqualFold(rawEffortTrim, "default")
+	effort = rawEffortTrim
+	if explicitDefault || !modelNameRe.MatchString(effort) {
+		effort = ""
+	}
+	if plugin != nil && !plugin.supportsEffort() {
+		return model, "", false
+	}
+	if effort != "" {
+		effort = effectiveEffort(webKind, model, effort)
+		if effort == "" {
+			return model, "", false
+		}
+		return model, effort, false
+	}
+	return model, "", effortExplicit || explicitDefault
+}
+
+func (sp *Super) hasPendingEngineSwitch() bool {
+	if sp == nil {
+		return false
+	}
+	sp.mu.Lock()
+	has := sp.pendingEngineSwitch != nil
+	sp.mu.Unlock()
+	return has
+}
+
+func (sp *Super) cancelPendingEngineSwitch() (bool, string, Settings) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	had := sp.pendingEngineSwitch != nil
+	sp.pendingEngineSwitch = nil
+	if had {
+		sp.broadcastSSELocked()
+	}
+	cur := sp.effectiveRouterSettingsLocked().RouterKind
+	return had, cur, sp.settingsSnapshotLocked()
+}
+
+func (sp *Super) queuePendingEngineSwitch(webKind, rawModel, rawEffort string, effortExplicit bool, plugin *AgentPluginSpec, now time.Time) (view *PendingEngineSwitchView, curKind string, canceled bool, settings Settings, guardErr error) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	switch {
+	case sp.handover != nil, sp.dream != nil:
+		return nil, "", false, Settings{}, ErrHandoverInProgress
+	case sp.isHubUpdatingLocked():
+		return nil, "", false, Settings{}, ErrHandoverHubUpdating
+	}
+	effPrev := sp.effectiveRouterSettingsLocked()
+	curKind = effPrev.RouterKind
+	wasFallback := sp.routerFallbackLocked() != nil && sp.routerFallbackLocked().Active
+	// Switching back to the already-running engine while busy cancels any queued switch.
+	if curKind == webKind && !wasFallback {
+		had := sp.pendingEngineSwitch != nil
+		sp.pendingEngineSwitch = nil
+		if had {
+			sp.broadcastSSELocked()
+		}
+		return nil, curKind, had, sp.settingsSnapshotLocked(), nil
+	}
+	model, effort, explicit := normalizeRouterSwitchTarget(webKind, rawModel, rawEffort, effortExplicit, plugin)
+	sp.pendingEngineSwitchSeq++
+	ps := &pendingEngineSwitch{
+		Kind:           webKind,
+		Label:          targetEngineLabel(webKind, plugin),
+		Model:          model,
+		Effort:         effort,
+		EffortExplicit: explicit,
+		QueuedAt:       now,
+		seq:            sp.pendingEngineSwitchSeq,
+	}
+	sp.pendingEngineSwitch = ps
+	sp.broadcastSSELocked()
+	return ps.view(), curKind, false, sp.settingsSnapshotLocked(), nil
+}
+
+// superCancelSwitchRouterEngine cancels any queued cross-engine switch waiting
+// behind an active router turn.
+func (s *Server) superCancelSwitchRouterEngine(w http.ResponseWriter, r *http.Request) {
+	canceled, curKind, settings := s.sup.cancelPendingEngineSwitch()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"canceled": canceled,
+		"queued":   false,
+		"current":  curKind,
+		"settings": settings,
+	})
+}
+
+func (sp *Super) syncResolvedEngineSwitchCards(res routerEngineSwitchResult, webKind string) {
+	if res.integrations != nil && len(res.resolvedSwitchIDs) > 0 {
+		sum := "已切至 " + sp.formatRouterTargetLabel(webKind, res.model)
+		for _, rid := range res.resolvedSwitchIDs {
+			rid := rid
+			go res.integrations.SyncResolved(context.Background(), rid, sum, "")
+		}
+	}
 }
 
 // superSwitchRouterEngine persists a cross-engine router choice and then
 // hands memory over to the old session (RequestHandover -> finishHandover ->
 // RestartRouter boots the new engine) or restarts directly when no router is
-// live (or when force:true explicitly bypasses ErrHandoverRouterBusy). The
-// client must preview the target catalog and send confirm:true; busy/in-flight
-// guards are preflighted before any settings mutation so a rejected switch
-// leaves the persisted configuration untouched. ErrHandoverInProgress and
-// ErrHandoverHubUpdating are always enforced even when force:true.
+// live (or when force:true explicitly bypasses ErrHandoverRouterBusy). When
+// the router is currently busy and force is false, the request is queued as
+// pendingEngineSwitch (last-write-wins) and automatically handed over once the
+// active turn settles; switching back to the running engine cancels any queue.
+// ErrHandoverInProgress and ErrHandoverHubUpdating are always enforced even
+// when force:true.
 func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request) {
 	var body switchRouterEngineRequest
 	if !decode(w, r, &body) {
+		return
+	}
+	if body.Cancel {
+		s.superCancelSwitchRouterEngine(w, r)
 		return
 	}
 	webKind := strings.TrimSpace(body.Kind)
@@ -227,14 +385,45 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 
 	sp := s.sup
 	ctx := r.Context()
+	now := sp.now()
 	preflightErr := sp.handoverPreflight(ctx)
+	writeQueued := func() {
+		view, curKind, canceled, settingsSnap, guardErr := sp.queuePendingEngineSwitch(webKind, body.Model, body.Effort, body.EffortExplicit, plugin, now)
+		if guardErr != nil {
+			writeHandoverError(w, guardErr)
+			return
+		}
+		if view == nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":       true,
+				"switched": false,
+				"queued":   false,
+				"canceled": canceled,
+				"mode":     "canceled",
+				"kind":     webKind,
+				"current":  curKind,
+				"settings": settingsSnap,
+			})
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"ok":             true,
+			"queued":         true,
+			"switched":       false,
+			"mode":           "queued",
+			"kind":           webKind,
+			"current":        curKind,
+			"pending_switch": view,
+			"settings":       settingsSnap,
+		})
+	}
 	switch {
 	case errors.Is(preflightErr, ErrHandoverInProgress), errors.Is(preflightErr, ErrHandoverHubUpdating):
 		writeHandoverError(w, preflightErr)
 		return
 	case errors.Is(preflightErr, ErrHandoverRouterBusy):
 		if !body.Force {
-			writeHandoverError(w, preflightErr)
+			writeQueued()
 			return
 		}
 		// ErrHandoverRouterDown, nil, and (ErrHandoverRouterBusy with Force)
@@ -242,16 +431,56 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 		// new engine; idle/done -> memory handover first.
 	}
 
-	res := sp.applyRouterEngineSwitchWithOptions(webKind, body.Model, body.Effort, body.EffortExplicit, plugin, time.Now())
-	if res.integrations != nil && len(res.resolvedSwitchIDs) > 0 {
-		sum := "已切至 " + sp.formatRouterTargetLabel(webKind, res.model)
-		for _, rid := range res.resolvedSwitchIDs {
-			rid := rid
-			go res.integrations.SyncResolved(context.Background(), rid, sum, "")
+	sp.mu.Lock()
+	effPrev := sp.effectiveRouterSettingsLocked()
+	curKind := effPrev.RouterKind
+	wasFallback := sp.routerFallbackLocked() != nil && sp.routerFallbackLocked().Active
+	wasFatalRouterErr := sp.routerErr != nil && (sp.routerErr.Code == "quota" || sp.routerErr.Code == "auth" || sp.routerErr.Code == "region")
+	sp.mu.Unlock()
+
+	forceBusy := body.Force && errors.Is(preflightErr, ErrHandoverRouterBusy)
+	sameKind := curKind == webKind
+	needDirectRestart := errors.Is(preflightErr, ErrHandoverRouterDown) || forceBusy || wasFatalRouterErr
+
+	// For a normal idle cross-engine handover, trigger RequestHandover before
+	// mutating Settings so a race with a newly started turn queues cleanly
+	// without leaving persisted settings diverged from the running router.
+	if !sameKind || wasFallback {
+		if !needDirectRestart {
+			pct, err := sp.RequestHandover(ctx)
+			if err != nil {
+				switch {
+				case !body.Force && errors.Is(err, ErrHandoverRouterBusy):
+					writeQueued()
+					return
+				case errors.Is(err, ErrHandoverRouterDown), body.Force && errors.Is(err, ErrHandoverRouterBusy):
+					needDirectRestart = true
+				default:
+					writeHandoverError(w, err)
+					return
+				}
+			} else {
+				res := sp.applyRouterEngineSwitchWithOptions(webKind, body.Model, body.Effort, body.EffortExplicit, plugin, now)
+				sp.syncResolvedEngineSwitchCards(res, webKind)
+				if err := sp.writeRouterFiles(); err != nil {
+					log.Printf("router files: %v", err)
+				}
+				writeJSON(w, http.StatusAccepted, map[string]any{
+					"ok":       true,
+					"settings": res.settings,
+					"kind":     webKind,
+					"current":  webKind,
+					"switched": true,
+					"mode":     "handover",
+					"pct":      pct,
+				})
+				return
+			}
 		}
 	}
 
-	// ROUTER.md quotes settings; rewrite for the new engine.
+	res := sp.applyRouterEngineSwitchWithOptions(webKind, body.Model, body.Effort, body.EffortExplicit, plugin, now)
+	sp.syncResolvedEngineSwitchCards(res, webKind)
 	if err := sp.writeRouterFiles(); err != nil {
 		log.Printf("router files: %v", err)
 	}
@@ -262,50 +491,125 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 		"kind":     webKind,
 		"current":  webKind,
 	}
-	forceBusy := body.Force && errors.Is(preflightErr, ErrHandoverRouterBusy)
-	sameKind := res.prevKind == webKind
-	if sameKind && !res.wasFallback && !forceBusy {
+	if res.prevKind == webKind && !res.wasFallback && !forceBusy {
 		resp["switched"] = false
 		resp["mode"] = "model"
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 	resp["switched"] = true
-	if errors.Is(preflightErr, ErrHandoverRouterDown) || forceBusy || res.wasQuotaErr || res.wasAuthErr || res.wasRegionErr {
-		// No live router to flush memory from (or caller explicitly forced past
-		// a busy/stuck router, or current router just hit quota exhaustion, CLI
-		// auth failure, or region restriction and cannot run an LLM handover
-		// turn): archive/flush deterministically and relaunch directly with the
-		// persisted new engine.
-		if res.wasQuotaErr {
-			sp.archiveRouterSessionBeforeSwitch(ctx, "Collie · 切换模型前的会话（"+time.Now().Format("01-02 15:04")+"）")
-		}
-		if err := sp.RestartRouter(ctx); err != nil {
-			log.Printf("engine switch restart: %v", err)
-		}
-		resp["mode"] = "restart"
-		writeJSON(w, http.StatusAccepted, resp)
-		return
+	if res.wasQuotaErr {
+		sp.archiveRouterSessionBeforeSwitch(ctx, "Collie · 切换模型前的会话（"+now.Format("01-02 15:04")+"）")
 	}
-	pct, err := sp.RequestHandover(ctx)
-	if err != nil {
-		if body.Force && errors.Is(err, ErrHandoverRouterBusy) {
-			if err := sp.RestartRouter(ctx); err != nil {
-				log.Printf("engine switch restart: %v", err)
-			}
-			resp["mode"] = "restart"
-			writeJSON(w, http.StatusAccepted, resp)
-			return
-		}
-		// A race with a turn starting between preflight and prompt delivery:
-		// the new settings are persisted; surface the guard so the UI can
-		// offer a retry without losing the chosen engine.
-		writeHandoverError(w, err)
-		return
+	if err := sp.RestartRouter(ctx); err != nil {
+		log.Printf("engine switch restart: %v", err)
 	}
-	resp["mode"] = "handover"
-	resp["pct"] = pct
+	resp["mode"] = "restart"
 	writeJSON(w, http.StatusAccepted, resp)
+}
+
+// maybeExecutePendingEngineSwitch drains a queued cross-engine switch on the
+// first safe idle/down window after the active router turn finishes. Returns
+// true when a queued switch was executed (or cleared on fatal error) so the
+// caller skips redundant handover checks on the same tick.
+func (sp *Super) maybeExecutePendingEngineSwitch(ctx context.Context, live map[string]liveAgent, now time.Time) bool {
+	if sp == nil || sp.s == nil {
+		return false
+	}
+	a, alive := live[routerName]
+	sp.mu.Lock()
+	ps := sp.pendingEngineSwitch
+	if ps == nil || sp.handover != nil || sp.dream != nil || sp.isHubUpdatingLocked() ||
+		sp.routerLaunching || sp.routerRetrying || len(sp.routerPendingAck) > 0 || len(sp.routerDelivering) > 0 {
+		sp.mu.Unlock()
+		return false
+	}
+	routerDown := !alive || isRouterDeadStatus(a.Status)
+	routerIdle := alive && (a.Status == "idle" || a.Status == "done")
+	if !routerDown && (!routerIdle || !sp.routerAskedAt.IsZero()) {
+		sp.mu.Unlock()
+		return false
+	}
+	snap := *ps
+	sp.pendingEngineSwitch = nil
+	effPrev := sp.effectiveRouterSettingsLocked()
+	curKind := effPrev.RouterKind
+	wasFallback := sp.routerFallbackLocked() != nil && sp.routerFallbackLocked().Active
+	wasFatalRouterErr := sp.routerErr != nil && (sp.routerErr.Code == "quota" || sp.routerErr.Code == "auth" || sp.routerErr.Code == "region")
+	sp.broadcastSSELocked()
+	sp.mu.Unlock()
+
+	_, webKind, installed := sp.s.isRouterEngineInstalled(snap.Kind)
+	if !installed {
+		log.Printf("queued engine switch aborted: engine %q is not installed", snap.Kind)
+		sp.mu.Lock()
+		sp.addSilentEntryLocked("event", mainThread, "排队的引擎切换已取消："+orStr(snap.Label, snap.Kind)+" 当前未安装", "", "info")
+		sp.changedLocked()
+		sp.mu.Unlock()
+		return true
+	}
+	var plugin *AgentPluginSpec
+	if _, ok := kinds[webKind]; !ok || !slices.Contains(routerEngineWebKinds, webKind) {
+		plugin = sp.s.localStandalonePlugin(webKind)
+	}
+
+	// Already on the target engine (e.g. switched elsewhere while queued).
+	if curKind == webKind && !wasFallback {
+		res := sp.applyRouterEngineSwitchWithOptions(webKind, snap.Model, snap.Effort, snap.EffortExplicit, plugin, now)
+		sp.syncResolvedEngineSwitchCards(res, webKind)
+		if err := sp.writeRouterFiles(); err != nil {
+			log.Printf("router files: %v", err)
+		}
+		return true
+	}
+
+	needDirectRestart := routerDown || wasFatalRouterErr
+	if !needDirectRestart {
+		if _, err := sp.RequestHandover(ctx); err != nil {
+			switch {
+			case errors.Is(err, ErrHandoverRouterBusy):
+				// A new turn raced in between liveAgents and RequestHandover;
+				// re-queue unless a newer user action already replaced it.
+				sp.mu.Lock()
+				if sp.pendingEngineSwitch == nil {
+					cp := snap
+					sp.pendingEngineSwitch = &cp
+					sp.broadcastSSELocked()
+				}
+				sp.mu.Unlock()
+				return true
+			case errors.Is(err, ErrHandoverRouterDown):
+				needDirectRestart = true
+			default:
+				log.Printf("queued engine switch handover failed (%s): %v", webKind, err)
+				sp.mu.Lock()
+				sp.addSilentEntryLocked("event", mainThread, "排队的引擎切换失败（"+orStr(snap.Label, webKind)+"），已恢复原状态："+err.Error(), "", "info")
+				sp.changedLocked()
+				sp.mu.Unlock()
+				return true
+			}
+		} else {
+			res := sp.applyRouterEngineSwitchWithOptions(webKind, snap.Model, snap.Effort, snap.EffortExplicit, plugin, now)
+			sp.syncResolvedEngineSwitchCards(res, webKind)
+			if err := sp.writeRouterFiles(); err != nil {
+				log.Printf("router files: %v", err)
+			}
+			return true
+		}
+	}
+
+	res := sp.applyRouterEngineSwitchWithOptions(webKind, snap.Model, snap.Effort, snap.EffortExplicit, plugin, now)
+	sp.syncResolvedEngineSwitchCards(res, webKind)
+	if err := sp.writeRouterFiles(); err != nil {
+		log.Printf("router files: %v", err)
+	}
+	if res.wasQuotaErr {
+		sp.archiveRouterSessionBeforeSwitch(ctx, "Collie · 切换模型前的会话（"+now.Format("01-02 15:04")+"）")
+	}
+	if err := sp.RestartRouter(ctx); err != nil {
+		log.Printf("queued engine switch restart (%s): %v", webKind, err)
+	}
+	return true
 }
 
 type routerEngineSwitchResult struct {
@@ -331,6 +635,7 @@ func (sp *Super) applyRouterEngineSwitchWithOptions(webKind, rawModel, rawEffort
 	effPrev := sp.effectiveRouterSettingsLocked()
 	curKind := effPrev.RouterKind
 	wasFallback := sp.clearRouterFallbackLocked()
+	sp.pendingEngineSwitch = nil
 	ns := prev // scalar-only mutation below; slices/maps are never touched
 	ns.RouterKind = webKind
 	model := strings.TrimSpace(rawModel)

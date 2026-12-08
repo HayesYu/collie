@@ -161,6 +161,9 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 			ns.WorkerCwd = "~"
 		}
 		routerPrimaryChanged := ns.RouterKind != prev.RouterKind || ns.RouterModel != prev.RouterModel || ns.RouterEffort != prev.RouterEffort
+		if ns.RouterKind != prev.RouterKind {
+			sp.pendingEngineSwitch = nil
+		}
 		if routerPrimaryChanged || body.ClearFallback {
 			sp.clearRouterFallbackLocked()
 			sp.routerErr = nil

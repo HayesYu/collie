@@ -254,6 +254,8 @@ func (sp *Super) isWorkerSpawningLocked(w *Worker) bool {
 type dreamHandover struct {
 	handover                  *handover                // set while the router writes its memory before a fresh session
 	pendingHandoverRetryAfter time.Time                // backoff gate before retrying auto-handover for pending router config
+	pendingEngineSwitch       *pendingEngineSwitch     // queued cross-engine switch waiting for active router turn to finish
+	pendingEngineSwitchSeq    uint64                   // monotonic sequence for queued cross-engine switch instances
 	dream                     *dreamRun                // set while Collie sleeps and a dream session tidies its memory
 	activeDreamPending        bool                     // persisted active_dream marker waiting for restart cleanup
 	dreamRetryAfter           time.Time                // backoff gate before retrying a deferred nightly dream

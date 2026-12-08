@@ -424,6 +424,9 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, q
 }
 
 func (sp *Super) checkHandoverAt(ctx context.Context, live map[string]liveAgent, queued bool, now time.Time) {
+	if sp.maybeExecutePendingEngineSwitch(ctx, live, now) {
+		return
+	}
 	a, alive := live[routerName]
 	sp.mu.Lock()
 	h := sp.handover

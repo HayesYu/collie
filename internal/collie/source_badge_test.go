@@ -2075,8 +2075,24 @@ func TestReplyAutoAttachExternalSourceGuardrails(t *testing.T) {
 		t.Fatalf("worker spawned for external message in same turn should allow auto-attach, got %+v", e.Re)
 	}
 	deliverRouterTurnForTest(spWorker, afterTr.ID)
-	if e, _ := spWorker.ReplyWithSource(mainThread, "Later worker-only turn without --re.", "", nil, false, nil, SourceMeta{}); e.Re != nil {
-		t.Fatalf("worker-only routerTurnTriggers without external chat trigger must not auto-attach: %+v", e.Re)
+	spWorker.mu.Lock()
+	extAutoOnWorkerOnly := spWorker.autoExternalSourceQuoteLocked(time.Now(), "")
+	spWorker.mu.Unlock()
+	if extAutoOnWorkerOnly != nil {
+		t.Fatalf("autoExternalSourceQuoteLocked must not fire on worker-only turn without external chat trigger: %+v", extAutoOnWorkerOnly)
+	}
+	// Single-worker turn for after-w traces its own OriginEntry (extID), whereas
+	// an unrelated worker without OriginEntry never steals extID or its SourceURL.
+	if e, _ := spWorker.ReplyWithSource(mainThread, "Later worker-only turn without --re.", "", nil, false, nil, SourceMeta{}); e.Re == nil || e.Re.Entry != extID {
+		t.Fatalf("worker-only turn for after-w should trace its own OriginEntry %s, got %+v", extID, e.Re)
+	}
+	spWorker.mu.Lock()
+	spWorker.st.Workers["other-w"] = &Worker{Name: "other-w", Label: "后台巡检", Thread: mainThread, CreatedAt: extAt.Add(-time.Minute)}
+	otherTr := spWorker.ingestLocked("worker", mainThread, "other-w", "report from other-w:\ndone", "", "", "other-w")
+	spWorker.mu.Unlock()
+	deliverRouterTurnForTest(spWorker, otherTr.ID)
+	if e, _ := spWorker.ReplyWithSource(mainThread, "Unrelated worker-only turn without --re.", "", nil, false, nil, SourceMeta{}); e.Re == nil || e.Re.Entry != "" || e.Re.SourceURL != "" || e.Re.Worker != "other-w" {
+		t.Fatalf("unrelated worker-only turn must record worker label without stealing extID/SourceURL: %+v", e.Re)
 	}
 
 	spOldWorker, extID, extTrig := newExternalEnv(t)
@@ -2217,9 +2233,11 @@ func TestReplyAutoAttachExternalSourceRaceAndTopicGuards(t *testing.T) {
 		_ = json.Unmarshal(feishuSay.Body.Bytes(), &feishuOut)
 
 		// Router finishes reporting the worker result with --topic and omitted --re.
+		// Provenance traces wk-release's own OriginEntry (webOut.Entry) and must
+		// never steal the concurrently queued external Feishu message.
 		rep, _ := sp.ReplyWithTopic(mainThread, "wk-release 回归全绿，可以合入。", "", nil, false, nil, SourceMeta{}, false, "版本发版回归")
-		if rep.Re != nil {
-			t.Fatalf("worker report unexpectedly stole queued external message as Re: %+v", rep.Re)
+		if rep.Re == nil || rep.Re.Entry != webOut.Entry || rep.Re.SourceURL != "" {
+			t.Fatalf("worker report should trace its own OriginEntry %s without stealing external source: %+v", webOut.Entry, rep.Re)
 		}
 		if rep.SourceURL != "" {
 			t.Fatalf("worker report unexpectedly carried SourceURL %q", rep.SourceURL)

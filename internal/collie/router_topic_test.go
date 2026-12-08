@@ -933,9 +933,11 @@ function runSuite(label, appSrc) {
   assert.ok(!mergeHtml.includes("thread-entry") && !mergeHtml.includes("msg-foot"), label + ": Plan A removes bottom thread-entry bar");
   assert.equal((mergeHtml.match(/class="re"/g) || []).length, 1, label + ": only topic-return m5 renders a top quote bar across continuous/switched runs");
   assert.ok(
-    mergeHtml.includes('<button type="button" class="re" data-open-thread="m1" data-focus-msg="m5" data-goto="m2"') &&
-    mergeHtml.includes('<span class="re-topic">插件误报排查</span><span class="re-snip">看图是规则冲突，正在排查。</span>'),
-    label + ": unquoted topic-return m5 renders Plan A topic quote bar pointing back to m2"
+    mergeHtml.includes('<button type="button" class="re" data-open-thread="m1" data-focus-msg="m5" aria-expanded="false" title="插件误报排查">') &&
+    mergeHtml.includes('<span class="re-topic">插件误报排查</span><span class="re-tail"') &&
+    !mergeHtml.includes('data-focus-msg="m5" data-goto="m2"') &&
+    !mergeHtml.includes('<span class="re-snip">看图是规则冲突，正在排查。</span>'),
+    label + ": unquoted topic-return m5 renders pure topic bar without fabricating a quote to m2"
   );
 
   // ── 2) Vague root message upgrades naturally via later tagged reply + zero-rebuild drawer update ──

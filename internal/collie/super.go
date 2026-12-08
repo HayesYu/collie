@@ -1331,6 +1331,14 @@ func (sp *Super) ReplyWithSource(thread, text, reID string, options []string, ch
 // it is persisted on the reply and auto-backbound to the originating untagged
 // message (from --re or the unique active trigger on thread).
 func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, check bool, files []string, src SourceMeta, noCopyOpen bool, topic string, reversible ...bool) (*Entry, string) {
+	return sp.ReplyWithTopicWorker(thread, text, reID, "", options, check, files, src, noCopyOpen, topic, reversible...)
+}
+
+// ReplyWithTopicWorker posts Collie's message like ReplyWithTopic, additionally
+// accepting an optional worker name when --re is omitted. Provenance resolves
+// strictly in priority order: explicit --re > explicit --worker / single-worker
+// active turn (tracing OriginEntry first, falling back to worker label) > topic.
+func (sp *Super) ReplyWithTopicWorker(thread, text, reID, worker string, options []string, check bool, files []string, src SourceMeta, noCopyOpen bool, topic string, reversible ...bool) (*Entry, string) {
 	isReversible := len(reversible) > 0 && reversible[0]
 	text = strings.TrimSpace(text)
 	if thread == "" {
@@ -1347,8 +1355,26 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 	now := time.Now()
 	limit := sp.st.Settings.ReplyChars
 	re, effReID, reWarn := sp.resolveReplyQuoteLocked(reID, tp)
-	if re == nil && strings.TrimSpace(reID) == "" && sm.URL == "" && normalizeThreadID(thread) == mainThread {
-		re = sp.autoExternalSourceQuoteLocked(now, tp)
+	var workerWarn, resolvedWorker string
+	if re == nil && strings.TrimSpace(reID) == "" {
+		if wn := strings.TrimSpace(worker); wn != "" {
+			re, workerWarn = sp.workerProvenanceQuoteLocked(wn, tp, true)
+			if re != nil {
+				resolvedWorker = wn
+			}
+		} else {
+			if sm.URL == "" && normalizeThreadID(thread) == mainThread {
+				re = sp.autoExternalSourceQuoteLocked(now, tp)
+			}
+			if re == nil {
+				if wn := sp.singleTurnWorkerLocked(thread, tp); wn != "" {
+					re, _ = sp.workerProvenanceQuoteLocked(wn, tp, false)
+					if re != nil {
+						resolvedWorker = wn
+					}
+				}
+			}
+		}
 	}
 	originChain := sp.originEntryChainLocked(re, effReID)
 	reFromFeishu := false
@@ -1451,6 +1477,9 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 		}
 	}
 	effectiveWorkerLabel := sp.effectiveEntryWorkerLabelLocked(e)
+	if effectiveWorkerLabel == "" && resolvedWorker != "" {
+		effectiveWorkerLabel = sp.readableWorkerLabelLocked(resolvedWorker)
+	}
 	if effectiveWorkerLabel == "" {
 		if tid := strings.TrimPrefix(strings.TrimSpace(effReID), "#"); tid != "" {
 			if trig := sp.findTriggerLocked(tid); trig != nil && trig.Source == "worker" {
@@ -1539,6 +1568,8 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 	var warn string
 	if reWarn != "" {
 		warn = reWarn
+	} else if workerWarn != "" {
+		warn = workerWarn
 	} else if strings.TrimSpace(reID) != "" && re == nil {
 		warn = "--re " + reID + " is not an event or message I know; the reply went out without it"
 	}

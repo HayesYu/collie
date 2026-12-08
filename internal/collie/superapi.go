@@ -423,11 +423,12 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 		}
 		v.Entries = append(v.Entries, cloneEntry(e))
 	}
-	v.Pending = sp.pendingLocked(now)
+	var entryIdx superEntryIndex
+	v.Pending, entryIdx = sp.pendingWithIndexLocked(now)
 	if v.Pending == nil {
 		v.Pending = []PendingItem{}
 	}
-	v.Pinned = sp.pinnedLocked()
+	v.Pinned = sp.pinnedWithIndexLocked(entryIdx.byID)
 	if v.Pinned == nil {
 		v.Pinned = []PinnedItem{}
 	}
@@ -521,7 +522,7 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 	v.PendingUpdate = sp.pendingUpdateViewLocked()
 	v.UpdateError = sp.lastUpdateErrorViewLocked(now)
 	if start > 0 {
-		v.Topics = sp.superTopicsLocked(now, start, v.Pending, processingEntries)
+		v.Topics = sp.superTopicsWithIndexLocked(now, start, v.Pending, processingEntries, entryIdx)
 	}
 	sp.mu.Unlock()
 	v.TasksSig = memoryTasksDirSig(sp.memDir())

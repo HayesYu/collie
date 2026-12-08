@@ -1,6 +1,9 @@
 package collie
 
 import (
+	"encoding/binary"
+	"hash/maphash"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -911,17 +914,297 @@ func topicEntrySummaryText(e *Entry, maxRunes int) string {
 	return clip(pendingSummary(txt, nil), maxRunes)
 }
 
+var superTopicsHashSeed = maphash.MakeSeed()
+
+// superTopicsCacheKey captures a verifiable fingerprint of every non-clock input
+// read by superTopicsLocked so the cached snapshot never needs scattered
+// invalidation hooks across mutation sites.
+type superTopicsCacheKey struct {
+	cutStart        int
+	entriesLen      int
+	firstEntryID    string
+	lastEntryID     string
+	entriesDigest   uint64
+	workersLen      int
+	workersSum      uint64
+	workersXor      uint64
+	pendingLen      int
+	pendingDigest   uint64
+	processingCount int
+	processingSum   uint64
+	processingXor   uint64
+}
+
+// superTopicsCache stores the latest immutable []SuperTopicView computed under
+// Super.mu along with the exact 24h active-window bounds [validAfter, validUntil]
+// within which advancing or rewinding now cannot change any topic's inclusion.
+type superTopicsCache struct {
+	valid         bool
+	key           superTopicsCacheKey
+	hasValidAfter bool
+	validAfter    time.Time // exclusive lower bound: !now.After(validAfter) invalidates
+	hasValidUntil bool
+	validUntil    time.Time // inclusive upper bound: now.After(validUntil) invalidates
+	views         []SuperTopicView
+	builds        uint64
+}
+
+func (c *superTopicsCache) matches(key superTopicsCacheKey, now time.Time) bool {
+	if !c.valid || c.key != key {
+		return false
+	}
+	if c.hasValidUntil && now.After(c.validUntil) {
+		return false
+	}
+	if c.hasValidAfter && !now.After(c.validAfter) {
+		return false
+	}
+	return true
+}
+
+func mixHash64(x uint64) uint64 {
+	x += 0x9e3779b97f4a7c15
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	return x ^ (x >> 31)
+}
+
+func (sp *Super) superTopicsCacheKeyLocked(cutStart int, pending []PendingItem, processingEntries map[string]bool) superTopicsCacheKey {
+	es := sp.st.Entries
+	key := superTopicsCacheKey{
+		cutStart:   cutStart,
+		entriesLen: len(es),
+	}
+	if len(es) > 0 {
+		if first := es[0]; first != nil {
+			key.firstEntryID = first.ID
+		}
+		if last := es[len(es)-1]; last != nil {
+			key.lastEntryID = last.ID
+		}
+	}
+
+	var h maphash.Hash
+	h.SetSeed(superTopicsHashSeed)
+
+	// 1. Entries fingerprint in slice order covering every field read by superTopicsLocked.
+	//    Common Role ("user"|"collie"|"event") and Thread (""|"chat:main") values are packed
+	//    into the header byte so every entry takes minimal Write calls while remaining injective.
+	var ehdr [33]byte
+	var rhdr [16]byte
+	for _, e := range es {
+		if e == nil {
+			_ = h.WriteByte(0)
+			continue
+		}
+		flags := byte(0x80)
+		if e.InPlace {
+			flags |= 1
+		}
+		var sec uint64
+		var nsec uint32
+		var tzOff uint32
+		if !e.At.IsZero() {
+			flags |= 2
+			sec = uint64(e.At.Unix())
+			nsec = uint32(e.At.Nanosecond())
+			if e.At.Location() != time.UTC {
+				_, off := e.At.Zone()
+				tzOff = uint32(int32(off))
+			}
+		}
+		if e.Re != nil {
+			flags |= 4
+		}
+		roleCode := byte(0)
+		switch e.Role {
+		case "user":
+			roleCode = 1
+		case "collie":
+			roleCode = 2
+		case "event":
+			roleCode = 3
+		}
+		flags |= roleCode << 3
+		threadCode := byte(0)
+		switch e.Thread {
+		case "":
+			threadCode = 1
+		case mainThread:
+			threadCode = 2
+		}
+		flags |= threadCode << 5
+
+		ehdr[0] = flags
+		binary.LittleEndian.PutUint64(ehdr[1:9], sec)
+		binary.LittleEndian.PutUint32(ehdr[9:13], nsec)
+		binary.LittleEndian.PutUint32(ehdr[13:17], tzOff)
+		binary.LittleEndian.PutUint32(ehdr[17:21], uint32(len(e.ID)))
+		binary.LittleEndian.PutUint32(ehdr[21:25], uint32(len(e.Topic)))
+		binary.LittleEndian.PutUint32(ehdr[25:29], uint32(len(e.Ref)))
+		binary.LittleEndian.PutUint32(ehdr[29:33], uint32(len(e.Text)))
+		_, _ = h.Write(ehdr[:])
+		if e.ID != "" {
+			_, _ = h.WriteString(e.ID)
+		}
+		if roleCode == 0 {
+			var lb [4]byte
+			binary.LittleEndian.PutUint32(lb[:], uint32(len(e.Role)))
+			_, _ = h.Write(lb[:])
+			if e.Role != "" {
+				_, _ = h.WriteString(e.Role)
+			}
+		}
+		if threadCode == 0 {
+			var lb [4]byte
+			binary.LittleEndian.PutUint32(lb[:], uint32(len(e.Thread)))
+			_, _ = h.Write(lb[:])
+			_, _ = h.WriteString(e.Thread)
+		}
+		if e.Topic != "" {
+			_, _ = h.WriteString(e.Topic)
+		}
+		if e.Ref != "" {
+			_, _ = h.WriteString(e.Ref)
+		}
+		if e.Text != "" {
+			_, _ = h.WriteString(e.Text)
+		}
+		if e.Re != nil {
+			binary.LittleEndian.PutUint32(rhdr[0:4], uint32(len(e.Re.Entry)))
+			binary.LittleEndian.PutUint32(rhdr[4:8], uint32(len(e.Re.Worker)))
+			binary.LittleEndian.PutUint32(rhdr[8:12], uint32(len(e.Re.Who)))
+			binary.LittleEndian.PutUint32(rhdr[12:16], uint32(len(e.Re.Text)))
+			_, _ = h.Write(rhdr[:])
+			if e.Re.Entry != "" {
+				_, _ = h.WriteString(e.Re.Entry)
+			}
+			if e.Re.Worker != "" {
+				_, _ = h.WriteString(e.Re.Worker)
+			}
+			if e.Re.Who != "" {
+				_, _ = h.WriteString(e.Re.Who)
+			}
+			if e.Re.Text != "" {
+				_, _ = h.WriteString(e.Re.Text)
+			}
+		}
+	}
+	key.entriesDigest = h.Sum64()
+
+	// 2. Workers fingerprint (order-independent commutative digest over map entries).
+	var whdr [29]byte
+	for name, w := range sp.st.Workers {
+		if w == nil {
+			continue
+		}
+		key.workersLen++
+		h.Reset()
+		var flags byte
+		if w.Ended {
+			flags |= 1
+		}
+		var sec uint64
+		var nsec uint32
+		if !w.CreatedAt.IsZero() {
+			flags |= 2
+			sec = uint64(w.CreatedAt.Unix())
+			nsec = uint32(w.CreatedAt.Nanosecond())
+		}
+		whdr[0] = flags
+		binary.LittleEndian.PutUint64(whdr[1:9], sec)
+		binary.LittleEndian.PutUint32(whdr[9:13], nsec)
+		binary.LittleEndian.PutUint32(whdr[13:17], uint32(len(name)))
+		binary.LittleEndian.PutUint32(whdr[17:21], uint32(len(w.Status)))
+		binary.LittleEndian.PutUint32(whdr[21:25], uint32(len(w.Topic)))
+		binary.LittleEndian.PutUint32(whdr[25:29], uint32(len(w.OriginEntry)))
+		_, _ = h.Write(whdr[:])
+		if name != "" {
+			_, _ = h.WriteString(name)
+		}
+		if w.Status != "" {
+			_, _ = h.WriteString(w.Status)
+		}
+		if w.Topic != "" {
+			_, _ = h.WriteString(w.Topic)
+		}
+		if w.OriginEntry != "" {
+			_, _ = h.WriteString(w.OriginEntry)
+		}
+		wh := h.Sum64()
+		key.workersSum += wh
+		key.workersXor ^= mixHash64(wh)
+	}
+
+	// 3. Pending items fingerprint covering every PendingItem field inspected below.
+	if len(pending) > 0 {
+		h.Reset()
+		var phdr [9]byte
+		for _, p := range pending {
+			if p.ID == "" {
+				continue
+			}
+			key.pendingLen++
+			var flags byte
+			if len(p.Options) > 0 {
+				flags |= 1
+			}
+			if p.Check {
+				flags |= 2
+			}
+			phdr[0] = flags
+			binary.LittleEndian.PutUint32(phdr[1:5], uint32(len(p.ID)))
+			binary.LittleEndian.PutUint32(phdr[5:9], uint32(len(p.Kind)))
+			_, _ = h.Write(phdr[:])
+			_, _ = h.WriteString(p.ID)
+			if p.Kind != "" {
+				_, _ = h.WriteString(p.Kind)
+			}
+		}
+		if key.pendingLen > 0 {
+			key.pendingDigest = h.Sum64()
+		}
+	}
+
+	// 4. Processing entries fingerprint (order-independent over active IDs).
+	for eid, active := range processingEntries {
+		if !active || eid == "" {
+			continue
+		}
+		key.processingCount++
+		ph := maphash.String(superTopicsHashSeed, eid)
+		key.processingSum += ph
+		key.processingXor ^= mixHash64(ph)
+	}
+
+	return key
+}
+
 // superTopicsLocked summarizes recent chat:main topics from sp.st.Entries that
 // have at least one message before cutStart (wholly off-window or split across
 // the window boundary). Caller holds sp.mu. Output is deterministically sorted
 // so SSE JSON diffing never produces spurious updates.
 func (sp *Super) superTopicsLocked(now time.Time, cutStart int, pending []PendingItem, processingEntries map[string]bool) []SuperTopicView {
+	return sp.superTopicsWithIndexLocked(now, cutStart, pending, processingEntries, superEntryIndex{})
+}
+
+func (sp *Super) superTopicsWithIndexLocked(now time.Time, cutStart int, pending []PendingItem, processingEntries map[string]bool, idx superEntryIndex) []SuperTopicView {
 	if sp == nil || sp.st == nil || cutStart <= 0 || cutStart >= len(sp.st.Entries) {
 		return nil
 	}
+	cacheKey := sp.superTopicsCacheKeyLocked(cutStart, pending, processingEntries)
+	if sp.topicsCache.matches(cacheKey, now) {
+		return sp.topicsCache.views
+	}
+
 	es := sp.st.Entries
-	byID := make(map[string]*Entry, len(es))
-	idxByID := make(map[string]int, len(es))
+	byID := idx.byID
+	idxByID := idx.idxByID
+	needIndex := byID == nil || idxByID == nil
+	if needIndex {
+		byID = make(map[string]*Entry, len(es))
+		idxByID = make(map[string]int, len(es))
+	}
 	knownWorkers := map[string]bool{}
 	addKnownWorker := func(raw string) {
 		name := strings.TrimSpace(raw)
@@ -984,8 +1267,10 @@ func (sp *Super) superTopicsLocked(now time.Time, cutStart int, pending []Pendin
 		if e == nil || e.ID == "" {
 			continue
 		}
-		byID[e.ID] = e
-		idxByID[e.ID] = i
+		if needIndex {
+			byID[e.ID] = e
+			idxByID[e.ID] = i
+		}
 		if e.Role == "event" {
 			addKnownWorker(e.Ref)
 			if e.Re != nil && e.Re.Entry != "" {
@@ -1363,6 +1648,12 @@ func (sp *Super) superTopicsLocked(now time.Time, cutStart int, pending []Pendin
 		latestNum int64
 	}
 	var out []scoredTopic
+	var (
+		hasValidAfter bool
+		validAfter    time.Time
+		hasValidUntil bool
+		validUntil    time.Time
+	)
 
 	for _, g := range finalGroups {
 		if len(g.list) == 0 {
@@ -1453,12 +1744,27 @@ func (sp *Super) superTopicsLocked(now time.Time, cutStart int, pending []Pendin
 		}
 		isRecent24h := !latest.At.IsZero() && now.Sub(latest.At) <= superTopicsWindow24
 		isInOld200 := latestIdx >= old200Floor
+		// Match frontend filter: keep >=3 msg, pending, active worker, active router turn,
+		// explicit topic, or recent Collie replies that may still carry an unread dot.
+		passesShapeFilter := !(totalCount < 3 && len(pendingIDs) == 0 && !hasActiveWorker && !hasRouterBusy && g.topic == "" && latest.Role != "collie")
+		if passesShapeFilter && len(pendingIDs) == 0 && !hasActiveWorker && !hasRouterBusy && !isInOld200 && !latest.At.IsZero() {
+			cutoff := latest.At.Add(superTopicsWindow24)
+			if isRecent24h {
+				if !hasValidUntil || cutoff.Before(validUntil) {
+					validUntil = cutoff
+					hasValidUntil = true
+				}
+			} else {
+				if !hasValidAfter || cutoff.After(validAfter) {
+					validAfter = cutoff
+					hasValidAfter = true
+				}
+			}
+		}
 		if len(pendingIDs) == 0 && !hasActiveWorker && !hasRouterBusy && !isRecent24h && !isInOld200 {
 			continue
 		}
-		// Match frontend filter: keep >=3 msg, pending, active worker, active router turn,
-		// explicit topic, or recent Collie replies that may still carry an unread dot.
-		if totalCount < 3 && len(pendingIDs) == 0 && !hasActiveWorker && !hasRouterBusy && g.topic == "" && latest.Role != "collie" {
+		if !passesShapeFilter {
 			continue
 		}
 
@@ -1498,9 +1804,9 @@ func (sp *Super) superTopicsLocked(now time.Time, cutStart int, pending []Pendin
 				Preview:     preview,
 				TotalCount:  totalCount,
 				ReplyCount:  max(0, totalCount-1),
-				PendingIDs:  pendingIDs,
+				PendingIDs:  slices.Clip(pendingIDs),
 				PendingKind: pendingKind,
-				Workers:     workers,
+				Workers:     slices.Clip(workers),
 				HasInPlace:  hasInPlace,
 				RouterBusy:  hasRouterBusy,
 			},
@@ -1511,6 +1817,16 @@ func (sp *Super) superTopicsLocked(now time.Time, cutStart int, pending []Pendin
 	}
 
 	if len(out) == 0 {
+		sp.topicsCache = superTopicsCache{
+			valid:         true,
+			key:           cacheKey,
+			hasValidAfter: hasValidAfter,
+			validAfter:    validAfter,
+			hasValidUntil: hasValidUntil,
+			validUntil:    validUntil,
+			views:         nil,
+			builds:        sp.topicsCache.builds + 1,
+		}
 		return nil
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -1531,6 +1847,16 @@ func (sp *Super) superTopicsLocked(now time.Time, cutStart int, pending []Pendin
 	res := make([]SuperTopicView, len(out))
 	for i := range out {
 		res[i] = out[i].view
+	}
+	sp.topicsCache = superTopicsCache{
+		valid:         true,
+		key:           cacheKey,
+		hasValidAfter: hasValidAfter,
+		validAfter:    validAfter,
+		hasValidUntil: hasValidUntil,
+		validUntil:    validUntil,
+		views:         res,
+		builds:        sp.topicsCache.builds + 1,
 	}
 	return res
 }

@@ -537,13 +537,19 @@ func (sp *Super) Later(id string, on bool) error {
 }
 
 func (sp *Super) pinnedLocked() []PinnedItem {
+	return sp.pinnedWithIndexLocked(nil)
+}
+
+func (sp *Super) pinnedWithIndexLocked(byID map[string]*Entry) []PinnedItem {
 	if len(sp.st.Pinned) == 0 {
 		return []PinnedItem{}
 	}
-	byID := make(map[string]*Entry, len(sp.st.Entries))
-	for _, x := range sp.st.Entries {
-		if x != nil && x.ID != "" {
-			byID[x.ID] = x
+	if byID == nil {
+		byID = make(map[string]*Entry, len(sp.st.Entries))
+		for _, x := range sp.st.Entries {
+			if x != nil && x.ID != "" {
+				byID[x.ID] = x
+			}
 		}
 	}
 	out := make([]PinnedItem, 0, len(sp.st.Pinned))
@@ -844,6 +850,13 @@ func inReplyChain(startID, targetID string, parentOf map[string]string) bool {
 // pendingLocked computes unanswered --opt and --check Collie messages in chat:main.
 func (sp *Super) pendingLocked(now time.Time) []PendingItem {
 	return sp.pendingForThreadLocked(mainThread, now)
+}
+
+// pendingWithIndexLocked returns pendingLocked's items along with the in-memory
+// entry lookup maps it already constructed, so snapshot assembly can reuse them
+// in pinnedWithIndexLocked and superTopicsWithIndexLocked without rebuilding.
+func (sp *Super) pendingWithIndexLocked(now time.Time) ([]PendingItem, superEntryIndex) {
+	return sp.pendingForThreadWithIndexLocked(mainThread, now, pendingMaxAge)
 }
 
 var (

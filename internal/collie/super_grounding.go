@@ -384,29 +384,55 @@ func (sp *Super) resolveWorkerGroundingSourcesLocked(e *Entry, thread, effReID, 
 	if e != nil && e.Re != nil && strings.TrimSpace(e.Re.Worker) != "" {
 		addWorker(e.Re.Worker)
 	}
-	// A --re naming a non-worker trigger delivered in this Router turn (chat,
-	// timer, routine, webhook or peer) or the human/collie entry a current-turn
-	// chat trigger points at means the reply is answering that turn's own
-	// question, so it must never be covered by an unrelated worker. A --re to an
-	// earlier human/collie message is only topic context and still resolves to
-	// the turn's own workers below.
-	explicitTurnNonWorker := false
+	// Inspect any explicit --re target (trigger or entry) and any resolved
+	// e.Re.Entry (auto external source quote or resent chat trigger):
+	//   - Worker / watchdog targets attribute directly to that worker.
+	//   - A non-worker trigger in this turn (routerTurnTriggers or mid-flight
+	//     routerDelivering) or a current-turn chat entry (direct or linked via
+	//     quote chain) means the reply is answering this turn's own non-worker
+	//     prompt, so it must never borrow an unrelated worker.
+	//   - An earlier historical non-worker target (user/collie entry or earlier
+	//     chat/timer/routine trigger) only serves as topic/origin context when it
+	//     does not conflict with the reply topic or the turn's workers; the
+	//     allWorkers fallback is disabled on this path so cross-topic memory
+	//     replies are never mislabelled as from_task.
+	var (
+		explicitTurnNonWorker bool
+		historicalRe          bool
+		reRefEntry            *Entry
+		reTopic               string
+		checkEntryID          string
+	)
 	if tid := strings.TrimPrefix(strings.TrimSpace(effReID), "#"); tid != "" {
 		if trig := sp.findTriggerLocked(tid); trig != nil {
 			if trig.Source == "worker" {
 				addWorker(firstNonEmpty(trig.Ref, trig.From))
 			} else if trig.Source == "system" && trig.From == "watchdog" {
 				addWorker(trig.Ref)
-			} else if slices.Contains(sp.routerTurnTriggers, trig.ID) {
+			} else if sp.isCurrentTurnTriggerLocked(trig.ID) {
 				explicitTurnNonWorker = true
+			} else {
+				historicalRe = true
+				var eid string
+				if trig.Source == "chat" {
+					eid = chatTriggerEntryID(trig)
+					checkEntryID = eid
+				} else {
+					eid = strings.TrimSpace(trig.Entry)
+				}
+				if eid != "" {
+					reRefEntry = sp.findEntryLocked(eid)
+				}
+				reTopic = firstNonEmpty(sp.effectiveEntryTopicDisplayLocked(reRefEntry), cleanTopic(trig.Topic))
 			}
 		} else if ref := sp.findEntryLocked(tid); ref != nil {
 			if ref.Role == "event" && isWorkerEntryRef(ref.Ref) && ref.Tone != "spawn" {
 				addWorker(ref.Ref)
 			} else if ref.Role == "user" || ref.Role == "collie" {
-				if sp.isCurrentTurnChatEntryLocked(ref.ID) {
-					explicitTurnNonWorker = true
-				}
+				historicalRe = true
+				reRefEntry = ref
+				checkEntryID = ref.ID
+				reTopic = sp.effectiveEntryTopicDisplayLocked(ref)
 			}
 		}
 	}
@@ -416,47 +442,130 @@ func (sp *Super) resolveWorkerGroundingSourcesLocked(e *Entry, thread, effReID, 
 	if explicitTurnNonWorker {
 		return nil
 	}
-	if e != nil && e.Re != nil && strings.TrimSpace(e.Re.Entry) != "" {
-		if ref := sp.findEntryLocked(strings.TrimSpace(e.Re.Entry)); ref != nil && (ref.Role == "user" || ref.Role == "collie") {
-			if sp.isCurrentTurnChatEntryLocked(ref.ID) {
-				return nil
+
+	// Unified check for resolved e.Re.Entry (covers explicit --re entry,
+	// older chat triggers whose entry was resent in this turn, and auto
+	// external source quotes where effReID is empty).
+	if reRefEntry == nil && e != nil && e.Re != nil {
+		if eid := strings.TrimSpace(e.Re.Entry); eid != "" {
+			if ref := sp.findEntryLocked(eid); ref != nil && (ref.Role == "user" || ref.Role == "collie") {
+				reRefEntry = ref
+				if checkEntryID == "" {
+					checkEntryID = ref.ID
+				}
+				if reTopic == "" {
+					reTopic = sp.effectiveEntryTopicDisplayLocked(ref)
+				}
+				historicalRe = true
 			}
 		}
 	}
+	if checkEntryID == "" && reRefEntry != nil && (reRefEntry.Role == "user" || reRefEntry.Role == "collie") {
+		checkEntryID = reRefEntry.ID
+	}
+	if checkEntryID != "" && sp.isCurrentTurnChatEntryLocked(checkEntryID) {
+		return nil
+	}
+
+	if historicalRe {
+		if topicsConflict(reTopic, topic) {
+			return nil
+		}
+		effTopic := firstNonEmpty(cleanTopic(topic), reTopic)
+		var candidates []string
+		if wn := sp.singleTurnWorkerLocked(thread, effTopic); wn != "" {
+			candidates = []string{wn}
+		} else {
+			candidates = sp.pureTurnWorkersLocked(thread, effTopic, false)
+		}
+		for _, wn := range candidates {
+			if sp.workerMatchesHistoricalReLocked(wn, reRefEntry, effTopic) {
+				addWorker(wn)
+			}
+		}
+		return out
+	}
+
 	if wn := sp.singleTurnWorkerLocked(thread, topic); wn != "" {
 		addWorker(wn)
 		return out
 	}
 	// Resolve batch worker triggers (pure worker turn or exact-topic match in mixed turn).
-	for _, wn := range sp.pureTurnWorkersLocked(thread, topic) {
+	for _, wn := range sp.pureTurnWorkersLocked(thread, topic, true) {
 		addWorker(wn)
 	}
 	return out
 }
 
-// isCurrentTurnChatEntryLocked reports whether entryID names the human/collie
-// message a chat trigger in the Router's active turn references (via Ref or
-// Entry). A reply quoting such an entry is answering that turn's own question,
-// whereas an entry not referenced by any current-turn chat trigger is earlier
-// history used only for topic backbinding.
+// isCurrentTurnTriggerLocked reports whether trigID belongs to the Router's
+// active turn (either already recorded in routerTurnTriggers or currently
+// mid-flight in routerDelivering).
+func (sp *Super) isCurrentTurnTriggerLocked(trigID string) bool {
+	if sp == nil {
+		return false
+	}
+	trigID = strings.TrimSpace(trigID)
+	if trigID == "" {
+		return false
+	}
+	return slices.Contains(sp.routerTurnTriggers, trigID) || sp.routerDelivering[trigID]
+}
+
+// isCurrentTurnChatEntryLocked reports whether entryID names (or is linked in
+// the quote chain of) a human/collie message referenced by any chat trigger in
+// the Router's active turn, including triggers mid-flight in routerDelivering.
 func (sp *Super) isCurrentTurnChatEntryLocked(entryID string) bool {
+	if sp == nil || sp.st == nil {
+		return false
+	}
 	entryID = strings.TrimSpace(entryID)
 	if entryID == "" {
 		return false
 	}
-	for _, tid := range sp.routerTurnTriggers {
+	matchesChatTrig := func(tid string) bool {
 		t := sp.findTriggerLocked(tid)
-		if t == nil || t.Source != "chat" {
-			continue
+		if t == nil || t.Source != "chat" || t.Status == "ignored" {
+			return false
 		}
-		if strings.TrimSpace(t.Ref) == entryID || strings.TrimSpace(t.Entry) == entryID {
+		eid := chatTriggerEntryID(t)
+		return eid != "" && sp.isLinkedToEntryLocked(eid, entryID)
+	}
+	for _, tid := range sp.routerTurnTriggers {
+		if matchesChatTrig(tid) {
+			return true
+		}
+	}
+	for tid, delivering := range sp.routerDelivering {
+		if delivering && matchesChatTrig(tid) {
 			return true
 		}
 	}
 	return false
 }
 
-func (sp *Super) pureTurnWorkersLocked(thread, replyTopic string) []string {
+// workerMatchesHistoricalReLocked verifies that a candidate turn worker is
+// compatible with a historical --re target: either its OriginEntry links back
+// to refEntry via isLinkedToEntryLocked, or its topic does not conflict with
+// targetTopic.
+func (sp *Super) workerMatchesHistoricalReLocked(workerName string, refEntry *Entry, targetTopic string) bool {
+	if sp == nil || sp.st == nil {
+		return false
+	}
+	workerName = strings.TrimSpace(workerName)
+	if workerName == "" {
+		return false
+	}
+	if refEntry != nil && refEntry.ID != "" {
+		if w := sp.st.Workers[workerName]; w != nil {
+			if orig := strings.TrimSpace(w.OriginEntry); orig != "" && sp.isLinkedToEntryLocked(orig, refEntry.ID) {
+				return true
+			}
+		}
+	}
+	return !topicsConflict(sp.workerTopicLocked(workerName), targetTopic)
+}
+
+func (sp *Super) pureTurnWorkersLocked(thread, replyTopic string, allowAllFallback bool) []string {
 	if sp == nil || sp.st == nil || len(sp.routerTurnTriggers) == 0 {
 		return nil
 	}
@@ -533,14 +642,19 @@ func (sp *Super) pureTurnWorkersLocked(thread, replyTopic string) []string {
 		// Pure worker/watchdog turn: prefer topic-matching workers (skipping
 		// unrelated sibling topics rather than vetoing the whole batch). If the
 		// Router normalized/rewrote --topic so no literal topic matched, still
-		// attribute to this turn's workers rather than misclassifying as memory.
+		// attribute to this turn's workers unless allowAllFallback is disabled
+		// (historical --re paths disable this fallback so cross-topic memory
+		// replies are never mislabelled as from_task).
 		if len(exactTopicWorkers) > 0 {
 			return exactTopicWorkers
 		}
 		if len(compatibleWorkers) > 0 {
 			return compatibleWorkers
 		}
-		return allWorkers
+		if allowAllFallback {
+			return allWorkers
+		}
+		return nil
 	}
 	// Mixed turn (contains human chat / timer / webhook triggers): stay strict
 	// and only attribute to exact topic-matching workers when no non-worker

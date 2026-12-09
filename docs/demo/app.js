@@ -49171,13 +49171,61 @@
   const CJK = /[　-鿿＀-￯]/;
   const BLOCK_ART_ONLY_RE = /^[\s.*░▒▓█▀▄\u2580-\u259F╔╗╚╝═║╭╮╰╯┌┐└┘─━│┃]+$/;
   const BLOCK_ART_GLYPH_RE = /[░▒▓█▀▄\u2580-\u259F╔╗╚╝]|(?:[.*]\s*){4,}/;
+  const DIALOG_TAB_LINE_RE = /^\s*(?:(?:←\s*)?[☐☒]\s|←\s*✔\s|✔\s+Submit(?:\s|$)|✔\s+.*[☐☒✔]\s)/;
+  const DIALOG_TOOL_LEAD_RE = /^\s*[●⏺]\s+(?:[A-Z][A-Za-z0-9 _.-]{0,40}\(|(?:Stop\s+Task|Monitor|Read|Explored|Edited|Wrote|Created|Deleted|Ran|Searched|Listed|Updated|Called|Fetched|Checked|Bash|Task|Agent|Skill|Grep|Glob|Edit|Write|WebFetch|WebSearch|NotebookEdit|TodoWrite|Subagent)\b)/;
+  const DIALOG_TOOL_SUMMARY_RE = /^\s*(?:[●⏺•]\s+)?(?:Read|Explored|Edited|Wrote|Created|Deleted|Ran|Searched|Listed|Updated|Checked|Fetched)\s+\d+\s+(?:files?|commands?|matches?|patterns?|lines?|tools?|tasks?|searches?)\b/i;
+  const DIALOG_TOOL_EXPAND_RE = /\(ctrl\+o\s+to\s+expand\)\s*$/i;
+  const DIALOG_TOOL_RESULT_RE = /^\s*⎿/;
+  const DIALOG_TOOL_GLYPH_RE = /^\s*[●⏺⎿]\s/;
   function isBlockArtLine(l) {
     const t = String(l || "").trim();
     return !!t && BLOCK_ART_ONLY_RE.test(t) && BLOCK_ART_GLYPH_RE.test(t);
   }
+  function isDialogToolOutputLine(l) {
+    return DIALOG_TOOL_RESULT_RE.test(l) || DIALOG_TOOL_LEAD_RE.test(l) || DIALOG_TOOL_SUMMARY_RE.test(l) || DIALOG_TOOL_EXPAND_RE.test(l);
+  }
+  function isDialogToolOutputBlock(b) {
+    const t = String(b?.text || "").trim();
+    if (!t) return false;
+    return DIALOG_TOOL_GLYPH_RE.test(t) || isDialogToolOutputLine(t);
+  }
   function readDialog(text) {
-    const raw = (text || "").split("\n").map((l) => (isBlockArtLine(l) ? "" : l));
+    let raw = (text || "").split("\n").map((l) => (isBlockArtLine(l) ? "" : l));
     const ind = (l) => l.match(/^ */)[0].length;
+    // If Claude's AskUserQuestion tab bar ("☐ Scope  ✔ Submit") is present,
+    // drop everything above it before computing base indentation and title so
+    // column-0 prior tool output never forces indented dialog prose into code
+    // blocks or hijacks the card headline.
+    let tabIdx = -1;
+    for (let i = raw.length - 1; i >= 0; i--) {
+      if (DIALOG_TAB_LINE_RE.test(raw[i])) {
+        tabIdx = i;
+        break;
+      }
+    }
+    if (tabIdx >= 0) {
+      raw = raw.slice(tabIdx + 1).some((l) => l.trim()) ? raw.slice(tabIdx + 1) : raw.slice(tabIdx);
+    } else {
+      let lastTool = -1;
+      for (let i = raw.length - 1; i >= 0; i--) {
+        if (isDialogToolOutputLine(raw[i])) {
+          lastTool = i;
+          break;
+        }
+      }
+      if (lastTool >= 0) {
+        let cut = lastTool + 1;
+        if (DIALOG_TOOL_RESULT_RE.test(raw[lastTool])) {
+          const resInd = ind(raw[lastTool]);
+          while (cut < raw.length && raw[cut].trim() && !/[?？]\s*$/.test(raw[cut]) && ind(raw[cut]) > resInd && raw.slice(cut + 1).some((l) => l.trim())) {
+            cut++;
+          }
+        }
+        if (raw.slice(cut).some((l) => l.trim())) {
+          raw = raw.slice(cut);
+        }
+      }
+    }
     const filled = raw.filter((l) => l.trim());
     const base = filled.length ? Math.min(...filled.map(ind)) : 0;
     const paras = [];
@@ -49218,7 +49266,7 @@
     // The question is the last sentence ending in "?"; it becomes the title.
     for (let i = blocks.length - 1; i >= 0; i--) {
       const b = blocks[i];
-      if (b.code) continue;
+      if (b.code || isDialogToolOutputBlock(b)) continue;
       const ms = [...b.text.matchAll(/[^.!?。！？]*[?？]/g)];
       if (!ms.length) continue;
       const m = ms[ms.length - 1];
@@ -49229,7 +49277,13 @@
       const q = m[0].trim().replace(/^[^:：?？]{1,24}[:：]\s*(?=\S)/, "");
       return { q, blocks: out };
     }
-    const last = blocks.map((b) => !b.code).lastIndexOf(true);
+    let last = -1;
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      if (!blocks[i].code && !isDialogToolOutputBlock(blocks[i])) {
+        last = i;
+        break;
+      }
+    }
     if (last < 0) return { q: tx("collie.askContinue", "要继续吗？"), blocks };
     return { q: blocks[last].text, blocks: blocks.filter((_, k) => k !== last) };
   }

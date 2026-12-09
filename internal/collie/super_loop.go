@@ -1208,10 +1208,7 @@ func (sp *Super) processBlockedTickPanes(ctx context.Context, live map[string]li
 			continue
 		}
 		if rr, rerr := sp.s.herdr.Read(ctx, w.PaneID, "detection", "text", 0); rerr == nil {
-			if wall, ok := detectCLIAuthWallEx(rr.Text, sp.workerAuthDetectOptions(w)); ok {
-				if sp.confirmAuthWall(w.Name, w.PaneID, wall, now) {
-					sp.failWorkerCLIAuthWall(ctx, w, wall)
-				}
+			if matched, _ := sp.handleWorkerScreenAuthWall(ctx, w, w.PaneID, rr.Text, now); matched {
 				authStoppedWorkers[w.Name] = true
 			} else {
 				sp.clearAuthWallPending(w.Name)

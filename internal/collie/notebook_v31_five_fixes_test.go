@@ -111,7 +111,13 @@ for (const [label, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoC
     label + ": P0-3 upgrades coarse mobile pin hit target to 36x36",
   );
 
-  // P2: task footer single Task File button always right-aligned
+  // P2: task footer single Task File button always right-aligned on a consistent tightened column
+  assert.ok(
+    css.includes("max-width: 190px;") && css.includes(':root[lang^="en"] .np-task-foot { max-width: 210px; }')
+      && css.includes(".notepane .np-task-foot { gap: 6px; width: calc(100% + 12px); max-width: 212px;")
+      && css.includes(':root[lang^="en"] .notepane .np-task-foot { max-width: 238px; }'),
+    label + ": P2 caps .np-task-foot max-width so File stays aligned on one tightened vertical column across desktop/mobile and zh/en",
+  );
   assert.ok(
     css.includes(".np-task-foot-btn.np-task-doc { flex: none; margin-inline-start: auto;"),
     label + ": P2 applies margin-inline-start: auto unconditionally to .np-task-doc",

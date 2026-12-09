@@ -637,6 +637,9 @@ func (sp *Super) fireDueTimersLocked(now time.Time) {
 			t.advance(now)
 			trig := sp.ingestLocked("timer", t.Thread, t.ID, t.Text, "", t.Target, t.ID)
 			if trig != nil {
+				if tp := cleanTopic(t.Topic); tp != "" {
+					trig.Topic = tp
+				}
 				t.FireCount++
 				run := TimerRun{
 					TriggerID: trig.ID,

@@ -941,6 +941,19 @@ progress.q-ring.is-unavailable {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.qm-meter {
+  position: relative;
+}
+.qm-pace-mark {
+  position: absolute;
+  inset-block: -2px;
+  margin-inline-start: -1px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--fg);
+  box-shadow: 0 0 0 1px var(--bg);
+  pointer-events: none;
+}
 .qm-pct {
   font-size: 12px;
   font-weight: 550;

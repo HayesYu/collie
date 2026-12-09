@@ -5471,6 +5471,35 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 .detail.chat-mode .kbd-toggle { display: inline-grid; }
 .kbd-toggle.on { background: var(--bg-3); color: var(--fg); }
 
+
+/* Separate the destructive action from Pin. Let extra actions take a second
+   line on small screens, reserving only the height beyond the usual row. */
+.msg-acts .pin-btn + .delete-chat-btn { margin-inline-start: 6px; }
+@media (max-width: 440px) {
+  #v-collie .say .msg-acts:has(.delete-chat-btn) {
+    flex-wrap: wrap;
+    gap: 14px 4px;
+  }
+  #v-collie .say:is(:not(.has-copy-open), .has-co-check) .msg:is(.show-time, :focus-within) .msg-acts:has(.delete-chat-btn) {
+    position: relative; top: auto; height: auto; margin-bottom: -22px;
+  }
+  #v-collie .say.has-copy-open:not(.has-co-check) .msg-acts:has(.delete-chat-btn) { height: auto; }
+  #v-collie .say .msg-acts:has(.delete-chat-btn) .act-sep { display: none; }
+}
+.msg-acts .delete-chat-btn:hover { color: var(--danger); background: var(--danger-soft); }
+dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height: 90dvh; overflow: auto; margin: auto; padding: 22px; border: 1px solid var(--line); border-radius: 18px; color: var(--fg); background: var(--bg); box-shadow: 0 16px 60px #0002; font-size: 14px; }
+.chat-delete::backdrop { background: #0005; }
+.chat-delete h2 { margin: 0 0 12px; font-size: 17px; }
+.chat-delete label:not([hidden]) { display: flex; align-items: center; gap: 8px; min-height: 40px; cursor: pointer; }
+.chat-delete input { margin: 0; accent-color: var(--fg); }
+.chat-delete ul { overflow: auto; max-height: 28dvh; padding: 10px 12px; margin: 8px 0; border-radius: 10px; background: var(--bg-2); list-style: none; overflow-wrap: anywhere; }
+.chat-delete ul:empty { display: none; }
+.chat-delete li + li { margin-top: 8px; }
+.chat-delete p { font-size: 13px; color: var(--fg-2); line-height: 1.6; }
+.chat-delete footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+.chat-delete button { background: var(--bg-2); color: var(--fg); border: none; border-radius: 9px; padding: 10px 16px; cursor: pointer; }
+.chat-delete .confirm { background: var(--danger-solid-bg); color: var(--danger-solid-fg); }
+.chat-delete .confirm:disabled { opacity: .5; cursor: wait; }
 /* ─── automation & unified settings ─── */
 #v-auto .d-head { min-height: 52px; flex: none; }
 #v-auto .d-head .d-name { font-size: 13.5px; font-weight: 500; }
@@ -11849,6 +11878,7 @@ html.is-bg .th-pop-dot.is-collie-busy,
 html.is-idle .th-pop-dot.is-collie-busy {
   animation: none;
 }
+.th-pop-dot.is-waiting { background: transparent; box-shadow: inset 0 0 0 1.35px var(--fg-2); opacity: .68; }
 .th-pop-dot.is-idle { background: transparent; box-shadow: inset 0 0 0 1.25px var(--fg-3); opacity: .85; }
 .th-pop-title {
   min-width: 0;
@@ -11869,6 +11899,7 @@ html.is-idle .th-pop-dot.is-collie-busy {
 .th-pop-cue.is-opt { color: var(--attn); }
 .th-pop-cue.is-check { color: var(--fg-3); font-weight: 450; }
 .th-pop-cue.is-unread { color: var(--fg-3); color: color-mix(in oklab, var(--fg-2) 48%, var(--fg-3)); font-weight: 450; }
+.th-pop-cue.is-waiting { color: var(--fg-3); font-weight: 450; font-variant-numeric: tabular-nums; }
 .th-pop-preview {
   display: block;
   min-width: 0;
@@ -11919,6 +11950,7 @@ html.is-idle .th-pop-dot.is-collie-busy {
 @media (forced-colors: active) {
   .th-pop-dot.is-stuck, .th-pop-dot.is-attn, .th-pop-dot.is-collie-busy, .np-dot.is-stuck, .np-dot.is-attn, .th-head-dot, .np-tab-dot { background: Highlight; opacity: 1; box-shadow: none; forced-color-adjust: none; }
   .th-pop-dot.is-unread, .th-head-dot.is-unread-only, .np-tab-dot.is-unread-only { background: CanvasText; opacity: 1; box-shadow: none; forced-color-adjust: none; }
+  .th-pop-dot.is-waiting { background: transparent; border: 1.25px solid CanvasText; box-shadow: none; forced-color-adjust: none; }
   .th-pop-dot.is-idle, .np-dot.is-idle { background: transparent; border: 1.25px solid GrayText; box-shadow: none; forced-color-adjust: none; }
   .np-plan-row.is-ready .np-ring .np-ring-fl,
   .np-item.is-stuck .np-task-ring .np-ring-fl,

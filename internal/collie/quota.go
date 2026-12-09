@@ -136,6 +136,7 @@ type QuotaWindow struct {
 	Models       []string `json:"models,omitempty"`
 	RemainingPct int      `json:"remaining_pct"`
 	ResetsAt     *string  `json:"resets_at,omitempty"`
+	DurationMins int      `json:"duration_mins,omitempty"`
 	Enforcing    bool     `json:"enforcing,omitempty"`
 	Over         bool     `json:"over,omitempty"`
 }
@@ -1784,6 +1785,7 @@ func parseAgyUsageOutput(stdout []byte, stderr string, exitCode int, updatedAt s
 					Label:        lbl,
 					RemainingPct: pct,
 					ResetsAt:     normalizeResetISO(b.ResetTime),
+					DurationMins: fixedQuotaWindowMinutes(id),
 				})
 			}
 			if len(wins) == 0 {
@@ -1848,6 +1850,7 @@ func parseAgyUsageTSV(resp string) []QuotaPool {
 			Label:        lbl,
 			RemainingPct: clampPct(int(math.Round(pctFloat))),
 			ResetsAt:     reset,
+			DurationMins: fixedQuotaWindowMinutes(id),
 		})
 	}
 	pools := make([]QuotaPool, 0, len(order))
@@ -1887,6 +1890,17 @@ func normalizeAgyWindow(win, id, name string) (string, string) {
 		return id, orStr(strings.TrimSpace(name), id)
 	default:
 		return "window", orStr(strings.TrimSpace(name), "周期额度")
+	}
+}
+
+func fixedQuotaWindowMinutes(window string) int {
+	switch window {
+	case "5h":
+		return 5 * 60
+	case "weekly":
+		return 7 * 24 * 60
+	default:
+		return 0
 	}
 }
 
@@ -2200,7 +2214,8 @@ func codexWindowsFromRaw(rl *codexRateLimitsRaw) []QuotaWindow {
 		if !ok {
 			return
 		}
-		id, label := codexWindowLabel(rw.durationMins(), fallbackID, fallbackLabel)
+		mins := max(0, rw.durationMins())
+		id, label := codexWindowLabel(mins, fallbackID, fallbackLabel)
 		var resets *string
 		if ts := rw.resetsUnix(); ts > 0 {
 			s := time.Unix(ts, 0).UTC().Format(time.RFC3339)
@@ -2211,6 +2226,7 @@ func codexWindowsFromRaw(rl *codexRateLimitsRaw) []QuotaWindow {
 			Label:        label,
 			RemainingPct: clampPct(100 - int(math.Round(used))),
 			ResetsAt:     resets,
+			DurationMins: mins,
 		})
 	}
 	addWin(rl.Primary, "primary", "主窗口")
@@ -2467,6 +2483,7 @@ func parseClaudeStatuslineJSON(raw []byte, now time.Time) (AgentQuota, bool) {
 			Label:        "5 小时窗口",
 			RemainingPct: clampPct(100 - int(math.Round(*fh.UsedPercentage))),
 			ResetsAt:     resets,
+			DurationMins: fixedQuotaWindowMinutes("5h"),
 		})
 	}
 	if sd := st.RateLimits.SevenDay; sd != nil && sd.UsedPercentage != nil {
@@ -2480,6 +2497,7 @@ func parseClaudeStatuslineJSON(raw []byte, now time.Time) (AgentQuota, bool) {
 			Label:        "7 天窗口",
 			RemainingPct: clampPct(100 - int(math.Round(*sd.UsedPercentage))),
 			ResetsAt:     resets,
+			DurationMins: fixedQuotaWindowMinutes("weekly"),
 		})
 	}
 	if len(wins) == 0 {

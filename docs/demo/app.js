@@ -5300,6 +5300,14 @@
     return changed;
   }
   function normSup(s, opts = null) {
+    // A cache can outlive a restored Hub database. Only discard out-of-order
+    // revisions after the first live snapshot has established the baseline.
+    const revision = s.chat_revision || 0, previous = sup.chat_revision || 0;
+    if (liveSuperSynced && revision < previous) return sup;
+    if (!opts?.hydrating && (liveSuperSynced || hydratedFromCache) && revision !== previous) {
+      reconcileChatDeletion(s);
+      opts = { ...opts, skipSpill: true };
+    }
     s.hasPending = Array.isArray(s.pending);
     s.entries ||= []; s.workers ||= []; s.pending ||= []; s.pinned = Array.isArray(s.pinned) ? s.pinned : []; s.topics = Array.isArray(s.topics) ? s.topics : []; s.router ||= { status: "asleep" };
     s.msg_states = (s.msg_states && typeof s.msg_states === "object" && !Array.isArray(s.msg_states)) ? s.msg_states : {};
@@ -14743,10 +14751,11 @@
     try {
       let url = `/api/super/earlier?before=${encodeURIComponent(first.id)}`;
       if (untilId) url += `&until=${encodeURIComponent(untilId)}`;
+      const revision = sup.chat_revision;
       const r = await api(url);
       batch = r.entries || [];
       hasMoreOlder = batch.length ? !!(r.has_older ?? r.more) : false;
-      fetched = true;
+      fetched = revision === sup.chat_revision;
     } catch (e) { toast(e.message, "attn"); }
     clearTimeout(olderRowTimer);
     olderRowTimer = 0;
@@ -14792,8 +14801,9 @@
     let added = false, reattached = false;
     let finalSnap = null;
     try {
+      const revision = sup.chat_revision;
       const r = await api(`/api/super/earlier?after=${encodeURIComponent(last.id)}&limit=${ANCHOR_WIN_PAGE}`);
-      if (anchorWin) {
+      if (revision === sup.chat_revision && anchorWin) {
         const batch = r.entries || [];
         const hasMoreNewer = batch.length ? !!(r.has_newer ?? r.more) : false;
         if (keepPos && scroller) {
@@ -14854,8 +14864,9 @@
     olderBgFetch = true;
     let ok = false;
     try {
+      const revision = sup.chat_revision;
       const r = await api(`/api/super/earlier?anchor=${encodeURIComponent(targetId)}&win=${ANCHOR_WIN_HALF}`);
-      if (isCanceled?.()) return false;
+      if (revision !== sup.chat_revision || isCanceled?.()) return false;
       const batch = r.entries || [];
       const inPlaceEntries = Array.isArray(r.inplace_entries) ? r.inplace_entries : [];
       if (batch.length && batch.some((x) => x?.id === targetId)) {
@@ -19823,18 +19834,20 @@
     return "";
   }
 
-  function buildSuperQuoteInfo(q, k, idx, tr, trTh, allEntries, threadInfo, knownThreadInfo) {
+  function buildSuperQuoteInfo(q, k, idx, tr, trTh, allEntries, threadInfo, knownThreadInfo, opts = null) {
+    const synthesizedTopic = !!opts?.synthesizedTopic;
     const targetId = q.entry || (q.worker ? findWorkerEventBeforeEntry(allEntries, q.worker, idx) : "");
-    const isWorkerQuote = !!(q.worker || threadInfo.workerReportOf?.has(k) || knownThreadInfo.workerReportOf?.has(k)
+    const isWorkerQuote = !synthesizedTopic && !!(q.worker || threadInfo.workerReportOf?.has(k) || knownThreadInfo.workerReportOf?.has(k)
       || (targetId && (threadInfo.byId.get(targetId)?.role === "event" || knownThreadInfo.byId.get(targetId)?.role === "event")));
-    const openRoot = !isWorkerQuote && trTh && trTh.totalCount >= 2 ? tr : "";
-    const topicTitle = openRoot ? (trTh.title || "").trim() : "";
+    const openRoot = !isWorkerQuote && trTh && (trTh.totalCount >= 2 || (synthesizedTopic && !!trTh.topic)) ? tr : "";
+    const topicTitle = openRoot ? (trTh.title || trTh.topic || "").trim() : "";
     const totalCount = openRoot ? trTh.totalCount : 0;
     const hasExplicitTopic = !!(openRoot && trTh.topic);
     return {
       q,
       targetId,
       isWorkerQuote,
+      synthesizedTopic,
       openRoot,
       topicTitle,
       totalCount,
@@ -19862,51 +19875,85 @@
       const sticky = k ? stickyRenderedQuotes.get(k) : null;
       if (!sticky || sticky.entrySig !== quoteEntrySig || !sticky.qi) return null;
       const prevQi = sticky.qi;
-      if (!prevQi.isWorkerQuote && effectiveTh && effectiveTh.totalCount >= 2) {
-        const nextQi = buildSuperQuoteInfo(prevQi.q, k, idx, effectiveTr, effectiveTh, allEntries, threadInfo, knownThreadInfo);
+      if (!prevQi.isWorkerQuote && effectiveTh && (effectiveTh.totalCount >= 2 || (prevQi.synthesizedTopic && effectiveTh.topic))) {
+        const nextQi = buildSuperQuoteInfo(prevQi.q, k, idx, effectiveTr, effectiveTh, allEntries, threadInfo, knownThreadInfo, {
+          synthesizedTopic: !!prevQi.synthesizedTopic,
+        });
         recordStickyQuote(k, quoteEntrySig, nextQi);
         return nextQi;
       }
       return prevQi;
     };
-    let q = e.re;
-    if (!q) {
-      const synTh = (trTh && trTh.topic && trTh.totalCount >= 2) ? trTh
-        : (knownTh && knownTh.topic && knownTh.totalCount >= 2) ? knownTh : null;
+    const synthesizeTopicQuote = ({ allowUntaggedMulti = false } = {}) => {
+      const eligible = (th) => !!(th && (th.topic || (allowUntaggedMulti && th.totalCount >= 2)));
+      const synTh = eligible(effectiveTh) ? effectiveTh
+        : eligible(trTh) ? trTh
+        : eligible(knownTh) ? knownTh : null;
       const synTr = synTh === knownTh ? knownTr : tr;
-      if (!synTh) return retainSticky();
+      if (!synTh) return null;
       const allowSep = afterTimeSep && e.role !== "user";
-      if (!allowSep && (lastTalkRoot === tr || (synTr && lastTalkRoot === synTr))) return retainSticky();
+      const sameTopic = !!(lastTalkRoot && (lastTalkRoot === tr || (synTr && lastTalkRoot === synTr)));
+      if (!allowSep && sameTopic) return null;
       let pos = synTh.list.indexOf(e);
       if (pos < 0 && k) pos = synTh.list.findIndex((x) => entryKey(x) === k);
       const prevInTh = pos > 0 ? synTh.list[pos - 1] : (pos === 0 && synTh.missingRoot ? synTh.missingRoot : null);
-      if (!prevInTh) return retainSticky();
+      if (!prevInTh) {
+        if (e.role !== "collie" || !synTh.topic || !lastTalkRoot || sameTopic) return null;
+        return { q: { entry: "", who: "", text: "" }, synTr, synTh };
+      }
       const prevKey = prevInTh.missing ? (prevInTh.id || "") : entryKey(prevInTh);
       const prevVisible = !!(prevKey && renderedVisibleKeys.has(prevKey));
-      if (!allowSep && prevVisible && ((prevKey === lastUser && !sinceUser) || (prevKey === lastCollie && !sinceCollie))) return retainSticky();
-      q = prevInTh.missing
+      if (!allowSep && prevVisible && ((prevKey === lastUser && !sinceUser) || (prevKey === lastCollie && !sinceCollie))) return null;
+      const sq = prevInTh.missing
         ? { entry: prevInTh.id || "", who: prevInTh.who || tx("collie.historyMsg", "历史消息"), text: String(prevInTh.text || "") }
         : {
             entry: prevInTh.id || prevKey,
             who: threadWhoLabel(prevInTh),
             text: threadEntryPlainText(prevInTh) || String(prevInTh.text || ""),
           };
+      return { q: sq, synTr, synTh };
+    };
+    let q = e.re;
+    let synthesizedTopic = false;
+    let quoteTr = effectiveTr || tr;
+    let quoteTh = effectiveTh || trTh;
+    if (!q) {
+      const syn = synthesizeTopicQuote();
+      if (!syn) return retainSticky();
+      q = syn.q;
+      quoteTr = syn.synTr || quoteTr;
+      quoteTh = syn.synTh || quoteTh;
+      synthesizedTopic = true;
     } else {
       const qEnt = q.entry ? (entryById.get(q.entry) || threadInfo.byId.get(q.entry) || knownThreadInfo.byId.get(q.entry)) : null;
-      // Suppress redundant raw worker-report top quote bars now that worker reports are hidden from main chat.
-      if (e.role === "collie" && qEnt && workerReportEvent(qEnt)) return null;
-      const targetVisible = !!(q.entry && renderedVisibleKeys.has(q.entry));
-      const workerTargetVisible = !!(!q.entry && q.worker && q.worker === lastEvent && lastEventId && renderedVisibleKeys.has(lastEventId));
-      if (targetVisible && e.role === "user" && q.entry && ((q.entry === lastCollie && !sinceCollie) || (q.entry === lastUser && !sinceUser))) return retainSticky();
-      if (!afterTimeSep) {
-        if (targetVisible && q.entry && q.entry === lastUser && !sinceUser) return retainSticky();
-        if (targetVisible && e.role === "collie" && q.entry && q.entry === lastUser && prev === "collie" && prevCollieInfo?.re?.entry === q.entry) return retainSticky();
-        if (targetVisible && q.entry && q.entry === lastCollie && !sinceCollie) return retainSticky();
-        if (targetVisible && q.entry && q.entry === lastEventId) return retainSticky();
-        if (workerTargetVisible) return retainSticky();
+      // Suppress redundant raw worker-report top quote bars now that worker reports are hidden from main chat,
+      // while falling back to a normal topic header when switching topics or after a time separator.
+      if (e.role === "collie" && qEnt && workerReportEvent(qEnt)) {
+        const syn = synthesizeTopicQuote({ allowUntaggedMulti: true });
+        if (!syn) return retainSticky();
+        q = syn.q;
+        quoteTr = syn.synTr || quoteTr;
+        quoteTh = syn.synTh || quoteTh;
+        synthesizedTopic = true;
+      } else {
+        const targetVisible = !!(q.entry && renderedVisibleKeys.has(q.entry));
+        const workerTargetVisible = !!(!q.entry && q.worker && q.worker === lastEvent && lastEventId && renderedVisibleKeys.has(lastEventId));
+        if (targetVisible && e.role === "user" && q.entry && ((q.entry === lastCollie && !sinceCollie) || (q.entry === lastUser && !sinceUser))) return retainSticky();
+        if (!afterTimeSep) {
+          if (targetVisible && q.entry && q.entry === lastUser && !sinceUser) return retainSticky();
+          if (targetVisible && e.role === "collie" && q.entry && q.entry === lastUser && prev === "collie" && prevCollieInfo?.re?.entry === q.entry) return retainSticky();
+          if (targetVisible && q.entry && q.entry === lastCollie && !sinceCollie) return retainSticky();
+          if (targetVisible && q.entry && q.entry === lastEventId) return retainSticky();
+          if (workerTargetVisible) return retainSticky();
+        }
       }
     }
-    const qi = buildSuperQuoteInfo(q, k, idx, effectiveTr || tr, effectiveTh || trTh, allEntries, threadInfo, knownThreadInfo);
+    const qi = buildSuperQuoteInfo(q, k, idx, quoteTr, quoteTh, allEntries, threadInfo, knownThreadInfo, {
+      synthesizedTopic,
+    });
+    if (!qi.openRoot && !qi.targetId && !qi.q?.worker && !(qi.q?.who || "").trim() && !plainLine(qi.q?.text || "")) {
+      return null;
+    }
     if (k) recordStickyQuote(k, quoteEntrySig, qi);
     return qi;
   }
@@ -19918,6 +19965,7 @@
     const snip = plainLine(q.text || "");
     if (openRoot) {
       const title = topicTitle || (q.who || "").trim();
+      if (!title && !snip) return "";
       const redundant = !!(title && snip && (
         isThreadPreviewRedundant(snip, title, fullTitle) ||
         (!hasExplicitTopic && normalizeThreadCompareText(snip).startsWith(normalizeThreadCompareText(title)))
@@ -19932,6 +19980,7 @@
       return `<button type="button" class="re" data-open-thread="${esc(openRoot)}" data-focus-msg="${esc(eKey)}"${gotoAttr} aria-expanded="false" title="${esc(tip)}">${body}${tail}</button>`;
     }
     const who = (q.who || "").trim();
+    if (!who && !snip) return "";
     const body = who && snip
       ? `<span class="re-who">${esc(who)}</span><span class="re-snip">${esc(snip)}</span>`
       : `<span class="${who ? "re-who" : "re-snip"}">${esc(who || snip)}</span>`;
@@ -51140,6 +51189,107 @@
   const pinActBtn = (id, on) => `<button type="button" class="pin-btn${on ? " on" : ""}" data-pin="${esc(id)}" aria-pressed="${!!on}" title="${esc(on ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住"))}" aria-label="${esc(on ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住"))}">${ICON_PIN}</button>`;
   const shareActBtn = (id) => `<button type="button" class="share-btn" data-share="${esc(id)}" title="${esc(tx("share.btnTitle", "生成分享图"))}" aria-label="${esc(tx("share.btnTitle", "生成分享图"))}">${ICON_SHARE}</button>`;
   const focusActBtn = (id, rootId) => rootId ? `<button type="button" class="focus-btn" data-open-thread="${esc(rootId)}" data-focus-msg="${esc(id)}" aria-expanded="false" title="${esc(tx("collie.focusThread", "话题专注"))}" aria-label="${esc(tx("collie.focusThread", "话题专注"))}">${ICON_TOPIC}</button>` : "";
+  // A deleted message may still be in an earlier page, a quoted reply or a
+  // pending touch-scroll batch. Never spill it back into the new live window.
+  function reconcileChatDeletion(s) {
+    pendingOlderCommit = null;
+    stickyRenderedQuotes.clear();
+    _lastRenderedSuperEntries = null;
+    const contiguous = (sup.chat_revision || 0) + 1 === s.chat_revision && s.deleted_entries?.length;
+    const gone = new Set(s.deleted_entries || []);
+    if (!contiguous) {
+      exitAnchorWindowToTail();
+      olderMore = null;
+    } else {
+      const clean = entries => (entries || []).filter(e => !gone.has(e.id)).map(e =>
+        gone.has(e.re?.entry) ? { ...e, re: null, in_place: false } : e);
+      older = clean(older);
+      tdEntries = clean(tdEntries);
+      if (anchorWin) {
+        anchorWin.entries = clean(anchorWin.entries);
+        anchorWin.inPlaceEntries = clean(anchorWin.inPlaceEntries);
+        if (!anchorWin.entries.length) exitAnchorWindowToTail();
+      }
+      invalidateEntryCaches();
+    }
+    if (replyTo && (!contiguous || gone.has(replyTo.entry))) setReply(null);
+    if (activeThreadRoot && (!contiguous || gone.has(activeThreadRoot))) closeThreadDrawer({ dismissAll: true });
+    closeSuperSearchFn?.(false);
+    hideSearchPanel();
+    searchQuery = "";
+    searchHits = [];
+    searchFlat = [];
+    $("#super-search-list")?.replaceChildren();
+  }
+  function deleteChatBtn(e) {
+    if (globalThis.__collieDemo || !/^e\d+$/.test(e.id) || (e.thread && e.thread !== "chat:main")) return "";
+    const title = esc(tx("collie.deleteMessage", "删除此消息"));
+    return `<button type="button" class="delete-chat-btn" data-delete-chat="${esc(e.id)}" title="${title}" aria-label="${title}" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7"/></svg></button>`;
+  }
+  function chatDeleteError(err) {
+    switch (err.status) {
+      case 404: return tx("collie.deleteMissing", "消息不存在或不属于主对话");
+      case 409: return tx("collie.deleteChanged", "本轮消息已变化，请重新确认");
+      case 500: return tx("collie.deleteFailed", "删除失败，请重试");
+      default: return err.message;
+    }
+  }
+  async function confirmChatDelete(id) {
+    if (document.querySelector(".chat-delete")) return;
+    const dialog = document.createElement("dialog");
+    dialog.className = "chat-delete";
+    dialog.setAttribute("aria-labelledby", "chat-delete-title");
+    dialog.innerHTML = `<h2 id="chat-delete-title">${esc(tx("collie.deleteTitle", "从主对话删除"))}</h2>
+      <label><input type="radio" name="scope" value="message" checked> ${esc(tx("collie.deleteMessage", "删除此消息"))}</label>
+      <label hidden><input type="radio" name="scope" value="turn"> <span></span></label>
+      <ul></ul><p>${esc(tx("collie.deleteNote", "所有设备的主对话都会同步删除，无法撤销。尚未投递的消息将取消发送，已派发的任务会继续运行。文件、记忆和原始会话会保留。"))}</p>
+      <footer><button type="button" autofocus>${esc(tx("common.cancel", "取消"))}</button>
+      <button type="button" class="confirm" disabled>${esc(tx("collie.deleteConfirm", "确认删除"))}</button></footer>`;
+    dialog.addEventListener("close", () => dialog.remove(), { once: true });
+    dialog.querySelector("footer button").onclick = () => dialog.close();
+    document.body.append(dialog);
+    dialog.showModal();
+    const confirm = dialog.querySelector(".confirm");
+    const turn = dialog.querySelector('[value="turn"]');
+    const list = dialog.querySelector("ul");
+    const remove = body => api("/api/chat/delete", { body });
+    try {
+      const { ids, items } = await remove({ id, scope: "preview" });
+      if (!dialog.open) return;
+      if (ids.length > 1) {
+        turn.parentElement.hidden = false;
+        turn.nextElementSibling.textContent = tx("collie.deleteTurn", "删除本轮对话（{n} 条）", { n: ids.length });
+      }
+      const preview = () => {
+        list.replaceChildren();
+        for (const item of items) {
+          if (!turn.checked && item.id !== id) continue;
+          const li = document.createElement("li");
+          const who = item.role === "user" ? tx("common.you", "你") : item.role === "event" ? tx("collie.taskCard", "任务动态") : "Collie";
+          li.textContent = who + " · " + (item.text || item.id);
+          list.append(li);
+        }
+      };
+      dialog.onchange = preview;
+      preview();
+      confirm.disabled = false;
+      confirm.onclick = async () => {
+        for (const control of dialog.querySelectorAll("button, input")) control.disabled = true;
+        dialog.oncancel = ev => ev.preventDefault();
+        try {
+          await remove(turn.checked ? { id, scope: "turn", ids } : { id, scope: "message" });
+          dialog.close();
+          // SSE usually arrives first. Reconcile immediately on a quiet connection too.
+          try { applyLiveSuper(await api("/api/super")); } catch {}
+        } catch (err) {
+          dialog.close();
+          toast(chatDeleteError(err), "attn");
+        }
+      };
+    } catch (err) {
+      if (dialog.open) { dialog.close(); toast(chatDeleteError(err), "attn"); }
+    }
+  }
   const msgActs = (e, at, pinned = false, focusRoot = "", claps = 0, copyOpenTarget = null, downvoted = false, dvNote = false) => e.id ? `<div class="msg-acts">
       ${copyOpenTarget ? renderCopyOpenBtnHtml(e.id, copyOpenTarget, "main") : ""}
       ${clapActBtn(e.id, claps)}
@@ -51151,12 +51301,14 @@
       ${shareActBtn(e.id)}
       ${focusActBtn(e.id, focusRoot)}
       ${pinActBtn(e.id, pinned)}
+      ${deleteChatBtn(e)}
       ${at ? `<span class="t">${esc(sepTime(at))}</span>` : ""}</div>` : "";
   // Under your own message, at its right edge: when you said it, focus-thread, copy, and pin.
   const mineActs = (e, at, pinned = false, focusRoot = "") => e.id ? `<div class="msg-acts">${at ? `<span class="t">${esc(sepTime(at))}</span>` : ""}
       ${focusActBtn(e.id, focusRoot)}
       <button type="button" class="copy-btn" data-copy="${esc(e.id)}" title="${esc(tx("common.copy", "复制"))}" aria-label="${esc(tx("common.copy", "复制"))}">${ICON_COPY}${ICON_COPY_OK}</button>
-      ${pinActBtn(e.id, pinned)}</div>` : "";
+      ${pinActBtn(e.id, pinned)}
+      ${deleteChatBtn(e)}</div>` : "";
   function copyTextSync(t) {
     // Sync textarea fallback (works on HTTP LAN & inside showModal dialogs).
     const ta = Object.assign(document.createElement("textarea"), { value: t });
@@ -51397,6 +51549,8 @@
       handleDownvoteNoteClick(dvn.dataset.dvNote || "");
       return;
     }
+    const del = ev.target.closest("button[data-delete-chat]");
+    if (del) { ev.preventDefault(); confirmChatDelete(del.dataset.deleteChat); return; }
     const pb = ev.target.closest(".pin-btn[data-pin]");
     if (pb) { ev.preventDefault(); togglePin(pb.dataset.pin); return; }
     const coBtn = ev.target.closest("[data-copy-open]");
@@ -58108,9 +58262,22 @@
       if (Array.isArray(t.pending_ids) && t.pending_ids.length) h = fnvHashStr(h, t.pending_ids.join(","));
       if (t.pending_kind) h = fnvHashStr(h, t.pending_kind);
       if (t.router_busy) h = Math.imul(h ^ 1, 16777619);
+      if (t.has_waiting_timer) h = Math.imul(h ^ 2, 16777619);
+      if (t.waiting_timer_next_run) h = fnvHashStr(h, t.waiting_timer_next_run);
       if (Array.isArray(t.workers) && t.workers.length) h = fnvHashStr(h, t.workers.join(","));
     }
     return `${topics.length}:${h >>> 0}`;
+  }
+  function waitingTimersFingerprint(timers) {
+    if (!Array.isArray(timers) || !timers.length) return "0";
+    let h = 2166136261;
+    for (let i = 0; i < timers.length; i++) {
+      const t = timers[i];
+      if (!t) continue;
+      h = fnvHashStr(h, t.topic || "");
+      h = fnvHashStr(h, t.next_run || "");
+    }
+    return `${timers.length}:${h >>> 0}`;
   }
   var _nbTopicStuckRows = 0, _nbTopicPendingRows = 0, _nbTopicUnreadRows = 0, tdFocusSeq = 0;
   function findThreadPendingTarget(th, allEntries, pendIds, idxByEntry, byId, pendById) {
@@ -58176,7 +58343,8 @@
     const pendKey = `${sup.hasPending ? 1 : 0}:${pendList.map((p) => `${p.id}:${pendingKindOf(p)}`).join(",")}:${dismissedLocal.size ? [...dismissedLocal].join(",") : ""}`;
     const decayBucket = _hasAnyTopicCursorUnread ? Math.floor(Date.now() / 60000) : 0;
     const srvTopics = Array.isArray(sup.topics) ? sup.topics : [];
-    const rowsKey = `${entriesFingerprint(entries)}|${workerStateFingerprint()}|${pendKey}|ms:${msgStatesFingerprint(sup.msg_states)}|tp:${supTopicsFingerprint(srvTopics)}|tr:${_topicReadGen}|rc:${readCursorId || ""}|db:${decayBucket}`;
+    const srvWaitingTimers = Array.isArray(sup.waiting_timers) ? sup.waiting_timers : [];
+    const rowsKey = `${entriesFingerprint(entries)}|${workerStateFingerprint()}|${pendKey}|ms:${msgStatesFingerprint(sup.msg_states)}|tp:${supTopicsFingerprint(srvTopics)}|wt:${waitingTimersFingerprint(srvWaitingTimers)}|tr:${_topicReadGen}|rc:${readCursorId || ""}|db:${decayBucket}`;
     const fullInputSig = `${curLang()}|${rowsKey}|${activeThreadRoot || ""}|${dayBounds()}`;
     if (fullInputSig === _thPopInputSig) return;
     _thPopInputSig = fullInputSig;
@@ -58196,6 +58364,30 @@
         if (entries[i]?.id) byId.set(entries[i].id, entries[i]);
       }
       const wCtx = makeWorkerExtractCtx(entries);
+      const waitingByTopicKey = new Map();
+      const pickEarlierTime = (a, b) => {
+        if (!a) return b || "";
+        if (!b) return a;
+        const ta = +new Date(a), tb = +new Date(b);
+        if (Number.isFinite(ta) && Number.isFinite(tb)) return tb < ta ? b : a;
+        return a;
+      };
+      for (let i = 0; i < srvWaitingTimers.length; i++) {
+        const wt = srvWaitingTimers[i];
+        if (!wt) continue;
+        const tk = normalizeTopicKey(cleanTopicText(wt.topic));
+        const nr = typeof wt.next_run === "string" ? wt.next_run : "";
+        if (!tk || !nr) continue;
+        waitingByTopicKey.set(tk, pickEarlierTime(waitingByTopicKey.get(tk), nr));
+      }
+      const rowTierOf = (hasBlockedWorker, pending, unread, isStub, hasActiveWorker, hasCollieBusy, hasWaitingTimer) => (
+        hasBlockedWorker ? 0
+          : pending ? 1
+            : (unread && !isStub) ? 2
+              : (hasActiveWorker || hasCollieBusy) ? 3
+                : hasWaitingTimer ? 4
+                  : !isStub ? 5 : 6
+      );
       allRows = [];
       let anyCursorUnread = false;
       for (const th of (info?.allThreads || info?.threads)?.values() || []) {
@@ -58208,14 +58400,16 @@
         const hasBlockedWorker = stuckWorkers.length > 0;
         const hasActiveWorker = activeWorkers.length > 0;
         const hasCollieBusy = !!(th.list && th.list.some((m) => m?.id && isEntryCollieProcessing(m.id))) || !!(th.rootId && isEntryCollieProcessing(th.rootId));
+        const waitingTimerNextRun = (th.topicKey && waitingByTopicKey.get(th.topicKey)) || "";
+        const hasWaitingTimer = !!waitingTimerNextRun;
         const hasTopicLike = th.totalCount >= 2 || !!th.topic;
-        const inProgress = hasActiveWorker || pending || (hasCollieBusy && hasTopicLike);
+        const inProgress = hasActiveWorker || pending || (hasCollieBusy && hasTopicLike) || hasWaitingTimer;
         const cursorUnread = isTopicCursorUnread(th);
         if (cursorUnread) anyCursorUnread = true;
         const unread = cursorUnread && isTopicVisuallyUnread(th);
         const isStub = th.totalCount < 3 && !inProgress;
         if (th.totalCount < 3 && !inProgress && !unread && !th.topic) continue;
-        const tier = hasBlockedWorker ? 0 : (pending ? 1 : (unread && !isStub ? 2 : ((hasActiveWorker || hasCollieBusy) ? 3 : (!isStub ? 4 : 5))));
+        const tier = rowTierOf(hasBlockedWorker, pending, unread, isStub, hasActiveWorker, hasCollieBusy, hasWaitingTimer);
         const urgentTargetId = hasBlockedWorker
           ? (findWorkerMsgInThread(th, stuckWorkers.map((w) => w.name), wCtx.workerByName) || pendInfo.id || entryKey(th.latest) || th.rootId)
           : (pendInfo.id || entryKey(th.latest) || th.rootId);
@@ -58233,6 +58427,8 @@
           hasActiveWorker,
           hasBlockedWorker,
           hasCollieBusy,
+          hasWaitingTimer,
+          waitingTimerNextRun,
           inProgress,
         });
       }
@@ -58289,6 +58485,11 @@
           const stPendingKind = (stRawKind === "opt" || stRawKind === "check") ? stRawKind : "";
           const stActiveWorkers = collectActiveTopicWorkers(st, stTk);
           const stCollieBusy = !!st.router_busy || !!(st.root_id && isEntryCollieProcessing(st.root_id)) || !!(st.latest_id && isEntryCollieProcessing(st.latest_id));
+          const stWaitingNextRun = pickEarlierTime(
+            typeof st.waiting_timer_next_run === "string" ? st.waiting_timer_next_run : "",
+            (stTk && waitingByTopicKey.get(stTk)) || "",
+          );
+          const stHasWaitingTimer = !!st.has_waiting_timer || !!stWaitingNextRun;
           if (existing) {
             if (stPendingKind && (!existing.pending || (stPendingKind === "opt" && existing.pendingKind !== "opt"))) {
               existing.pending = true;
@@ -58304,11 +58505,15 @@
               existing.hasBlockedWorker = existing.activeWorkers.some(isWorkerStuckStatus);
             }
             if (stCollieBusy) existing.hasCollieBusy = true;
-            existing.inProgress = existing.hasActiveWorker || existing.pending || !!existing.hasCollieBusy;
+            if (stHasWaitingTimer) {
+              existing.hasWaitingTimer = true;
+              existing.waitingTimerNextRun = pickEarlierTime(existing.waitingTimerNextRun, stWaitingNextRun);
+            }
+            existing.inProgress = existing.hasActiveWorker || existing.pending || !!existing.hasCollieBusy || !!existing.hasWaitingTimer;
             const effTotal = Math.max(existing.th.totalCount || 0, Number(st.total_count) || 0);
             existing.hasTopic = existing.hasTopic || !!topicStr || effTotal >= 2;
             existing.isStub = effTotal < 3 && !existing.inProgress;
-            existing.tier = existing.hasBlockedWorker ? 0 : (existing.pending ? 1 : (existing.unread && !existing.isStub ? 2 : ((existing.hasActiveWorker || existing.hasCollieBusy) ? 3 : (!existing.isStub ? 4 : 5))));
+            existing.tier = rowTierOf(existing.hasBlockedWorker, existing.pending, existing.unread, existing.isStub, existing.hasActiveWorker, existing.hasCollieBusy, existing.hasWaitingTimer);
             if (existing.hasBlockedWorker) {
               const stNames = existing.activeWorkers.filter(isWorkerStuckStatus).map((w) => w.name);
               existing.urgentTargetId = findWorkerMsgInThread(existing.th, stNames, wCtx.workerByName) || existing.pendingTargetId || entryKey(existing.th.latest) || existing.th.rootId;
@@ -58345,13 +58550,15 @@
           const hasBlockedWorker = stActiveWorkers.some(isWorkerStuckStatus);
           const hasActiveWorker = stActiveWorkers.length > 0;
           const hasCollieBusy = stCollieBusy;
-          const inProgress = hasActiveWorker || pending || hasCollieBusy;
+          const hasWaitingTimer = stHasWaitingTimer;
+          const waitingTimerNextRun = stWaitingNextRun;
+          const inProgress = hasActiveWorker || pending || hasCollieBusy || hasWaitingTimer;
           const cursorUnread = isTopicCursorUnread(th);
           if (cursorUnread) anyCursorUnread = true;
           const unread = cursorUnread && isTopicVisuallyUnread(th);
           const isStub = totalCount < 3 && !inProgress;
           if (totalCount < 3 && !inProgress && !unread && !topicStr) continue;
-          const tier = hasBlockedWorker ? 0 : (pending ? 1 : (unread && !isStub ? 2 : ((hasActiveWorker || hasCollieBusy) ? 3 : (!isStub ? 4 : 5))));
+          const tier = rowTierOf(hasBlockedWorker, pending, unread, isStub, hasActiveWorker, hasCollieBusy, hasWaitingTimer);
           const row = {
             th,
             tier,
@@ -58366,6 +58573,8 @@
             hasActiveWorker,
             hasBlockedWorker,
             hasCollieBusy,
+            hasWaitingTimer,
+            waitingTimerNextRun,
             inProgress,
           };
           allRows.push(row);
@@ -58398,7 +58607,7 @@
     syncNotebookPendingIndicators();
     const shownActive = activeRows.slice(0, 20);
     const shownInactive = inactiveRows.slice(0, Math.max(0, 30 - shownActive.length));
-    const rowSigOf = ({ th, tier, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, activeWorkers, hasBlockedWorker, hasCollieBusy, inProgress }) => [
+    const rowSigOf = ({ th, tier, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, activeWorkers, hasBlockedWorker, hasCollieBusy, hasWaitingTimer, waitingTimerNextRun, inProgress }) => [
       th.rootId,
       tier,
       isStub ? 1 : 0,
@@ -58416,6 +58625,8 @@
       activeWorkers.length,
       hasBlockedWorker ? 1 : 0,
       hasCollieBusy ? 1 : 0,
+      hasWaitingTimer ? 1 : 0,
+      waitingTimerNextRun || "",
       inProgress ? 1 : 0,
     ];
     // Stable DOM signature: intentionally excludes notesExpanded so CSS 0fr -> 1fr runs without DOM rebuild.
@@ -58440,20 +58651,39 @@
       if (done) done();
       return;
     }
-    const renderRow = ({ th, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, hasBlockedWorker, hasCollieBusy, inProgress }, foldPreview) => {
+    const renderRow = ({ th, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, hasActiveWorker, hasBlockedWorker, hasCollieBusy, hasWaitingTimer, waitingTimerNextRun, inProgress }, foldPreview) => {
       const isAct = activeThreadRoot === th.rootId, stuck = !!hasBlockedWorker;
-      const dotCls = stuck ? "is-stuck" : pending ? "is-attn" : hasCollieBusy ? "is-collie-busy" : unread ? "is-unread" : inProgress ? "" : "is-idle";
+      const waitingNextText = hasWaitingTimer && waitingTimerNextRun ? when(waitingTimerNextRun) : "";
+      const waitingCueActive = !!hasWaitingTimer && !stuck && !pending && !hasCollieBusy && !hasActiveWorker;
+      const dotCls = stuck ? "is-stuck" : pending ? "is-attn" : hasCollieBusy ? "is-collie-busy" : unread ? "is-unread" : hasActiveWorker ? "" : hasWaitingTimer ? "is-waiting" : inProgress ? "" : "is-idle";
       const urgentCue = notebookUrgentCue(stuck, pendingKind);
       const cue = urgentCue || (unread && !inProgress && !pending && !stuck && !hasCollieBusy
         ? { kind: "unread", label: tx("notes.unreadCue", "未读") }
-        : null);
-      const srPrefix = urgentCue ? urgentCue.prefix : hasCollieBusy ? tx("notes.collieBusyPrefix", "Collie 处理中，") : unread ? tx("notes.unreadPrefix", "未读，") : "";
+        : (waitingCueActive
+          ? {
+              kind: "waiting",
+              label: waitingNextText
+                ? tx("notes.waitingAtCue", "等待 {time}", { time: waitingNextText })
+                : tx("notes.waitingCue", "等待中"),
+            }
+          : null));
+      const srPrefix = urgentCue
+        ? urgentCue.prefix
+        : hasCollieBusy
+          ? tx("notes.collieBusyPrefix", "Collie 处理中，")
+          : unread
+            ? tx("notes.unreadPrefix", "未读，")
+            : waitingCueActive
+              ? (waitingNextText
+                ? tx("notes.waitingAtPrefix", "等待定时 {time}，", { time: waitingNextText })
+                : tx("notes.waitingPrefix", "等待定时，"))
+              : "";
       const dotHtml = `<span class="th-pop-dot${dotCls ? " " + dotCls : ""}" aria-hidden="true"></span>${srPrefix ? `<span class="visually-hidden">${esc(srPrefix)}</span>` : ""}`;
       const cueHtml = cue ? `<span class="th-pop-cue is-${cue.kind}" aria-hidden="true">${esc(cue.label)}</span>` : "";
       const previewInner = th.preview ? `<div class="th-pop-preview" title="${esc(th.preview)}">${esc(th.preview)}</div>` : "";
       const previewHtml = previewInner ? (foldPreview ? `<div class="np-fold" style="--stagger: 35ms"><div class="np-fold-inner">${previewInner}</div></div>` : previewInner) : "";
-      const cls = `th-pop-item${isAct ? " active" : ""}${stuck ? " is-stuck" : ""}${pending ? ` is-pending is-pending-${pendingKind}` : ""}${hasCollieBusy && !pending && !stuck ? " is-collie-busy" : ""}${unread && !pending && !stuck ? " is-unread" : ""}${(inProgress || (unread && !isStub)) ? " is-active" : " is-inactive"}`;
-      return `<button type="button" class="${cls}" role="listitem" data-th-pick="${esc(th.rootId)}" data-th-latest="${esc(entryKey(th.latest))}" data-th-focus="${esc(urgentTargetId || entryKey(th.latest))}"${hasTopic ? ' data-th-has-topic="1"' : ""}${stuck ? ' data-th-stuck="1"' : ""}${pending ? ` data-th-pending="1" data-th-pending-kind="${pendingKind}"` : ""}${hasCollieBusy ? ' data-th-collie-busy="1"' : ""}${unread ? ' data-th-unread="1"' : ""}${inProgress ? ' data-th-active="1"' : ""}${isStub ? ' data-th-stub="1"' : ""}>
+      const cls = `th-pop-item${isAct ? " active" : ""}${stuck ? " is-stuck" : ""}${pending ? ` is-pending is-pending-${pendingKind}` : ""}${hasCollieBusy && !pending && !stuck ? " is-collie-busy" : ""}${unread && !pending && !stuck ? " is-unread" : ""}${waitingCueActive && !unread ? " is-waiting" : ""}${(inProgress || (unread && !isStub)) ? " is-active" : " is-inactive"}`;
+      return `<button type="button" class="${cls}" role="listitem" data-th-pick="${esc(th.rootId)}" data-th-latest="${esc(entryKey(th.latest))}" data-th-focus="${esc(urgentTargetId || entryKey(th.latest))}"${hasTopic ? ' data-th-has-topic="1"' : ""}${stuck ? ' data-th-stuck="1"' : ""}${pending ? ` data-th-pending="1" data-th-pending-kind="${pendingKind}"` : ""}${hasCollieBusy ? ' data-th-collie-busy="1"' : ""}${hasWaitingTimer ? ' data-th-waiting="1"' : ""}${waitingTimerNextRun ? ` data-th-waiting-next="${esc(waitingTimerNextRun)}"` : ""}${unread ? ' data-th-unread="1"' : ""}${inProgress ? ' data-th-active="1"' : ""}${isStub ? ' data-th-stub="1"' : ""}>
         <div class="th-pop-main${cueHtml ? " has-cue" : ""}">${dotHtml}<div class="th-pop-title" title="${esc(th.fullTitle || th.title)}">${esc(th.title)}</div>${cueHtml}</div>
         ${previewHtml}
       </button>`;
@@ -59132,7 +59362,9 @@
   async function fetchThreadWindowIntoCache(targetId) {
     if (!targetId || entryIdNum(targetId) <= 0) return { added: false, entries: [] };
     try {
+      const revision = sup.chat_revision;
       const r = await api(`/api/super/earlier?anchor=${encodeURIComponent(targetId)}&win=${ANCHOR_WIN_HALF}`);
+      if (revision !== sup.chat_revision) return { added: false, entries: [] };
       const batch = r.entries || [];
       if (!batch.length) return { added: false, entries: [] };
       const added = mergeTdEntries(batch);
@@ -71965,7 +72197,7 @@
         hydratedFromCache = true;
         userScrolledSinceCacheHydrate = false;
         collieUserGestureSinceHydrate = false;
-        sup = normSup(snap.sup, { skipSpill: true });
+        sup = normSup(snap.sup, { skipSpill: true, hydrating: true });
         if (snap.state) setLocalState(snap.state);
         cachedUnreadFirstId = computeUnreadInfo(sup.entries, readCursorId).firstUnreadId || "";
         syncCollieNotifyWatermark(sup.entries, false);

@@ -289,8 +289,10 @@ type deliveryQueue struct {
 	routerWakeCh           chan struct{}           // non-blocking wake signal for Run() on immediate/debounce-due delivery
 	routerDebounceTimer    *time.Timer             // one-shot wake timer aligned to the next router debounce deadline
 	routerDebounceDueAt    time.Time               // scheduled fire time of routerDebounceTimer
-	entryCache             map[string]*Entry       // older later/pending entries resolved from SQLite
-	sayDedup               map[string]sayReceipt   // client_msg_id → recent /api/super/say receipt
+	lastChatDelete         []string
+	lastChatDeleteUntil    time.Time
+	entryCache             map[string]*Entry     // older later/pending entries resolved from SQLite
+	sayDedup               map[string]sayReceipt // client_msg_id → recent /api/super/say receipt
 	approvalTokens         map[string]*approvalToken
 	approvalLoaded         bool
 	notifyBuf              []notice
@@ -716,6 +718,7 @@ func cloneStateForFlush(st *State) *State {
 	}
 	cp := &State{
 		Seq:             st.Seq,
+		ChatRevision:    st.ChatRevision,
 		Pinned:          slices.Clone(st.Pinned),
 		PendingIDs:      slices.Clone(st.PendingIDs),
 		LastReadEntryID: st.LastReadEntryID,
@@ -1368,6 +1371,9 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 	externalOrigin := sp.isExternalReplyOriginLocked(thread, tp, re, effReID, originChain, sm, reFromFeishu, now)
 	peerRef, suppressMention := sp.peerReplyMetaLocked(effReID, re)
 	e := sp.addEntryReplyWithOriginLocked("collie", thread, text, peerRef, "", re, opts, check, externalOrigin, fs...)
+	if re == nil && reID == "" && thread == mainThread {
+		e.TurnOrigin = sp.captureDeliveredReplyOriginLocked(thread, tp)
+	}
 	sp.routerErr = nil
 	sp.routerRetries = 0
 	sp.routerSilentAck = nil
@@ -1446,6 +1452,19 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 			if trig := sp.findTriggerLocked(tid); trig != nil {
 				if ttp := cleanTopic(trig.Topic); ttp != "" {
 					effectiveTopic = ttp
+					if trig.Source == "timer" && cleanTopic(e.Topic) == "" {
+						e.Topic = ttp
+					}
+				}
+			}
+		}
+	}
+	if effectiveTopic == "" && strings.TrimSpace(reID) == "" && strings.TrimSpace(effReID) == "" {
+		if trig := sp.uniquePureTimerTurnTriggerLocked(); trig != nil && trig.Source == "timer" {
+			if ttp := cleanTopic(trig.Topic); ttp != "" {
+				effectiveTopic = ttp
+				if cleanTopic(e.Topic) == "" {
+					e.Topic = ttp
 				}
 			}
 		}
@@ -1506,9 +1525,10 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 	if strings.TrimSpace(eCopy.feishuWorkerLabel) == "" && effectiveWorkerLabel != "" {
 		eCopy.feishuWorkerLabel = effectiveWorkerLabel
 	}
+	wroteTopic := tp != "" || cleanTopic(e.Topic) != ""
 	dir := sp.dir
 	sp.mu.Unlock()
-	if tp != "" && dir != "" {
+	if wroteTopic && dir != "" {
 		sp.writeMessages()
 	}
 	if instant && sp.integrations != nil {

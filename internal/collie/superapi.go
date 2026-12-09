@@ -31,6 +31,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/later", s.superLater)
 	api("POST /api/super/pin", s.superPin)
 	api("POST /api/chat/read", s.superMarkRead)
+	api("POST /api/chat/delete", s.superDeleteChat)
 	api("POST /api/chat/clap", s.superClap)
 	api("POST /api/chat/downvote", s.superDownvote)
 	api("POST /api/chat/react", s.superReact)
@@ -217,15 +218,19 @@ type routerSilentAckState struct {
 const routerSilentAckTTL = 15 * time.Second
 
 type superView struct {
-	Router  routerView `json:"router"`
-	Entries []*Entry   `json:"entries"`
-	Earlier bool       `json:"earlier,omitempty"` // older chat than Entries: /api/super/earlier
+	ChatRevision   int        `json:"chat_revision,omitempty"`
+	DeletedEntries []string   `json:"deleted_entries,omitempty"`
+	Router         routerView `json:"router"`
+	Entries        []*Entry   `json:"entries"`
+	Earlier        bool       `json:"earlier,omitempty"` // older chat than Entries: /api/super/earlier
 	// Pending: active Collie --opt and --check messages in chat:main (within 24h).
 	Pending []PendingItem `json:"pending"`
 	// Pinned: messages in chat:main manually pinned by the human (separate from Pending).
 	Pinned []PinnedItem `json:"pinned"`
 	// Topics: compact summaries for recent chat:main topics extending before Entries[0].
 	Topics []SuperTopicView `json:"topics,omitempty"`
+	// WaitingTimers: earliest next_run per topic for active one-shot main-chat timers.
+	WaitingTimers []WaitingTimerView `json:"waiting_timers,omitempty"`
 	// MsgStates maps entry_id -> live lifecycle state (queued | processing | missed)
 	// for unclosed active human chat:main messages. Replied messages are omitted.
 	MsgStates map[string]MsgStateView `json:"msg_states,omitempty"`
@@ -440,6 +445,12 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 		v.Pinned = []PinnedItem{}
 	}
 	v.LastReadEntryID = sp.st.LastReadEntryID
+	v.ChatRevision = sp.st.ChatRevision
+	if now.Before(sp.lastChatDeleteUntil) {
+		v.DeletedEntries = sp.lastChatDelete
+	} else {
+		sp.lastChatDelete = nil
+	}
 	silencedByPane, silencedByName := sp.workerBlockedSilencedSetLocked(now)
 	v.Workers = []*Worker{}
 	for _, w := range sp.st.Workers {
@@ -465,6 +476,7 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 		return v.Workers[i].PaneID < v.Workers[j].PaneID
 	})
 	v.Follow = sp.followLocked()
+	v.WaitingTimers = sp.activeWaitingTimersViewLocked()
 	for _, t := range sp.st.Timers {
 		if t.Enabled {
 			v.TimersCount++

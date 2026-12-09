@@ -148,7 +148,7 @@ vm.runInContext(i18nSrc, ctx);
 win.CollieI18n.setLang("en", { persist: false, notify: false });
 vm.runInContext(cacheSrc, ctx);
 
-// 1) Verify cache.js compactPayload preserves waiting_timers and topic waiting fields.
+// 1) Verify cache.js compactPayload preserves valid waiting_timers/topic waiting fields and strips Go zero timestamps.
 const compacted = win.__collieCache.compactPayload(
   {
     router: { alive: true, status: "idle" },
@@ -156,20 +156,31 @@ const compacted = win.__collieCache.compactPayload(
     pending: [],
     pinned: [],
     workers: [],
-    topics: [{
-      root_id: "e1", latest_id: "e3", total_count: 3, topic: "CI Pipeline",
-      has_waiting_timer: true, waiting_timer_next_run: "2026-12-08T10:45:00Z",
-    }],
-    waiting_timers: [{ topic: "Deploy Check", next_run: "2026-12-08T11:15:00Z" }],
+    topics: [
+      {
+        root_id: "e1", latest_id: "e3", total_count: 3, topic: "CI Pipeline",
+        has_waiting_timer: true, waiting_timer_next_run: "2026-12-08T10:45:00Z",
+      },
+      {
+        root_id: "e4", latest_id: "e6", total_count: 3, topic: "Legacy Zero Topic",
+        waiting_timer_next_run: "0001-01-01T00:00:00Z",
+      },
+    ],
+    waiting_timers: [
+      { topic: "Deploy Check", next_run: "2026-12-08T11:15:00Z" },
+      { topic: "Zero Timer", next_run: "0001-01-01T00:00:00Z" },
+    ],
   },
   { machines: [], agents: [] }
 );
 assert.equal(compacted.sup.topics[0].has_waiting_timer, true);
 assert.equal(compacted.sup.topics[0].waiting_timer_next_run, "2026-12-08T10:45:00Z");
+assert.equal(compacted.sup.topics[1].has_waiting_timer, undefined);
+assert.equal(compacted.sup.topics[1].waiting_timer_next_run, undefined);
 assert.equal(JSON.stringify(compacted.sup.waiting_timers), JSON.stringify([{ topic: "Deploy Check", next_run: "2026-12-08T11:15:00Z" }]));
 
 // 2) Instrument app.js to expose renderCollieThreadsMenu and sup/state hooks.
-const hookCode = "\n  window.__testHook = { setSup(v) { sup = v; }, setState(v) { state = v; }, setReadCursor(id) { readCursorId = id; }, render: () => renderCollieThreadsMenu() };\n})();";
+const hookCode = "\n  window.__testHook = { setSup(v) { sup = v; }, setState(v) { state = v; }, setReadCursor(id) { readCursorId = id; }, render: () => renderCollieThreadsMenu(), getRows: () => _thMenuRowsCache.allRows };\n})();";
 const patched = appSrc.replace(/\}\)\(\);\s*$/, hookCode);
 assert.ok(patched.includes("__testHook"), "failed to inject test hook");
 vm.runInContext(patched, ctx);
@@ -264,6 +275,56 @@ const historyAfter = htmlAfter.split("np-th-sec-inactive")[1] || "";
 assert.equal(threadsCnt.textContent, "1", "only Active Build should remain active after waiting timers clear");
 assert.ok(!activeAfter.includes("Deploy Check"), "Deploy Check must leave active list once waiting timer clears");
 assert.ok(historyAfter.includes("Deploy Check"), "Deploy Check should fall back into History once waiting timer clears");
+
+// 4) Regression: legacy/cached Go zero time ("0001-01-01T00:00:00Z") must not trap completed topics in active list.
+hook.setSup({
+  router: { alive: true, status: "idle" },
+  last_read_entry_id: "e20",
+  pending: [],
+  pinned: [],
+  workers: [],
+  msg_states: {},
+  entries: [
+    { id: "e14", role: "user", thread: "chat:main", topic: "Done In-Window", text: "a", at: "2026-12-08T09:40:00Z" },
+    { id: "e15", role: "collie", thread: "chat:main", topic: "Done In-Window", text: "b", at: "2026-12-08T09:41:00Z", re: { entry: "e14" } },
+    { id: "e16", role: "user", thread: "chat:main", topic: "Done In-Window", text: "thanks", at: "2026-12-08T09:42:00Z", re: { entry: "e15" } },
+  ],
+  topics: [
+    {
+      root_id: "e14", latest_id: "e16", latest_role: "user", latest_at: "2026-12-08T09:42:00Z",
+      topic: "Done In-Window", title: "Done In-Window", preview: "thanks",
+      total_count: 3, reply_count: 2,
+      waiting_timer_next_run: "0001-01-01T00:00:00Z",
+    },
+    {
+      root_id: "e2", latest_id: "e4", latest_role: "collie", latest_at: "2026-12-08T08:00:00Z",
+      topic: "Done Off-Window", title: "Done Off-Window", preview: "completed",
+      total_count: 3, reply_count: 2,
+      waiting_timer_next_run: "0001-01-01T00:00:00Z",
+    },
+  ],
+  waiting_timers: [
+    { topic: "Done In-Window", next_run: "0001-01-01T00:00:00Z" },
+  ],
+});
+hook.render();
+
+const rowsZero = hook.getRows();
+const rowInWin = rowsZero.find((r) => r.th.topic === "Done In-Window");
+const rowOffWin = rowsZero.find((r) => r.th.topic === "Done Off-Window");
+assert.ok(rowInWin && rowOffWin, "both completed topics should exist in drawer rows");
+assert.equal(rowInWin.hasWaitingTimer, false, "zero waiting_timer_next_run must yield hasWaitingTimer=false (in-window)");
+assert.equal(rowInWin.inProgress, false, "zero waiting_timer_next_run must yield inProgress=false (in-window)");
+assert.equal(rowOffWin.hasWaitingTimer, false, "zero waiting_timer_next_run must yield hasWaitingTimer=false (off-window)");
+assert.equal(rowOffWin.inProgress, false, "zero waiting_timer_next_run must yield inProgress=false (off-window)");
+
+const htmlZero = thPopList.innerHTML;
+const activeZero = htmlZero.split("np-th-sec-inactive")[0];
+const historyZero = htmlZero.split("np-th-sec-inactive")[1] || "";
+assert.equal(threadsCnt.textContent, "", "no active topics expected when only zero waiting_timer_next_run is present");
+assert.ok(!activeZero.includes("Done In-Window") && !activeZero.includes("Done Off-Window"), "completed topics with zero time must not appear in active list");
+assert.ok(historyZero.includes("Done In-Window") && historyZero.includes("Done Off-Window"), "completed topics with zero time must be in History");
+assert.ok(!htmlZero.includes('data-th-waiting="1"') && !htmlZero.includes("0001-01-01"), "zero waiting_timer_next_run must not render waiting indicator");
 `
 	if out, err := runNodeScript(t, ".", script, appJSPath); err != nil {
 		t.Fatalf("node waiting timer thread drawer test failed: %v\n%s", err, out)

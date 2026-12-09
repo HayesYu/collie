@@ -58265,6 +58265,13 @@
   }
   let _thMenuRowsCache = { key: "", allRows: [], activeRows: [] };
   let _thPopInputSig = "";
+  function validWaitingTimerTime(raw) {
+    if (typeof raw !== "string") return "";
+    const s = raw.trim();
+    if (!s) return "";
+    const ms = Date.parse(s);
+    return Number.isFinite(ms) && ms > 0 ? s : "";
+  }
   function supTopicsFingerprint(topics) {
     if (!Array.isArray(topics) || !topics.length) return "0";
     let h = 2166136261;
@@ -58283,7 +58290,8 @@
       if (t.pending_kind) h = fnvHashStr(h, t.pending_kind);
       if (t.router_busy) h = Math.imul(h ^ 1, 16777619);
       if (t.has_waiting_timer) h = Math.imul(h ^ 2, 16777619);
-      if (t.waiting_timer_next_run) h = fnvHashStr(h, t.waiting_timer_next_run);
+      const wtNext = validWaitingTimerTime(t.waiting_timer_next_run);
+      if (wtNext) h = fnvHashStr(h, wtNext);
       if (Array.isArray(t.workers) && t.workers.length) h = fnvHashStr(h, t.workers.join(","));
     }
     return `${topics.length}:${h >>> 0}`;
@@ -58295,7 +58303,7 @@
       const t = timers[i];
       if (!t) continue;
       h = fnvHashStr(h, t.topic || "");
-      h = fnvHashStr(h, t.next_run || "");
+      h = fnvHashStr(h, validWaitingTimerTime(t.next_run));
     }
     return `${timers.length}:${h >>> 0}`;
   }
@@ -58396,7 +58404,7 @@
         const wt = srvWaitingTimers[i];
         if (!wt) continue;
         const tk = normalizeTopicKey(cleanTopicText(wt.topic));
-        const nr = typeof wt.next_run === "string" ? wt.next_run : "";
+        const nr = validWaitingTimerTime(wt.next_run);
         if (!tk || !nr) continue;
         waitingByTopicKey.set(tk, pickEarlierTime(waitingByTopicKey.get(tk), nr));
       }
@@ -58506,7 +58514,7 @@
           const stActiveWorkers = collectActiveTopicWorkers(st, stTk);
           const stCollieBusy = !!st.router_busy || !!(st.root_id && isEntryCollieProcessing(st.root_id)) || !!(st.latest_id && isEntryCollieProcessing(st.latest_id));
           const stWaitingNextRun = pickEarlierTime(
-            typeof st.waiting_timer_next_run === "string" ? st.waiting_timer_next_run : "",
+            validWaitingTimerTime(st.waiting_timer_next_run),
             (stTk && waitingByTopicKey.get(stTk)) || "",
           );
           const stHasWaitingTimer = !!st.has_waiting_timer || !!stWaitingNextRun;

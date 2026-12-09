@@ -168,6 +168,14 @@
     return s.slice(0, Math.max(0, maxChars - 1)).trimEnd() + "…";
   }
 
+  function validWaitingTimerTime(raw) {
+    if (typeof raw !== "string") return "";
+    const s = raw.trim();
+    if (!s) return "";
+    const ms = Date.parse(s);
+    return Number.isFinite(ms) && ms > 0 ? s : "";
+  }
+
   function cleanCachedSourceUrl(rawUrl) {
     if (typeof rawUrl !== "string") return "";
     const raw = rawUrl.trim();
@@ -462,15 +470,17 @@
         if (t.pending_kind) item.pending_kind = String(t.pending_kind);
         if (Array.isArray(t.workers) && t.workers.length) item.workers = t.workers.slice(0, 8).map(String);
         if (t.has_waiting_timer) item.has_waiting_timer = true;
-        if (t.waiting_timer_next_run) item.waiting_timer_next_run = String(t.waiting_timer_next_run);
+        const wtNext = validWaitingTimerTime(t.waiting_timer_next_run);
+        if (wtNext) item.waiting_timer_next_run = wtNext;
         return item;
       });
     }
     if (Array.isArray(rawSup.waiting_timers) && rawSup.waiting_timers.length) {
-      compactSup.waiting_timers = rawSup.waiting_timers
+      const wts = rawSup.waiting_timers
         .slice(0, 30)
-        .filter((wt) => wt && wt.topic && wt.next_run)
-        .map((wt) => ({ topic: clipChars(wt.topic, 64), next_run: String(wt.next_run) }));
+        .map((wt) => (wt && wt.topic ? { topic: clipChars(wt.topic, 64), next_run: validWaitingTimerTime(wt.next_run) } : null))
+        .filter((wt) => wt && wt.next_run);
+      if (wts.length) compactSup.waiting_timers = wts;
     }
     if (typeof rawSup.timers_count === "number" && rawSup.timers_count > 0) compactSup.timers_count = rawSup.timers_count;
     if (rawSup.follow && rawSup.follow.next) {

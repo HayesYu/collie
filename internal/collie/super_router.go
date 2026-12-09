@@ -72,18 +72,24 @@ func (sp *Super) ensureRouterOpts(ctx context.Context, silent bool) {
 			log.Printf("router launch paused: underlying %s CLI not signed in (rule=%s)", kind, firstNonEmpty(authErr.Rule, classifyCLIAuthRule(authErr.Reason)))
 			return
 		}
+		routerAuthPending := false
 		if err != nil && errors.As(err, &he) && he.Code == "agent_not_ready" && paneID != "" {
 			rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
 			rr, rerr := sp.s.herdr.Read(rctx, paneID, "detection", "text", 0)
 			rcancel()
 			if rerr == nil {
 				if wall, ok := detectCLIAuthWallEx(rr.Text, sp.routerAuthDetectOptions()); ok {
-					sp.closeRouterWorkspaces(context.Background(), paneID)
-					sp.mu.Lock()
-					sp.recordRouterCLIAuthLocked(kind, wall.Reason)
-					sp.mu.Unlock()
-					log.Printf("router launch paused on agent_not_ready auth wall (%s, rule=%s)", kind, firstNonEmpty(wall.Rule, classifyCLIAuthRule(wall.Reason)))
-					return
+					if sp.confirmAuthWall(routerName, paneID, wall, sp.now()) {
+						sp.closeRouterWorkspaces(context.Background(), paneID)
+						sp.mu.Lock()
+						sp.recordRouterCLIAuthLocked(kind, wall.Reason)
+						sp.mu.Unlock()
+						log.Printf("router launch paused on agent_not_ready auth wall (%s, rule=%s)", kind, firstNonEmpty(wall.Rule, classifyCLIAuthRule(wall.Reason)))
+						return
+					}
+					routerAuthPending = true
+				} else {
+					sp.clearAuthWallPending(routerName)
 				}
 			}
 		}
@@ -121,7 +127,9 @@ func (sp *Super) ensureRouterOpts(ctx context.Context, silent bool) {
 		sp.routerErr = nil
 		sp.routerFresh = true
 		sp.routerLastPrompts = nil
-		delete(sp.authWallPending, routerName)
+		if !routerAuthPending {
+			delete(sp.authWallPending, routerName)
+		}
 		sp.routerWasAlive = true
 		if paneID != "" {
 			now := sp.now()

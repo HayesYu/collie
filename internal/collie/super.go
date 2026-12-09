@@ -379,16 +379,19 @@ type workerReportTrack struct {
 }
 
 const (
-	defaultAuthWallConfirmDelay = 2500 * time.Millisecond
-	authWallPendingStaleWindow  = 15 * time.Second
-	maxTrackedPromptsPerTarget  = 4
+	defaultAuthWallConfirmDelay   = 2500 * time.Millisecond
+	coldStartAuthWallConfirmDelay = 6 * time.Second
+	coldStartAuthWallGraceWindow  = 15 * time.Second
+	authWallPendingStaleWindow    = 15 * time.Second
+	maxTrackedPromptsPerTarget    = 4
 )
 
 type authWallPendingHit struct {
-	paneID  string
-	rule    string
-	firstAt time.Time
-	lastAt  time.Time
+	paneID       string
+	rule         string
+	firstAt      time.Time
+	lastAt       time.Time
+	confirmDelay time.Duration
 }
 
 func (sp *Super) recordRouterPromptLocked(prompt string) {
@@ -467,39 +470,76 @@ func (sp *Super) workerAuthDetectOptions(w *Worker, extraSpans ...string) cliAut
 	}
 }
 
-// confirmAuthWall enforces a short re-scan confirmation window (default 2.5s)
-// on live running sessions before stopping a router or worker, so transient
-// tool/search output that scrolls off within a tick never triggers a false kill
-// while genuine interactive sign-in screens stay pinned and confirm promptly.
+// authWallConfirmDelayLocked resolves the required re-scan confirmation window
+// for targetKey. Newly spawned workers (and freshly launched routers) within
+// coldStartAuthWallGraceWindow receive a slightly longer confirmation window
+// (6s) so transient credential-loading banners during cold start never false-kill
+// while genuine unauthenticated sessions still fail promptly (~10s).
+func (sp *Super) authWallConfirmDelayLocked(targetKey, rule string, now time.Time) time.Duration {
+	if sp == nil {
+		return 0
+	}
+	if sp.authWallConfirmDelay != 0 {
+		return sp.authWallConfirmDelay
+	}
+	delay := defaultAuthWallConfirmDelay
+	if rule == workerHardQuotaRule || rule == workerStaleAPIErrorRule {
+		return delay
+	}
+	var startedAt time.Time
+	if targetKey == routerName {
+		startedAt = sp.routerLaunchAt
+	} else if sp.st != nil {
+		if w := sp.st.Workers[targetKey]; w != nil {
+			startedAt = w.CreatedAt
+		}
+	}
+	if !startedAt.IsZero() {
+		age := now.Sub(startedAt)
+		if age >= -time.Second && age < coldStartAuthWallGraceWindow {
+			delay = coldStartAuthWallConfirmDelay
+		}
+	}
+	return delay
+}
+
+// confirmAuthWall enforces a short re-scan confirmation window (default 2.5s,
+// or 6s during a target's cold-start grace window) on live sessions before
+// stopping a router or worker, so transient tool/search output or cold-start
+// credential-loading flashes never trigger a false kill while genuine
+// interactive sign-in screens stay pinned and confirm promptly.
 func (sp *Super) confirmAuthWall(targetKey, paneID string, wall cliAuthWall, now time.Time) bool {
 	if sp == nil {
 		return true
 	}
-	delay := sp.authWallConfirmDelay
-	if delay < 0 {
-		return true
-	}
-	if delay == 0 {
-		delay = defaultAuthWallConfirmDelay
-	}
 	rule := firstNonEmpty(wall.Rule, classifyCLIAuthRule(wall.Reason))
 	sp.mu.Lock()
+	delay := sp.authWallConfirmDelayLocked(targetKey, rule, now)
+	if delay < 0 {
+		sp.mu.Unlock()
+		return true
+	}
 	if sp.authWallPending == nil {
 		sp.authWallPending = map[string]authWallPendingHit{}
 	}
 	prev, ok := sp.authWallPending[targetKey]
 	if !ok || prev.paneID != paneID || prev.rule != rule || now.Sub(prev.lastAt) > authWallPendingStaleWindow {
 		sp.authWallPending[targetKey] = authWallPendingHit{
-			paneID:  paneID,
-			rule:    rule,
-			firstAt: now,
-			lastAt:  now,
+			paneID:       paneID,
+			rule:         rule,
+			firstAt:      now,
+			lastAt:       now,
+			confirmDelay: delay,
 		}
 		sp.mu.Unlock()
 		log.Printf("auth-wall candidate on %s (pane=%s rule=%s); awaiting %.1fs re-scan confirmation", targetKey, paneID, rule, delay.Seconds())
 		return false
 	}
-	if now.Sub(prev.firstAt) < delay {
+	needed := prev.confirmDelay
+	if needed <= 0 {
+		needed = delay
+	}
+	if now.Sub(prev.firstAt) < needed {
 		prev.lastAt = now
 		sp.authWallPending[targetKey] = prev
 		sp.mu.Unlock()
@@ -508,6 +548,49 @@ func (sp *Super) confirmAuthWall(targetKey, paneID string, wall cliAuthWall, now
 	delete(sp.authWallPending, targetKey)
 	sp.mu.Unlock()
 	return true
+}
+
+type workerAuthCheckResult uint8
+
+const (
+	workerAuthNone workerAuthCheckResult = iota
+	workerAuthPending
+	workerAuthConfirmed
+)
+
+// evaluateWorkerAuthWall runs context-aware CLI auth-wall detection on screen
+// and gates termination through confirmAuthWall so startup, blocked, and live
+// watchdog paths share one source of truth.
+func (sp *Super) evaluateWorkerAuthWall(w *Worker, paneID, screen string, now time.Time, extraSpans ...string) (cliAuthWall, workerAuthCheckResult) {
+	if sp == nil || w == nil {
+		return cliAuthWall{}, workerAuthNone
+	}
+	wall, ok := detectCLIAuthWallEx(screen, sp.workerAuthDetectOptions(w, extraSpans...))
+	if !ok {
+		return cliAuthWall{}, workerAuthNone
+	}
+	if paneID == "" {
+		paneID = w.PaneID
+	}
+	if sp.confirmAuthWall(w.Name, paneID, wall, now) {
+		return wall, workerAuthConfirmed
+	}
+	return wall, workerAuthPending
+}
+
+// handleWorkerScreenAuthWall evaluates screen for a CLI auth wall on w and
+// terminates the worker only once confirmAuthWall confirms persistence.
+func (sp *Super) handleWorkerScreenAuthWall(ctx context.Context, w *Worker, paneID, screen string, now time.Time, extraSpans ...string) (matched, confirmed bool) {
+	wall, res := sp.evaluateWorkerAuthWall(w, paneID, screen, now, extraSpans...)
+	switch res {
+	case workerAuthConfirmed:
+		sp.failWorkerCLIAuthWall(ctx, w, wall)
+		return true, true
+	case workerAuthPending:
+		return true, false
+	default:
+		return false, false
+	}
 }
 
 func (sp *Super) clearAuthWallPending(targetKey string) {

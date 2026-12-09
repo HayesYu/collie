@@ -826,10 +826,10 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked bool, set
 				readRes = res
 				readOK = true
 				screenText = res.Text
-				if wall, ok := detectCLIAuthWallEx(screenText, sp.workerAuthDetectOptions(w)); ok {
-					sp.failWorkerCLIAuthWall(ctx, w, wall)
+				if matched, _ := sp.handleWorkerScreenAuthWall(ctx, w, w.PaneID, screenText, sp.now()); matched {
 					return
 				}
+				sp.clearAuthWallPending(w.Name)
 			}
 		}
 		if !foundNew && base.active() && screenText != "" {

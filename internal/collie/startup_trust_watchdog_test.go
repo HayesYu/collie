@@ -1095,6 +1095,7 @@ func TestRecoverStartingWorkersOnRestart(t *testing.T) {
 	sp.mu.Lock()
 	sp.st.Settings.AskPermissions = true // verify recovery respects AskPermissions redline (zero keys!)
 	now := time.Now()
+	sp.nowFn = func() time.Time { return now }
 	sp.st.Workers["wk-dialog"] = &Worker{
 		Name: "wk-dialog", Kind: "claude", Cwd: "/work/projects/very-long-workspace-folder-name",
 		Thread: mainThread, Status: "starting", CreatedAt: now.Add(-40 * time.Second),
@@ -1118,6 +1119,20 @@ func TestRecoverStartingWorkersOnRestart(t *testing.T) {
 	}
 	sp.mu.Unlock()
 
+	// First recovery pass arms auth-wall re-scan confirmation for wk-auth
+	// without killing on a single sample, while converging the other workers.
+	sp.recoverStartingWorkers(context.Background())
+
+	sp.mu.Lock()
+	wAuthFirst := sp.st.Workers["wk-auth"]
+	firstPending := sp.startingRecoveryPending
+	sp.mu.Unlock()
+	if wAuthFirst.Ended || wAuthFirst.Status != "starting" || !firstPending {
+		t.Fatalf("wk-auth must await re-scan confirmation on first recovery pass: w=%+v pending=%v", wAuthFirst, firstPending)
+	}
+
+	// Second pass after confirm window confirms persistent auth wall on wk-auth.
+	now = now.Add(3 * time.Second)
 	sp.recoverStartingWorkers(context.Background())
 
 	sp.mu.Lock()

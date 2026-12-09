@@ -76,10 +76,7 @@ func (sp *Super) watchdogAt(ctx context.Context, live map[string]liveAgent, rout
 		if !stillWorking {
 			continue
 		}
-		if wall, ok := detectCLIAuthWallEx(res.Text, sp.workerAuthDetectOptions(w)); ok {
-			if sp.confirmAuthWall(cand.name, a.Pane, wall, now) {
-				sp.failWorkerCLIAuthWall(ctx, w, wall)
-			}
+		if matched, _ := sp.handleWorkerScreenAuthWall(ctx, w, a.Pane, res.Text, now); matched {
 			continue
 		}
 		if msg, ok := detectWorkerHardQuotaScreen(res.Text, cand.task); ok {
@@ -423,10 +420,13 @@ func (sp *Super) recoverStartingWorkers(ctx context.Context) {
 
 		rr, rerr := sp.s.herdr.Read(qctx, foundPane, "detection", "text", 0)
 		if rerr == nil {
-			if wall, ok := detectCLIAuthWallEx(rr.Text, sp.workerAuthDetectOptions(w)); ok {
-				sp.failWorkerCLIAuthWall(qctx, w, wall)
+			if matched, confirmed := sp.handleWorkerScreenAuthWall(qctx, w, foundPane, rr.Text, now); matched {
+				if !confirmed {
+					unanswered = true
+				}
 				continue
 			}
+			sp.clearAuthWallPending(wName)
 		}
 
 		liveKind, liveStatus := "", ""
@@ -739,10 +739,10 @@ func (sp *Super) checkStartingWorker(ctx context.Context, w *Worker, live map[st
 	}
 
 	if haveScreen {
-		if wall, ok := detectCLIAuthWallEx(rr.Text, sp.workerAuthDetectOptions(w)); ok {
-			sp.failWorkerCLIAuthWall(ctx, w, wall)
+		if matched, _ := sp.handleWorkerScreenAuthWall(ctx, w, paneID, rr.Text, now); matched {
 			return
 		}
+		sp.clearAuthWallPending(name)
 	}
 
 	if liveAg.Status == "blocked" || (haveScreen && screenAsks(rr.Text)) {

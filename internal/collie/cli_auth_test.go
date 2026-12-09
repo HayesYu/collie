@@ -711,6 +711,8 @@ func TestWorkerCLIAuthWallFailsCleanly(t *testing.T) {
 			screen: realClaudeLoginSelectorScreen,
 		}
 		_, sp := newCLIAuthTestSuper(t, mock, "claude")
+		now := time.Now()
+		sp.nowFn = func() time.Time { return now }
 		w := &Worker{
 			Name:        "claude-1",
 			Kind:        "claude",
@@ -723,7 +725,21 @@ func TestWorkerCLIAuthWallFailsCleanly(t *testing.T) {
 		sp.st.Workers[w.Name] = w
 		sp.mu.Unlock()
 
-		sp.workerSettled(ctx, w, true, "blocked", time.Now(), false, false)
+		// First call arms re-scan confirmation without emitting blocked/collie-answer noise.
+		sp.workerSettled(ctx, w, true, "blocked", now, false, false)
+
+		sp.mu.Lock()
+		status1, ended1 := w.Status, w.Ended
+		entries1 := len(sp.st.Entries)
+		triggers1 := len(sp.st.Triggers)
+		sp.mu.Unlock()
+		if status1 != "blocked" || ended1 || entries1 != 0 || triggers1 != 0 {
+			t.Fatalf("first workerSettled must arm confirmation quietly: status=%q ended=%v entries=%d triggers=%d", status1, ended1, entries1, triggers1)
+		}
+
+		// Second call after confirm window confirms and fails cleanly without collie answer.
+		now = now.Add(3 * time.Second)
+		sp.workerSettled(ctx, w, true, "blocked", now, false, false)
 
 		sp.mu.Lock()
 		status := w.Status
@@ -1092,6 +1108,463 @@ func TestCLIAuthIntegrationRelaySourceSearchTransientAndDetectAs(t *testing.T) {
 		}
 		if len(entries) != 1 || !strings.Contains(entries[0].Text, "Claude Code CLI（claude）") {
 			t.Fatalf("detect_as=claude real wall notice = %+v", entries)
+		}
+	})
+}
+
+func TestDetectCLIAuthWallAssistantReplyAndCodeFences(t *testing.T) {
+	t.Parallel()
+
+	longReplyLines := []string{"⏺ Summary of cli_auth.go audit findings:"}
+	for i := 1; i <= 34; i++ {
+		longReplyLines = append(longReplyLines, fmt.Sprintf("  - Reviewed check #%d in screen scanner.", i))
+	}
+	longReplyLines = append(longReplyLines,
+		"  35. Note that Not logged in paired with /login triggers rule=not_logged_in.",
+		"  36. Welcome to the Antigravity CLI. You are currently not signed in. triggers rule=login_banner.",
+	)
+
+	negatives := []struct {
+		name   string
+		screen string
+	}{
+		{
+			name: "multi-line Claude bullet reply discussing auth rules and numbered items",
+			screen: strings.Join([]string{
+				"⏺ I audited cli_auth.go and found three root causes:",
+				"",
+				"1. Multi-line prose mentioning Not logged in together with /login",
+				"   currently falls through and trips rule=not_logged_in.",
+				"2. Mentioning Welcome to the Antigravity CLI. You are currently not signed in.",
+				"   or Please sign in to continue in continuation lines trips rule=login_banner.",
+				"3. Confirm window during cold start should be widened.",
+				"❯ ",
+			}, "\n"),
+		},
+		{
+			name: "multi-line dot bullet reply discussing login banners",
+			screen: strings.Join([]string{
+				"● Here is the summary of auth-wall patterns:",
+				"  Not logged in · Please run /login",
+				"  Select login method:",
+				"  > 1. Google OAuth",
+				"  Authentication required. Please visit the URL to log in",
+			}, "\n"),
+		},
+		{
+			name: "opening assistant bullet quoting strong banner mid-sentence",
+			screen: strings.Join([]string{
+				`⏺ Fixed false positive when summarizing "Welcome to the Antigravity CLI. You are currently not signed in."`,
+				"  Also confirmed Not logged in + /login no longer triggers in continuation prose.",
+			}, "\n"),
+		},
+		{
+			name:   "long multi-line assistant reply exceeding 32-line tail",
+			screen: strings.Join(longReplyLines, "\n"),
+		},
+		{
+			name: "assistant reply with markdown table followed by continuation prose",
+			screen: strings.Join([]string{
+				"⏺ Auth rule breakdown:",
+				"│ Rule         │ Example phrase                                                  │",
+				"├──────────────┼─────────────────────────────────────────────────────────────────┤",
+				"│ login_banner │ Welcome to the Antigravity CLI. You are currently not signed in.│",
+				"└──────────────┴─────────────────────────────────────────────────────────────────┘",
+				"In addition, Not logged in combined with /login maps to rule=not_logged_in.",
+			}, "\n"),
+		},
+		{
+			name: "assistant reply with fenced backtick code block containing real login fixtures",
+			screen: strings.Join([]string{
+				"⏺ Example fixtures from cli_auth_test.go:",
+				"```text",
+				"Welcome to the Antigravity CLI. You are currently not signed in.",
+				"",
+				"Select login method:",
+				"> 1. Google OAuth",
+				"  2. Use a Google Cloud project",
+				"⏺ Login reached its time limit · Please run /login",
+				"❯ ",
+				"```",
+				"Both fixtures are kept as positive unit tests.",
+			}, "\n"),
+		},
+		{
+			name: "standalone fenced backtick code block without visible bullet",
+			screen: strings.Join([]string{
+				"Here are the test fixtures:",
+				"```text",
+				realAgyLoginSelectorScreen,
+				"",
+				realClaudeLoginSelectorScreen,
+				"```",
+				"All existing tests remain unchanged.",
+			}, "\n"),
+		},
+		{
+			name: "standalone fenced tilde code block with OAuth wait and login timeout",
+			screen: strings.Join([]string{
+				"Fixture snippet:",
+				"~~~",
+				realAgyOAuthWaitScreen,
+				"Not logged in · Please run /login",
+				"~~~",
+				"End of snippet.",
+			}, "\n"),
+		},
+		{
+			name: "unclosed streaming fenced code block",
+			screen: strings.Join([]string{
+				"Fixture preview:",
+				"```go",
+				"Welcome to the Antigravity CLI. You are currently not signed in.",
+				"Select login method:",
+				"> 1. Google OAuth",
+			}, "\n"),
+		},
+	}
+	for _, tc := range negatives {
+		tc := tc
+		t.Run("negative/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if wall, ok := detectCLIAuthWall(tc.screen); ok {
+				t.Fatalf("detectCLIAuthWall(%q) false-positived: %+v", tc.name, wall)
+			}
+		})
+	}
+
+	positives := []struct {
+		name     string
+		screen   string
+		wantRule string
+	}{
+		{
+			name: "real single-line structured session timeout after multi-line assistant reply",
+			screen: strings.Join([]string{
+				"⏺ I checked the repository and prepared the patch.",
+				"  1. Updated helper functions.",
+				"  2. Ready to run the test suite.",
+				"⏺ Login reached its time limit · Please run /login",
+				"❯ ",
+			}, "\n"),
+			wantRule: cliAuthRuleLoginTimeout,
+		},
+		{
+			name: "real Claude subline session timeout after assistant reply",
+			screen: strings.Join([]string{
+				"⏺ Running verification checks now.",
+				"  ⎿  Login reached its time limit · Please run /login",
+				"❯ ",
+			}, "\n"),
+			wantRule: cliAuthRuleLoginTimeout,
+		},
+		{
+			name: "real explicit error prefix banner after assistant reply",
+			screen: strings.Join([]string{
+				"⏺ Reviewing config files.",
+				"■ Login reached its time limit · Please run /login",
+			}, "\n"),
+			wantRule: cliAuthRuleLoginTimeout,
+		},
+		{
+			name: "real standalone login wall after user prompt closes assistant reply",
+			screen: strings.Join([]string{
+				"⏺ Previous task completed cleanly.",
+				"  All checks passed.",
+				"❯ start next task",
+				realAgyLoginSelectorScreen,
+			}, "\n"),
+			wantRule: cliAuthRuleLoginBanner,
+		},
+		{
+			name: "real standalone login selector after TUI footer closes assistant reply",
+			screen: strings.Join([]string{
+				"⏺ Finished turn.",
+				"  Summary line.",
+				"? for shortcuts",
+				realClaudeLoginSelectorScreen,
+			}, "\n"),
+			wantRule: cliAuthRuleLoginSelector,
+		},
+		{
+			name: "real standalone login wall after fenced code block and footer",
+			screen: strings.Join([]string{
+				"```text",
+				"example line",
+				"```",
+				"85% left · shift+tab to cycle",
+				realCodexLoginSelectorScreen,
+			}, "\n"),
+			wantRule: cliAuthRuleSignInChooser,
+		},
+	}
+	for _, tc := range positives {
+		tc := tc
+		t.Run("positive/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			wall, ok := detectCLIAuthWall(tc.screen)
+			if !ok {
+				t.Fatalf("detectCLIAuthWall(%q) = false, want true (rule=%s)", tc.name, tc.wantRule)
+			}
+			if wall.Rule != tc.wantRule {
+				t.Fatalf("detectCLIAuthWall(%q) rule=%q, want %q (reason=%q)", tc.name, wall.Rule, tc.wantRule, wall.Reason)
+			}
+		})
+	}
+}
+
+func TestCLIAuthColdStartAndUnifiedConfirmation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("cold-start transient hit cleared before 6s window does not false-kill past 2.5s", func(t *testing.T) {
+		t.Parallel()
+		mock := newCLIAuthMockHerdr()
+		mock.panes["ws1:p1"] = &workerErrMockPane{
+			name:   "wk-cold-transient",
+			paneID: "ws1:p1",
+			wsID:   "ws1",
+			kind:   "agy",
+			status: "working",
+			screen: realAgyLoginSelectorScreen,
+		}
+		_, sp := newCLIAuthTestSuper(t, mock, "antigravity")
+		t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+		now := t0
+		sp.nowFn = func() time.Time { return now }
+
+		w := &Worker{
+			Name:        "wk-cold-transient",
+			Kind:        "antigravity",
+			Thread:      mainThread,
+			PaneID:      "ws1:p1",
+			WorkspaceID: "ws1",
+			Status:      "working",
+			CreatedAt:   t0,
+		}
+		sp.mu.Lock()
+		sp.st.Workers[w.Name] = w
+		sp.mu.Unlock()
+
+		live := map[string]liveAgent{"wk-cold-transient": {Name: "wk-cold-transient", Pane: "ws1:p1", Kind: "agy", Status: "working"}}
+
+		// First hit at +2s arms 6s cold-start confirmation window.
+		now = t0.Add(2 * time.Second)
+		sp.watchdog(ctx, live, false, false)
+
+		// At +5.5s (+3.5s after first hit — past old 2.5s window, still < 6s): must NOT kill!
+		now = t0.Add(5500 * time.Millisecond)
+		sp.watchdog(ctx, live, false, false)
+		sp.mu.Lock()
+		statusMid, endedMid := w.Status, w.Ended
+		sp.mu.Unlock()
+		if statusMid != "working" || endedMid {
+			t.Fatalf("cold-start worker killed prematurely at +3.5s: status=%q ended=%v", statusMid, endedMid)
+		}
+
+		// Credentials finish loading at +6.5s (+4.5s after first hit) -> clears pending cleanly.
+		mock.mu.Lock()
+		mock.panes["ws1:p1"].screen = "⏺ Ready to work.\n✻ Working…"
+		mock.mu.Unlock()
+		now = t0.Add(6500 * time.Millisecond)
+		sp.watchdog(ctx, live, false, false)
+
+		sp.mu.Lock()
+		statusEnd, endedEnd, pending := w.Status, w.Ended, len(sp.authWallPending)
+		sp.mu.Unlock()
+		if statusEnd != "working" || endedEnd || pending != 0 {
+			t.Fatalf("cold-start transient hit should clear cleanly: status=%q ended=%v pending=%d", statusEnd, endedEnd, pending)
+		}
+	})
+
+	t.Run("cold-start persistent auth wall confirms and fails cleanly after 6s", func(t *testing.T) {
+		t.Parallel()
+		mock := newCLIAuthMockHerdr()
+		mock.panes["ws2:p1"] = &workerErrMockPane{
+			name:   "wk-cold-persist",
+			paneID: "ws2:p1",
+			wsID:   "ws2",
+			kind:   "agy",
+			status: "working",
+			screen: realAgyLoginSelectorScreen,
+		}
+		_, sp := newCLIAuthTestSuper(t, mock, "antigravity")
+		t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+		now := t0
+		sp.nowFn = func() time.Time { return now }
+
+		w := &Worker{
+			Name:        "wk-cold-persist",
+			Kind:        "antigravity",
+			Thread:      mainThread,
+			PaneID:      "ws2:p1",
+			WorkspaceID: "ws2",
+			Status:      "working",
+			CreatedAt:   t0,
+		}
+		sp.mu.Lock()
+		sp.st.Workers[w.Name] = w
+		sp.mu.Unlock()
+
+		live := map[string]liveAgent{"wk-cold-persist": {Name: "wk-cold-persist", Pane: "ws2:p1", Kind: "agy", Status: "working"}}
+
+		// Hit 1 at +2s -> arms 6s confirmation.
+		now = t0.Add(2 * time.Second)
+		sp.watchdog(ctx, live, false, false)
+		// Hit 2 at +5.5s (+3.5s) -> still waiting.
+		now = t0.Add(5500 * time.Millisecond)
+		sp.watchdog(ctx, live, false, false)
+		sp.mu.Lock()
+		if w.Ended {
+			sp.mu.Unlock()
+			t.Fatalf("cold-start worker must not fail before 6s confirmation window")
+		}
+		sp.mu.Unlock()
+
+		// Hit 3 at +8.5s (+6.5s >= 6s, total 8.5s < 10s) -> confirms and fails cleanly.
+		now = t0.Add(8500 * time.Millisecond)
+		sp.watchdog(ctx, live, false, false)
+
+		sp.mu.Lock()
+		status, ended, lastErr := w.Status, w.Ended, w.LastError
+		sp.mu.Unlock()
+		if status != "error" || !ended || !strings.Contains(lastErr, "运行 agy") {
+			t.Fatalf("persistent cold-start auth wall = status=%q ended=%v err=%q, want error/true", status, ended, lastErr)
+		}
+		mock.mu.Lock()
+		liveCount := len(mock.panes)
+		mock.mu.Unlock()
+		if liveCount != 0 {
+			t.Fatalf("confirmed cold-start auth wall must close workspace, live=%d", liveCount)
+		}
+	})
+
+	t.Run("cold-start grace delay stays locked when candidate starts near 15s boundary", func(t *testing.T) {
+		t.Parallel()
+		_, sp := newCLIAuthTestSuper(t, newCLIAuthMockHerdr(), "antigravity")
+		t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+		w := &Worker{Name: "wk-boundary", Kind: "antigravity", Thread: mainThread, PaneID: "w1:p1", Status: "working", CreatedAt: t0}
+		sp.mu.Lock()
+		sp.st.Workers[w.Name] = w
+		sp.mu.Unlock()
+
+		wall := cliAuthWall{Rule: cliAuthRuleLoginBanner, Reason: "not signed in"}
+		// Candidate first seen at CreatedAt+14s (< 15s grace): locked to 6s delay.
+		if sp.confirmAuthWall(w.Name, w.PaneID, wall, t0.Add(14*time.Second)) {
+			t.Fatal("first hit must arm confirmation")
+		}
+		// At CreatedAt+17s (+3s elapsed, > 15s since CreatedAt): must STILL wait for locked 6s delay.
+		if sp.confirmAuthWall(w.Name, w.PaneID, wall, t0.Add(17*time.Second)) {
+			t.Fatal("cold-start delay must not shrink mid-window past 15s boundary")
+		}
+		// At CreatedAt+20.5s (+6.5s elapsed): confirms.
+		if !sp.confirmAuthWall(w.Name, w.PaneID, wall, t0.Add(20500*time.Millisecond)) {
+			t.Fatal("expected confirmation after full 6s cold-start delay")
+		}
+	})
+
+	t.Run("Spawn agent_not_ready uses workerAuthDetectOptions and confirmAuthWall", func(t *testing.T) {
+		t.Parallel()
+		// 1) Echoed task brief containing login-wall phrasing must not trigger auth failure.
+		mockEcho := newCLIAuthMockHerdr()
+		mockEcho.startMode = "not_ready"
+		taskText := "Audit why Welcome to the Antigravity CLI. You are currently not signed in. happened on startup."
+		mockEcho.startScreen = taskText
+		srvEcho, spEcho := newCLIAuthTestSuper(t, mockEcho, "antigravity")
+
+		wEcho, startedEcho, err := spEcho.Spawn("antigravity", srvEcho.home, taskText, mainThread, "wk-echo-task", "Audit startup", routerName, "", "", "", false, "")
+		if err != nil {
+			t.Fatalf("Spawn echo setup err: %v", err)
+		}
+		select {
+		case serr := <-startedEcho:
+			if serr != nil {
+				t.Fatalf("Spawn with echoed task brief must stay blocked without auth error, got %v", serr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("Spawn echo timed out")
+		}
+		spEcho.mu.Lock()
+		echoStatus, echoEnded := wEcho.Status, wEcho.Ended
+		spEcho.mu.Unlock()
+		if echoStatus != "blocked" || echoEnded {
+			t.Fatalf("Spawn with echoed task brief = status=%q ended=%v, want blocked/false", echoStatus, echoEnded)
+		}
+
+		// 2) Cold-start transient login screen on agent_not_ready arms confirmation
+		//    rather than killing immediately; clearing screen keeps worker alive.
+		mockFlash := newCLIAuthMockHerdr()
+		mockFlash.startMode = "not_ready"
+		mockFlash.startScreen = realAgyLoginSelectorScreen
+		srvFlash, spFlash := newCLIAuthTestSuper(t, mockFlash, "antigravity")
+		now := time.Now()
+		spFlash.nowFn = func() time.Time { return now }
+
+		wFlash, startedFlash, err := spFlash.Spawn("antigravity", srvFlash.home, "normal task", mainThread, "wk-flash-start", "Normal task", routerName, "", "", "", false, "")
+		if err != nil {
+			t.Fatalf("Spawn flash setup err: %v", err)
+		}
+		select {
+		case serr := <-startedFlash:
+			if serr != nil {
+				t.Fatalf("cold-start transient agent_not_ready must arm confirmation rather than fail immediately, got %v", serr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("Spawn flash timed out")
+		}
+		spFlash.mu.Lock()
+		flashStatus, flashEnded, hasPending := wFlash.Status, wFlash.Ended, len(spFlash.authWallPending)
+		paneID := wFlash.PaneID
+		spFlash.mu.Unlock()
+		if flashStatus != "blocked" || flashEnded || hasPending == 0 {
+			t.Fatalf("expected blocked + pending auth confirm on first cold-start hit: status=%q ended=%v pending=%d", flashStatus, flashEnded, hasPending)
+		}
+
+		// Screen clears before 6s confirmation window -> next tick clears pending without killing.
+		mockFlash.mu.Lock()
+		if p := mockFlash.panes[paneID]; p != nil {
+			p.screen = "❯ "
+			p.status = "blocked"
+		}
+		mockFlash.mu.Unlock()
+		now = now.Add(3 * time.Second)
+		spFlash.tick(ctx)
+
+		spFlash.mu.Lock()
+		flashEndedAfter := wFlash.Ended
+		pendingAfter := len(spFlash.authWallPending)
+		spFlash.mu.Unlock()
+		if flashEndedAfter || pendingAfter != 0 {
+			t.Fatalf("cleared cold-start screen must not kill worker: ended=%v pending=%d", flashEndedAfter, pendingAfter)
+		}
+	})
+
+	t.Run("startAgent watcher ignores transient single-poll flash during startup", func(t *testing.T) {
+		t.Parallel()
+		mock := newCLIAuthMockHerdr()
+		mock.startMode = "block"
+		mock.startScreen = realAgyLoginSelectorScreen
+		srv, _ := newCLIAuthTestSuper(t, mock, "antigravity")
+		srv.authWatchInitialDelay = 20 * time.Millisecond
+		srv.authWatchPollInterval = 40 * time.Millisecond
+
+		// Clear the transient auth banner right after the first poll (~35ms),
+		// before the consecutive confirmation poll (~60ms), then cancel ctx.
+		ctxRun, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		go func() {
+			time.Sleep(35 * time.Millisecond)
+			mock.mu.Lock()
+			for _, p := range mock.panes {
+				p.screen = "❯ "
+			}
+			mock.mu.Unlock()
+		}()
+
+		_, _, err := srv.startAgent(ctxRun, "", "agy", "wk-transient-boot", srv.home, "wk-transient-boot", nil)
+		var authErr *CLIAuthRequiredError
+		if errors.As(err, &authErr) {
+			t.Fatalf("transient single-poll startup flash must not trigger CLIAuthRequiredError: %v", authErr)
 		}
 	})
 }

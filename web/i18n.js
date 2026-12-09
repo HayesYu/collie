@@ -865,7 +865,7 @@
       "notes.pinnedTopicNotFound": "未找到「{topic}」的历史对话，可点击图钉取消置顶",
       "notes.taskContinue": "续聊",
       "notes.taskContinueTitle": "在右侧话题抽屉继续对话",
-      "notes.taskFile": "文件",
+      "notes.taskFile": "任务",
       "notes.standaloneRunning": "在跑",
       "notes.workerRunDetailsTitle": "点击查看后台任务只读运行详情",
       "notes.timerOpenTitle": "查看定时详情：{text}",

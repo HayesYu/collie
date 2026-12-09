@@ -69,10 +69,18 @@ for (const [label, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoC
   assert.ok(pinBtnMatch[0].includes("background: transparent;"), label + ": P0-1 removes opaque bg slab that sliced status dot");
   assert.ok(
     css.includes(".th-row-wrap:not(.no-pin):hover .th-pop-main > .th-pop-dot") &&
-      css.includes(".th-row-wrap:not(.no-pin):hover .th-pop-main > .np-task-ring") &&
+      css.includes(".th-row-wrap:not(.no-pin):focus-within .th-pop-main > .np-task-ring { opacity: 0; visibility: hidden; animation: none; }") &&
+      css.includes(".th-row-wrap:not(.no-pin):hover .th-pop-main > .th-pop-dot.is-worker::after") &&
+      css.includes(".th-row-wrap:not(.no-pin):focus-within .th-pop-main > .th-pop-dot.is-worker::after { opacity: 0; visibility: hidden; animation: none; }") &&
       css.includes(".th-row-wrap:not(.no-pin):hover .th-pin-mark") &&
       css.includes(".th-row-wrap:not(.no-pin):focus-within .th-pin-mark { opacity: 0; }"),
-    label + ": P0-1 crossfades underlying dot/ring and hides duplicate .th-pin-mark on desktop hover/focus",
+    label + ": P0-1 hides underlying dot/ring (stopping breathe/spin animations) and duplicate .th-pin-mark on desktop hover/focus",
+  );
+  const fcPinIdx = css.indexOf(".th-pin-btn.is-pinned, .th-pin-mark { color: Highlight; }");
+  assert.ok(fcPinIdx >= 0, label + ": forced-colors highlights pinned icon & mark");
+  assert.ok(
+    !css.slice(fcPinIdx, fcPinIdx + 120).includes(".th-pin-btn.is-pinned { opacity: 1; }"),
+    label + ": forced-colors must not force .th-pin-btn.is-pinned opaque over desktop leading dot/ring when unhovered",
   );
 
   // P0-2: wide desktop .notepane cursor: pointer + default cursor on non-toggle text zones

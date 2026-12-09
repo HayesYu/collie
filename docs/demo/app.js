@@ -60173,7 +60173,7 @@
             footLeft.push(`<button type="button" class="np-task-foot-btn${t.state === "stuck" || t.stuckCount > 0 || (idx === 0 && stuck) ? " is-stuck" : ""}" data-np-task-worker="${esc(primaryW.name)}" data-np-worker="${esc(primaryW.name)}" data-np-title="${esc(t.tk?.title || th.title)}" data-np-note="${esc(t.tk?.note || "")}" data-np-entry="${esc(t.tk?.entry_id || "")}" data-np-path="${esc(t.tk?.path || "")}" title="${esc(wkTip)}">${ICON_NP_DETAILS}<span>${esc(tx("notes.taskWorkerView", "详情"))}</span></button>`);
           }
           const footDocHtml = t.filePath
-            ? `<button type="button" class="np-task-foot-btn np-task-doc" data-np-task-doc="${esc(t.filePath)}" title="${esc(t.filePath)}">${ICON_NP_FILE}<span>${esc(tx("notes.taskFile", "文件"))}</span></button>`
+            ? `<button type="button" class="np-task-foot-btn np-task-doc" data-np-task-doc="${esc(t.filePath)}" title="${esc(t.filePath)}">${ICON_NP_FILE}<span>${esc(tx("notes.taskFile", "任务"))}</span></button>`
             : "";
           const footParts = [];
           if (footLeft.length) footParts.push(footLeft.join(""));

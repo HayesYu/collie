@@ -392,11 +392,11 @@ async function runSuite(label, src) {
   assert.ok(thHtml.includes('data-np-task-card="tk-sync"') && thHtml.includes('data-th-pick="e1"'), label + ": tk-sync fuses natively into topic e1");
   assert.ok(thHtml.includes('class="np-ring np-task-ring is-stuck"') && thHtml.includes(">卡住<") && thHtml.includes(">3/5<"), label + ": fused task row renders 12px ring + concise 2-item tail (卡住 + 3/5)");
   assert.ok(
-    thHtml.includes(">续聊<") && thHtml.includes(">详情<") && thHtml.includes(">文件<")
+    thHtml.includes(">续聊<") && thHtml.includes(">详情<") && thHtml.includes(">任务<")
       && thHtml.includes('class="np-task-foot-ico"')
       && !thHtml.includes("np-task-foot-sep")
       && !thHtml.includes("np-task-jump is-attn"),
-    label + ": fused task detail footer exposes frameless micro-icon + short-word 续聊 / 详情 / 文件 without separator or amber jump tint",
+    label + ": fused task detail footer exposes frameless micro-icon + short-word 续聊 / 详情 / 任务 without separator or amber jump tint",
   );
   assert.ok(thHtml.includes('data-np-task-card="tk-solo"'), label + ": unmatched standalone task tk-solo stays visible in active zone");
   assert.ok(thHtml.includes('data-th-standalone-worker="wk-adhoc"'), label + ": unowned ad-hoc worker wk-adhoc stays visible in active zone");

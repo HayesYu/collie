@@ -872,14 +872,14 @@ async function runSuite(label, appSrc) {
   assert.equal(stuckCardHtml.includes('class="np-phase is-doing"') && stuckCardHtml.includes("排查审批权限阻塞"), true, label + ": renders doing phase row");
   assert.equal(stuckCardHtml.includes("np-task-stage"), false, label + ": task with phases omits redundant truncated stage note");
   assert.equal(stuckVisible.includes("集成验收长名称不应堆砌到正文里"), false, label + ": expanded visible body omits raw worker long label text");
-  assert.equal(stuckCardHtml.includes(">详情<") && stuckCardHtml.includes(">文件<") && stuckCardHtml.includes('class="np-task-foot-ico"'), true, label + ": renders lightweight single-line micro-icon footer with 详情 and 文件");
+  assert.equal(stuckCardHtml.includes(">详情<") && stuckCardHtml.includes(">任务<") && stuckCardHtml.includes('class="np-task-foot-ico"'), true, label + ": renders lightweight single-line micro-icon footer with 详情 and 任务");
   assert.equal(stuckCardHtml.includes("每日巡检"), false, label + ": expanded card must NOT duplicate timer rows");
   assert.equal(stuckCardHtml.includes("归档"), false, label + ": expanded card must NOT contain archive buttons");
 
   const zeroRunCardHtml = cardHtmlOf("t-zero-running");
   const zeroRunVisible = visibleText(zeroRunCardHtml);
   assert.equal(zeroRunCardHtml.includes('class="np-phase is-todo"') && zeroRunCardHtml.includes("核对抽样精度"), true, label + ": renders todo phase row");
-  assert.equal(zeroRunCardHtml.includes(">详情<") && zeroRunCardHtml.includes(">文件<") && zeroRunCardHtml.includes('class="np-task-foot-ico"'), true, label + ": active multi-worker card shows micro-icon 详情 + 文件");
+  assert.equal(zeroRunCardHtml.includes(">详情<") && zeroRunCardHtml.includes(">任务<") && zeroRunCardHtml.includes('class="np-task-foot-ico"'), true, label + ": active multi-worker card shows micro-icon 详情 + 任务");
   assert.equal(zeroRunVisible.includes("写入切片长标题"), false, label + ": active multi-worker visible body does not dump raw worker long titles");
 
   const workersOnlyCardHtml = cardHtmlOf("t-workers-only");
@@ -958,7 +958,7 @@ async function runSuite(label, appSrc) {
   assert.equal(openedWorkers.length, 2, label + ": clicking standalone ad-hoc worker opens worker drawer");
   assert.equal(openedWorkers[1].worker, "wk-quick-2");
 
-  // Bilingual switch to English updates tail, 详情 -> Details, 文件 -> Task cleanly
+  // Bilingual switch to English updates tail, 详情 -> Details, 任务 -> Task cleanly
   ctx.window.CollieI18n.setLang("en");
   T.renderCollieThreadsMenu();
   const enHtml = getEl("#collie-threads-list").innerHTML;

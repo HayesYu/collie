@@ -3306,7 +3306,9 @@ html.is-idle .th-pop-dot.is-worker::after {
   .th-row-wrap:not(.no-pin):hover .th-pop-main > .th-pop-dot,
   .th-row-wrap:not(.no-pin):focus-within .th-pop-main > .th-pop-dot,
   .th-row-wrap:not(.no-pin):hover .th-pop-main > .np-task-ring,
-  .th-row-wrap:not(.no-pin):focus-within .th-pop-main > .np-task-ring,
+  .th-row-wrap:not(.no-pin):focus-within .th-pop-main > .np-task-ring { opacity: 0; visibility: hidden; animation: none; }
+  .th-row-wrap:not(.no-pin):hover .th-pop-main > .th-pop-dot.is-worker::after,
+  .th-row-wrap:not(.no-pin):focus-within .th-pop-main > .th-pop-dot.is-worker::after { opacity: 0; visibility: hidden; animation: none; }
   .th-row-wrap:not(.no-pin):hover .th-pin-mark,
   .th-row-wrap:not(.no-pin):focus-within .th-pin-mark { opacity: 0; }
 }
@@ -3388,7 +3390,6 @@ html.is-idle .th-pop-dot.is-worker::after {
   .th-pop-item.is-pending .np-task-ring .np-ring-fl,
   .th-pop-item.is-attn .np-task-ring .np-ring-fl { stroke: Highlight; forced-color-adjust: none; }
   .th-pin-btn.is-pinned, .th-pin-mark { color: Highlight; }
-  .th-pin-btn.is-pinned { opacity: 1; }
   .np-pin-row.is-cur::before { background: Highlight; forced-color-adjust: none; }
   .th-pop-cue, .np-item-cue, .np-item-stat { border: 0; color: CanvasText; background: transparent; }
   .th-pop-cue.is-stuck, .th-pop-cue.is-opt, .np-item-cue.is-stuck, .np-item-cue.is-opt, .np-task-foot-btn.is-stuck, .np-adhoc-link.is-stuck { color: Highlight; }

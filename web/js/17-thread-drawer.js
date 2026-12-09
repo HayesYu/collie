@@ -1,5 +1,8 @@
   // ───────────────────────────── natural reply-chain thread drawer
   var thPopSig = "";
+  var ICON_NP_CONTINUE = '<svg class="np-task-foot-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 4.5L3 8l3.5 3.5M3.5 8h6.2a3.3 3.3 0 0 1 3.3 3.3v.7"/></svg>';
+  var ICON_NP_DETAILS = '<svg class="np-task-foot-ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.2" y="3" width="11.6" height="10" rx="2"/><path d="M5.2 6.8l1.8 1.5-1.8 1.5M8.4 9.8h2.4"/></svg>';
+  var ICON_NP_FILE = '<svg class="np-task-foot-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.2 2.2h5.1L12.3 5.2v8.6a.9.9 0 0 1-.9.9H4.2a.9.9 0 0 1-.9-.9V3.1a.9.9 0 0 1 .9-.9z"/><path d="M9.1 2.3v3.1h3.1"/></svg>';
   let inactiveThreadsOpen = false;
   function invalidateCollieThreadsMenu() {
     thPopSig = "";
@@ -1014,25 +1017,25 @@
             const contTitle = tx("notes.taskContinueTitle", "在右侧话题抽屉继续对话");
             const focusId = urgentTargetId || entryKey(th.latest) || th.rootId;
             const urgencyAttr = stuck ? "stuck" : (pending ? "attn" : "");
-            footLeft.push(`<button type="button" class="np-task-foot-btn np-task-jump${pending ? " is-attn" : ""}" data-th-continue="${esc(th.rootId)}" data-th-focus="${esc(focusId)}" data-np-urgency="${esc(urgencyAttr)}" title="${esc(contTitle)}">${esc(tx("notes.taskContinue", "续聊"))}</button>`);
+            footLeft.push(`<button type="button" class="np-task-foot-btn np-task-jump" data-th-continue="${esc(th.rootId)}" data-th-focus="${esc(focusId)}" data-np-urgency="${esc(urgencyAttr)}" title="${esc(contTitle)}">${ICON_NP_CONTINUE}<span>${esc(tx("notes.taskContinue", "续聊"))}</span></button>`);
           } else if (!th.rootId && (t.targetEntryId || t.tk?.entry_id)) {
             const eid = t.targetEntryId || t.tk.entry_id;
             const tStuck = t.state === "stuck";
             const tPending = t.state === "attn";
             const jumpLabel = tStuck ? tx("notes.locateStuck", "定位") : tPending ? tx("notes.handlePending", "去处理") : tx("notes.taskContinue", "续聊");
-            footLeft.push(`<button type="button" class="np-task-foot-btn np-task-jump${tStuck ? " is-stuck" : tPending ? " is-attn" : ""}" data-np-task-jump="${esc(subTaskId)}" data-np-urgency="${esc(t.state)}" data-np-thread-root="" data-np-target-entry="${esc(eid)}" data-np-entry="${esc(t.tk?.entry_id || "")}">${esc(jumpLabel)}</button>`);
+            footLeft.push(`<button type="button" class="np-task-foot-btn np-task-jump${tStuck ? " is-stuck" : ""}" data-np-task-jump="${esc(subTaskId)}" data-np-urgency="${esc(t.state)}" data-np-thread-root="" data-np-target-entry="${esc(eid)}" data-np-entry="${esc(t.tk?.entry_id || "")}">${ICON_NP_CONTINUE}<span>${esc(jumpLabel)}</span></button>`);
           }
           const taskWorkers = t.workers?.length ? t.workers : (idx === 0 ? activeWorkers : []);
           if (taskWorkers && taskWorkers.length > 0) {
             const primaryW = taskWorkers[0];
             const wkTip = taskWorkers.map((w) => (w.label && w.label !== w.name ? `${w.label} (${w.name})` : w.name)).join(" · ");
-            footLeft.push(`<button type="button" class="np-task-foot-btn${t.state === "stuck" || t.stuckCount > 0 || (idx === 0 && stuck) ? " is-stuck" : ""}" data-np-task-worker="${esc(primaryW.name)}" data-np-worker="${esc(primaryW.name)}" data-np-title="${esc(t.tk?.title || th.title)}" data-np-note="${esc(t.tk?.note || "")}" data-np-entry="${esc(t.tk?.entry_id || "")}" data-np-path="${esc(t.tk?.path || "")}" title="${esc(wkTip)}">${esc(tx("notes.taskWorkerView", "运行详情"))}</button>`);
+            footLeft.push(`<button type="button" class="np-task-foot-btn${t.state === "stuck" || t.stuckCount > 0 || (idx === 0 && stuck) ? " is-stuck" : ""}" data-np-task-worker="${esc(primaryW.name)}" data-np-worker="${esc(primaryW.name)}" data-np-title="${esc(t.tk?.title || th.title)}" data-np-note="${esc(t.tk?.note || "")}" data-np-entry="${esc(t.tk?.entry_id || "")}" data-np-path="${esc(t.tk?.path || "")}" title="${esc(wkTip)}">${ICON_NP_DETAILS}<span>${esc(tx("notes.taskWorkerView", "详情"))}</span></button>`);
           }
           const footDocHtml = t.filePath
-            ? `<button type="button" class="np-task-foot-btn np-task-doc" data-np-task-doc="${esc(t.filePath)}" title="${esc(t.filePath)}">${esc(tx("notes.taskFile", "任务文件"))}</button>`
+            ? `<button type="button" class="np-task-foot-btn np-task-doc" data-np-task-doc="${esc(t.filePath)}" title="${esc(t.filePath)}">${ICON_NP_FILE}<span>${esc(tx("notes.taskFile", "文件"))}</span></button>`
             : "";
           const footParts = [];
-          if (footLeft.length) footParts.push(footLeft.join('<span class="np-task-foot-sep" aria-hidden="true">·</span>'));
+          if (footLeft.length) footParts.push(footLeft.join(""));
           if (footDocHtml) footParts.push(footDocHtml);
           const footHtml = footParts.length ? `<div class="np-task-foot">${footParts.join("")}</div>` : "";
           const bodyHtml = `${phasesHtml}${stageHtml}${footHtml}`;

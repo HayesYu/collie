@@ -3391,7 +3391,7 @@ html.is-idle .th-pop-dot.is-worker::after {
   .th-pin-btn.is-pinned { opacity: 1; }
   .np-pin-row.is-cur::before { background: Highlight; forced-color-adjust: none; }
   .th-pop-cue, .np-item-cue, .np-item-stat { border: 0; color: CanvasText; background: transparent; }
-  .th-pop-cue.is-stuck, .th-pop-cue.is-opt, .np-item-cue.is-stuck, .np-item-cue.is-opt, .np-task-foot-btn.is-stuck, .np-task-foot-btn.np-task-jump.is-attn, .np-adhoc-link.is-stuck { color: Highlight; }
+  .th-pop-cue.is-stuck, .th-pop-cue.is-opt, .np-item-cue.is-stuck, .np-item-cue.is-opt, .np-task-foot-btn.is-stuck, .np-adhoc-link.is-stuck { color: Highlight; }
   .np-phase-dot.is-doing { background: CanvasText; forced-color-adjust: none; }
   .np-phase-dot.is-todo { border-color: GrayText; forced-color-adjust: none; }
   .td-node.is-focused:is(.is-focus-attn, .is-focus-stuck)::after { border-left: 2px solid Highlight; box-shadow: none; background: transparent; }

@@ -1,9 +1,12 @@
   // ───────────────────────────── Notebook Pure-WAAPI Compositor Morph & FLIP Controller
   var _npMorph = null;
-  var NP_MORPH_DUR = 220;
-  var NP_SWAP_FADE_DUR = 180;
-  var NP_FOLD_FADE_DUR = 120;
-  var NP_MORPH_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
+  var NP_MORPH_EASE_OPEN = "cubic-bezier(0.24, 0.82, 0.30, 1)";
+  var NP_MORPH_EASE_CLOSE = "cubic-bezier(0.28, 0.76, 0.28, 1)";
+  var NP_SWAP_FADE_OPEN_DUR = 220;
+  var NP_SWAP_FADE_CLOSE_DUR = 200;
+  var NP_SWAP_STAGGER_STEP = 14;
+  var NP_SWAP_STAGGER_MAX = 72;
+  var NP_FOLD_FADE_DUR = 140;
   function stopNotebookMorph() {
     const m = _npMorph;
     if (!m) return;
@@ -27,7 +30,7 @@
     let i = 0;
     for (const el of els || []) {
       if (!el?.classList || el.hidden) continue;
-      el.style?.setProperty("--stagger", Math.min(48, i++ * 12) + "ms");
+      el.style?.setProperty("--stagger", Math.min(55, i++ * 14) + "ms");
       gmIn(el, "is-np-reveal");
     }
   }
@@ -137,25 +140,84 @@
       for (const [s, b] of refSecBefore) pushY(s, b, refSecAfter.get(s), 360, refSt, refEn);
       for (const [el, b] of rowBefore) pushY(el, b, rowAfter.get(el), 240);
     }
+
+    let maxD = Math.abs(deltaH);
+    for (const it of items) maxD = Math.max(maxD, Math.abs(it.en - it.st));
+    const closing = opts.isCollapse != null ? !!opts.isCollapse : deltaH < -0.5;
+    const dur = closing
+      ? Math.round(Math.min(275, Math.max(230, 205 + maxD * 0.18)))
+      : Math.round(Math.min(315, Math.max(260, 235 + maxD * 0.24)));
+    const ease = closing ? NP_MORPH_EASE_CLOSE : NP_MORPH_EASE_OPEN;
+
+    const collectSwapOpenEls = () => {
+      const out = [];
+      if (sidePaneActiveMode === "pins") {
+        for (const el of $("#np-pins-list")?.children || []) {
+          if (!el.hidden) out.push(el);
+          if (out.length >= 12) break;
+        }
+      } else if (thPopList) {
+        for (const ch of thPopList.children || []) {
+          if (ch.hidden) continue;
+          if (ch.classList?.contains("np-fold-more")) {
+            if (ch.classList.contains("np-th-inactive-fold")) {
+              out.push(ch);
+            } else {
+              const sub = ch.querySelector?.(".np-th-sublist");
+              if (sub?.children?.length) {
+                for (const sc of sub.children) {
+                  if (!sc.hidden) out.push(sc);
+                  if (out.length >= 12) break;
+                }
+              } else out.push(ch);
+            }
+          } else {
+            out.push(ch);
+          }
+          if (out.length >= 12) break;
+        }
+      }
+      if (!out.length) {
+        const activePanel = sidePaneActiveMode === "pins" ? npPanelPinsEl : npPanelThreadsEl;
+        if (activePanel && !activePanel.hidden) out.push(activePanel);
+      }
+      if (npRefEl && !npRefEl.hidden) out.push(npRefEl);
+      return out;
+    };
+
     const fadeOutEl = holdEl ? (opts.fadeOutEl || null) : null;
-    const fadeInEls = [];
-    if (swapBody) {
+    const fadeInPlans = [];
+    if (swapBody && !closing) {
+      const els = collectSwapOpenEls();
+      for (let i = 0; i < els.length; i++) {
+        fadeInPlans.push({
+          el: els[i],
+          delay: Math.min(NP_SWAP_STAGGER_MAX, i * NP_SWAP_STAGGER_STEP),
+          dur: NP_SWAP_FADE_OPEN_DUR,
+        });
+      }
+    } else if (swapBody) {
       const activePanel = sidePaneActiveMode === "pins" ? npPanelPinsEl : npPanelThreadsEl;
-      if (activePanel && !activePanel.hidden) fadeInEls.push(activePanel);
-      if (npRefEl && !npRefEl.hidden) fadeInEls.push(npRefEl);
+      if (activePanel && !activePanel.hidden) fadeInPlans.push({ el: activePanel, delay: 0, dur: NP_SWAP_FADE_CLOSE_DUR });
+      if (npRefEl && !npRefEl.hidden) fadeInPlans.push({ el: npRefEl, delay: 0, dur: NP_SWAP_FADE_CLOSE_DUR });
     } else if (fadeRefOnTab && npRefEl && !npRefEl.hidden) {
-      fadeInEls.push(npRefEl);
+      fadeInPlans.push({ el: npRefEl, delay: 0, dur: closing ? NP_SWAP_FADE_CLOSE_DUR : NP_SWAP_FADE_OPEN_DUR });
     }
-    if (!morphCard && !items.length && !fadeOutEl && !fadeInEls.length) {
+    if (!morphCard && !items.length && !fadeOutEl && !fadeInPlans.length) {
       holdEl?.classList?.remove("is-np-folding", "is-np-folding-open");
       return;
     }
 
-    const dur = NP_MORPH_DUR, timing = { duration: dur, easing: NP_MORPH_EASE, fill: "both" };
+    const timing = { duration: dur, easing: ease, fill: "both" };
     const clip = (b) => `inset(0px 0px ${Math.max(0, b).toFixed(2)}px 0px round 14px)`;
     const trY = (y) => `translate3d(0px, ${y.toFixed(2)}px, 0px)`;
     const anims = [];
-    let cardAnim = null, capEl = null;
+    let cardAnim = null, capEl = null, lead = null, maxEnd = 0;
+    const track = (a, endMs) => {
+      if (!a) return;
+      anims.push(a);
+      if (!lead || endMs > maxEnd) { maxEnd = endMs; lead = a; }
+    };
     const activeTarget = (items.length || holdEl) ? targetEl : null;
     if (swapBody) notesPane.classList.add("is-np-swap");
     if (items.length || holdEl) {
@@ -167,25 +229,24 @@
       notesPane.style.height = boxH.toFixed(2) + "px";
       notesPane.style.maxHeight = "none";
       cardAnim = startNotebookWAAPI(notesPane, [{ clipPath: clip(boxH - fromH) }, { clipPath: clip(boxH - toH) }], timing);
-      if (cardAnim) anims.push(cardAnim);
+      track(cardAnim, dur);
       capEl = $("#np-morph-cap") || notesPane.querySelector?.(".np-morph-cap") || null;
       if (capEl) {
         capEl.hidden = false;
         const capAnim = startNotebookWAAPI(capEl, [{ transform: trY(Math.max(0, fromH - 16)) }, { transform: trY(Math.max(0, toH - 16)) }], timing);
-        if (capAnim) anims.push(capAnim); else capEl.hidden = true;
+        if (capAnim) track(capAnim, dur); else capEl.hidden = true;
       }
     }
     if (fadeOutEl) {
-      const fa = startNotebookWAAPI(fadeOutEl, [{ opacity: 1 }, { opacity: 0 }], { duration: NP_FOLD_FADE_DUR, easing: NP_MORPH_EASE, fill: "both" });
-      if (fa) anims.push(fa);
+      track(startNotebookWAAPI(fadeOutEl, [{ opacity: 1 }, { opacity: 0 }], { duration: NP_FOLD_FADE_DUR, easing: NP_MORPH_EASE_CLOSE, fill: "both" }), NP_FOLD_FADE_DUR);
     }
-    for (const el of fadeInEls) {
-      const fa = startNotebookWAAPI(el, [{ opacity: 0 }, { opacity: 1 }], { duration: NP_SWAP_FADE_DUR, easing: NP_MORPH_EASE, fill: "both" });
-      if (fa) anims.push(fa);
+    for (const f of fadeInPlans) {
+      const fOpt = { duration: f.dur, easing: ease, fill: "both" };
+      if (f.delay > 0) fOpt.delay = f.delay;
+      track(startNotebookWAAPI(f.el, [{ opacity: 0 }, { opacity: 1 }], fOpt), f.delay + f.dur);
     }
     for (const it of items) {
-      const a = startNotebookWAAPI(it.el, [{ transform: trY(it.st) }, { transform: trY(it.en) }], timing);
-      if (a) anims.push(a);
+      track(startNotebookWAAPI(it.el, [{ transform: trY(it.st) }, { transform: trY(it.en) }], timing), dur);
     }
     if (!anims.length) {
       holdEl?.classList?.remove("is-np-folding", "is-np-folding-open");
@@ -198,7 +259,6 @@
     const stObj = { anims, cardAnim, capEl, holdEl, targetEl: activeTarget, morphCard, fromH, toH, boxH, dur, t0: performance.now(), timer: 0 };
     _npMorph = stObj;
     const finish = () => { if (_npMorph === stObj) stopNotebookMorph(); };
-    const lead = cardAnim || anims[0];
     if (lead) lead.onfinish = finish;
-    stObj.timer = setTimeout(finish, dur + 80);
+    stObj.timer = setTimeout(finish, Math.max(dur, maxEnd) + 80);
   }

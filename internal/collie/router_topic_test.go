@@ -933,9 +933,11 @@ function runSuite(label, appSrc) {
   assert.ok(!mergeHtml.includes("thread-entry") && !mergeHtml.includes("msg-foot"), label + ": Plan A removes bottom thread-entry bar");
   assert.equal((mergeHtml.match(/class="re"/g) || []).length, 1, label + ": only topic-return m5 renders a top quote bar across continuous/switched runs");
   assert.ok(
-    mergeHtml.includes('<button type="button" class="re" data-open-thread="m1" data-focus-msg="m5" data-goto="m2"') &&
-    mergeHtml.includes('<span class="re-topic">插件误报排查</span><span class="re-snip">看图是规则冲突，正在排查。</span>'),
-    label + ": unquoted topic-return m5 renders Plan A topic quote bar pointing back to m2"
+    mergeHtml.includes('<button type="button" class="re" data-open-thread="m1" data-focus-msg="m5" aria-expanded="false" title="插件误报排查">') &&
+    mergeHtml.includes('<span class="re-topic">插件误报排查</span><span class="re-tail"') &&
+    !mergeHtml.includes('data-focus-msg="m5" data-goto="m2"') &&
+    !mergeHtml.includes('<span class="re-snip">看图是规则冲突，正在排查。</span>'),
+    label + ": unquoted topic-return m5 renders pure topic bar without fabricating a quote to m2"
   );
 
   // ── 2) Vague root message upgrades naturally via later tagged reply + zero-rebuild drawer update ──
@@ -1102,10 +1104,10 @@ function runSuite(label, appSrc) {
   const hrHtml = getEl("#super-thread").innerHTML;
   assert.ok(!hrHtml.includes('data-goto="hr_ev"') && !hrHtml.includes("wk-lint 回报：") && !hrHtml.includes('<div class="re"'), label + ": hidden worker report does not render raw event link or empty div.re");
   assert.ok(
-    hrHtml.includes('<button type="button" class="re" data-open-thread="hr1" data-focus-msg="hr3" data-goto="hr2"') &&
-    hrHtml.includes('<span class="re-topic">插件误报排查</span><span class="re-snip">已派 wk-lint 去核对规则。</span>') &&
-    hrHtml.includes('<span class="re-tail" aria-hidden="true">3<svg'),
-    label + ": cross-topic hidden worker-report reply renders native Plan A topic header bypassing isWorkerQuote: " + hrHtml
+    hrHtml.includes('<button type="button" class="re" data-open-thread="hr1" data-focus-msg="hr3" aria-expanded="false" title="插件误报排查">') &&
+    hrHtml.includes('<span class="re-topic">插件误报排查</span><span class="re-tail" aria-hidden="true">3<svg') &&
+    !hrHtml.includes('data-goto="hr2"') && !hrHtml.includes('<span class="re-snip">已派 wk-lint 去核对规则。</span>'),
+    label + ": cross-topic hidden worker-report reply renders native Plan A pure topic header bypassing isWorkerQuote without fabricating prevInTh quote: " + hrHtml
   );
   // Follow-up reply in the same topic updates hr3's topic header count from 3 -> 4 in place without reverting to worker quote.
   const hrEntries2 = [
@@ -1121,7 +1123,7 @@ function runSuite(label, appSrc) {
   const hrHtml2 = getEl("#super-thread").innerHTML;
   assert.equal((hrHtml2.match(/class="re"/g) || []).length, 1, label + ": adjacent follow-up hr4 stays silent while hr3 keeps single topic header");
   assert.ok(
-    hrHtml2.includes('<button type="button" class="re" data-open-thread="hr1" data-focus-msg="hr3" data-goto="hr2"') &&
+    hrHtml2.includes('<button type="button" class="re" data-open-thread="hr1" data-focus-msg="hr3" aria-expanded="false" title="插件误报排查">') &&
     hrHtml2.includes('<span class="re-tail" aria-hidden="true">4<svg'),
     label + ": incremental refresh updates hr3 count to 4 without regressing into isWorkerQuote"
   );
@@ -1144,9 +1146,10 @@ function runSuite(label, appSrc) {
   T.renderSuper({ force: true });
   const huHtml = getEl("#super-thread").innerHTML;
   assert.ok(
-    huHtml.includes('<button type="button" class="re" data-open-thread="hu1" data-focus-msg="hu3" data-goto="hu2"') &&
-    !huHtml.includes('data-goto="hu_ev"') && !huHtml.includes("找到预热缺失") && !huHtml.includes('<div class="re"'),
-    label + ": untagged cross-topic hidden worker report falls back to origin thread header"
+    huHtml.includes('<button type="button" class="re" data-open-thread="hu1" data-focus-msg="hu3" aria-expanded="false" title="排查缓存命中率下降">') &&
+    huHtml.includes('<span class="re-topic">排查缓存命中率下降</span><span class="re-tail" aria-hidden="true">3<svg') &&
+    !huHtml.includes('data-goto="hu2"') && !huHtml.includes('data-goto="hu_ev"') && !huHtml.includes("找到预热缺失") && !huHtml.includes('<div class="re"'),
+    label + ": untagged cross-topic hidden worker report falls back to pure origin thread header without fabricating prevInTh quote: " + huHtml
   );
 
   // C) Same-topic continuous hidden worker report stays silent (preserves main-chat breathing room).

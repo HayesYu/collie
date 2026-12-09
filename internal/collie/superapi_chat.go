@@ -413,6 +413,7 @@ func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 		Text            string   `json:"text"`
 		Thread          string   `json:"thread"`
 		Re              string   `json:"re"`
+		Worker          string   `json:"worker"`
 		Topic           string   `json:"topic"`
 		Options         []string `json:"options"`
 		Files           []string `json:"files"`
@@ -452,7 +453,7 @@ func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "dream session is offline and silent; write findings to dreams/ instead of messaging the human"})
 		return
 	}
-	e, warn := s.sup.ReplyWithTopic(body.Thread, body.Text, body.Re, body.Options, body.Check, body.Files, SourceMeta{
+	e, warn := s.sup.ReplyWithTopicWorker(body.Thread, body.Text, body.Re, body.Worker, body.Options, body.Check, body.Files, SourceMeta{
 		Label:   body.SourceLabel,
 		URL:     body.SourceURL,
 		Handoff: body.SourceHandoff,

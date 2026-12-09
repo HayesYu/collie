@@ -189,6 +189,7 @@ func parseReplyWithWarn(args []string, in io.Reader, tty bool) (map[string]any, 
 	fs := flag.NewFlagSet("reply", flag.ContinueOnError)
 	thread := fs.String("thread", mainThread, "thread to reply in")
 	re := fs.String("re", "", "the event (#t123) this answers, shown to the human as a quote")
+	worker := fs.String("worker", "", "optional worker name this reply reports on when --re is omitted")
 	topic := fs.String("topic", "", "optional short topic title (4–12 chars) to name or group this thread")
 	var opts flagList
 	fs.Var(&opts, "opt", "quick-reply choice button for the human (repeatable)")
@@ -206,7 +207,7 @@ func parseReplyWithWarn(args []string, in io.Reader, tty bool) (map[string]any, 
 	fs.Var(&approveOpts, "approve-opt", "optional subset of --opt labels (or 1-based indices) that activate the approval token (repeatable)")
 	reordered := reorderKnownFlagsFirst(args,
 		map[string]bool{
-			"thread": true, "re": true, "topic": true, "opt": true, "file": true,
+			"thread": true, "re": true, "worker": true, "topic": true, "opt": true, "file": true,
 			"source-label": true, "source-url": true,
 			"approval-action": true, "approval-target": true, "approve-opt": true,
 		},
@@ -234,6 +235,9 @@ func parseReplyWithWarn(args []string, in io.Reader, tty bool) (map[string]any, 
 		return nil, "", fmt.Errorf("text is required")
 	}
 	body := map[string]any{"text": t, "thread": *thread, "re": *re}
+	if wn := strings.TrimSpace(*worker); wn != "" {
+		body["worker"] = wn
+	}
 	if tp != "" {
 		body["topic"] = tp
 	}

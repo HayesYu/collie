@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -917,20 +918,28 @@ const (
 	maxTrackedPending = 200
 )
 
+func pinnedTopicEqual(a, b string) bool {
+	return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
+}
+
 // normalizePinnedTopics trims whitespace, drops empty entries, deduplicates
-// while preserving pin order, and keeps the most recent maxPinnedTopics items.
+// case-insensitively while preserving pin order and first-seen casing, and
+// keeps the most recent maxPinnedTopics items.
 func normalizePinnedTopics(raw []string) []string {
 	if len(raw) == 0 {
 		return []string{}
 	}
 	out := make([]string, 0, min(len(raw), maxPinnedTopics))
-	seen := make(map[string]bool, len(raw))
 	for _, t := range raw {
 		t = strings.TrimSpace(t)
-		if t == "" || seen[t] {
+		if t == "" {
 			continue
 		}
-		seen[t] = true
+		if slices.ContainsFunc(out, func(existing string) bool {
+			return pinnedTopicEqual(existing, t)
+		}) {
+			continue
+		}
 		out = append(out, t)
 	}
 	if n := len(out); n > maxPinnedTopics {
@@ -950,8 +959,8 @@ func (st *State) trim() {
 	if n := len(st.Pinned); n > maxPinned {
 		st.Pinned = append([]string(nil), st.Pinned[n-maxPinned:]...)
 	}
-	if n := len(st.PinnedTopics); n > maxPinnedTopics {
-		st.PinnedTopics = append([]string(nil), st.PinnedTopics[n-maxPinnedTopics:]...)
+	if len(st.PinnedTopics) > 0 {
+		st.PinnedTopics = normalizePinnedTopics(st.PinnedTopics)
 	}
 	if n := len(st.PendingIDs); n > maxTrackedPending {
 		st.PendingIDs = append([]string(nil), st.PendingIDs[n-maxTrackedPending:]...)

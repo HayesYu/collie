@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -514,5 +515,422 @@ func TestPinnedTopicsSSEBroadcast(t *testing.T) {
 	id2 := waitSuperTopics([]string{})
 	if id2 == "" || id2 == id1 {
 		t.Fatalf("expected SSE ETag to advance on unpin: id1=%q id2=%q", id1, id2)
+	}
+}
+
+func TestPinnedTopicsCaseInsensitiveMatchAndDedup(t *testing.T) {
+	t.Parallel()
+	env := newTopicPinTestEnv(t)
+
+	ch, unsub := env.sp.subscribe()
+	defer unsub()
+	drainSub := func() {
+		for {
+			select {
+			case <-ch:
+			default:
+				return
+			}
+		}
+	}
+	expectSubQuiet := func(desc string) {
+		t.Helper()
+		select {
+		case <-ch:
+			t.Fatalf("%s: unexpected SSE notification", desc)
+		default:
+		}
+	}
+	expectSubFired := func(desc string) {
+		t.Helper()
+		select {
+		case <-ch:
+		default:
+			t.Fatalf("%s: expected SSE notification", desc)
+		}
+	}
+
+	// Pin "Example", then retry with different casing — must deduplicate idempotently without SSE.
+	drainSub()
+	rec := env.call(http.MethodPost, "/api/super/topics/pin", map[string]any{"topic": "Example", "pinned": true})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pin Example status = %d: %s", rec.Code, rec.Body.String())
+	}
+	_, pinned, _, list := decodeTopicPinResp(t, rec)
+	if !pinned || !slices.Equal(list, []string{"Example"}) {
+		t.Fatalf("pin Example = pinned:%v list:%v", pinned, list)
+	}
+	expectSubFired("pin Example")
+
+	drainSub()
+	for _, variant := range []string{"example", "  EXAMPLE  ", "eXaMpLe"} {
+		rec = env.call(http.MethodPost, "/api/super/topics/pin", map[string]any{"topic": variant, "pinned": true})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("duplicate pin %q status = %d", variant, rec.Code)
+		}
+		_, pinned, _, list = decodeTopicPinResp(t, rec)
+		if !pinned || !slices.Equal(list, []string{"Example"}) {
+			t.Fatalf("duplicate pin %q = pinned:%v list:%v, want [Example]", variant, pinned, list)
+		}
+		expectSubQuiet("duplicate case variant " + variant)
+	}
+
+	// Unpin using lowercase "example" removes "Example".
+	drainSub()
+	rec = env.call(http.MethodPost, "/api/super/topics/pin", map[string]any{"topic": "example", "pinned": false})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unpin example status = %d: %s", rec.Code, rec.Body.String())
+	}
+	_, pinned, _, list = decodeTopicPinResp(t, rec)
+	if pinned || len(list) != 0 {
+		t.Fatalf("unpin example = pinned:%v list:%v, want empty", pinned, list)
+	}
+	expectSubFired("unpin example")
+	assertJSONArrayField(t, env.call(http.MethodGet, "/api/super", nil).Body.Bytes(), "pinned_topics", []string{})
+
+	// Toggle on "Example", then toggle off with "EXAMPLE".
+	rec = env.call(http.MethodPost, "/api/super/topics/pin", map[string]any{"topic": "Example"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("toggle on Example = %d", rec.Code)
+	}
+	rec = env.call(http.MethodPost, "/api/super/topics/pin", map[string]any{"topic": "  EXAMPLE  "})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("toggle off EXAMPLE = %d", rec.Code)
+	}
+	_, pinned, _, list = decodeTopicPinResp(t, rec)
+	if pinned || len(list) != 0 {
+		t.Fatalf("toggle off EXAMPLE = pinned:%v list:%v, want empty", pinned, list)
+	}
+
+	// Dirty state with multiple case-equivalent entries removes all variants on unpin and normalizes on reload.
+	env.sp.mu.Lock()
+	env.sp.st.PinnedTopics = []string{"Example", "example", "EXAMPLE", "Beta", "  beta "}
+	env.sp.mu.Unlock()
+
+	rec = env.call(http.MethodPost, "/api/super/topics/pin", map[string]any{"topic": "eXaMpLe", "pinned": false})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unpin dirty case variants status = %d: %s", rec.Code, rec.Body.String())
+	}
+	_, pinned, _, list = decodeTopicPinResp(t, rec)
+	if pinned || !slices.Equal(list, []string{"Beta"}) {
+		t.Fatalf("after unpinning dirty variants = pinned:%v list:%v, want [Beta]", pinned, list)
+	}
+	reloaded, err := loadState(env.db, env.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(reloaded.PinnedTopics, []string{"Beta"}) {
+		t.Fatalf("reloaded pinned_topics = %v, want [Beta]", reloaded.PinnedTopics)
+	}
+}
+
+func TestPinnedTopicsSaveFailureRollsBackNoSSEAndReturns500(t *testing.T) {
+	t.Parallel()
+	env := newTopicPinTestEnv(t)
+	env.srv.broadcaster().pollInterval = 10 * time.Second
+
+	// Seed one persisted pinned topic before injecting save failures.
+	if rec := env.call(http.MethodPost, "/api/super/topics/pin", map[string]any{"topic": "Existing", "pinned": true}); rec.Code != http.StatusOK {
+		t.Fatalf("seed pin Existing = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Open a live SSE stream and drain its initial snapshot.
+	ts := httptest.NewServer(env.mux)
+	defer ts.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/super/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer test-tok")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	sseTopics := make(chan []string, 16)
+	go func() {
+		sc := bufio.NewScanner(resp.Body)
+		sc.Buffer(make([]byte, 64*1024), 1024*1024)
+		var event, data string
+		for sc.Scan() {
+			line := sc.Text()
+			switch {
+			case line == "":
+				if event == "super" && data != "" {
+					var sv superView
+					if err := json.Unmarshal([]byte(data), &sv); err == nil {
+						sseTopics <- sv.PinnedTopics
+					}
+				}
+				event, data = "", ""
+			case strings.HasPrefix(line, "event: "):
+				event = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "data: "):
+				data = strings.TrimPrefix(line, "data: ")
+			}
+		}
+		close(sseTopics)
+	}()
+
+	select {
+	case initial := <-sseTopics:
+		if !slices.Equal(initial, []string{"Existing"}) {
+			t.Fatalf("initial SSE pinned_topics = %v, want [Existing]", initial)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial SSE snapshot")
+	}
+
+	subCh, unsub := env.sp.subscribe()
+	defer unsub()
+	sseGenBefore := env.sp.sseGeneration()
+
+	// Inject SQLite save error on pin and unpin.
+	env.sp.mu.Lock()
+	env.sp.flushSaveFn = func(db *sql.DB, st *State, deletedTimers []string, cache *flushCache) (map[string]string, error) {
+		return nil, errors.New("simulated sqlite write failure")
+	}
+	env.sp.mu.Unlock()
+
+	rec := env.call(http.MethodPost, "/api/super/topics/pin", map[string]any{"topic": "ShouldFail", "pinned": true})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("failed pin status = %d, want 500 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	recUnpin := env.call(http.MethodPost, "/api/super/topics/pin", map[string]any{"topic": "existing", "pinned": false})
+	if recUnpin.Code != http.StatusInternalServerError {
+		t.Fatalf("failed unpin status = %d, want 500 (body=%s)", recUnpin.Code, recUnpin.Body.String())
+	}
+
+	// In-memory state, HTTP views, SQLite, and SSE must all remain at ["Existing"].
+	env.sp.mu.Lock()
+	gotMem := slices.Clone(env.sp.st.PinnedTopics)
+	env.sp.mu.Unlock()
+	if !slices.Equal(gotMem, []string{"Existing"}) {
+		t.Fatalf("in-memory pinned_topics after save failure = %v, want [Existing]", gotMem)
+	}
+	assertJSONArrayField(t, env.call(http.MethodGet, "/api/super", nil).Body.Bytes(), "pinned_topics", []string{"Existing"})
+	assertJSONArrayField(t, env.call(http.MethodGet, "/api/super/notebook", nil).Body.Bytes(), "pinned_topics", []string{"Existing"})
+
+	if gotGen := env.sp.sseGeneration(); gotGen != sseGenBefore {
+		t.Fatalf("sseGeneration advanced on failed save: before=%d after=%d", sseGenBefore, gotGen)
+	}
+	select {
+	case <-subCh:
+		t.Fatal("subscriber unexpectedly notified after save failure")
+	default:
+	}
+	select {
+	case got := <-sseTopics:
+		t.Fatalf("unexpected SSE super event emitted after save failure: %v", got)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	reloaded, err := loadState(env.db, env.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(reloaded.PinnedTopics, []string{"Existing"}) {
+		t.Fatalf("reloaded SQLite pinned_topics after save failure = %v, want [Existing]", reloaded.PinnedTopics)
+	}
+
+	// Verify Super.mu is NOT held during SQLite I/O and that recovery succeeds once save works again.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	env.sp.mu.Lock()
+	env.sp.flushSaveFn = func(db *sql.DB, st *State, deletedTimers []string, cache *flushCache) (map[string]string, error) {
+		close(entered)
+		<-release
+		return saveStateCachedWithSearchDelta(db, st, deletedTimers, cache)
+	}
+	env.sp.mu.Unlock()
+
+	pinRespCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		pinRespCh <- env.call(http.MethodPost, "/api/super/topics/pin", map[string]any{"topic": "Recovered", "pinned": true})
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for PinTopic save hook")
+	}
+
+	// Concurrent GET /api/super must stay unblocked while DB write is in progress
+	// and must not leak the uncommitted pinned topic before commit.
+	readDone := make(chan []byte, 1)
+	go func() {
+		readDone <- env.call(http.MethodGet, "/api/super", nil).Body.Bytes()
+	}()
+	select {
+	case body := <-readDone:
+		assertJSONArrayField(t, body, "pinned_topics", []string{"Existing"})
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("GET /api/super blocked while PinTopic was waiting on SQLite I/O")
+	}
+
+	close(release)
+	select {
+	case recOK := <-pinRespCh:
+		if recOK.Code != http.StatusOK {
+			t.Fatalf("recovered pin status = %d: %s", recOK.Code, recOK.Body.String())
+		}
+		_, pinned, _, list := decodeTopicPinResp(t, recOK)
+		if !pinned || !slices.Equal(list, []string{"Existing", "Recovered"}) {
+			t.Fatalf("recovered pin resp = pinned:%v list:%v", pinned, list)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for recovered PinTopic response")
+	}
+
+	select {
+	case got := <-sseTopics:
+		if !slices.Equal(got, []string{"Existing", "Recovered"}) {
+			t.Fatalf("SSE after recovered pin = %v, want [Existing Recovered]", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE broadcast after recovered pin")
+	}
+}
+
+func TestPinnedTopicsSurviveHistoryPruningAndCap(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	env := newTopicPinTestEnv(t)
+	env.sp.nowFn = func() time.Time { return now }
+
+	entries := make([]*Entry, 0, 320)
+	seq := 0
+	nextID := func() string {
+		seq++
+		return fmt.Sprintf("e%d", seq)
+	}
+
+	// 1) Very old historical topic (>48h ago, far outside the last-200 entry tail).
+	oldRoot := nextID()
+	entries = append(entries,
+		&Entry{ID: oldRoot, Role: "user", Thread: mainThread, Topic: "Legacy Migration", Text: "Plan legacy migration", At: now.Add(-72 * time.Hour)},
+		&Entry{ID: nextID(), Role: "collie", Thread: mainThread, Topic: "Legacy Migration", Text: "Drafted migration steps", At: now.Add(-71 * time.Hour), Re: &Quote{Entry: oldRoot, Who: "you", Text: "Plan legacy migration"}},
+		&Entry{ID: nextID(), Role: "collie", Thread: mainThread, Topic: "Legacy Migration", Text: "Migration archived", At: now.Add(-70 * time.Hour), Re: &Quote{Entry: oldRoot, Who: "you", Text: "Plan legacy migration"}},
+	)
+
+	// 2) 35 recent off-window topics (within 24h) that exceed superTopicsMax (30).
+	// Recent-01 is oldest among them and gets evicted past index 30 unless pinned.
+	for i := 1; i <= 35; i++ {
+		tp := fmt.Sprintf("Recent-%02d", i)
+		rid := nextID()
+		baseAt := now.Add(-time.Duration(36-i) * 15 * time.Minute)
+		entries = append(entries,
+			&Entry{ID: rid, Role: "user", Thread: mainThread, Topic: tp, Text: "Start " + tp, At: baseAt},
+			&Entry{ID: nextID(), Role: "collie", Thread: mainThread, Topic: tp, Text: "Update " + tp, At: baseAt.Add(time.Minute), Re: &Quote{Entry: rid, Who: "you", Text: "Start " + tp}},
+			&Entry{ID: nextID(), Role: "collie", Thread: mainThread, Topic: tp, Text: "Done " + tp, At: baseAt.Add(2 * time.Minute), Re: &Quote{Entry: rid, Who: "you", Text: "Start " + tp}},
+		)
+	}
+
+	// 3) 210 recent filler messages so Legacy Migration is before both cutStart and old200Floor.
+	for i := 1; i <= 210; i++ {
+		role := "user"
+		if i%2 == 0 {
+			role = "collie"
+		}
+		entries = append(entries, &Entry{
+			ID:     nextID(),
+			Role:   role,
+			Thread: mainThread,
+			Text:   fmt.Sprintf("Filler #%d", i),
+			At:     now.Add(-time.Duration(211-i) * time.Second),
+		})
+	}
+
+	env.sp.mu.Lock()
+	env.sp.st.Entries = entries
+	env.sp.st.Seq = seq
+	env.sp.mu.Unlock()
+
+	getSuperTopics := func() []SuperTopicView {
+		t.Helper()
+		rec := env.call(http.MethodGet, "/api/super", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/super = %d: %s", rec.Code, rec.Body.String())
+		}
+		var sv superView
+		if err := json.Unmarshal(rec.Body.Bytes(), &sv); err != nil {
+			t.Fatalf("decode superView: %v", err)
+		}
+		return sv.Topics
+	}
+	hasTopic := func(views []SuperTopicView, name string) bool {
+		for _, v := range views {
+			if strings.EqualFold(v.Topic, name) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Before pinning: both Legacy Migration (>24h & before old200) and Recent-01 (past 30-cap) are pruned.
+	before := getSuperTopics()
+	if len(before) != 30 {
+		t.Fatalf("before pin topics len = %d, want 30", len(before))
+	}
+	if hasTopic(before, "Legacy Migration") {
+		t.Fatalf("expected Legacy Migration to be pruned before pinning")
+	}
+	if hasTopic(before, "Recent-01") {
+		t.Fatalf("expected Recent-01 to be evicted by 30-item cap before pinning")
+	}
+	env.sp.mu.Lock()
+	buildsBefore := env.sp.topicsCache.builds
+	env.sp.mu.Unlock()
+
+	// Pin both using mismatched casing + outer whitespace.
+	for _, pt := range []string{"  legacy migration ", "recent-01"} {
+		if rec := env.call(http.MethodPost, "/api/super/topics/pin", map[string]any{"topic": pt, "pinned": true}); rec.Code != http.StatusOK {
+			t.Fatalf("pin %q status = %d: %s", pt, rec.Code, rec.Body.String())
+		}
+	}
+
+	afterPin := getSuperTopics()
+	env.sp.mu.Lock()
+	buildsAfterPin := env.sp.topicsCache.builds
+	env.sp.mu.Unlock()
+	if buildsAfterPin <= buildsBefore {
+		t.Fatalf("expected topicsCache invalidation on pin: before=%d after=%d", buildsBefore, buildsAfterPin)
+	}
+	if len(afterPin) != 30 {
+		t.Fatalf("after pin topics len = %d, want 30", len(afterPin))
+	}
+	if !hasTopic(afterPin, "Legacy Migration") {
+		t.Fatalf("pinned Legacy Migration was dropped by history window pruning")
+	}
+	if !hasTopic(afterPin, "Recent-01") {
+		t.Fatalf("pinned Recent-01 was dropped by superTopicsMax truncation")
+	}
+
+	// When more than 30 topics are pinned, every pinned historical topic still survives.
+	for i := 2; i <= 32; i++ {
+		tp := fmt.Sprintf("recent-%02d", i)
+		if rec := env.call(http.MethodPost, "/api/super/topics/pin", map[string]any{"topic": tp, "pinned": true}); rec.Code != http.StatusOK {
+			t.Fatalf("pin %q status = %d", tp, rec.Code)
+		}
+	}
+	afterMany := getSuperTopics()
+	if len(afterMany) != 33 {
+		t.Fatalf("after pinning 33 topics len = %d, want 33", len(afterMany))
+	}
+	if !hasTopic(afterMany, "Legacy Migration") || !hasTopic(afterMany, "Recent-01") || !hasTopic(afterMany, "Recent-32") {
+		t.Fatalf("expected all 33 pinned topics to be retained, got %d topics", len(afterMany))
+	}
+
+	// Unpinning Legacy Migration (case-insensitively) invalidates cache and drops it again.
+	if rec := env.call(http.MethodPost, "/api/super/topics/pin", map[string]any{"topic": "LEGACY MIGRATION", "pinned": false}); rec.Code != http.StatusOK {
+		t.Fatalf("unpin LEGACY MIGRATION = %d", rec.Code)
+	}
+	afterUnpin := getSuperTopics()
+	if hasTopic(afterUnpin, "Legacy Migration") {
+		t.Fatalf("expected unpinned Legacy Migration to be pruned again")
 	}
 }

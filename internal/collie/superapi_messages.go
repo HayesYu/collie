@@ -129,7 +129,11 @@ func (s *Server) superTopicPin(w http.ResponseWriter, r *http.Request) {
 	}
 	pinned, topics, err := s.sup.PinTopic(topic, body.Pinned)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		status := http.StatusInternalServerError
+		if errors.Is(err, errTopicRequired) {
+			status = http.StatusBadRequest
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

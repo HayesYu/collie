@@ -654,8 +654,9 @@ func (sp *Super) quoteLocked(id string) *Quote {
 // singleTurnWorkerLocked returns the unique worker name driving the Router's
 // active delivered turn on thread when the turn contains only triggers from
 // that single worker (ignoring silent system housekeeping). Mixed turns
-// (human chat, multiple workers, timers, routines, webhooks, peers) or topic
-// conflicts return "" so replies never guess across parallel work.
+// (human chat, multiple workers, timers, routines, webhooks, peers — including
+// non-worker triggers mid-flight in routerDelivering) or topic conflicts return
+// "" so replies never guess across parallel work.
 func (sp *Super) singleTurnWorkerLocked(thread, replyTopic string) string {
 	if sp == nil || sp.st == nil || len(sp.routerTurnTriggers) == 0 {
 		return ""
@@ -705,6 +706,28 @@ func (sp *Super) singleTurnWorkerLocked(thread, replyTopic string) string {
 		} else if uniqueWorker != wName {
 			return ""
 		}
+	}
+	if uniqueWorker == "" {
+		return ""
+	}
+	for tid, delivering := range sp.routerDelivering {
+		if !delivering || contains(sp.routerTurnTriggers, tid) {
+			continue
+		}
+		t := sp.findTriggerLocked(tid)
+		if t == nil || t.Status == "ignored" || t.Source == "router" {
+			continue
+		}
+		if len(t.Targets) > 0 && !contains(t.Targets, routerName) {
+			continue
+		}
+		if t.Source == "system" && !strings.HasPrefix(t.From, "routine:") && t.From != "watchdog" {
+			continue
+		}
+		if t.Source == "worker" || (t.Source == "system" && t.From == "watchdog") {
+			continue
+		}
+		return ""
 	}
 	return uniqueWorker
 }

@@ -769,9 +769,9 @@ func TestGroundingWorkerTurnHistoricalRe(t *testing.T) {
 	t.Run("multi-worker batch turn with --re to historical human entry stays from_task", func(t *testing.T) {
 		sp, _ := newGroundingTestSuper(t)
 		sp.mu.Lock()
-		sp.st.Workers["wk-alpha"] = &Worker{Name: "wk-alpha", Label: "重构登录态", Thread: mainThread, Topic: "登录"}
-		sp.st.Workers["wk-beta"] = &Worker{Name: "wk-beta", Label: "核对账单", Thread: mainThread, Topic: "账单"}
 		u1 := sp.addEntryLocked("user", mainThread, "帮我看看登录和账单", "", "")
+		sp.st.Workers["wk-alpha"] = &Worker{Name: "wk-alpha", Label: "重构登录态", Thread: mainThread, Topic: "登录", OriginEntry: u1.ID}
+		sp.st.Workers["wk-beta"] = &Worker{Name: "wk-beta", Label: "核对账单", Thread: mainThread, Topic: "账单", OriginEntry: u1.ID}
 		tUser := sp.ingestLocked("chat", mainThread, "you", "帮我看看登录和账单", "", "", u1.ID)
 		markDelivered(tUser)
 		tWkA := sp.ingestLocked("worker", mainThread, "wk-alpha", "登录态已修复并通过测试", "", "", "wk-alpha")
@@ -790,6 +790,70 @@ func TestGroundingWorkerTurnHistoricalRe(t *testing.T) {
 		}
 		if len(e.Grounding.Evidence) != 2 || e.Grounding.Evidence[0].Worker != "wk-alpha" || e.Grounding.Evidence[1].Worker != "wk-beta" {
 			t.Fatalf("want both turn workers in evidence, got %+v", e.Grounding.Evidence)
+		}
+	})
+
+	t.Run("P1 pure worker turn with untagged unlinked historical --re and empty --topic must not mark from_task", func(t *testing.T) {
+		sp, _ := newGroundingTestSuper(t)
+		sp.mu.Lock()
+		uLogin := sp.addEntryLocked("user", mainThread, "帮我看看登录态重构", "", "")
+		cLogin := sp.addEntryReplyLocked("collie", mainThread, "已派给后台任务重构登录态。", "", "", &Quote{Entry: uLogin.ID, Who: "你", Text: uLogin.Text}, nil, false)
+		uBill := sp.addEntryLocked("user", mainThread, "账单服务的默认超时是多少", "", "")
+		tBill := sp.ingestLocked("chat", mainThread, "you", uBill.Text, "", "", uBill.ID)
+		markDelivered(tBill)
+		sp.st.Workers["wk-alpha"] = &Worker{Name: "wk-alpha", Label: "重构登录态", Thread: mainThread, Topic: "登录", OriginEntry: uLogin.ID}
+		sp.st.Workers["wk-ops"] = &Worker{Name: "wk-ops", Label: "巡检节点", Thread: mainThread, Topic: "运维"}
+		tWkA := sp.ingestLocked("worker", mainThread, "wk-alpha", "登录态已修复并通过测试", "", "", "wk-alpha")
+		markDelivered(tWkA)
+		tWkOps := sp.ingestLocked("worker", mainThread, "wk-ops", "节点巡检全部正常", "", "", "wk-ops")
+		markDelivered(tWkOps)
+		sp.routerWasAlive = true
+		sp.routerAskedAt = time.Now().Add(-5 * time.Second)
+		sp.routerTurnTriggers = []string{tWkA.ID}
+		sp.mu.Unlock()
+
+		scan := &routerTurnScan{HasTranscript: true, HasMemory: true}
+		// 1) Single-worker turn + --re to untagged, unlinked historical billing entry without --topic -> must stay memory.
+		eBillEntry, warn := sp.replyWithTopicWorkerGrounding(mainThread, "按之前记忆，账单接口的默认超时时间是 30 秒。", uBill.ID, "", nil, false, nil, SourceMeta{}, false, "", false, scan)
+		if warn != "" || eBillEntry.Re == nil || eBillEntry.Re.Entry != uBill.ID {
+			t.Fatalf("unexpected quote for untagged uBill: warn=%q re=%+v", warn, eBillEntry.Re)
+		}
+		if eBillEntry.Grounding == nil || eBillEntry.Grounding.Mode != GroundingModeMemory {
+			t.Fatalf("untagged unlinked historical --re entry without --topic = %+v, want memory (no positive evidence for wk-alpha)", eBillEntry.Grounding)
+		}
+		// 2) Same with delivered historical trigger ID #tBill and empty --topic -> must stay memory.
+		eBillTrig, _ := sp.replyWithTopicWorkerGrounding(mainThread, "按之前记忆，账单接口的默认超时时间是 30 秒。", "#"+tBill.ID, "", nil, false, nil, SourceMeta{}, false, "", false, scan)
+		if eBillTrig.Grounding == nil || eBillTrig.Grounding.Mode != GroundingModeMemory {
+			t.Fatalf("untagged unlinked historical --re trigger without --topic = %+v, want memory", eBillTrig.Grounding)
+		}
+		// 3) Also reject when wk-alpha has no OriginEntry at all.
+		sp.mu.Lock()
+		sp.st.Workers["wk-alpha"].OriginEntry = ""
+		sp.mu.Unlock()
+		eNoOrig, _ := sp.replyWithTopicWorkerGrounding(mainThread, "按之前记忆，账单接口的默认超时时间是 30 秒。", uBill.ID, "", nil, false, nil, SourceMeta{}, false, "", false, scan)
+		if eNoOrig.Grounding == nil || eNoOrig.Grounding.Mode != GroundingModeMemory {
+			t.Fatalf("untagged unlinked historical --re (worker OriginEntry empty) = %+v, want memory", eNoOrig.Grounding)
+		}
+		// 4) Multi-worker pure turn with untagged unlinked historical --re and empty --topic -> must stay memory.
+		sp.mu.Lock()
+		sp.st.Workers["wk-alpha"].OriginEntry = uLogin.ID
+		sp.routerTurnTriggers = []string{tWkA.ID, tWkOps.ID}
+		sp.mu.Unlock()
+		eMultiUnlinked, _ := sp.replyWithTopicWorkerGrounding(mainThread, "按之前记忆，账单接口的默认超时时间是 30 秒。", uBill.ID, "", nil, false, nil, SourceMeta{}, false, "", false, scan)
+		if eMultiUnlinked.Grounding == nil || eMultiUnlinked.Grounding.Mode != GroundingModeMemory {
+			t.Fatalf("multi-worker untagged unlinked historical --re without --topic = %+v, want memory", eMultiUnlinked.Grounding)
+		}
+		// 5) Positive controls: origin-linked untagged user entry or collie reply quoting it still grounds to wk-alpha without --topic.
+		sp.mu.Lock()
+		sp.routerTurnTriggers = []string{tWkA.ID}
+		sp.mu.Unlock()
+		eLinkedUser, _ := sp.replyWithTopicWorkerGrounding(mainThread, "登录态重构已经修复并通过测试。", uLogin.ID, "", nil, false, nil, SourceMeta{}, false, "", false, scan)
+		if eLinkedUser.Grounding == nil || eLinkedUser.Grounding.Mode != GroundingModeFromTask || eLinkedUser.Grounding.Worker != "wk-alpha" {
+			t.Fatalf("origin-linked untagged historical user --re = %+v, want from_task/wk-alpha", eLinkedUser.Grounding)
+		}
+		eLinkedCollie, _ := sp.replyWithTopicWorkerGrounding(mainThread, "登录态重构已经修复并通过测试。", cLogin.ID, "", nil, false, nil, SourceMeta{}, false, "", false, scan)
+		if eLinkedCollie.Grounding == nil || eLinkedCollie.Grounding.Mode != GroundingModeFromTask || eLinkedCollie.Grounding.Worker != "wk-alpha" {
+			t.Fatalf("origin-linked untagged historical collie --re = %+v, want from_task/wk-alpha", eLinkedCollie.Grounding)
 		}
 	})
 
@@ -1079,10 +1143,33 @@ func TestGroundingWorkerTurnHistoricalRe(t *testing.T) {
 		if eEnt.Grounding == nil || eEnt.Grounding.Mode != GroundingModeMemory {
 			t.Fatalf("in-flight routerDelivering --re entry = %+v, want memory (must not steal wk-alpha)", eEnt.Grounding)
 		}
-		// 3) Meanwhile, replying to the worker turn with --re to the earlier uOld still grounds to wk-alpha.
-		eHist, _ := sp.replyWithTopicWorkerGrounding(mainThread, "登录态重构已经修复并通过测试。", uOld.ID, "", nil, false, nil, SourceMeta{}, false, "登录", false, scan)
-		if eHist.Grounding == nil || eHist.Grounding.Mode != GroundingModeFromTask || eHist.Grounding.Worker != "wk-alpha" {
-			t.Fatalf("unrelated historical --re during concurrent delivery = %+v, want from_task/wk-alpha", eHist.Grounding)
+		// 3) Same-topic human trigger in routerDelivering + --re pointing to another historical
+		// message (or unquoted reply) must NOT borrow wk-alpha before delivery confirms.
+		eHistSameTopic, _ := sp.replyWithTopicWorkerGrounding(mainThread, "按之前印象，登录 token 默认过期时间是 24 小时。", uOld.ID, "", nil, false, nil, SourceMeta{}, false, "登录", false, scan)
+		if eHistSameTopic.Grounding == nil || eHistSameTopic.Grounding.Mode != GroundingModeMemory {
+			t.Fatalf("historical --re during same-topic routerDelivering = %+v, want memory (must not borrow wk-alpha)", eHistSameTopic.Grounding)
+		}
+		eUnquotedSameTopic, _ := sp.replyWithTopicWorkerGrounding(mainThread, "按之前印象，登录 token 默认过期时间是 24 小时。", "", "", nil, false, nil, SourceMeta{}, false, "登录", false, scan)
+		if eUnquotedSameTopic.Grounding == nil || eUnquotedSameTopic.Grounding.Mode != GroundingModeMemory {
+			t.Fatalf("unquoted reply during same-topic routerDelivering = %+v, want memory (must not borrow wk-alpha)", eUnquotedSameTopic.Grounding)
+		}
+		// 4) Explicit worker attribution still succeeds even while same-topic human prompt is delivering.
+		eExplicitWorker, _ := sp.replyWithTopicWorkerGrounding(mainThread, "登录态重构已经修复并通过测试。", uOld.ID, "wk-alpha", nil, false, nil, SourceMeta{}, false, "登录", false, scan)
+		if eExplicitWorker.Grounding == nil || eExplicitWorker.Grounding.Mode != GroundingModeFromTask || eExplicitWorker.Grounding.Worker != "wk-alpha" {
+			t.Fatalf("explicit --worker during same-topic routerDelivering = %+v, want from_task/wk-alpha", eExplicitWorker.Grounding)
+		}
+		// 5) When the in-flight routerDelivering human prompt is on a DIFFERENT topic,
+		// normal same-topic worker reports quoting uOld still ground cleanly to wk-alpha.
+		sp.mu.Lock()
+		uOther := sp.addEntryLocked("user", mainThread, "顺便问下账单服务超时是多少", "", "")
+		uOther.Topic = "账单"
+		tOther := sp.ingestLocked("chat", mainThread, "you", uOther.Text, "", "", uOther.ID)
+		tOther.Topic = "账单"
+		sp.routerDelivering = map[string]bool{tOther.ID: true}
+		sp.mu.Unlock()
+		eCrossDelivering, _ := sp.replyWithTopicWorkerGrounding(mainThread, "登录态重构已经修复并通过测试。", uOld.ID, "", nil, false, nil, SourceMeta{}, false, "登录", false, scan)
+		if eCrossDelivering.Grounding == nil || eCrossDelivering.Grounding.Mode != GroundingModeFromTask || eCrossDelivering.Grounding.Worker != "wk-alpha" {
+			t.Fatalf("historical --re during different-topic routerDelivering = %+v, want from_task/wk-alpha", eCrossDelivering.Grounding)
 		}
 	})
 

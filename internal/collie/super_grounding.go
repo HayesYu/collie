@@ -543,10 +543,13 @@ func (sp *Super) isCurrentTurnChatEntryLocked(entryID string) bool {
 	return false
 }
 
-// workerMatchesHistoricalReLocked verifies that a candidate turn worker is
-// compatible with a historical --re target: either its OriginEntry links back
-// to refEntry via isLinkedToEntryLocked, or its topic does not conflict with
-// targetTopic.
+// workerMatchesHistoricalReLocked verifies positive attribution evidence tying
+// a candidate turn worker to a historical --re target: the worker's topic must
+// not conflict with targetTopic, and EITHER the worker links to refEntry (via
+// OriginEntry in either quote-chain direction or refEntry.Re.Worker) OR both
+// workerTopic and targetTopic are non-empty and compatible. When refEntry is an
+// untagged, unlinked historical message and --topic was omitted (targetTopic ==
+// ""), lack of conflict alone is NOT positive evidence and returns false.
 func (sp *Super) workerMatchesHistoricalReLocked(workerName string, refEntry *Entry, targetTopic string) bool {
 	if sp == nil || sp.st == nil {
 		return false
@@ -555,14 +558,23 @@ func (sp *Super) workerMatchesHistoricalReLocked(workerName string, refEntry *En
 	if workerName == "" {
 		return false
 	}
+	wTopic := sp.workerTopicLocked(workerName)
+	targetTopic = cleanTopic(targetTopic)
+	if topicsConflict(wTopic, targetTopic) {
+		return false
+	}
 	if refEntry != nil && refEntry.ID != "" {
 		if w := sp.st.Workers[workerName]; w != nil {
-			if orig := strings.TrimSpace(w.OriginEntry); orig != "" && sp.isLinkedToEntryLocked(orig, refEntry.ID) {
+			if orig := strings.TrimSpace(w.OriginEntry); orig != "" &&
+				(sp.isLinkedToEntryLocked(orig, refEntry.ID) || sp.isLinkedToEntryLocked(refEntry.ID, orig)) {
 				return true
 			}
 		}
+		if refEntry.Re != nil && strings.TrimSpace(refEntry.Re.Worker) == workerName {
+			return true
+		}
 	}
-	return !topicsConflict(sp.workerTopicLocked(workerName), targetTopic)
+	return wTopic != "" && targetTopic != ""
 }
 
 func (sp *Super) pureTurnWorkersLocked(thread, replyTopic string, allowAllFallback bool) []string {
@@ -579,6 +591,21 @@ func (sp *Super) pureTurnWorkersLocked(thread, replyTopic string, allowAllFallba
 			return dst
 		}
 		return append(dst, name)
+	}
+	recordNonWorker := func(t *Trigger) {
+		hasNonWorker = true
+		if tp == "" || normalizeThreadID(t.Thread) != wantThread {
+			return
+		}
+		nt := cleanTopic(t.Topic)
+		if nt == "" {
+			if eid := chatTriggerEntryID(t); eid != "" {
+				nt = sp.effectiveEntryTopicDisplayLocked(sp.findEntryLocked(eid))
+			}
+		}
+		if nt != "" && !topicsConflict(nt, tp) {
+			nonWorkerMatchesTopic = true
+		}
 	}
 	for _, tid := range sp.routerTurnTriggers {
 		t := sp.findTriggerLocked(tid)
@@ -601,18 +628,7 @@ func (sp *Super) pureTurnWorkersLocked(thread, replyTopic string, allowAllFallba
 		} else if t.Source == "system" && t.From == "watchdog" {
 			wName = strings.TrimSpace(t.Ref)
 		} else {
-			hasNonWorker = true
-			if tp != "" {
-				nt := cleanTopic(t.Topic)
-				if nt == "" {
-					if eid := chatTriggerEntryID(t); eid != "" {
-						nt = sp.effectiveEntryTopicDisplayLocked(sp.findEntryLocked(eid))
-					}
-				}
-				if nt != "" && !topicsConflict(nt, tp) {
-					nonWorkerMatchesTopic = true
-				}
-			}
+			recordNonWorker(t)
 			continue
 		}
 		if wName == "" {
@@ -637,6 +653,29 @@ func (sp *Super) pureTurnWorkersLocked(thread, replyTopic string, allowAllFallba
 	}
 	if len(allWorkers) == 0 {
 		return nil
+	}
+	// Include in-flight non-worker triggers in routerDelivering (e.g. a human
+	// chat message already written to the Router before delivery confirms) so
+	// replies during the delivery confirmation window cannot borrow a worker
+	// when a competing same-topic human trigger is mid-flight.
+	for tid, delivering := range sp.routerDelivering {
+		if !delivering || slices.Contains(sp.routerTurnTriggers, tid) {
+			continue
+		}
+		t := sp.findTriggerLocked(tid)
+		if t == nil || t.Status == "ignored" || t.Source == "router" {
+			continue
+		}
+		if len(t.Targets) > 0 && !contains(t.Targets, routerName) {
+			continue
+		}
+		if t.Source == "system" && !strings.HasPrefix(t.From, "routine:") && t.From != "watchdog" {
+			continue
+		}
+		if t.Source == "worker" || (t.Source == "system" && t.From == "watchdog") {
+			continue
+		}
+		recordNonWorker(t)
 	}
 	if !hasNonWorker {
 		// Pure worker/watchdog turn: prefer topic-matching workers (skipping

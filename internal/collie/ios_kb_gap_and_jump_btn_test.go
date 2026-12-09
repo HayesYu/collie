@@ -45,9 +45,14 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
     name + " must keep .super-jump horizontally centered above bottom composer on <=760px",
   );
   assert.ok(
-    src.includes("#v-collie:has(#super-composer > .super-jump:not([hidden]):not([data-closing])) .thread:has(> :last-child :is(.decision-wrap, .reply-opts:not(.is-done):not(.reply-picked)))")
+    src.includes("#v-collie > .viewer:has(~ #super-composer > .super-jump:not([hidden]):not([data-closing])) > #super-thread:has(> :last-child :is(.decision-wrap, .reply-opts:not(.is-done):not(.reply-picked)))")
       && src.includes("padding-bottom: calc(var(--thread-pb, 24px) + 48px);"),
-    name + " must reserve 48px pure-CSS bottom clearance on #v-collie .thread when .super-jump is visible above trailing unfinished decision options",
+    name + " must reserve 48px pure-CSS bottom clearance on #v-collie > .viewer > #super-thread via sibling :has() when .super-jump is visible above trailing unfinished decision options",
+  );
+  assert.equal(
+    src.includes("#v-collie:has("),
+    false,
+    name + " must not attach :has() to root #v-collie (invalidates full view subtree on unrelated DOM mutations)",
   );
   assert.ok(
     src.includes("@supports (-webkit-touch-callout: none)") &&

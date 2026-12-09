@@ -5025,7 +5025,7 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   outline-offset: 2px;
 }
 #super-composer:has(.pending-wrap.open) .super-jump { display: none; transition: none; }
-#v-collie:has(#super-composer > .super-jump:not([hidden]):not([data-closing])) .thread:has(> :last-child :is(.decision-wrap, .reply-opts:not(.is-done):not(.reply-picked))) {
+#v-collie > .viewer:has(~ #super-composer > .super-jump:not([hidden]):not([data-closing])) > #super-thread:has(> :last-child :is(.decision-wrap, .reply-opts:not(.is-done):not(.reply-picked))) {
   padding-bottom: calc(var(--thread-pb, 24px) + 48px);
 }
 @media (prefers-reduced-motion: no-preference) {

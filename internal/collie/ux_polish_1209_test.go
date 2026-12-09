@@ -56,9 +56,14 @@ for (const [label, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoC
   assert.equal(/\.super-jump\s+\.sj-badge\s*\{[^}]*left:\s*21px;\s*right:\s*auto;/.test(css), true, label + ": .super-jump .sj-badge keeps top-right offset on centered button");
   assert.equal(css.includes("left: calc(50% + (var(--comp-pl) - var(--comp-pr)) / 2);"), true, label + ": .super-jump centers over .cbox across asymmetric 1280px-1399px composer padding");
   assert.equal(
-    css.includes("#v-collie:has(#super-composer > .super-jump:not([hidden]):not([data-closing])) .thread:has(> :last-child :is(.decision-wrap, .reply-opts:not(.is-done):not(.reply-picked))) {\n  padding-bottom: calc(var(--thread-pb, 24px) + 48px);\n}"),
+    css.includes("#v-collie > .viewer:has(~ #super-composer > .super-jump:not([hidden]):not([data-closing])) > #super-thread:has(> :last-child :is(.decision-wrap, .reply-opts:not(.is-done):not(.reply-picked))) {\n  padding-bottom: calc(var(--thread-pb, 24px) + 48px);\n}"),
     true,
-    label + ": reserves 48px bottom clearance on #v-collie .thread when .super-jump is visible over trailing unfinished decision options",
+    label + ": reserves 48px bottom clearance on #v-collie > .viewer > #super-thread via sibling :has() when .super-jump is visible over trailing unfinished decision options",
+  );
+  assert.equal(
+    css.includes("#v-collie:has("),
+    false,
+    label + ": must not attach :has() to root #v-collie (prevents full-view style recalculation on unrelated DOM updates)",
   );
 
   // P1-2: terminal horizontal scrolling + overflow fade reuse

@@ -7,7 +7,7 @@ import (
 )
 
 // TestWebFullUXPolish1209 verifies all 12 UX polish fixes across web/ and docs/demo/:
-//   - P0-1: Main chat .super-jump right-docked across desktop/tablet/mobile.
+//   - P0-1: Main chat .super-jump centered over .cbox across desktop/tablet/mobile with pure-CSS bottom clearance for trailing unfinished decision options.
 //   - P1-2: High-contrast light/dark ANSI terminal palette, minimumContrastRatio, and horizontal scroll overflow cues.
 //   - P1-3: Share card sticky .sc-png-meta (unclipped) and user bubble local attachment path sanitization to [图片]/[附件].
 //   - P1-4: Topic drawer .td-worker running/retrying spinner concentric 10px ring with border-box centering.
@@ -51,9 +51,15 @@ assert.equal(demoShareJsSrc, shareJsSrc, "docs/demo/share-card.js stays synced")
 
 // ── 1. Static CSS Contracts (P0-1, P1-2, P1-3, P1-4, P1-7, P2-9, P2-13) ──
 for (const [label, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCssSrc]]) {
-  // P0-1: right-docked .super-jump
-  assert.equal(/\.super-jump\s*\{\s*position:\s*absolute;\s*left:\s*auto;\s*right:\s*max\(12px,\s*calc\(\(100% - var\(--col\) - 24px\) \/ 2\)\);\s*bottom:\s*calc\(100% \+ 10px\);\s*opacity:\s*1;\s*translate:\s*0 0;/.test(css), true, label + ": .super-jump right-docked cleanly");
-  assert.equal(/\.super-jump\s+\.sj-badge\s*\{[^}]*left:\s*auto;\s*right:\s*-4px;/.test(css), true, label + ": .super-jump .sj-badge right-aligned");
+  // P0-1: centered .super-jump aligned to .cbox + pure-CSS bottom clearance for trailing decision options
+  assert.equal(/\.super-jump\s*\{\s*position:\s*absolute;\s*left:\s*50%;\s*right:\s*auto;\s*bottom:\s*calc\(100% \+ 10px\);\s*opacity:\s*1;\s*translate:\s*-50% 0;/.test(css), true, label + ": .super-jump centered cleanly above composer");
+  assert.equal(/\.super-jump\s+\.sj-badge\s*\{[^}]*left:\s*21px;\s*right:\s*auto;/.test(css), true, label + ": .super-jump .sj-badge keeps top-right offset on centered button");
+  assert.equal(css.includes("left: calc(50% + (var(--comp-pl) - var(--comp-pr)) / 2);"), true, label + ": .super-jump centers over .cbox across asymmetric 1280px-1399px composer padding");
+  assert.equal(
+    css.includes("#v-collie:has(#super-composer > .super-jump:not([hidden]):not([data-closing])) .thread:has(> :last-child :is(.decision-wrap, .reply-opts:not(.is-done):not(.reply-picked))) {\n  padding-bottom: calc(var(--thread-pb, 24px) + 48px);\n}"),
+    true,
+    label + ": reserves 48px bottom clearance on #v-collie .thread when .super-jump is visible over trailing unfinished decision options",
+  );
 
   // P1-2: terminal horizontal scrolling + overflow fade reuse
   assert.equal(css.includes("scrollbar-width: thin; scrollbar-color: var(--scroll-thumb) transparent;"), true, label + ": .screen exposes clean thin horizontal scrollbar");

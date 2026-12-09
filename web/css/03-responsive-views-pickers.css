@@ -956,7 +956,7 @@ a.foot-status:focus-visible { outline: none; box-shadow: 0 0 0 2.5px color-mix(i
 }
 @media (max-width: 760px) {
   .pair-grid { grid-template-columns: 1fr; }
-  .thread { padding: 22px 16px 18px; --thread-gap: 22px; }
+  .thread { --thread-pb: 18px; padding: 22px 16px var(--thread-pb); --thread-gap: 22px; }
   .msg { font-size: var(--msg-fs-m, 15.5px); }
   .filepane .fv-body:not(.is-code):not(.is-html):not(.is-csv) {
     padding: 12px max(16px, env(safe-area-inset-right, 0px)) max(28px, calc(16px + env(safe-area-inset-bottom))) max(16px, env(safe-area-inset-left, 0px));
@@ -3145,16 +3145,13 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
 .np-th-sec-inactive.is-open .np-th-inactive-body {
   grid-template-rows: 1fr; pointer-events: auto;
 }
-.np-th-sec-inactive.is-np-folding .np-th-inactive-body {
-  grid-template-rows: 1fr; pointer-events: none;
-}
 .np-th-sec-inactive.is-open .np-th-inactive-body-inner {
   opacity: 1;
 }
 @media (prefers-reduced-motion: no-preference) {
   .np-th-chev { transition: transform 240ms var(--np-ease, cubic-bezier(.24, .82, .30, 1)), opacity 160ms ease; }
   .np-th-inactive-body-inner { transition: opacity 150ms var(--np-ease-close, cubic-bezier(.28, .76, .28, 1)); }
-  .np-th-sec-inactive.is-open .np-th-inactive-body-inner { transition: opacity 230ms var(--np-ease, cubic-bezier(.24, .82, .30, 1)) 25ms; }
+  .np-th-sec-inactive.is-open .np-th-inactive-body-inner { transition: opacity 180ms var(--np-ease, cubic-bezier(.24, .82, .30, 1)) 15ms; }
 }
 .th-card { min-width: 0; }
 .th-row-wrap {
@@ -3322,11 +3319,10 @@ html.is-idle .th-pop-dot.is-worker::after {
 .th-wk-sub:focus-visible { outline: 1.5px solid color-mix(in srgb, var(--fg) 38%, transparent); outline-offset: -1px; color: var(--fg); }
 .th-wk-sub-txt { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .th-card.is-open > .np-task-exp { grid-template-rows: 1fr; pointer-events: auto; }
-.th-card.is-np-folding > .np-task-exp { grid-template-rows: 1fr; pointer-events: none; }
 .th-card.is-open > .np-task-exp > .np-task-exp-inner { opacity: 1; }
 @media (prefers-reduced-motion: no-preference) {
   .th-card.is-open > .np-task-exp > .np-task-exp-inner {
-    transition: opacity 200ms var(--np-ease);
+    transition: opacity 180ms var(--np-ease);
   }
 }
 .th-pop-preview {

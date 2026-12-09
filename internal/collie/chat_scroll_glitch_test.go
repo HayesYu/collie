@@ -716,19 +716,26 @@ T.setView("collie");
 T.syncCollieLeftShift("none", { immediate: true });
 assert.equal(colEl.classList.contains("is-collie-gliding"), false, "resting state has no .is-collie-gliding");
 
-// Transition none -> notes activates .is-collie-gliding during 240ms glide and clears on settle
+// Transition none -> notes activates transient .is-collie-gliding + .is-notes-shifting via pure CSS transition (0 inline transform writes) and clears on settle
 T.syncCollieLeftShift("notes");
-assert.equal(colEl.classList.contains("is-collie-gliding"), true, "wide notes glide adds transient .is-collie-gliding");
-stepRAF(120);
-assert.equal(colEl.classList.contains("is-collie-gliding"), true, ".is-collie-gliding stays active mid-glide");
-stepRAF(140);
+assert.equal(colEl.classList.contains("is-collie-gliding"), true, "wide notes shift adds transient .is-collie-gliding");
+assert.equal(colEl.classList.contains("is-notes-shifting"), true, "wide notes shift adds transient .is-notes-shifting");
+assert.equal(getEl("#super-thread").style.transform, "", "CSS transition must not write inline JS transform on #super-thread");
+assert.equal(getEl("#super-composer").style.transform, "", "CSS transition must not write inline JS transform on #super-composer");
+advanceTimers(120);
+assert.equal(colEl.classList.contains("is-collie-gliding"), true, ".is-collie-gliding stays active mid-transition");
+assert.equal(colEl.classList.contains("is-notes-shifting"), true, ".is-notes-shifting stays active mid-transition");
+advanceTimers(150);
 assert.equal(colEl.classList.contains("is-collie-gliding"), false, ".is-collie-gliding clears immediately on settle");
+assert.equal(colEl.classList.contains("is-notes-shifting"), false, ".is-notes-shifting clears immediately on settle");
 
-// Interruption via clearCollieShiftInline clears .is-collie-gliding immediately
+// Interruption via clearCollieShiftInline clears .is-collie-gliding and .is-notes-shifting immediately
 T.syncCollieLeftShift("none");
 assert.equal(colEl.classList.contains("is-collie-gliding"), true);
+assert.equal(colEl.classList.contains("is-notes-shifting"), true);
 T.clearCollieShiftInline();
 assert.equal(colEl.classList.contains("is-collie-gliding"), false, "clearCollieShiftInline removes .is-collie-gliding");
+assert.equal(colEl.classList.contains("is-notes-shifting"), false, "clearCollieShiftInline removes .is-notes-shifting");
 
 // Desktop drawer open glide promotes transiently and clears on finishDrawerGlide
 const drawer = getEl("#worker-drawer");

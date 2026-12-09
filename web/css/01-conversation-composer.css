@@ -2,7 +2,8 @@
 .chat { position: absolute; inset: 0; flex-direction: column; }
 .thread {
   flex: 1; overflow: auto; overscroll-behavior-y: contain;
-  padding: 32px max(20px, calc((100% - var(--col)) / 2)) 30px;
+  --thread-pb: 30px;
+  padding: 32px max(20px, calc((100% - var(--col)) / 2)) var(--thread-pb);
   display: flex; flex-direction: column;
   --thread-gap: 28px;
   gap: var(--thread-gap);
@@ -2802,11 +2803,11 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 #v-collie .composer { background: var(--bg); z-index: 4; }
 .super-jump {
   position: absolute;
-  left: auto;
-  right: max(12px, calc((100% - var(--col) - 24px) / 2));
+  left: 50%;
+  right: auto;
   bottom: calc(100% + 10px);
   opacity: 1;
-  translate: 0 0;
+  translate: -50% 0;
   scale: 1;
   z-index: var(--z-super-jump);
   width: 34px;
@@ -2833,13 +2834,13 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 @starting-style {
   .super-jump {
     opacity: 0;
-    translate: 0 7px;
+    translate: -50% 7px;
     scale: .92;
   }
 }
 .super-jump:where([hidden], [data-closing]) {
   opacity: 0;
-  translate: 0 7px;
+  translate: -50% 7px;
   scale: .92;
   pointer-events: none;
   transition-duration: 140ms;
@@ -2903,8 +2904,8 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 .super-jump .sj-badge {
   position: absolute;
   top: -5px;
-  left: auto;
-  right: -4px;
+  left: 21px;
+  right: auto;
   min-width: 16px;
   height: 16px;
   padding: 0 4.5px;
@@ -2962,6 +2963,9 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   outline-offset: 2px;
 }
 #super-composer:has(.pending-wrap.open) .super-jump { display: none; transition: none; }
+#v-collie:has(#super-composer > .super-jump:not([hidden]):not([data-closing])) .thread:has(> :last-child :is(.decision-wrap, .reply-opts:not(.is-done):not(.reply-picked))) {
+  padding-bottom: calc(var(--thread-pb, 24px) + 48px);
+}
 @media (prefers-reduced-motion: no-preference) {
   .super-jump:active { scale: .93; }
   .super-jump.nudge-a .sj-badge { animation: cm-badge-pop-a 190ms var(--ease-out-expo); }
@@ -2970,12 +2974,32 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   .super-jump.nudge-b svg { animation: cm-arrow-nod-b 240ms var(--ease-out-expo); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .super-jump { translate: 0 0; scale: 1; transition-duration: 90ms; }
-  @starting-style { .super-jump { translate: 0 0; scale: 1; } }
-  .super-jump:where([hidden], [data-closing]) { translate: 0 0; scale: 1; }
+  .super-jump { translate: -50% 0; scale: 1; transition-duration: 90ms; }
+  @starting-style { .super-jump { translate: -50% 0; scale: 1; } }
+  .super-jump:where([hidden], [data-closing]) { translate: -50% 0; scale: 1; }
 }
 @media (max-width: 760px) {
-  .super-jump { left: auto; right: 14px; bottom: calc(100% + 10px); }
+  .super-jump {
+    left: 50%;
+    right: auto;
+    bottom: calc(100% + 10px);
+    translate: -50% 0;
+  }
+  @starting-style {
+    .super-jump {
+      opacity: 0;
+      translate: -50% 7px;
+      scale: .92;
+    }
+  }
+  .super-jump:where([hidden], [data-closing]) {
+    translate: -50% 7px;
+  }
+}
+@media (max-width: 760px) and (prefers-reduced-motion: reduce) {
+  .super-jump,
+  .super-jump:where([hidden], [data-closing]) { translate: -50% 0; scale: 1; }
+  @starting-style { .super-jump { translate: -50% 0; scale: 1; } }
 }
 @keyframes cm-badge-pop-a {
   0% { transform: scale(.84); }

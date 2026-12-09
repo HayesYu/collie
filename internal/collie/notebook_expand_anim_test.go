@@ -6,17 +6,21 @@ import (
 	"testing"
 )
 
-// TestWebNotebookExpandAnimContracts verifies the smooth pure-GPU notebook
-// expand/collapse/fold/tab-switch morph system across web/ and docs/demo/:
-//   - Soft deceleration curves (--np-ease / --np-ease-close), zero max-height
-//     or grid-template-rows layout-reflow transitions
-//   - Desktop card-height clip-path morph with box-sizing: border-box 1px
-//     rounded bottom cap (::after) and opaque curtain masking (zero overlap)
-//   - Collapse .is-np-folding hold so collapsing items fade out smoothly while
-//     lower sections & card bottom glide up in lockstep
-//   - Seamless mid-flight expand <-> collapse reversal, hide/resize abort,
-//     integer-snapped main-chat left shift, mobile sheet FLIP without height
-//     pinning, and strict prefers-reduced-motion: reduce compliance
+// TestWebNotebookExpandAnimContracts verifies the Plan-A zero-reflow,
+// pure-opacity notebook disclosure & CSS-compositor open/close system across
+// web/ and docs/demo/:
+//   - Zero per-frame rAF clip-path / --np-cap-y / vertical FLIP morph loops;
+//     #notes-pane permanently preserves contain: layout style paint and overflow: hidden
+//   - All in-card expand/collapse/fold/history/tab transitions apply final state
+//     in one clean pass with pure-opacity reveal (np-reveal / .np-fold-inner,
+//     zero translateY / is-gm-item-in / .is-np-folding collapse hold)
+//   - Dead .np-sec-acts > .np-more-pill max-inline-size/padding-inline rules removed
+//   - Constant safe right clearance on 1280px-1399px so toggling #v-collie.has-notes
+//     causes zero main-chat padding reflow; syncCollieLeftShift runs via pure CSS
+//     compositor transition (zero per-frame JS rAF transform writes)
+//   - Opening the notebook defers loadNotebook(true) DOM refresh (including
+//     pinned-topic reconciliation) until after _slideSettleAt settles
+//   - Strict prefers-reduced-motion: reduce compliance and mobile/desktop parity
 func TestWebNotebookExpandAnimContracts(t *testing.T) {
 	t.Parallel()
 	requireNode(t)
@@ -39,6 +43,8 @@ const appSrc = bundle.readWebAppJS(rootDir);
 const demoAppSrc = fs.readFileSync(path.join(rootDir, "docs", "demo", "app.js"), "utf8");
 const i18nSrc = fs.readFileSync(path.join(rootDir, "web", "i18n.js"), "utf8");
 const nbCssSrc = fs.readFileSync(path.join(rootDir, "web", "css", "05-notebook-sidecard.css"), "utf8");
+const nbJsSrc = fs.readFileSync(path.join(rootDir, "web", "js", "16-notebook.js"), "utf8");
+const morphJsSrc = fs.readFileSync(path.join(rootDir, "web", "js", "16b-notebook-morph.js"), "utf8");
 
 // ─── 1. Static CSS / JS / docs/demo Parity Contracts ───
 assert.ok(!/transition:[^;]*max-height/.test(nbCssSrc), "05-notebook-sidecard.css must keep zero max-height transitions");
@@ -48,38 +54,65 @@ assert.ok(demoCssSrc.startsWith(cssSrc), "docs/demo/app.css must stay strictly s
 for (const [label, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCssSrc]]) {
   assert.ok(src.includes("--np-ease: cubic-bezier(.24, .82, .30, 1);"), label + ": defines soft deceleration --np-ease");
   assert.ok(src.includes("--np-ease-close: cubic-bezier(.28, .76, .28, 1);"), label + ": defines weighted close --np-ease-close");
-  assert.ok(src.includes(".notepane.is-np-morph {"), label + ": defines desktop GPU card-morph class");
+  assert.ok(!src.includes("is-np-morph"), label + ": removes legacy .is-np-morph rules");
+  assert.ok(!src.includes("is-np-folding"), label + ": removes legacy .is-np-folding collapse-hold rules");
+  assert.ok(!src.includes("--np-cap-y"), label + ": removes legacy inherited --np-cap-y variable");
+  assert.ok(!src.includes(".np-sec-acts > .np-more-pill"), label + ": removes dead max-inline-size/padding-inline rules on .np-sec-acts > .np-more-pill");
   assert.ok(
-    /\.notepane\.is-np-morph\s*\{[^}]*contain:\s*layout style;[^}]*overflow:\s*visible;/m.test(src),
-    label + ": .notepane.is-np-morph drops paint clip while clip-path bounds the card",
+    /^\.notepane\s*\{[^}]*contain:\s*layout style paint;[^}]*overflow:\s*hidden;/m.test(src),
+    label + ": .notepane preserves contain: layout style paint and overflow: hidden",
   );
   assert.ok(
-    /\.notepane\.is-np-morph::after\s*\{[^}]*box-sizing:\s*border-box;[^}]*border-radius:\s*0 0 14px 14px;[^}]*translate3d\(0,\s*var\(--np-cap-y,\s*0px\),\s*0\);/m.test(src),
-    label + ": ::after bottom rounded 1px cap uses border-box sizing synced to --np-cap-y",
+    !src.includes("#v-collie.has-notes #super-thread") && !src.includes("#v-collie.has-notes #super-composer"),
+    label + ": toggling #v-collie.has-notes must never alter #super-thread/#super-composer padding",
   );
-  assert.ok(src.includes(".notepane.is-np-folding .np-sec-primary .np-fold"), label + ": supports collapse fold hold");
-  assert.ok(src.includes(".notepane.is-np-folding .np-ref-sec:not(.is-folded) .np-fold"), label + ": supports lower reference collapse fold hold");
-  assert.ok(src.includes(".np-th-sec-inactive.is-np-folding .np-th-inactive-body"), label + ": supports history threads collapse fold hold");
-  assert.ok(src.includes(".np-th-inactive-body-inner > .np-th-sublist { padding-top: 3px; }"), label + ": moves history sublist top padding to inner sublist to avoid collapse jump");
-  assert.ok(src.includes("@keyframes np-reveal"), label + ": defines pure-GPU np-reveal entrance");
-  assert.ok(src.includes(".np-more-pill:not([hidden])") && src.includes("@starting-style"), label + ": uses @starting-style soft entrance on reappearing +N pill");
+  assert.ok(
+    src.includes(".app:not(.has-drawer) #v-collie #super-thread,\n  .app:not(.has-drawer) #v-collie #super-working")
+      && src.includes(".app:not(.has-drawer) #v-collie #super-composer"),
+    label + ": reserves constant safe right clearance without tying padding to .has-notes",
+  );
+  assert.ok(
+    /@media\s*\(min-width:\s*1280px\)\s*and\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*and\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{[^}]*#v-collie\.is-notes-shifting:not\(\.no-notes-anim\)\s*\.thread[^}]*transition:\s*transform 240ms var\(--np-ease\);/m.test(src),
+    label + ": drives main-chat notebook shift via pure CSS compositor transition",
+  );
+  const revealKf = src.match(/@keyframes\s+np-reveal\s*\{([\s\S]*?)\n\}/);
+  assert.ok(revealKf && revealKf[1].includes("opacity: 0") && revealKf[1].includes("opacity: 1") && !/transform|translate/i.test(revealKf[1]), label + ": @keyframes np-reveal must be pure opacity with zero transform");
+  assert.ok(src.includes(".is-np-reveal { animation: np-reveal 180ms var(--np-ease)"), label + ": uses 180ms pure-opacity .is-np-reveal");
+  assert.ok(src.includes(".np-more-pill:not([hidden])") && src.includes("@starting-style"), label + ": keeps @starting-style soft opacity entrance on reappearing +N pill");
   assert.ok(src.includes(".is-np-reveal") && src.includes(".np-th-chev, .np-th-inactive-body-inner { transition: none; }"), label + ": disables motion under prefers-reduced-motion: reduce");
 }
 
+for (const forbidden of ["requestAnimationFrame", "clipPath", "--np-cap-y", "is-np-morph", "is-np-folding", "getBoundingClientRect", "translate3d"]) {
+  assert.ok(!morphJsSrc.includes(forbidden), "16b-notebook-morph.js must not contain " + forbidden);
+}
+assert.ok(!nbJsSrc.includes("is-gm-item-in"), "16-notebook.js must not use vertical-slide is-gm-item-in");
+assert.ok(!nbJsSrc.includes("_collieShiftRAF"), "16-notebook.js must not retain rAF shift loop state");
+const syncShiftBlock = nbJsSrc.slice(nbJsSrc.indexOf("function syncCollieLeftShift("), nbJsSrc.indexOf("function persistSidePanePref("));
+assert.ok(!syncShiftBlock.includes("requestAnimationFrame"), "syncCollieLeftShift must not run a JS rAF loop");
+const notesBtnBlock = nbJsSrc.slice(nbJsSrc.indexOf('notesBtn?.addEventListener("click"'), nbJsSrc.indexOf("const hideNotebookFromCard"));
+assert.ok(
+  notesBtnBlock.indexOf("syncNotebookVisibility();") < notesBtnBlock.indexOf("loadNotebook(true);"),
+  "notesBtn click must arm visibility/_slideSettleAt before triggering loadNotebook(true)",
+);
+
 for (const [label, src] of [["web/app.js", appSrc], ["docs/demo/app.js", demoAppSrc]]) {
-  for (const sym of ["function runNotebookMorph(", "function stopNotebookMorph(", "function easeOutNote(", "function easeOutNoteClose("]) {
+  for (const sym of ["function runNotebookMorph(", "function stopNotebookMorph(", "function stopCollieShiftTransition("]) {
     assert.ok(src.includes(sym), label + ": contains " + sym);
+  }
+  for (const dead of ["is-np-morph", "is-np-folding", "--np-cap-y", "_collieShiftRAF"]) {
+    assert.ok(!src.includes(dead), label + ": must not contain legacy token " + dead);
   }
 }
 
-// ─── 2. Runtime VM Verification (Desktop, Mid-Flight Reversal, Reduced Motion, Mobile) ───
-function runSuite(label, src) {
+// ─── 2. Runtime VM Verification (Desktop, Ref Fold, Pins Cache, Shift Transition, Deferred Load, Reduced Motion, Mobile) ───
+async function runSuite(label, src) {
   let nowMs = 2000;
   let reducedMotion = false;
   let rafSeq = 0;
   let rafs = [];
   let timerSeq = 0;
   let timers = [];
+  let fetchHandler = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) });
   const storage = new Map();
 
   function makeClassList() {
@@ -95,14 +128,18 @@ function runSuite(label, src) {
 
   function makeEl(id = "", tagName = "DIV") {
     const listeners = new Map(), attrs = new Map(), props = new Map();
+    let html = "";
+    let htmlSets = 0;
     const el = {
-      id, tagName, value: "", textContent: "", innerHTML: "",
+      id, tagName, value: "", textContent: "",
+      get innerHTML() { return html; },
+      set innerHTML(v) { html = String(v ?? ""); htmlSets++; },
+      get _htmlSets() { return htmlSets; },
       hidden: false, disabled: false, checked: false, open: false, inert: false, tabIndex: 0,
       className: "", title: "", isConnected: true, offsetParent: {},
       scrollTop: 0, scrollHeight: 400, clientHeight: 400, offsetWidth: 248, offsetHeight: 40,
       dataset: {}, classList: makeClassList(), children: [], selectedOptions: [], options: [],
       _qs: {}, _qsa: {},
-      _rectFn: null,
       style: {
         transform: "", opacity: "", transition: "", height: "", maxHeight: "", clipPath: "", width: "",
         setProperty(k, v) { props.set(k, String(v)); },
@@ -110,7 +147,12 @@ function runSuite(label, src) {
         removeProperty(k) { props.delete(k); },
       },
       addEventListener(t, fn) { if (!listeners.has(t)) listeners.set(t, []); listeners.get(t).push(fn); },
-      removeEventListener() {},
+      removeEventListener(t, fn) {
+        const list = listeners.get(t);
+        if (!list) return;
+        const i = list.indexOf(fn);
+        if (i >= 0) list.splice(i, 1);
+      },
       dispatch(t, ev = {}) {
         const e = { type: t, target: el, currentTarget: el, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {}, composedPath: () => [el], ...ev };
         for (const fn of [...(listeners.get(t) || [])]) fn(e);
@@ -126,20 +168,7 @@ function runSuite(label, src) {
       append() {}, appendChild(c) { el.children.push(c); return c; }, remove() {}, after() {},
       focus() {}, blur() {}, click() {}, scrollTo() {}, scrollIntoView() {},
       showModal() { el.open = true; }, close() { el.open = false; },
-      getBoundingClientRect() {
-        const base = el._rectFn ? el._rectFn() : { top: 0, left: 0, width: 248, height: 40 };
-        let dy = 0, dx = 0;
-        const m = String(el.style.transform || "").match(/translate3d\(([-\d.]+)px,\s*([-\d.]+)px/);
-        if (m) { dx = parseFloat(m[1]) || 0; dy = parseFloat(m[2]) || 0; }
-        return {
-          top: base.top + dy,
-          bottom: base.top + dy + base.height,
-          left: base.left + dx,
-          right: base.left + dx + base.width,
-          width: base.width,
-          height: base.height,
-        };
-      },
+      getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 248, width: 248, height: 40 }; },
     };
     for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
     Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
@@ -171,29 +200,18 @@ function runSuite(label, src) {
   getEl("#super-search").hidden = true;
   getEl("#collie-menu").hidden = true;
 
+  const colEl = getEl("#v-collie");
   const notesPane = getEl("#notes-pane");
+  const npBody = getEl("#np-body");
   const npRef = getEl("#np-ref");
   const npPlans = getEl("#np-sec-plans");
+  const npPlansTree = getEl("#np-plans-tree");
+  const npPlansList = getEl("#np-plans-list");
+  const npBodyPlans = getEl("#np-body-plans");
   const npFiles = getEl("#np-sec-files");
-  const npTimers = getEl("#np-sec-timers");
+  const npPinsList = getEl("#np-pins-list");
+  const notesBtn = getEl("#open-notes-btn");
   notesPane.classList.add("is-hidden");
-
-  // Dynamic geometry simulating real CSS layout for compact vs expanded vs held collapse vs ref fold
-  const isExpandedLayout = () => notesPane.classList.contains("is-expanded") || notesPane.classList.contains("is-np-folding");
-  const isPlansFolded = () => npPlans.classList.contains("is-folded");
-  const tabDelta = () => (notesPane.getAttribute("data-side-mode") === "pins" ? 50 : 0);
-  notesPane._rectFn = () => {
-    if (ctx.innerWidth <= 760) return { top: 68, left: 0, width: 390, height: 776 };
-    const baseH = 400 + (isExpandedLayout() ? 80 : 0) + tabDelta() - (isPlansFolded() ? 56 : 0);
-    return { top: 66, left: 1168, width: 248, height: baseH };
-  };
-  npRef._rectFn = () => {
-    const top = 250 + (isExpandedLayout() ? 80 : 0) + tabDelta();
-    return { top, left: 1181, width: 222, height: 140 };
-  };
-  npPlans._rectFn = () => ({ top: npRef._rectFn().top + 9, left: 1181, width: 222, height: isPlansFolded() ? 20 : 76 });
-  npFiles._rectFn = () => ({ top: npPlans._rectFn().top + npPlans._rectFn().height + 9, left: 1181, width: 222, height: 48 });
-  npTimers._rectFn = () => ({ top: npFiles._rectFn().top + npFiles._rectFn().height + 9, left: 1181, width: 222, height: 34 });
 
   const doc = {
     documentElement: makeEl("html"),
@@ -243,7 +261,7 @@ function runSuite(label, src) {
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
     getSelection: () => ({ isCollapsed: true, toString: () => "" }),
     addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
-    fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+    fetch: (url, init) => fetchHandler(url, init),
   };
   ctx.window = ctx; ctx.globalThis = ctx;
   vm.createContext(ctx);
@@ -254,9 +272,12 @@ function runSuite(label, src) {
     "  globalThis.__T = {",
     "    setView: (v) => { view = v; },",
     "    setBooted: (v) => { booted = !!v; },",
+    "    setSup: (s) => { sup = normSup(s); pinnedLocal.clear(); },",
     "    setNotebookData: (d) => { notebookData = d; },",
     "    setSidePaneOverlay: (v) => { sidePaneOverlay = v; },",
+    "    setSidePanePref: (v) => { sidePanePref = v; },",
     "    syncNotebookVisibility, setNotesExpanded, toggleNotebookRefFold, switchNotebookTab, computeCollieShiftPx, stopNotebookMorph,",
+    "    syncCollieLeftShift, clearCollieShiftInline, renderNotebookPins, jumpToPinnedMessage, loadNotebook,",
     "    getMorph: () => _npMorph,",
     "    getNotesExpanded: () => notesExpanded,",
     "  };",
@@ -265,13 +286,27 @@ function runSuite(label, src) {
   vm.runInContext(src.replace(marker, hook), ctx, { filename: label });
   const T = ctx.__T;
 
-  function stepRAF(dt) {
+  function stepRAF(dt = 16) {
     nowMs += dt;
     const batch = rafs.splice(0, rafs.length);
     for (const r of batch) if (!r.cancelled) r.fn(nowMs);
   }
-  function drainRAF(steps = 25, dt = 20) {
-    for (let i = 0; i < steps; i++) stepRAF(dt);
+  function advanceTimers(dt) {
+    nowMs += dt;
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const t of [...timers]) {
+        if (!t.cancelled && t.at <= nowMs) {
+          t.cancelled = true;
+          progressed = true;
+          t.fn();
+        }
+      }
+    }
+  }
+  async function flushMicrotasks(n = 6) {
+    for (let i = 0; i < n; i++) await Promise.resolve();
   }
 
   T.setBooted(true);
@@ -284,118 +319,179 @@ function runSuite(label, src) {
     timers: [{ id: "tm1", spec: "daily 09:00", text: "Standup", next_run: "2026-12-05T09:00:00Z" }],
   });
   T.syncNotebookVisibility({ immediate: true });
-  drainRAF(3, 16);
+  stepRAF(16); stepRAF(16);
 
-  // 2a) computeCollieShiftPx returns exact integer CSS pixel (matching round(nearest, ..., 1px))
+  // 2a) computeCollieShiftPx returns exact integer CSS pixel
   const sh = T.computeCollieShiftPx(280, 299);
   assert.equal(sh, Math.round(sh), label + ": computeCollieShiftPx must be integer-snapped");
 
-  // 2b) Wide desktop Expand: Frame 0 starts at compact 400px via clipPath + ::after cap + #np-ref -80px
+  // 2b) Wide desktop Expand: clean one-shot state switch + pure-opacity reveal, 0 rAFs, 0 clipPath, 0 FLIP
+  const rafsBeforeExpand = rafSeq;
+  npBody.scrollTop = 96;
   T.setNotesExpanded(true);
   assert.equal(notesPane.classList.contains("is-expanded"), true);
-  assert.equal(notesPane.classList.contains("is-np-morph"), true, label + ": expand activates .is-np-morph");
-  assert.equal(notesPane.classList.contains("is-np-folding"), false);
-  assert.equal(notesPane.style.height, "480.00px", label + ": pins boxH=480px once at frame 0");
-  assert.equal(notesPane.style.clipPath, "inset(0 0 80.00px 0 round 14px)", label + ": frame 0 clips 80px so visual height starts at 400px (0 jump)");
-  assert.equal(notesPane.style.getPropertyValue("--np-cap-y"), "384.00px", label + ": ::after bottom cap starts at 400-16=384px");
-  assert.equal(npRef.style.transform, "translate3d(0, -80.00px, 0)", label + ": #np-ref starts at compact visual top");
-
-  // Mid-glide advances monotonically and settles cleanly
-  stepRAF(80);
-  const midH = T.getMorph().curH;
-  assert.ok(midH > 420 && midH < 475, label + ": mid-expand curH glides smoothly between 400 and 480 (got " + midH + ")");
-  drainRAF();
-  assert.equal(T.getMorph(), null, label + ": morph settles cleanly");
+  assert.equal(npBody.scrollTop, 0, label + ": expand resets #np-body scrollTop cleanly");
+  assert.equal(rafSeq, rafsBeforeExpand, label + ": expand must schedule 0 rAF frames");
+  assert.equal(T.getMorph(), null, label + ": _npMorph stays null");
   assert.equal(notesPane.classList.contains("is-np-morph"), false);
+  assert.equal(notesPane.classList.contains("is-np-folding"), false);
   assert.equal(notesPane.style.height, "");
   assert.equal(notesPane.style.clipPath, "");
+  assert.equal(notesPane.style.getPropertyValue("--np-cap-y"), "");
   assert.equal(npRef.style.transform, "");
+  assert.equal(npPlansTree.classList.contains("is-np-reveal"), true, label + ": newly shown plans tree uses pure-opacity is-np-reveal");
+  advanceTimers(260);
+  assert.equal(npPlansTree.classList.contains("is-np-reveal"), false, label + ": is-np-reveal cleans up cleanly after reveal window");
 
-  // 2c) Wide desktop Collapse: synchronously clears .is-expanded while holding .is-np-folding during smooth 480->400 glide
+  // 2c) Wide desktop Collapse: clean one-shot state switch, 0 collapse hold, 0 rAFs
+  const rafsBeforeCollapse = rafSeq;
   T.setNotesExpanded(false);
-  assert.equal(notesPane.classList.contains("is-expanded"), false, label + ": .is-expanded removed synchronously");
-  assert.equal(notesPane.classList.contains("is-np-morph"), true, label + ": collapse activates .is-np-morph");
-  assert.equal(notesPane.classList.contains("is-np-folding"), true, label + ": collapse holds .is-np-folding so rows fade out smoothly");
-  assert.equal(notesPane.style.clipPath, "inset(0 0 0.00px 0 round 14px)", label + ": collapse frame 0 starts at 480px (0 jump)");
-  assert.equal(npRef.style.transform, "translate3d(0, 0.00px, 0)", label + ": #np-ref starts at held 330px");
-  stepRAF(80);
-  const midCloseH = T.getMorph().curH;
-  assert.ok(midCloseH < 465 && midCloseH > 405, label + ": mid-collapse curH glides smoothly between 480 and 400 (got " + midCloseH + ")");
-  drainRAF();
+  assert.equal(notesPane.classList.contains("is-expanded"), false);
+  assert.equal(rafSeq, rafsBeforeCollapse, label + ": collapse must schedule 0 rAF frames");
   assert.equal(notesPane.classList.contains("is-np-morph"), false);
   assert.equal(notesPane.classList.contains("is-np-folding"), false);
+  assert.equal(notesPane.style.clipPath, "");
   assert.equal(npRef.style.transform, "");
+  assert.equal(npPlansList.classList.contains("is-gm-swap"), true, label + ": compact plans list uses pure-opacity is-gm-swap");
+  advanceTimers(260);
 
-  // 2d) Mid-flight Expand -> Collapse reversal starts from live curH (zero jump)
-  T.setNotesExpanded(true);
-  stepRAF(70);
-  const reverseStartH = T.getMorph().curH;
-  T.setNotesExpanded(false);
-  assert.ok(Math.abs(T.getMorph().curH - reverseStartH) < 0.2, label + ": mid-flight reversal continues seamlessly from live curH");
-  drainRAF();
-  assert.equal(T.getMorph(), null);
-
-  // 2e) Lower section fold (Goals) morphs card height + #np-sec-files in lockstep, and hiding card aborts cleanly
+  // 2d) Lower section fold/unfold: zero rAFs, zero FLIP, unfold uses pure-opacity is-np-reveal (never is-gm-item-in)
+  const rafsBeforeFold = rafSeq;
   T.toggleNotebookRefFold("plans");
-  assert.equal(notesPane.classList.contains("is-np-morph"), true, label + ": folding Goals morphs card height");
-  assert.equal(npFiles.style.transform, "translate3d(0, 56.00px, 0)", label + ": #np-sec-files FLIPs smoothly on Goals fold");
-  T.stopNotebookMorph();
+  assert.equal(npPlans.classList.contains("is-folded"), true);
+  assert.equal(rafSeq, rafsBeforeFold, label + ": ref fold must schedule 0 rAF frames");
   assert.equal(notesPane.classList.contains("is-np-morph"), false);
   assert.equal(npFiles.style.transform, "");
   T.toggleNotebookRefFold("plans");
-  drainRAF();
+  assert.equal(npPlans.classList.contains("is-folded"), false);
+  assert.equal(rafSeq, rafsBeforeFold, label + ": ref unfold must schedule 0 rAF frames");
+  assert.equal(npBodyPlans.classList.contains("is-np-reveal"), true, label + ": ref unfold uses pure-opacity is-np-reveal");
+  assert.equal(npBodyPlans.classList.contains("is-gm-item-in"), false, label + ": ref unfold must not use vertical-slide is-gm-item-in");
+  advanceTimers(260);
 
-  // 2f) Tab switch 话题 -> 钉住 morphs card height smoothly (+50px)
+  // 2e) Tab switch & Bookmarks cache optimization (no rebuild on pin selection change or empty-state toggle)
+  const rafsBeforeTab = rafSeq;
+  npBody.scrollTop = 44;
   T.switchNotebookTab("pins");
-  assert.equal(notesPane.classList.contains("is-np-morph"), true, label + ": tab switch with height delta morphs card height");
-  assert.equal(notesPane.style.clipPath, "inset(0 0 50.00px 0 round 14px)");
-  drainRAF();
-  assert.equal(T.getMorph(), null);
+  assert.equal(rafSeq, rafsBeforeTab, label + ": tab switch must schedule 0 rAF frames");
+  assert.equal(npBody.scrollTop, 0, label + ": tab switch resets scrollTop");
+  assert.equal(notesPane.classList.contains("is-np-morph"), false);
+  assert.equal(notesPane.style.clipPath, "");
+  assert.equal(npRef.style.transform, "");
+  const emptySetsBefore = npPinsList._htmlSets;
+  T.setNotesExpanded(true);
+  T.setNotesExpanded(false);
+  assert.equal(npPinsList._htmlSets, emptySetsBefore, label + ": empty bookmarks list skips innerHTML rebuild on expand/collapse");
 
-  // 2g) Reduced motion: skips morph/folding completely (instant state settle)
+  const nowIso = new Date().toISOString();
+  T.setSup({ router: { status: "idle", alive: true }, entries: [], workers: [], pending: [], pinned: [{ id: "p1", at: nowIso, summary: "Pin 1" }, { id: "p2", at: nowIso, summary: "Pin 2" }] });
+  T.renderNotebookPins();
+  const setsWithPins = npPinsList._htmlSets;
+  T.jumpToPinnedMessage("p2");
+  T.renderNotebookPins();
+  assert.equal(npPinsList._htmlSets, setsWithPins, label + ": changing active bookmark syncs .is-cur without rebuilding innerHTML");
+
+  // 2f) syncCollieLeftShift: pure CSS compositor transition (0 rAFs, 0 inline transforms, clean mid-flight reversal & transitionend settle)
+  const rafsBeforeShift = rafSeq;
+  T.syncCollieLeftShift("none", { immediate: true });
+  assert.equal(colEl.classList.contains("is-notes-shifting"), false);
+  T.syncCollieLeftShift("notes");
+  assert.equal(rafSeq, rafsBeforeShift, label + ": syncCollieLeftShift must schedule 0 rAF frames");
+  assert.equal(colEl.classList.contains("is-collie-gliding"), true);
+  assert.equal(colEl.classList.contains("is-notes-shifting"), true);
+  assert.equal(getEl("#super-thread").style.transform, "", label + ": syncCollieLeftShift must not write inline JS transform");
+  assert.equal(getEl("#super-composer").style.transform, "", label + ": syncCollieLeftShift must not write inline JS transform on composer");
+  // Mid-flight reversal back to none stays smoothly shifting until settle
+  advanceTimers(80);
+  T.syncCollieLeftShift("none");
+  assert.equal(colEl.classList.contains("is-notes-shifting"), true, label + ": mid-flight reversal keeps .is-notes-shifting active");
+  getEl("#super-composer").dispatch("transitionend", { propertyName: "transform" });
+  assert.equal(colEl.classList.contains("is-collie-gliding"), false, label + ": transitionend clears .is-collie-gliding");
+  assert.equal(colEl.classList.contains("is-notes-shifting"), false, label + ": transitionend clears .is-notes-shifting");
+
+  // 2g) Opening via #open-notes-btn defers loadNotebook(true) DOM refresh until after _slideSettleAt
+  T.setSidePanePref("none");
+  T.syncNotebookVisibility({ immediate: true });
+  stepRAF(16); stepRAF(16);
+  let resolveNbFetch = null;
+  fetchHandler = (url) => {
+    if (String(url).includes("/api/super/notebook")) {
+      return new Promise((res) => { resolveNbFetch = res; });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  };
+  T.switchNotebookTab("threads");
+  T.setSidePanePref("none");
+  T.syncNotebookVisibility({ immediate: true });
+  stepRAF(16); stepRAF(16);
+  notesBtn.dispatch("click");
+  assert.equal(notesPane._slideSettleAt > nowMs, true, label + ": opening notebook arms _slideSettleAt");
+  const plansSetsMidOpen = npPlansList._htmlSets;
+  const threadsSetsMidOpen = getEl("#collie-threads-list")._htmlSets;
+  // Simulate backend responding at 50ms mid-slide with new goals & pinned_topics
+  nowMs += 50;
+  assert.equal(typeof resolveNbFetch, "function", label + ": open click triggers /api/super/notebook fetch");
+  resolveNbFetch({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      date: "2026-12-09",
+      tasks: [{ id: "t2", title: "Fresh Task", note: "Updated", tone: "active" }],
+      plans: [{ id: "p2", title: "Fresh Goal", status: "doing", state: "doing" }],
+      pinned_topics: ["Topic Alpha"],
+      artifacts: [],
+      timers: [],
+    }),
+  });
+  await flushMicrotasks();
+  assert.equal(npPlansList._htmlSets, plansSetsMidOpen, label + ": mid-slide loadNotebook must defer #np-plans-list DOM refresh until _slideSettleAt");
+  assert.equal(getEl("#collie-threads-list")._htmlSets, threadsSetsMidOpen, label + ": mid-slide loadNotebook must defer pinned_topics thread-list DOM rebuild until _slideSettleAt");
+  advanceTimers(260);
+  assert.equal(npPlansList.innerHTML.includes("Fresh Goal"), true, label + ": deferred loadNotebook renders fresh notebook data once opening slide settles");
+
+  // 2h) Reduced motion: skips reveal classes and CSS shift transition cleanly
   reducedMotion = true;
   T.setNotesExpanded(true);
   assert.equal(notesPane.classList.contains("is-expanded"), true);
-  assert.equal(notesPane.classList.contains("is-np-morph"), false, label + ": reduced motion must not start card morph");
-  assert.equal(T.getMorph(), null);
+  assert.equal(npPlansTree.classList.contains("is-np-reveal"), false, label + ": reduced motion must skip is-np-reveal");
   T.setNotesExpanded(false);
-  assert.equal(notesPane.classList.contains("is-np-folding"), false, label + ": reduced motion must not hold collapse fold");
+  T.syncCollieLeftShift("none");
+  assert.equal(colEl.classList.contains("is-notes-shifting"), false, label + ": reduced motion must skip .is-notes-shifting");
   reducedMotion = false;
 
-  // 2h) Mobile (390px) drawer opens already expanded (no expand morph), while tab switch & section fold FLIP cleanly without desktop card height/clip-path
+  // 2i) Mobile (390px) drawer opens expanded, tab switch & ref fold schedule 0 rAFs and never touch clipPath/transform
   ctx.innerWidth = 390;
   T.setSidePaneOverlay("threads");
   T.syncNotebookVisibility({ immediate: true });
-  drainRAF(3, 16);
+  stepRAF(16); stepRAF(16);
   assert.equal(notesPane.classList.contains("is-expanded"), true, label + ": mobile drawer defaults to expanded");
   assert.equal(T.getNotesExpanded(), false, label + ": mobile drawer does not mutate desktop notesExpanded pref");
-  assert.equal(notesPane.classList.contains("is-np-morph"), false, label + ": mobile sheet must never pin desktop height/clip-path");
-  assert.equal(notesPane.style.clipPath, "");
+  const rafsBeforeMobile = rafSeq;
   T.switchNotebookTab("pins");
-  assert.equal(notesPane.classList.contains("is-np-morph"), false, label + ": mobile tab switch must never pin desktop height/clip-path");
+  T.toggleNotebookRefFold("plans");
+  T.toggleNotebookRefFold("plans");
+  assert.equal(rafSeq, rafsBeforeMobile, label + ": mobile tab switch & ref fold must schedule 0 rAF frames");
+  assert.equal(notesPane.classList.contains("is-np-morph"), false);
   assert.equal(notesPane.style.clipPath, "");
-  assert.equal(npRef.style.transform, "translate3d(0, -50.00px, 0)", label + ": mobile sheet smoothly FLIPs #np-ref on tab switch");
-  drainRAF();
   assert.equal(npRef.style.transform, "");
-  T.toggleNotebookRefFold("plans");
-  assert.equal(notesPane.classList.contains("is-np-morph"), false, label + ": mobile ref fold must never pin desktop height/clip-path");
-  assert.equal(npFiles.style.transform, "translate3d(0, 56.00px, 0)", label + ": mobile sheet smoothly FLIPs lower sections on fold");
-  drainRAF();
   assert.equal(npFiles.style.transform, "");
-  T.toggleNotebookRefFold("plans");
-  drainRAF();
-  // Returning to wide desktop restores desktop compact state cleanly without morph residue
+  // Returning to wide desktop restores desktop compact pref cleanly
   ctx.innerWidth = 1440;
   T.syncNotebookVisibility({ immediate: true });
-  drainRAF(3, 16);
+  stepRAF(16); stepRAF(16);
   assert.equal(notesPane.classList.contains("is-expanded"), false, label + ": resizing back to wide desktop restores compact pref");
   assert.equal(T.getMorph(), null, label + ": no morph residue after resizing back to desktop");
 }
 
-for (const [label, src] of [["web/app.js", appSrc], ["docs/demo/app.js", demoAppSrc]]) {
-  runSuite(label, src);
-}
-console.log("OK_NOTEBOOK_EXPAND_ANIM");
+(async () => {
+  for (const [label, src] of [["web/app.js", appSrc], ["docs/demo/app.js", demoAppSrc]]) {
+    await runSuite(label, src);
+  }
+  console.log("OK_NOTEBOOK_EXPAND_ANIM");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
 `
 	out, err := runNodeScript(t, script, rootDir)
 	if err != nil {

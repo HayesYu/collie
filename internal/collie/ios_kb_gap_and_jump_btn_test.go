@@ -41,8 +41,13 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
     name + " must pin #v-collie top:0 bottom:0 on <=760px so stale wide --kb-inset can never lift composer",
   );
   assert.ok(
-    /@media\s*\(max-width:\s*760px\)\s*\{\s*\.super-jump\s*\{\s*left:\s*auto;\s*right:\s*14px;\s*bottom:\s*calc\(100%\s*\+\s*10px\);\s*\}/.test(src),
-    name + " must keep .super-jump right-docked above bottom composer on <=760px so it never blocks option pills",
+    /@media\s*\(max-width:\s*760px\)\s*\{\s*\.super-jump\s*\{\s*left:\s*50%;\s*right:\s*auto;\s*bottom:\s*calc\(100%\s*\+\s*10px\);\s*translate:\s*-50%\s+0;/.test(src),
+    name + " must keep .super-jump horizontally centered above bottom composer on <=760px",
+  );
+  assert.ok(
+    src.includes("#v-collie:has(#super-composer > .super-jump:not([hidden]):not([data-closing])) .thread:has(> :last-child :is(.decision-wrap, .reply-opts:not(.is-done):not(.reply-picked)))")
+      && src.includes("padding-bottom: calc(var(--thread-pb, 24px) + 48px);"),
+    name + " must reserve 48px pure-CSS bottom clearance on #v-collie .thread when .super-jump is visible above trailing unfinished decision options",
   );
   assert.ok(
     src.includes("@supports (-webkit-touch-callout: none)") &&

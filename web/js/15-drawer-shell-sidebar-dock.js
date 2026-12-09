@@ -593,11 +593,7 @@
     finishDrawerGlide(true);
     clearDrawerWidenSettle(drawerEl);
     const glideGen = ++_drawerGlideGen;
-    if (_collieShiftRAF && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(_collieShiftRAF);
-      _collieShiftRAF = 0;
-      colEl?.classList?.remove("is-collie-gliding");
-    }
+    clearCollieShiftInline();
     const isResizeGlide = kind === "widen" || kind === "narrow";
     if (isResizeGlide) {
       const deltaW = kind === "widen" ? Math.max(0, toW - fromW) : Math.max(0, fromW - toW);
@@ -2910,16 +2906,7 @@
     ].filter((e) => e?.style);
     const sideFullEl = sideEl.querySelector?.(".side-full");
     const sideRailEl = sideEl.querySelector?.(".side-rail");
-    if (_collieShiftRAF && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(_collieShiftRAF);
-      _collieShiftRAF = 0;
-      col?.classList?.remove("is-collie-gliding");
-      if (stageCollieClose || planAExpand) {
-        for (const el of [$("#super-thread"), $("#super-working")]) {
-          if (el?.style) el.style.transform = "";
-        }
-      }
-    }
+    clearCollieShiftInline();
 
     let isOpening = false;
     sideEl.style.setProperty("--side-anim-w", sideW + "px");

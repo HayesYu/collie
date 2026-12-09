@@ -19,6 +19,8 @@
 @property --notes-free { syntax: "<length>"; inherits: false; initial-value: 180px; }
 @property --notes-shift-abs { syntax: "<length>"; inherits: false; initial-value: 0px; }
 @property --notes-shift { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --comp-pl { syntax: "<length>"; inherits: true; initial-value: 0px; }
+@property --comp-pr { syntax: "<length>"; inherits: true; initial-value: 0px; }
 :root {
   --bg: #ffffff;
   --bg-2: #f7f7f6;
@@ -2062,7 +2064,8 @@ html.is-idle .working-row .wk-t {
 .chat { position: absolute; inset: 0; flex-direction: column; }
 .thread {
   flex: 1; overflow: auto; overscroll-behavior-y: contain;
-  padding: 32px max(20px, calc((100% - var(--col)) / 2)) 30px;
+  --thread-pb: 30px;
+  padding: 32px max(20px, calc((100% - var(--col)) / 2)) var(--thread-pb);
   display: flex; flex-direction: column;
   --thread-gap: 28px;
   gap: var(--thread-gap);
@@ -4862,11 +4865,11 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 #v-collie .composer { background: var(--bg); z-index: 4; }
 .super-jump {
   position: absolute;
-  left: auto;
-  right: max(12px, calc((100% - var(--col) - 24px) / 2));
+  left: 50%;
+  right: auto;
   bottom: calc(100% + 10px);
   opacity: 1;
-  translate: 0 0;
+  translate: -50% 0;
   scale: 1;
   z-index: var(--z-super-jump);
   width: 34px;
@@ -4893,13 +4896,13 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 @starting-style {
   .super-jump {
     opacity: 0;
-    translate: 0 7px;
+    translate: -50% 7px;
     scale: .92;
   }
 }
 .super-jump:where([hidden], [data-closing]) {
   opacity: 0;
-  translate: 0 7px;
+  translate: -50% 7px;
   scale: .92;
   pointer-events: none;
   transition-duration: 140ms;
@@ -4963,8 +4966,8 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 .super-jump .sj-badge {
   position: absolute;
   top: -5px;
-  left: auto;
-  right: -4px;
+  left: 21px;
+  right: auto;
   min-width: 16px;
   height: 16px;
   padding: 0 4.5px;
@@ -5022,6 +5025,9 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   outline-offset: 2px;
 }
 #super-composer:has(.pending-wrap.open) .super-jump { display: none; transition: none; }
+#v-collie:has(#super-composer > .super-jump:not([hidden]):not([data-closing])) .thread:has(> :last-child :is(.decision-wrap, .reply-opts:not(.is-done):not(.reply-picked))) {
+  padding-bottom: calc(var(--thread-pb, 24px) + 48px);
+}
 @media (prefers-reduced-motion: no-preference) {
   .super-jump:active { scale: .93; }
   .super-jump.nudge-a .sj-badge { animation: cm-badge-pop-a 190ms var(--ease-out-expo); }
@@ -5030,12 +5036,32 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   .super-jump.nudge-b svg { animation: cm-arrow-nod-b 240ms var(--ease-out-expo); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .super-jump { translate: 0 0; scale: 1; transition-duration: 90ms; }
-  @starting-style { .super-jump { translate: 0 0; scale: 1; } }
-  .super-jump:where([hidden], [data-closing]) { translate: 0 0; scale: 1; }
+  .super-jump { translate: -50% 0; scale: 1; transition-duration: 90ms; }
+  @starting-style { .super-jump { translate: -50% 0; scale: 1; } }
+  .super-jump:where([hidden], [data-closing]) { translate: -50% 0; scale: 1; }
 }
 @media (max-width: 760px) {
-  .super-jump { left: auto; right: 14px; bottom: calc(100% + 10px); }
+  .super-jump {
+    left: 50%;
+    right: auto;
+    bottom: calc(100% + 10px);
+    translate: -50% 0;
+  }
+  @starting-style {
+    .super-jump {
+      opacity: 0;
+      translate: -50% 7px;
+      scale: .92;
+    }
+  }
+  .super-jump:where([hidden], [data-closing]) {
+    translate: -50% 7px;
+  }
+}
+@media (max-width: 760px) and (prefers-reduced-motion: reduce) {
+  .super-jump,
+  .super-jump:where([hidden], [data-closing]) { translate: -50% 0; scale: 1; }
+  @starting-style { .super-jump { translate: -50% 0; scale: 1; } }
 }
 @keyframes cm-badge-pop-a {
   0% { transform: scale(.84); }
@@ -9907,7 +9933,7 @@ a.foot-status:focus-visible { outline: none; box-shadow: 0 0 0 2.5px color-mix(i
 }
 @media (max-width: 760px) {
   .pair-grid { grid-template-columns: 1fr; }
-  .thread { padding: 22px 16px 18px; --thread-gap: 22px; }
+  .thread { --thread-pb: 18px; padding: 22px 16px var(--thread-pb); --thread-gap: 22px; }
   .msg { font-size: var(--msg-fs-m, 15.5px); }
   .filepane .fv-body:not(.is-code):not(.is-html):not(.is-csv) {
     padding: 12px max(16px, env(safe-area-inset-right, 0px)) max(28px, calc(16px + env(safe-area-inset-bottom))) max(16px, env(safe-area-inset-left, 0px));
@@ -12096,16 +12122,13 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
 .np-th-sec-inactive.is-open .np-th-inactive-body {
   grid-template-rows: 1fr; pointer-events: auto;
 }
-.np-th-sec-inactive.is-np-folding .np-th-inactive-body {
-  grid-template-rows: 1fr; pointer-events: none;
-}
 .np-th-sec-inactive.is-open .np-th-inactive-body-inner {
   opacity: 1;
 }
 @media (prefers-reduced-motion: no-preference) {
   .np-th-chev { transition: transform 240ms var(--np-ease, cubic-bezier(.24, .82, .30, 1)), opacity 160ms ease; }
   .np-th-inactive-body-inner { transition: opacity 150ms var(--np-ease-close, cubic-bezier(.28, .76, .28, 1)); }
-  .np-th-sec-inactive.is-open .np-th-inactive-body-inner { transition: opacity 230ms var(--np-ease, cubic-bezier(.24, .82, .30, 1)) 25ms; }
+  .np-th-sec-inactive.is-open .np-th-inactive-body-inner { transition: opacity 180ms var(--np-ease, cubic-bezier(.24, .82, .30, 1)) 15ms; }
 }
 .th-card { min-width: 0; }
 .th-row-wrap {
@@ -12273,11 +12296,10 @@ html.is-idle .th-pop-dot.is-worker::after {
 .th-wk-sub:focus-visible { outline: 1.5px solid color-mix(in srgb, var(--fg) 38%, transparent); outline-offset: -1px; color: var(--fg); }
 .th-wk-sub-txt { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .th-card.is-open > .np-task-exp { grid-template-rows: 1fr; pointer-events: auto; }
-.th-card.is-np-folding > .np-task-exp { grid-template-rows: 1fr; pointer-events: none; }
 .th-card.is-open > .np-task-exp > .np-task-exp-inner { opacity: 1; }
 @media (prefers-reduced-motion: no-preference) {
   .th-card.is-open > .np-task-exp > .np-task-exp-inner {
-    transition: opacity 200ms var(--np-ease);
+    transition: opacity 180ms var(--np-ease);
   }
 }
 .th-pop-preview {
@@ -15397,9 +15419,9 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
 }
 .notepane.is-hidden .np-body { opacity: 0; }
 @media (prefers-reduced-motion: no-preference) {
-  /* Pure GPU compositor transitions (transform / opacity / clip-path only, 0 per-frame layout reflow) */
-  .np-sec-panel.is-mode-entering { animation: np-mode-enter 200ms var(--np-ease); }
-  .is-np-reveal { animation: np-reveal 220ms var(--np-ease) var(--stagger, 0ms) backwards; }
+  /* Pure GPU compositor transitions (transform / opacity only, 0 per-frame layout reflow) */
+  .np-sec-panel.is-mode-entering { animation: np-mode-enter 180ms var(--np-ease); }
+  .is-np-reveal { animation: np-reveal 180ms var(--np-ease) var(--stagger, 0ms) backwards; }
   .notepane {
     will-change: transform, opacity;
     transition:
@@ -15545,12 +15567,6 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   grid-template-rows: 1fr;
   pointer-events: auto;
 }
-.notepane.is-np-folding .np-sec-primary .np-fold,
-.notepane.is-np-folding .np-ref-sec:not(.is-folded) .np-fold,
-.np-ref-sec.is-np-folding .np-fold {
-  grid-template-rows: 1fr;
-  pointer-events: none;
-}
 .notepane.is-expanded .np-sec-primary .np-fold > .np-fold-inner,
 .np-ref-sec.is-ref-open .np-fold > .np-fold-inner {
   opacity: 1;
@@ -15561,7 +15577,7 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   }
   .notepane.is-expanded .np-sec-primary .np-fold > .np-fold-inner,
   .np-ref-sec.is-ref-open .np-fold > .np-fold-inner {
-    transition: opacity 230ms var(--np-ease) var(--stagger, 25ms);
+    transition: opacity 180ms var(--np-ease) var(--stagger, 15ms);
   }
   @starting-style {
     .np-more-pill:not([hidden]) {
@@ -15617,8 +15633,6 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
 }
 .np-more-pill:hover { background: var(--bg-3); color: var(--fg); }
 .notepane.is-expanded .np-more-pill { opacity: 0; pointer-events: none; }
-.np-sec-acts > .np-more-pill { max-inline-size: 96px; overflow: hidden; }
-.notepane.is-expanded .np-sec-acts > .np-more-pill { max-inline-size: 0; padding-inline: 0; }
 
 .np-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; min-width: 0; }
 .np-list > li:not(.np-fold-more) { min-width: 0; max-width: 100%; }
@@ -15685,11 +15699,6 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   grid-template-rows: 1fr;
   pointer-events: auto;
 }
-.np-task-card.is-np-folding > .np-task-exp,
-.np-adhoc-row.is-np-folding > .np-adhoc-body {
-  grid-template-rows: 1fr;
-  pointer-events: none;
-}
 .np-task-card.is-open > .np-task-exp > .np-task-exp-inner,
 .np-adhoc-row.is-open > .np-adhoc-body > .np-adhoc-body-inner {
   opacity: 1;
@@ -15701,7 +15710,7 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   }
   .np-task-card.is-open > .np-task-exp > .np-task-exp-inner,
   .np-adhoc-row.is-open > .np-adhoc-body > .np-adhoc-body-inner {
-    transition: opacity 200ms var(--np-ease);
+    transition: opacity 180ms var(--np-ease);
   }
 }
 .np-task-detail {
@@ -16045,6 +16054,7 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
 }
 @media (min-width: 1280px) and (hover: hover) and (pointer: fine) {
   #v-collie {
+    --np-ease: cubic-bezier(.24, .82, .30, 1);
     --notes-reserve: calc(var(--notes-w) + var(--notes-gap));
     /* Viewport-right anchor independent of --side-w so left-sidebar expand/collapse keeps #notes-pane rock-solid (dx=0, dy=0). */
     --np-ref-side: clamp(268px, calc(108px + 16vw), 300px);
@@ -16083,14 +16093,19 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   .app.side-collapsed:not(.is-side-closing) #v-collie :is(#super-thread, #super-working, #super-composer) {
     --side-w: 54px;
   }
-  /* Reserve safe right clearance on 1280px–1399px so bubbles & composer never overlap the constant-width 256px card; invariant across compact <-> expanded */
-  #v-collie.has-notes #super-thread,
-  #v-collie.has-notes #super-working {
+  /* Constant safe right clearance on 1280px–1399px so toggling #v-collie.has-notes never alters padding or triggers main-chat reflow; yields cleanly when a side drawer opens */
+  .app:not(.has-drawer) #v-collie #super-thread,
+  .app:not(.has-drawer) #v-collie #super-working {
     padding-right: max(20px, calc((100% - var(--col)) / 2), calc(var(--notes-safe-right) - var(--notes-shift-abs)));
   }
-  #v-collie.has-notes #super-composer {
+  .app:not(.has-drawer) #v-collie #super-composer {
+    --comp-pl: max(12px, calc((var(--notes-canvas) - var(--col) - 24px) / 2), calc(16px + var(--notes-shift-abs)));
+    --comp-pr: max(12px, calc((var(--notes-canvas) - var(--col) - 24px) / 2), calc(var(--notes-safe-right) - var(--notes-shift-abs)));
     padding-left: max(12px, calc((100% - var(--col) - 24px) / 2), calc(16px + var(--notes-shift-abs)));
     padding-right: max(12px, calc((100% - var(--col) - 24px) / 2), calc(var(--notes-safe-right) - var(--notes-shift-abs)));
+  }
+  .app:not(.has-drawer) #v-collie #super-composer > .super-jump {
+    left: calc(50% + (var(--comp-pl) - var(--comp-pr)) / 2);
   }
   #v-collie.has-notes.is-collie-gliding .thread,
   #v-collie.has-notes.is-collie-gliding .working-row,
@@ -16102,39 +16117,13 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   #v-collie.has-notes:not(.is-collie-gliding) .composer {
     transform: translateX(var(--notes-shift));
   }
-  /* Pure-GPU card-height clip + synced 1px rounded bottom cap + opaque curtain masking during expand/collapse */
-  .notepane.is-np-morph {
-    contain: layout style;
-    overflow: visible;
-    will-change: clip-path, transform, opacity;
+}
+@media (min-width: 1280px) and (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  #v-collie.is-notes-shifting:not(.no-notes-anim) .thread,
+  #v-collie.is-notes-shifting:not(.no-notes-anim) .working-row,
+  #v-collie.is-notes-shifting:not(.no-notes-anim) .composer {
+    transition: transform 240ms var(--np-ease);
   }
-  .notepane.is-np-morph::after {
-    content: "";
-    box-sizing: border-box;
-    position: absolute;
-    left: -1px; right: -1px; top: -1px;
-    height: 16px;
-    border-radius: 0 0 14px 14px;
-    border: 1px solid var(--np-border);
-    border-top: 0;
-    pointer-events: none;
-    z-index: var(--z-menu);
-    transform: translate3d(0, var(--np-cap-y, 0px), 0);
-    will-change: transform;
-  }
-  .notepane.is-np-morph .np-sec-primary,
-  .notepane.is-np-morph .np-fold { position: relative; z-index: 1; }
-  .notepane.is-np-morph .np-ref { position: relative; z-index: 2; background: var(--np-bg); }
-  .notepane.is-np-morph .np-ref::after {
-    content: ""; position: absolute; left: 0; right: 0; top: 100%; height: 32px;
-    background: var(--np-bg); pointer-events: none;
-  }
-  .notepane.is-np-morph .np-ref-sec { position: relative; background: var(--np-bg); }
-  .notepane.is-np-morph #np-sec-plans { z-index: 1; }
-  .notepane.is-np-morph #np-sec-files { z-index: 2; }
-  .notepane.is-np-morph #np-sec-timers { z-index: 3; }
-  .notepane.is-np-morph :is(.th-card, .th-row-wrap, .th-pop-item, .np-item, .np-adhoc-toggle, .np-pin-row, .np-timer-btn) { position: relative; z-index: 2; }
-  .notepane.is-np-morph :is(.th-row-wrap:not(.is-active):not(:hover), .th-pop-item:not(.active):not(:hover), .np-item:not(:hover), .np-adhoc-toggle:not(:hover), .np-pin-row:not(.is-cur):not(:hover), .np-timer-btn:not(:hover)) { background: var(--np-bg); }
 }
 /* Instant steady-state snap when returning to #/collie from another route (zero replay flicker) */
 #v-collie.no-notes-anim .notes-scrim,

@@ -54,8 +54,12 @@
     }
     const listEl = $("#np-pins-list");
     if (!listEl) return;
-    const sig = `${curLang()}|${expanded ? 1 : 0}|${notesCurPinId}|${dayBounds()}|${all.map((p) => `${p.id}|${p.at || ""}|${p.summary || ""}|${p.topic || ""}`).join("\x1e")}`;
-    if (!opts.force && sig === _npPinsSig) return;
+    const modeKey = total ? (expanded ? 1 : 0) : 0;
+    const sig = `${curLang()}|${modeKey}|${dayBounds()}|${all.map((p) => `${p.id}|${p.at || ""}|${p.summary || ""}|${p.topic || ""}`).join("\x1e")}`;
+    if (!opts.force && sig === _npPinsSig) {
+      syncNotebookPinCurrentMark();
+      return;
+    }
     _npPinsSig = sig;
     if (!total) {
       listEl.innerHTML = `<div class="np-empty" role="status">${esc(tx("notes.pinEmpty", "暂无书签消息。悬停消息点书签即可收藏。"))}</div>`;

@@ -782,9 +782,10 @@
     for (const m of catalog) {
       if (!m || !m.id) continue;
       const name = friendlyCatalogModelName(m) || m.id;
+      const cleanSubId = cleanModelOptionSubId(m.id);
       const subParts = [];
       if (m.note) subParts.push(m.note);
-      if (name && name !== m.id) subParts.push(m.id);
+      if (name && cleanSubId && cleanSubId.toLowerCase() !== name.toLowerCase()) subParts.push(cleanSubId);
       if (m.id === info.default) subParts.push(tx("common.default", "默认"));
       rows.push({
         id: m.id, name, sub: subParts.join(" · "),
@@ -795,11 +796,13 @@
       const extraId = checkedId || runningModel;
       if (extraId && !catalogIds.has(extraId)) {
         const extraName = friendlyCatalogModelName(extraId);
-        rows.push({ id: extraId, name: extraName, sub: extraName !== extraId ? extraId : "", checked: extraId === checkedId });
+        const extraSub = cleanModelOptionSubId(extraId);
+        rows.push({ id: extraId, name: extraName, sub: extraSub && extraSub.toLowerCase() !== extraName.toLowerCase() ? extraSub : "", checked: extraId === checkedId });
       }
     } else if (chpPreviewModel && !catalogIds.has(chpPreviewModel)) {
       const prevName = friendlyCatalogModelName(chpPreviewModel);
-      rows.push({ id: chpPreviewModel, name: prevName, sub: prevName !== chpPreviewModel ? chpPreviewModel : "", checked: true });
+      const prevSub = cleanModelOptionSubId(chpPreviewModel);
+      rows.push({ id: chpPreviewModel, name: prevName, sub: prevSub && prevSub.toLowerCase() !== prevName.toLowerCase() ? prevSub : "", checked: true });
     }
     const modelRowsHtml = rows.map((row) => {
       const checked = !!row.checked;
@@ -892,7 +895,7 @@
     } else if (warn) {
       desc = tx("collie.head.ctxDescWarn", "接近 {pct}% 自动交接阈值，可现在整理记忆并开启新会话。", { pct: rotate > 0 ? rotate : CHP_NUDGE_PCT });
     } else if (rotate > 0) {
-      desc = tx("collie.head.ctxDescNormal", "用到 {pct}% 时自动整理记忆并切换新会话，平时无需刻意关注。", { pct: rotate });
+      desc = tx("collie.head.ctxDescNormal", "用到 {pct}% 时自动整理记忆并开新会话，平时无需关注。", { pct: rotate });
     } else {
       desc = tx("collie.head.ctxDescOff", "自动交接已关闭；需要时可点下方按钮，立即整理记忆并开启新会话。");
     }
@@ -1024,6 +1027,19 @@
       </div>
       ${queuedBannerHtml}
       ${maintFoldHtml}`;
+  }
+
+  function cleanModelOptionSubId(rawId) {
+    let s = String(rawId || "").trim();
+    if (!s) return "";
+    if (/(?:^|\S)\/\S/.test(s)) s = s.split("/").pop().trim();
+    const segs = s.includes(":") ? s.split(":").map((x) => x.trim()).filter(Boolean) : null;
+    if (segs && segs.length >= 2) {
+      const last = segs[segs.length - 1];
+      const isEff = /^(?:off|none|minimal|low|medium|high|xhigh|max|ultra|auto)$/i.test(last);
+      s = isEff ? (segs.length >= 3 ? `${segs[segs.length - 2]}:${last}` : s) : last;
+    }
+    return s;
   }
 
   function renderCollieHeadPop() {

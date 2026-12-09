@@ -1028,9 +1028,11 @@ a.foot-status:focus-visible { outline: none; box-shadow: 0 0 0 2.5px color-mix(i
 .prefs-maint-acts { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 16px 14px; }
 .pref { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 16px; border-top: 1px solid var(--line); }
 .card-h + .pref { border-top: 0; }
-.pref .pl { min-width: 0; }
+.pref .pl { flex: 1 1 auto; min-width: 0; }
 .pref .pl b { display: block; font-weight: 500; font-size: 14px; }
 .pref .pl small { display: block; color: var(--fg-3); font-size: 12.5px; margin-top: 2px; line-height: 1.5; }
+.pref .pick { flex: 0 1 auto; width: auto; min-width: 176px; max-width: 240px; }
+.pref .pick .pv { flex: 1 1 auto; }
 .pref .seg { flex: none; }
 .pref .switch { flex: none; }
 .pref .switch:disabled { opacity: .4; cursor: not-allowed; }
@@ -1181,6 +1183,7 @@ a.foot-status:focus-visible { outline: none; box-shadow: 0 0 0 2.5px color-mix(i
 }
 @media (max-width: 760px) {
   .pref { flex-direction: column; align-items: stretch; gap: 10px; }
+  .pref .pick { width: 100%; max-width: 100%; }
   .pref .seg { align-self: flex-start; }
   .pref .switch { align-self: flex-start; }
   .pref .pref-ctls { align-self: flex-start; }
@@ -1674,7 +1677,7 @@ mark.mem-hl {
 .set-sec header p { margin: 4px 0 0; font-size: 13px; line-height: 1.6; color: var(--fg-3); }
 .set-sec header code { font: 12px var(--mono); }
 .set-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 14px; }
-.set-grid.three { grid-template-columns: 184px minmax(180px, 232px) minmax(112px, 1fr); }
+.set-grid.three { grid-template-columns: minmax(210px, 1.35fr) minmax(176px, 1.15fr) minmax(96px, 0.65fr); }
 .set-sec label { display: grid; gap: 6px; align-content: start; font-size: 12.5px; font-weight: 400; color: var(--fg-2); min-width: 0; }
 .set-sec label small { font-weight: 400; color: var(--fg-3); line-height: 1.5; }
 .set-sec input[type=number] { field-sizing: content; width: auto; min-inline-size: 76px; max-inline-size: 132px; justify-self: start; }

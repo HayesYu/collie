@@ -2452,8 +2452,11 @@
               ? `<button type="button" class="td-branch-ref" data-jump-drawer="${esc(entryKey(parent))}" title="${esc(tx("drawer.threadBranchJumpTitle", "跳到分支来源消息"))}">` +
           `<span>${esc(tx("drawer.threadBranchRef", "↳ 回复 {at}{who}「{snip}」", { at: +new Date(parent.at) ? sepTime(+new Date(parent.at)) + " " : "", who: threadWhoLabel(parent), snip: threadSnippet(threadCleanText(parent), 24) }))}</span></button>`
               : "";
+            const rootQuoteFmt = hasRootQuote
+              ? formatQuoteSnippet(m.re.text || "", m.re.entry ? (info.byId.get(m.re.entry) || null) : null)
+              : null;
             const rootQuoteHtml = hasRootQuote
-              ? `<div class="re" title="${esc(m.re.text)}"><span class="re-who">${esc(m.re.who || "")}</span>${esc(plainLine(m.re.text))}</div>`
+              ? `<div class="re" title="${esc(rootQuoteFmt.plain || m.re.text || "")}"><span class="re-who">${esc(m.re.who || "")}</span><span class="re-snip">${rootQuoteFmt.html}</span></div>`
               : "";
             const artifactsHtml = renderEntryArtifacts(m);
             const srcBadgeHtml = renderSourceBadgeHtml(m, "td-src-badge");

@@ -483,12 +483,55 @@
     return qi;
   }
 
+  function quoteAttachmentIconSvg(kind, trailing = false) {
+    const body = kind === "image"
+      ? '<rect x="2" y="3" width="12" height="10" rx="2"/><circle cx="5.5" cy="6" r="1"/><path d="M2.5 11 6 8l2.5 2.5L10.5 9l3 3"/>'
+      : kind === "video"
+        ? '<rect x="2" y="3" width="12" height="10" rx="2"/><path d="M6.5 6 10.5 8l-4 2z"/>'
+        : '<path d="M10.5 4.5 6 9a1.5 1.5 0 0 0 2 2l5-5a2.8 2.8 0 1 0-4-4L4 7a4 4 0 0 0 5.7 5.7L14 8.5"/>';
+    return `<svg class="re-att-ico${trailing ? " is-trailing" : ""}" viewBox="0 0 16 16" aria-hidden="true">${body}</svg>`;
+  }
+  function formatQuoteSnippet(rawText, targetEnt = null) {
+    const raw = plainLine(rawText || "");
+    const hadClip = raw.includes("📎");
+    let text = raw.replace(/\s*📎\s*/g, " ").replace(/[ \t]{2,}/g, " ").trim();
+    let kind = "", label = "";
+    if (targetEnt?.role === "user" && typeof parseUserParts === "function") {
+      const p = parseUserParts(targetEnt.text || "");
+      const imgN = p.imgs.length, vidN = p.videos.length, fileN = p.files.length, total = imgN + vidN + fileN;
+      if (total > 0) {
+        if (p.bodyRaw && (!text || (text === raw && raw.includes("/")))) text = plainLine(p.bodyRaw);
+        else if (!p.bodyRaw && raw.includes("附件")) text = "";
+        if (imgN && !vidN && !fileN) { kind = "image"; label = imgN > 1 ? tx("quote.imagesN", "{n} 张图片", { n: imgN }) : tx("quote.image", "图片"); }
+        else if (vidN && !imgN && !fileN) { kind = "video"; label = vidN > 1 ? tx("quote.videosN", "{n} 个视频", { n: vidN }) : tx("quote.video", "视频"); }
+        else if (fileN === 1 && !imgN && !vidN) {
+          kind = "file";
+          const b = String(p.files[0] || "").split(/[\\/]/).pop() || "";
+          label = b.replace(/^[0-9a-f]{6}-/i, "").trim() || b || tx("quote.attachment", "附件");
+        } else { kind = "file"; label = tx("quote.attachmentsN", "{n} 个附件", { n: total }); }
+      }
+    }
+    if (!kind && hadClip) { kind = "file"; label = tx("quote.attachment", "附件"); }
+    if (text && kind) {
+      const brk = kind === "image" ? tx("quote.imageBracket", "[图片]") : kind === "video" ? tx("quote.videoBracket", "[视频]") : tx("quote.attachBracket", "[附件]");
+      return { html: `${esc(text)}${quoteAttachmentIconSvg(kind, true)}`, plain: `${text} ${brk}` };
+    }
+    if (!text && kind) return { html: `${quoteAttachmentIconSvg(kind)}<span class="re-att-lbl">${esc(label)}</span>`, plain: label };
+    return { html: esc(text), plain: text };
+  }
+
   function renderSuperQuoteHtml(qi, e, entryById, threadInfo, knownThreadInfo) {
     if (!qi) return "";
     const { q, targetId, isWorkerQuote, openRoot, topicTitle, totalCount, hasExplicitTopic, workerLabel, fullTitle } = qi;
     const eKey = entryKey(e);
-    const rawSnip = plainLine(q.text || "");
+    const targetEnt = targetId
+      ? (entryById.get(targetId) || threadInfo.byId.get(targetId) || knownThreadInfo.byId.get(targetId) || null)
+      : null;
+    const fmtSnip = formatQuoteSnippet(q.text || "", targetEnt);
+    const rawSnip = fmtSnip.plain;
+    const rawSnipHtml = fmtSnip.html;
     const snip = rawSnip || (isWorkerQuote ? (workerLabel || "") : "");
+    const snipHtml = rawSnipHtml || (isWorkerQuote ? esc(workerLabel || "") : "");
     if (openRoot) {
       const title = topicTitle || (q.who || "").trim();
       if (!title && !snip) return "";
@@ -498,10 +541,10 @@
       ));
       const showBoth = !!(title && snip && !redundant);
       const body = showBoth
-        ? `<span class="re-topic">${esc(title)}</span><span class="re-snip">${esc(snip)}</span>`
-        : `<span class="re-topic">${esc(snip || title)}</span>`;
+        ? `<span class="re-topic">${esc(title)}</span><span class="re-snip">${snipHtml}</span>`
+        : `<span class="re-topic">${snip ? snipHtml : esc(title)}</span>`;
       const tail = totalCount >= 2 ? `<span class="re-tail" aria-hidden="true">${totalCount}${ICON_RE_CHEV}</span>` : "";
-      const tip = showBoth ? `${title} · ${snip}` : (q.text || snip || title);
+      const tip = showBoth ? `${title} · ${snip}` : (snip || title);
       const gotoAttr = targetId ? ` data-goto="${esc(targetId)}"` : "";
       return `<button type="button" class="re" data-open-thread="${esc(openRoot)}" data-focus-msg="${esc(eKey)}"${gotoAttr} aria-expanded="false" title="${esc(tip)}">${body}${tail}</button>`;
     }
@@ -511,15 +554,16 @@
     const topicRedundant = !!(hasTopicBar && snip && isThreadPreviewRedundant(snip, topicTitle, fullTitle));
     const showTopicBoth = !!(hasTopicBar && snip && !topicRedundant);
     const body = showTopicBoth
-      ? `<span class="re-topic">${esc(topicTitle)}</span><span class="re-snip">${esc(snip)}</span>`
+      ? `<span class="re-topic">${esc(topicTitle)}</span><span class="re-snip">${snipHtml}</span>`
       : hasTopicBar
         ? `<span class="re-topic">${esc(topicTitle)}</span>`
         : (who && rawSnip
-          ? `<span class="re-who">${esc(who)}</span><span class="re-snip">${esc(rawSnip)}</span>`
-          : `<span class="${who ? "re-who" : "re-snip"}">${esc(who || rawSnip)}</span>`);
-    const tip = showTopicBoth ? `${topicTitle} · ${snip}` : (hasTopicBar ? topicTitle : (q.text || who));
+          ? `<span class="re-who">${esc(who)}</span><span class="re-snip">${rawSnipHtml}</span>`
+          : (who
+            ? `<span class="re-who">${esc(who)}</span>`
+            : `<span class="re-snip">${rawSnipHtml}</span>`));
+    const tip = showTopicBoth ? `${topicTitle} · ${snip}` : (hasTopicBar ? topicTitle : (rawSnip || who));
     if (targetId) {
-      const targetEnt = entryById.get(targetId) || threadInfo.byId.get(targetId) || knownThreadInfo.byId.get(targetId);
       if (targetEnt && isHiddenSuperEntry(targetEnt)) {
         const wName = q.worker || (targetEnt.ref && targetEnt.ref !== ROUTER && !isPeerEventRef(targetEnt.ref) ? targetEnt.ref : "");
         if (wName) {

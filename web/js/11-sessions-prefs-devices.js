@@ -70,13 +70,15 @@
   function ensureHistoryLoaded() {
     if (!hist.length && !_lastHistSig && typeof loadHistory === "function") loadHistory();
   }
-  let _histIndexCache = { ref: null, len: -1, byName: new Map(), bySession: new Map(), byId: new Map(), routers: [] };
+  let _histIndexCache = { ref: null, len: -1, byName: new Map(), bySession: new Map(), bySessionLoose: new Map(), byId: new Map(), routers: [] };
   const transcriptKey = (s) => JSON.stringify([s.hub || "", s.machine || "", normTranscriptKind(s.kind), s.session]);
+  const transcriptLooseKey = (s) => JSON.stringify([s.hub || "", s.machine || "", s.session]);
   function getHistIndex() {
     const arr = hist || [];
     if (_histIndexCache.ref === arr && _histIndexCache.len === arr.length) return _histIndexCache;
     const byName = new Map();
     const bySession = new Map();
+    const bySessionLoose = new Map();
     const byId = new Map();
     const routers = [];
     for (let i = 0; i < arr.length; i++) {
@@ -86,9 +88,10 @@
       const item = { h, endedMs };
       if (h.id) byId.set(h.id, h);
       if (h.session) {
-        const sk = transcriptKey(h);
-        const prev = bySession.get(sk);
-        if (!prev || endedMs >= (+new Date(prev.ended) || 0)) bySession.set(sk, h);
+        for (const [m, k] of [[bySession, transcriptKey(h)], [bySessionLoose, transcriptLooseKey(h)]]) {
+          const prev = m.get(k);
+          if (!prev || endedMs >= (+new Date(prev.ended) || 0)) m.set(k, h);
+        }
       }
       if (h.name === ROUTER) routers.push(item);
       if (h.name) {
@@ -97,26 +100,43 @@
         list.push(item);
       }
     }
-    _histIndexCache = { ref: arr, len: arr.length, byName, bySession, byId, routers };
+    _histIndexCache = { ref: arr, len: arr.length, byName, bySession, bySessionLoose, byId, routers };
     return _histIndexCache;
   }
-  // First ended session named `name` that ended at/after `at`.
-  const workerHist = (name, at, scope = null) => {
+  // First ended session named `name` that ended at/after `at` (or closest to `scope.ended_at` on minor skew).
+  const workerHist = (name, at, scope = null, requireEmptySession = false) => {
     if (!name) return null;
     const list = getHistIndex().byName.get(name);
     if (!list || !list.length) return null;
     const t = +new Date(at) || 0;
+    const endedHint = scope ? (+new Date(scope.ended_at || scope.updated_at || 0) || 0) : 0;
     let best = null, bestMs = Infinity;
+    let nearBest = null, nearDiff = 2 * 60e3;
     for (let i = 0; i < list.length; i++) {
       const item = list[i];
+      if (requireEmptySession && item.h.session) continue;
       if (scope && ((item.h.hub || "") !== (scope.hub || "") || (item.h.machine || "") !== (scope.machine || ""))) continue;
       if (item.endedMs >= t && item.endedMs < bestMs) { best = item.h; bestMs = item.endedMs; }
+      if (endedHint > 0 && item.endedMs > 0) {
+        const d = Math.abs(item.endedMs - endedHint);
+        if (d <= nearDiff) { nearBest = item.h; nearDiff = d; }
+      }
     }
-    return best;
+    return best || nearBest;
   };
   function archiveForWorker(w) {
     if (!w) return null;
-    return w.session ? (getHistIndex().bySession.get(transcriptKey(w)) || null) : workerHist(w.name, w.created_at, w);
+    const idx = getHistIndex();
+    if (w.hist_id) {
+      const byId = idx.byId.get(w.hist_id);
+      if (byId && (!w.session || !byId.session || byId.session === w.session)) return byId;
+    }
+    if (w.session) {
+      return idx.bySession.get(transcriptKey(w))
+        || idx.bySessionLoose.get(transcriptLooseKey(w))
+        || workerHist(w.name, w.created_at, w, true);
+    }
+    return workerHist(w.name, w.created_at, w, false);
   }
   // Ended Collie session closest to a legacy handover/dream line.
   const routerHist = (at) => {
@@ -459,6 +479,7 @@
     }
 
     const seenEndedWorker = new Set();
+    const endedWorkerItems = [];
     for (const w of workers) {
       if (!w || (!w.ended && w.status !== "gone") || w.name === ROUTER) continue;
       if (w.pane_id && livePaneIds.has(w.pane_id)) continue;
@@ -483,7 +504,7 @@
         : w.status === "error"
           ? tx("st.error", "出错")
           : tx("search.taskStatusEnded", "已结束");
-      out.push({
+      const entry = {
         key: "w:" + wKey,
         source: "ended-worker",
         isArchivedWorker: false,
@@ -503,6 +524,15 @@
         kind,
         glyphHtml: engineGlyph(kind),
         action: { kind: "worker", worker: w.name || "", paneId: "", histId },
+      };
+      out.push(entry);
+      endedWorkerItems.push({
+        entry,
+        hub: w.hub || "",
+        session: w.session || "",
+        name: w.name || "",
+        title: String(displayTitle || "").trim().toLowerCase(),
+        timeMs,
       });
     }
 
@@ -548,6 +578,18 @@
       if (isCollieHist(h)) {
         const displayTitle = histName(h);
         const timeMs = parseCreatedMs(h.ended);
+        const hHub = h.hub || "";
+        const hTitleLow = String(displayTitle || "").trim().toLowerCase();
+        const dupEnded = endedWorkerItems.find((ew) => {
+          if (ew.hub !== hHub) return false;
+          if (h.session && ew.session) return h.session === ew.session;
+          if (h.name && ew.name && h.name === ew.name && (!ew.timeMs || !timeMs || Math.abs(ew.timeMs - timeMs) <= 5 * 60e3)) return true;
+          return !!(hTitleLow && ew.title === hTitleLow && ew.timeMs > 0 && timeMs > 0 && Math.abs(ew.timeMs - timeMs) <= 2 * 60e3);
+        });
+        if (dupEnded) {
+          if (!dupEnded.entry.action.histId) dupEnded.entry.action.histId = h.id;
+          continue;
+        }
         const kind = h.kind || "agent";
         const subText = [KIND_LABEL[kind] || kind, many && h.machine ? machineName(h.machine) : "", h.cwd ? base(tilde(h.cwd)) : ""].filter(Boolean).join(" · ");
         const topic = cleanLabel(h.topic || "");
@@ -1823,7 +1865,7 @@
         ${row(esc(tx("prefs.channelsLabel", "飞书 / Webhook 通知渠道")), esc(notifyChanSummary),
           `<button type="button" class="btn small" data-go-tab="integrations" data-go-adv="1">${esc(tx("prefs.manageChannels", "前往配置"))}</button>`)}
         ${row(esc(tx("nudge.sheetTitle", "在手机上接着看")), esc(tx("nudge.sheetSub", "合上电脑后，随时用手机查看进展或拍板确认。")),
-          `<button type="button" class="btn small ghost" data-act="open-mobile-connect">${esc(tx("prefs.pairPhone", "手机扫码配对"))}</button>`)}
+          `<button type="button" class="btn small" data-act="open-mobile-connect">${esc(tx("prefs.pairPhone", "手机扫码配对"))}</button>`)}
       </div>
     </div>`;
     // #t17083 restrained personalization card: nickname + cropped avatar.
@@ -3489,7 +3531,7 @@
                <p class="pair-status${pairFlash.machine ? " is-flash" : ""}" data-pair-status="machine" role="status" aria-live="polite">${esc(pairFlash.machine)}</p>
                <button type="button" class="btn ghost small pair-regen" data-pair-regen="machine"><svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v4h-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>${esc(tx("dev.pairRegen", "换一个"))}</button>`
              : `<button class="btn primary small" id="new-node-code">${esc(tx("dev.pairMachineGenBtn", "生成连接命令"))}</button>`}
-          <p class="pair-hint muted">${esc(tx("dev.pairMachineNetHint", "需要这台电脑能访问上面的地址（同一内网或 VPN）。"))}</p>
+          <p class="pair-hint muted">${esc(tx("dev.pairMachineNetHint", "需要这台电脑能访问该地址（同一内网或 VPN）。"))}</p>
         </div>
       </div>
 

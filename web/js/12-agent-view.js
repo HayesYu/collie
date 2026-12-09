@@ -538,13 +538,38 @@
     copyTermSelection(sel);
   });
 
+  function bindTermScrollUX(t, el) {
+    t.attachCustomWheelEventHandler((e) => {
+      if (e.shiftKey && e.deltaY && !e.deltaX && el && el.scrollWidth > el.clientWidth + 2) {
+        el.scrollLeft += e.deltaY;
+        syncScreenOverflowX(el);
+        return false;
+      }
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return false;
+      return !!t?.buffer?.active?.baseY;
+    });
+    if (!el) return;
+    let sx = 0, sy = 0, axis = "";
+    el.addEventListener("touchstart", (e) => {
+      if (e.touches.length !== 1) return;
+      sx = e.touches[0].pageX; sy = e.touches[0].pageY; axis = "";
+    }, { capture: true, passive: true });
+    el.addEventListener("touchmove", (e) => {
+      if (e.touches.length !== 1) return;
+      if (!axis) {
+        const dx = Math.abs(e.touches[0].pageX - sx), dy = Math.abs(e.touches[0].pageY - sy);
+        if (dx > 6 || dy > 6) axis = dx > dy ? "x" : "y";
+      }
+      if (axis === "x" || !t?.buffer?.active?.baseY) e.stopPropagation();
+    }, { capture: true, passive: true });
+  }
   function ensureTerm() {
     if (term || !window.Terminal) return;
     const css = getComputedStyle(document.documentElement);
     const el = $("#screen");
     term = new Terminal({
       cols: 120, rows: desiredTermRows(el, 40), fontFamily: css.getPropertyValue("--mono"), fontSize: 13, lineHeight: 1.15,
-      cursorBlink: termCursorBlink(), scrollback: TERM_SCROLLBACK, allowTransparency: true, theme: termTheme(),
+      cursorBlink: termCursorBlink(), scrollback: TERM_SCROLLBACK, allowTransparency: false, minimumContrastRatio: 4.5, theme: termTheme(),
       linkHandler: {
         activate(ev, url) {
           if (ev && typeof ev.button === "number" && ev.button !== 0) return;
@@ -553,27 +578,7 @@
         },
       },
     });
-    term.attachCustomWheelEventHandler((e) => {
-      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return false;
-      if (!term?.buffer?.active?.baseY) return false;
-      return true;
-    });
-    let touchStartX = 0, touchStartY = 0, touchAxis = "";
-    el.addEventListener("touchstart", (e) => {
-      if (e.touches.length !== 1) return;
-      touchStartX = e.touches[0].pageX;
-      touchStartY = e.touches[0].pageY;
-      touchAxis = "";
-    }, { capture: true, passive: true });
-    el.addEventListener("touchmove", (e) => {
-      if (e.touches.length !== 1) return;
-      if (!touchAxis) {
-        const dx = Math.abs(e.touches[0].pageX - touchStartX);
-        const dy = Math.abs(e.touches[0].pageY - touchStartY);
-        if (dx > 6 || dy > 6) touchAxis = dx > dy ? "x" : "y";
-      }
-      if (touchAxis === "x" || !term?.buffer?.active?.baseY) e.stopPropagation();
-    }, { capture: true, passive: true });
+    bindTermScrollUX(term, el);
     term.open(el);
     term.onData(typeIntoPane);
     term.onScroll(handleScreenScrollChange);
@@ -593,7 +598,7 @@
     term.textarea?.setAttribute("enterkeyhint", "enter");
     term.textarea?.addEventListener("focus", () => $("#viewer").classList.add("typing"));
     term.textarea?.addEventListener("blur", () => $("#viewer").classList.remove("typing"));
-    matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { term.options.theme = termTheme(); });
+    darkMQ?.addEventListener?.("change", () => { term.options.theme = termTheme(); });
     addEventListener("collie:theme", () => { term.options.theme = termTheme(); });
     if (typeof ResizeObserver === "function") {
       let fitRAF = 0;
@@ -607,17 +612,34 @@
       try { ro.observe(el); } catch {}
     }
   }
+  function isLightColorValue(raw) {
+    const s = String(raw || "").trim(), m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(s) || /^rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/i.exec(s);
+    if (!m) { const th = document.documentElement?.getAttribute?.("data-theme"); return th ? th !== "dark" : !darkMQ?.matches; }
+    const h = m[2] === undefined ? (m[1].length === 3 ? m[1].replace(/./g, "$&$&") : m[1]) : "";
+    const [r, g, b] = h ? [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16)) : [+m[1], +m[2], +m[3]];
+    return r * 299 + g * 587 + b * 114 > 155000;
+  }
+  function syncScreenOverflowX(el) {
+    if (!el?.classList) return;
+    const maxX = Math.max(0, (el.scrollWidth || 0) - (el.clientWidth || 0)), over = maxX > 2;
+    el.classList.toggle("is-overflow", over);
+    el.classList.toggle("more-start", over && (el.scrollLeft || 0) > 2);
+    el.classList.toggle("more-end", over && (el.scrollLeft || 0) < maxX - 2);
+  }
   function termTheme() {
     const cs = getComputedStyle(document.documentElement);
-    const fg = cs.getPropertyValue("--term-fg").trim();
-    const bg = cs.getPropertyValue("--term-bg").trim();
-    return {
-      background: "rgba(0,0,0,0)",
-      foreground: fg,
-      cursor: fg,
-      ...(bg ? { cursorAccent: bg } : {}),
-      selectionBackground: "rgba(127,127,127,.3)",
-    };
+    const bg0 = cs.getPropertyValue("--term-bg").trim(), light = isLightColorValue(bg0);
+    const bg = bg0 || (light ? "#fbfbfa" : "#131316"), fg = cs.getPropertyValue("--term-fg").trim() || (light ? "#1b1b1b" : "#e6e6e3");
+    const base = "black red green yellow blue magenta cyan white".split(" ");
+    const vals = (light
+      ? "#1b1b1b #b91c1c #156a36 #855200 #1d4ed8 #7e22ce #0e6b7f #4b5563 #52525b #c81e1e #157347 #945a00 #2563eb #86198f #0369a1 #27272a"
+      : "#27272a #f87171 #4ade80 #e5c07b #60a5fa #c084fc #38bdf8 #d4d4d8 #8e8e93 #fca5a5 #86efac #f3d289 #93c5fd #d8b4fe #7dd3fc #f4f4f5").split(" ");
+    const out = { background: bg, foreground: fg, cursor: fg, cursorAccent: bg, selectionBackground: "rgba(127,127,127,.26)" };
+    for (let i = 0; i < 8; i++) {
+      out[base[i]] = vals[i];
+      out["bright" + base[i][0].toUpperCase() + base[i].slice(1)] = vals[i + 8];
+    }
+    return out;
   }
   const narrowScreen = matchMedia("(max-width: 760px)");
   narrowScreen.addEventListener?.("change", () => {
@@ -690,6 +712,7 @@
     }
     $("#term-fit").textContent = overview ? tx("detail.termFitZoom", "放大") : tx("detail.termFitOverview", "全览");
     $("#term-fit").hidden = !narrowScreen.matches || fitW >= 11;
+    syncScreenOverflowX(el);
   }
   let fitTermResizeRAF = 0;
   addEventListener("resize", () => {
@@ -1003,6 +1026,7 @@
       if (seq !== screenSeq) return;
       screenWriting = false;
       applyScroll();
+      syncScreenOverflowX(el);
       if (screenQueuedFrame) {
         const nextF = screenQueuedFrame;
         screenQueuedFrame = null;
@@ -1035,6 +1059,7 @@
     if (atBottom) { el.scrollTop = el.scrollHeight; hideJump(); } else $("#jump").hidden = false;
   }
   $("#screen").addEventListener("scroll", () => {
+    syncScreenOverflowX($("#screen"));
     if (curMode() !== "screen" || term?.buffer?.active) return;
     handleScreenScrollChange();
   }, { passive: true });

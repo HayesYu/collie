@@ -252,10 +252,7 @@
   function clientPinSummary(e) {
     if (!e) return "";
     let t = String(e.text || "");
-    if (e.role === "user") {
-      const split = splitUserAttachmentBlock(t);
-      t = split.paths.length ? (split.body.trim() + " 📎").trim() : split.body;
-    }
+    if (e.role === "user") t = formatQuoteSnippet(t, e).plain;
     const sum = plainLine(t.replace(/```[\s\S]*?```/g, " ").replace(/\[image:[^\]]+\]/g, " ")).slice(0, 120) || plainLine(t).slice(0, 120);
     return sum || (Array.isArray(e.files) && e.files.length ? (String(e.files[0]).split(/[\\/]/).pop() || "") : "");
   }

@@ -8837,9 +8837,10 @@
     for (const m of catalog) {
       if (!m || !m.id) continue;
       const name = friendlyCatalogModelName(m) || m.id;
+      const cleanSubId = cleanModelOptionSubId(m.id);
       const subParts = [];
       if (m.note) subParts.push(m.note);
-      if (name && name !== m.id) subParts.push(m.id);
+      if (name && cleanSubId && cleanSubId.toLowerCase() !== name.toLowerCase()) subParts.push(cleanSubId);
       if (m.id === info.default) subParts.push(tx("common.default", "默认"));
       rows.push({
         id: m.id, name, sub: subParts.join(" · "),
@@ -8850,11 +8851,13 @@
       const extraId = checkedId || runningModel;
       if (extraId && !catalogIds.has(extraId)) {
         const extraName = friendlyCatalogModelName(extraId);
-        rows.push({ id: extraId, name: extraName, sub: extraName !== extraId ? extraId : "", checked: extraId === checkedId });
+        const extraSub = cleanModelOptionSubId(extraId);
+        rows.push({ id: extraId, name: extraName, sub: extraSub && extraSub.toLowerCase() !== extraName.toLowerCase() ? extraSub : "", checked: extraId === checkedId });
       }
     } else if (chpPreviewModel && !catalogIds.has(chpPreviewModel)) {
       const prevName = friendlyCatalogModelName(chpPreviewModel);
-      rows.push({ id: chpPreviewModel, name: prevName, sub: prevName !== chpPreviewModel ? chpPreviewModel : "", checked: true });
+      const prevSub = cleanModelOptionSubId(chpPreviewModel);
+      rows.push({ id: chpPreviewModel, name: prevName, sub: prevSub && prevSub.toLowerCase() !== prevName.toLowerCase() ? prevSub : "", checked: true });
     }
     const modelRowsHtml = rows.map((row) => {
       const checked = !!row.checked;
@@ -8947,7 +8950,7 @@
     } else if (warn) {
       desc = tx("collie.head.ctxDescWarn", "接近 {pct}% 自动交接阈值，可现在整理记忆并开启新会话。", { pct: rotate > 0 ? rotate : CHP_NUDGE_PCT });
     } else if (rotate > 0) {
-      desc = tx("collie.head.ctxDescNormal", "用到 {pct}% 时自动整理记忆并切换新会话，平时无需刻意关注。", { pct: rotate });
+      desc = tx("collie.head.ctxDescNormal", "用到 {pct}% 时自动整理记忆并开新会话，平时无需关注。", { pct: rotate });
     } else {
       desc = tx("collie.head.ctxDescOff", "自动交接已关闭；需要时可点下方按钮，立即整理记忆并开启新会话。");
     }
@@ -9079,6 +9082,19 @@
       </div>
       ${queuedBannerHtml}
       ${maintFoldHtml}`;
+  }
+
+  function cleanModelOptionSubId(rawId) {
+    let s = String(rawId || "").trim();
+    if (!s) return "";
+    if (/(?:^|\S)\/\S/.test(s)) s = s.split("/").pop().trim();
+    const segs = s.includes(":") ? s.split(":").map((x) => x.trim()).filter(Boolean) : null;
+    if (segs && segs.length >= 2) {
+      const last = segs[segs.length - 1];
+      const isEff = /^(?:off|none|minimal|low|medium|high|xhigh|max|ultra|auto)$/i.test(last);
+      s = isEff ? (segs.length >= 3 ? `${segs[segs.length - 2]}:${last}` : s) : last;
+    }
+    return s;
   }
 
   function renderCollieHeadPop() {
@@ -16219,15 +16235,15 @@
         input?.removeAttribute("aria-activedescendant");
         return;
       }
+      const partial = !opts.pendingRemote && (searchHasMore || shownTasks.length < searchTasks.length);
+      const shownCount = opts.pendingRemote ? shownTasks.length : shownCombined;
+      const totalCount = opts.pendingRemote ? searchTasks.length : totalCombined;
       if (metaEl) {
         if (isEmptyQuery) {
           metaEl.hidden = true;
           metaEl.textContent = "";
         } else {
           metaEl.hidden = false;
-          const partial = !opts.pendingRemote && (searchHasMore || shownTasks.length < searchTasks.length);
-          const shownCount = opts.pendingRemote ? shownTasks.length : shownCombined;
-          const totalCount = opts.pendingRemote ? searchTasks.length : totalCombined;
           metaEl.textContent = partial
             ? tx("search.countMore", "{shown}/{total} 条", { shown: shownCount, total: totalCount })
             : tx("search.countTotal", "{total} 条", { total: totalCount });
@@ -16236,8 +16252,8 @@
       if (hintEl) {
         hintEl.textContent = isEmptyQuery
           ? tx("search.hintArchived", "输入关键词搜索对话或任务 · 回车打开只读归档")
-          : searchHasMore
-            ? tx("search.hintMore", "共 {total} 条命中，展示最近 {shown} 条", { total: chatTotal, shown: searchHits.length })
+          : partial
+            ? tx("search.hintMore", "共 {total} 条命中，当前展示 {shown} 条", { total: totalCount, shown: shownCount })
             : tx("search.hintJump", "回车或点击打开任务或定位消息");
       }
       searchFlat = [];
@@ -20540,12 +20556,55 @@
     return qi;
   }
 
+  function quoteAttachmentIconSvg(kind, trailing = false) {
+    const body = kind === "image"
+      ? '<rect x="2" y="3" width="12" height="10" rx="2"/><circle cx="5.5" cy="6" r="1"/><path d="M2.5 11 6 8l2.5 2.5L10.5 9l3 3"/>'
+      : kind === "video"
+        ? '<rect x="2" y="3" width="12" height="10" rx="2"/><path d="M6.5 6 10.5 8l-4 2z"/>'
+        : '<path d="M10.5 4.5 6 9a1.5 1.5 0 0 0 2 2l5-5a2.8 2.8 0 1 0-4-4L4 7a4 4 0 0 0 5.7 5.7L14 8.5"/>';
+    return `<svg class="re-att-ico${trailing ? " is-trailing" : ""}" viewBox="0 0 16 16" aria-hidden="true">${body}</svg>`;
+  }
+  function formatQuoteSnippet(rawText, targetEnt = null) {
+    const raw = plainLine(rawText || "");
+    const hadClip = raw.includes("📎");
+    let text = raw.replace(/\s*📎\s*/g, " ").replace(/[ \t]{2,}/g, " ").trim();
+    let kind = "", label = "";
+    if (targetEnt?.role === "user" && typeof parseUserParts === "function") {
+      const p = parseUserParts(targetEnt.text || "");
+      const imgN = p.imgs.length, vidN = p.videos.length, fileN = p.files.length, total = imgN + vidN + fileN;
+      if (total > 0) {
+        if (p.bodyRaw && (!text || (text === raw && raw.includes("/")))) text = plainLine(p.bodyRaw);
+        else if (!p.bodyRaw && raw.includes("附件")) text = "";
+        if (imgN && !vidN && !fileN) { kind = "image"; label = imgN > 1 ? tx("quote.imagesN", "{n} 张图片", { n: imgN }) : tx("quote.image", "图片"); }
+        else if (vidN && !imgN && !fileN) { kind = "video"; label = vidN > 1 ? tx("quote.videosN", "{n} 个视频", { n: vidN }) : tx("quote.video", "视频"); }
+        else if (fileN === 1 && !imgN && !vidN) {
+          kind = "file";
+          const b = String(p.files[0] || "").split(/[\\/]/).pop() || "";
+          label = b.replace(/^[0-9a-f]{6}-/i, "").trim() || b || tx("quote.attachment", "附件");
+        } else { kind = "file"; label = tx("quote.attachmentsN", "{n} 个附件", { n: total }); }
+      }
+    }
+    if (!kind && hadClip) { kind = "file"; label = tx("quote.attachment", "附件"); }
+    if (text && kind) {
+      const brk = kind === "image" ? tx("quote.imageBracket", "[图片]") : kind === "video" ? tx("quote.videoBracket", "[视频]") : tx("quote.attachBracket", "[附件]");
+      return { html: `${esc(text)}${quoteAttachmentIconSvg(kind, true)}`, plain: `${text} ${brk}` };
+    }
+    if (!text && kind) return { html: `${quoteAttachmentIconSvg(kind)}<span class="re-att-lbl">${esc(label)}</span>`, plain: label };
+    return { html: esc(text), plain: text };
+  }
+
   function renderSuperQuoteHtml(qi, e, entryById, threadInfo, knownThreadInfo) {
     if (!qi) return "";
     const { q, targetId, isWorkerQuote, openRoot, topicTitle, totalCount, hasExplicitTopic, workerLabel, fullTitle } = qi;
     const eKey = entryKey(e);
-    const rawSnip = plainLine(q.text || "");
+    const targetEnt = targetId
+      ? (entryById.get(targetId) || threadInfo.byId.get(targetId) || knownThreadInfo.byId.get(targetId) || null)
+      : null;
+    const fmtSnip = formatQuoteSnippet(q.text || "", targetEnt);
+    const rawSnip = fmtSnip.plain;
+    const rawSnipHtml = fmtSnip.html;
     const snip = rawSnip || (isWorkerQuote ? (workerLabel || "") : "");
+    const snipHtml = rawSnipHtml || (isWorkerQuote ? esc(workerLabel || "") : "");
     if (openRoot) {
       const title = topicTitle || (q.who || "").trim();
       if (!title && !snip) return "";
@@ -20555,10 +20614,10 @@
       ));
       const showBoth = !!(title && snip && !redundant);
       const body = showBoth
-        ? `<span class="re-topic">${esc(title)}</span><span class="re-snip">${esc(snip)}</span>`
-        : `<span class="re-topic">${esc(snip || title)}</span>`;
+        ? `<span class="re-topic">${esc(title)}</span><span class="re-snip">${snipHtml}</span>`
+        : `<span class="re-topic">${snip ? snipHtml : esc(title)}</span>`;
       const tail = totalCount >= 2 ? `<span class="re-tail" aria-hidden="true">${totalCount}${ICON_RE_CHEV}</span>` : "";
-      const tip = showBoth ? `${title} · ${snip}` : (q.text || snip || title);
+      const tip = showBoth ? `${title} · ${snip}` : (snip || title);
       const gotoAttr = targetId ? ` data-goto="${esc(targetId)}"` : "";
       return `<button type="button" class="re" data-open-thread="${esc(openRoot)}" data-focus-msg="${esc(eKey)}"${gotoAttr} aria-expanded="false" title="${esc(tip)}">${body}${tail}</button>`;
     }
@@ -20568,15 +20627,16 @@
     const topicRedundant = !!(hasTopicBar && snip && isThreadPreviewRedundant(snip, topicTitle, fullTitle));
     const showTopicBoth = !!(hasTopicBar && snip && !topicRedundant);
     const body = showTopicBoth
-      ? `<span class="re-topic">${esc(topicTitle)}</span><span class="re-snip">${esc(snip)}</span>`
+      ? `<span class="re-topic">${esc(topicTitle)}</span><span class="re-snip">${snipHtml}</span>`
       : hasTopicBar
         ? `<span class="re-topic">${esc(topicTitle)}</span>`
         : (who && rawSnip
-          ? `<span class="re-who">${esc(who)}</span><span class="re-snip">${esc(rawSnip)}</span>`
-          : `<span class="${who ? "re-who" : "re-snip"}">${esc(who || rawSnip)}</span>`);
-    const tip = showTopicBoth ? `${topicTitle} · ${snip}` : (hasTopicBar ? topicTitle : (q.text || who));
+          ? `<span class="re-who">${esc(who)}</span><span class="re-snip">${rawSnipHtml}</span>`
+          : (who
+            ? `<span class="re-who">${esc(who)}</span>`
+            : `<span class="re-snip">${rawSnipHtml}</span>`));
+    const tip = showTopicBoth ? `${topicTitle} · ${snip}` : (hasTopicBar ? topicTitle : (rawSnip || who));
     if (targetId) {
-      const targetEnt = entryById.get(targetId) || threadInfo.byId.get(targetId) || knownThreadInfo.byId.get(targetId);
       if (targetEnt && isHiddenSuperEntry(targetEnt)) {
         const wName = q.worker || (targetEnt.ref && targetEnt.ref !== ROUTER && !isPeerEventRef(targetEnt.ref) ? targetEnt.ref : "");
         if (wName) {
@@ -23107,7 +23167,14 @@
     if (e) {
       const whoEl = $(".re-who", box);
       if (whoEl) whoEl.textContent = mode === "supplement" ? tx("collie.replyPrefix", "回复 ·") : replyTo.who;
-      $(".re-t", box).textContent = reLine(e.text);
+      const reTEl = $(".re-t", box);
+      if (reTEl) {
+        if (e.role === "user" && typeof formatQuoteSnippet === "function") {
+          reTEl.innerHTML = formatQuoteSnippet(e.text, e).html;
+        } else {
+          reTEl.textContent = reLine(e.text);
+        }
+      }
       if (opts.focus !== false) $("#super-input").focus({ preventScroll: true });
     }
   };
@@ -24595,10 +24662,7 @@
   function clientPinSummary(e) {
     if (!e) return "";
     let t = String(e.text || "");
-    if (e.role === "user") {
-      const split = splitUserAttachmentBlock(t);
-      t = split.paths.length ? (split.body.trim() + " 📎").trim() : split.body;
-    }
+    if (e.role === "user") t = formatQuoteSnippet(t, e).plain;
     const sum = plainLine(t.replace(/```[\s\S]*?```/g, " ").replace(/\[image:[^\]]+\]/g, " ")).slice(0, 120) || plainLine(t).slice(0, 120);
     return sum || (Array.isArray(e.files) && e.files.length ? (String(e.files[0]).split(/[\\/]/).pop() || "") : "");
   }
@@ -26335,13 +26399,13 @@
       const outboxPending = Number(p.outbox_pending) || 0;
       const stDot = isIn || isRevoked ? "paused" : isOut ? "connecting" : p.status === "active" ? (peerInfo.enabled ? (isPullOffline ? "disabled" : "connected") : "disabled") : p.status === "paused" ? "paused" : "disabled";
       const stLbl = isIn ? tx("peer.row.pendingIn", "待你审批") : isOut ? tx("peer.row.pendingOut", "等待对方通过") : p.status === "active" ? (peerInfo.enabled ? (isPullOffline ? tx("peer.row.offline", "离线") : tx("int.st.connected", "已连通")) : tx("peer.row.globalPaused", "总开关已暂停")) : p.status === "paused" ? tx("int.st.disabled", "已暂停") : tx("peer.row.revoked", "已失效 · 需重配");
+      const note = String(p.note || "").trim();
       return `<li class="peer-ov-row">
             <div class="peer-ov-main">
-              <div class="peer-ov-name"><span class="sdot ${stDot}" aria-hidden="true"></span><span>${esc(p.name)}</span><span class="mono">@${esc(p.id)}</span></div>
+              <div class="peer-ov-name"><span class="sdot ${stDot}" aria-hidden="true"></span><span>${esc(p.name)}</span>${note ? `<span class="peer-ov-note" title="${esc(note)}">${esc(note)}</span>` : ""}<span class="mono">@${esc(p.id)}</span></div>
               <div class="peer-ov-meta">
                 <span class="peer-ov-mode">${esc(PEER_MODE_TEXT[p.mode] || p.mode)}</span>
                 <span>${esc(stLbl)}</span>
-                ${p.primary_addr ? `<span class="mono">${esc(p.primary_addr)}</span>` : ""}
                 ${!isIn && !isOut && !isRevoked ? `<span>${esc(tx("peer.row.todayCount", "今日 {n} 条", { n: Number(p.today_count) || 0 }))}</span>` : ""}
                 ${!isIn && !isOut && !isRevoked && outboxPending > 0 ? `<span>${esc(tx("peer.outboxPending", "暂存 {n} 条", { n: outboxPending }))}</span>` : ""}
               </div>
@@ -26531,7 +26595,7 @@
           <span class="int-logo">${INT_ICONS.peers}</span>
           <div class="int-head">
             <h3 class="int-title"><button type="button" class="int-card-hit" data-peer-open="auto" aria-label="${esc(tx("peer.cardConfigAria", "配置 Collie 的好狗友"))}">${esc(tx("peer.title", "Collie 的好狗友"))}</button></h3>
-            <p class="int-sub">${esc(tx("peer.cardSub", "受控点对点收件箱 · 扫码加狗友"))}</p>
+            <p class="int-sub">${esc(tx("peer.cardSub", "点对点收件箱 · 扫码加狗友"))}</p>
           </div>
           <div class="int-switch-wrap">
             <button type="button" class="switch" role="switch" aria-checked="${peerInfo.enabled ? "true" : "false"}" aria-label="${esc(tx("peer.cardToggleAria", "开关 狗友收件箱"))}" data-peer-global-toggle></button>
@@ -34310,7 +34374,7 @@
     };
     const okrs = by((f) => f.name === "okr.md" && !f.legacy);
     const ins = by((f) => f.name === "instructions.md");
-    const tasks = by((f) => /^tasks\/[^/]+\.md$/.test(f.name));
+    const tasks = by((f) => /^tasks\/[^/]+\.md$/.test(f.name) && f.name !== "tasks/index.md");
     const notes = by((f) => f.name.startsWith("notes/")).sort((a, b) => (a.name === "notes/index.md" ? -1 : b.name === "notes/index.md" ? 1 : a.name.localeCompare(b.name)));
     let done = by((f) => f.name.startsWith("tasks/done/")).sort((a, b) => new Date(b.mod) - new Date(a.mod));
     const usingLazyDone = !searching && !done.length && r === memData && memDoneState.loaded && memDoneState.files.length > 0;
@@ -37786,13 +37850,15 @@
   function ensureHistoryLoaded() {
     if (!hist.length && !_lastHistSig && typeof loadHistory === "function") loadHistory();
   }
-  let _histIndexCache = { ref: null, len: -1, byName: new Map(), bySession: new Map(), byId: new Map(), routers: [] };
+  let _histIndexCache = { ref: null, len: -1, byName: new Map(), bySession: new Map(), bySessionLoose: new Map(), byId: new Map(), routers: [] };
   const transcriptKey = (s) => JSON.stringify([s.hub || "", s.machine || "", normTranscriptKind(s.kind), s.session]);
+  const transcriptLooseKey = (s) => JSON.stringify([s.hub || "", s.machine || "", s.session]);
   function getHistIndex() {
     const arr = hist || [];
     if (_histIndexCache.ref === arr && _histIndexCache.len === arr.length) return _histIndexCache;
     const byName = new Map();
     const bySession = new Map();
+    const bySessionLoose = new Map();
     const byId = new Map();
     const routers = [];
     for (let i = 0; i < arr.length; i++) {
@@ -37802,9 +37868,10 @@
       const item = { h, endedMs };
       if (h.id) byId.set(h.id, h);
       if (h.session) {
-        const sk = transcriptKey(h);
-        const prev = bySession.get(sk);
-        if (!prev || endedMs >= (+new Date(prev.ended) || 0)) bySession.set(sk, h);
+        for (const [m, k] of [[bySession, transcriptKey(h)], [bySessionLoose, transcriptLooseKey(h)]]) {
+          const prev = m.get(k);
+          if (!prev || endedMs >= (+new Date(prev.ended) || 0)) m.set(k, h);
+        }
       }
       if (h.name === ROUTER) routers.push(item);
       if (h.name) {
@@ -37813,26 +37880,43 @@
         list.push(item);
       }
     }
-    _histIndexCache = { ref: arr, len: arr.length, byName, bySession, byId, routers };
+    _histIndexCache = { ref: arr, len: arr.length, byName, bySession, bySessionLoose, byId, routers };
     return _histIndexCache;
   }
-  // First ended session named `name` that ended at/after `at`.
-  const workerHist = (name, at, scope = null) => {
+  // First ended session named `name` that ended at/after `at` (or closest to `scope.ended_at` on minor skew).
+  const workerHist = (name, at, scope = null, requireEmptySession = false) => {
     if (!name) return null;
     const list = getHistIndex().byName.get(name);
     if (!list || !list.length) return null;
     const t = +new Date(at) || 0;
+    const endedHint = scope ? (+new Date(scope.ended_at || scope.updated_at || 0) || 0) : 0;
     let best = null, bestMs = Infinity;
+    let nearBest = null, nearDiff = 2 * 60e3;
     for (let i = 0; i < list.length; i++) {
       const item = list[i];
+      if (requireEmptySession && item.h.session) continue;
       if (scope && ((item.h.hub || "") !== (scope.hub || "") || (item.h.machine || "") !== (scope.machine || ""))) continue;
       if (item.endedMs >= t && item.endedMs < bestMs) { best = item.h; bestMs = item.endedMs; }
+      if (endedHint > 0 && item.endedMs > 0) {
+        const d = Math.abs(item.endedMs - endedHint);
+        if (d <= nearDiff) { nearBest = item.h; nearDiff = d; }
+      }
     }
-    return best;
+    return best || nearBest;
   };
   function archiveForWorker(w) {
     if (!w) return null;
-    return w.session ? (getHistIndex().bySession.get(transcriptKey(w)) || null) : workerHist(w.name, w.created_at, w);
+    const idx = getHistIndex();
+    if (w.hist_id) {
+      const byId = idx.byId.get(w.hist_id);
+      if (byId && (!w.session || !byId.session || byId.session === w.session)) return byId;
+    }
+    if (w.session) {
+      return idx.bySession.get(transcriptKey(w))
+        || idx.bySessionLoose.get(transcriptLooseKey(w))
+        || workerHist(w.name, w.created_at, w, true);
+    }
+    return workerHist(w.name, w.created_at, w, false);
   }
   // Ended Collie session closest to a legacy handover/dream line.
   const routerHist = (at) => {
@@ -38175,6 +38259,7 @@
     }
 
     const seenEndedWorker = new Set();
+    const endedWorkerItems = [];
     for (const w of workers) {
       if (!w || (!w.ended && w.status !== "gone") || w.name === ROUTER) continue;
       if (w.pane_id && livePaneIds.has(w.pane_id)) continue;
@@ -38199,7 +38284,7 @@
         : w.status === "error"
           ? tx("st.error", "出错")
           : tx("search.taskStatusEnded", "已结束");
-      out.push({
+      const entry = {
         key: "w:" + wKey,
         source: "ended-worker",
         isArchivedWorker: false,
@@ -38219,6 +38304,15 @@
         kind,
         glyphHtml: engineGlyph(kind),
         action: { kind: "worker", worker: w.name || "", paneId: "", histId },
+      };
+      out.push(entry);
+      endedWorkerItems.push({
+        entry,
+        hub: w.hub || "",
+        session: w.session || "",
+        name: w.name || "",
+        title: String(displayTitle || "").trim().toLowerCase(),
+        timeMs,
       });
     }
 
@@ -38264,6 +38358,18 @@
       if (isCollieHist(h)) {
         const displayTitle = histName(h);
         const timeMs = parseCreatedMs(h.ended);
+        const hHub = h.hub || "";
+        const hTitleLow = String(displayTitle || "").trim().toLowerCase();
+        const dupEnded = endedWorkerItems.find((ew) => {
+          if (ew.hub !== hHub) return false;
+          if (h.session && ew.session) return h.session === ew.session;
+          if (h.name && ew.name && h.name === ew.name && (!ew.timeMs || !timeMs || Math.abs(ew.timeMs - timeMs) <= 5 * 60e3)) return true;
+          return !!(hTitleLow && ew.title === hTitleLow && ew.timeMs > 0 && timeMs > 0 && Math.abs(ew.timeMs - timeMs) <= 2 * 60e3);
+        });
+        if (dupEnded) {
+          if (!dupEnded.entry.action.histId) dupEnded.entry.action.histId = h.id;
+          continue;
+        }
         const kind = h.kind || "agent";
         const subText = [KIND_LABEL[kind] || kind, many && h.machine ? machineName(h.machine) : "", h.cwd ? base(tilde(h.cwd)) : ""].filter(Boolean).join(" · ");
         const topic = cleanLabel(h.topic || "");
@@ -39539,7 +39645,7 @@
         ${row(esc(tx("prefs.channelsLabel", "飞书 / Webhook 通知渠道")), esc(notifyChanSummary),
           `<button type="button" class="btn small" data-go-tab="integrations" data-go-adv="1">${esc(tx("prefs.manageChannels", "前往配置"))}</button>`)}
         ${row(esc(tx("nudge.sheetTitle", "在手机上接着看")), esc(tx("nudge.sheetSub", "合上电脑后，随时用手机查看进展或拍板确认。")),
-          `<button type="button" class="btn small ghost" data-act="open-mobile-connect">${esc(tx("prefs.pairPhone", "手机扫码配对"))}</button>`)}
+          `<button type="button" class="btn small" data-act="open-mobile-connect">${esc(tx("prefs.pairPhone", "手机扫码配对"))}</button>`)}
       </div>
     </div>`;
     // #t17083 restrained personalization card: nickname + cropped avatar.
@@ -41205,7 +41311,7 @@
                <p class="pair-status${pairFlash.machine ? " is-flash" : ""}" data-pair-status="machine" role="status" aria-live="polite">${esc(pairFlash.machine)}</p>
                <button type="button" class="btn ghost small pair-regen" data-pair-regen="machine"><svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v4h-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>${esc(tx("dev.pairRegen", "换一个"))}</button>`
              : `<button class="btn primary small" id="new-node-code">${esc(tx("dev.pairMachineGenBtn", "生成连接命令"))}</button>`}
-          <p class="pair-hint muted">${esc(tx("dev.pairMachineNetHint", "需要这台电脑能访问上面的地址（同一内网或 VPN）。"))}</p>
+          <p class="pair-hint muted">${esc(tx("dev.pairMachineNetHint", "需要这台电脑能访问该地址（同一内网或 VPN）。"))}</p>
         </div>
       </div>
 
@@ -42020,13 +42126,38 @@
     copyTermSelection(sel);
   });
 
+  function bindTermScrollUX(t, el) {
+    t.attachCustomWheelEventHandler((e) => {
+      if (e.shiftKey && e.deltaY && !e.deltaX && el && el.scrollWidth > el.clientWidth + 2) {
+        el.scrollLeft += e.deltaY;
+        syncScreenOverflowX(el);
+        return false;
+      }
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return false;
+      return !!t?.buffer?.active?.baseY;
+    });
+    if (!el) return;
+    let sx = 0, sy = 0, axis = "";
+    el.addEventListener("touchstart", (e) => {
+      if (e.touches.length !== 1) return;
+      sx = e.touches[0].pageX; sy = e.touches[0].pageY; axis = "";
+    }, { capture: true, passive: true });
+    el.addEventListener("touchmove", (e) => {
+      if (e.touches.length !== 1) return;
+      if (!axis) {
+        const dx = Math.abs(e.touches[0].pageX - sx), dy = Math.abs(e.touches[0].pageY - sy);
+        if (dx > 6 || dy > 6) axis = dx > dy ? "x" : "y";
+      }
+      if (axis === "x" || !t?.buffer?.active?.baseY) e.stopPropagation();
+    }, { capture: true, passive: true });
+  }
   function ensureTerm() {
     if (term || !window.Terminal) return;
     const css = getComputedStyle(document.documentElement);
     const el = $("#screen");
     term = new Terminal({
       cols: 120, rows: desiredTermRows(el, 40), fontFamily: css.getPropertyValue("--mono"), fontSize: 13, lineHeight: 1.15,
-      cursorBlink: termCursorBlink(), scrollback: TERM_SCROLLBACK, allowTransparency: true, theme: termTheme(),
+      cursorBlink: termCursorBlink(), scrollback: TERM_SCROLLBACK, allowTransparency: false, minimumContrastRatio: 4.5, theme: termTheme(),
       linkHandler: {
         activate(ev, url) {
           if (ev && typeof ev.button === "number" && ev.button !== 0) return;
@@ -42035,27 +42166,7 @@
         },
       },
     });
-    term.attachCustomWheelEventHandler((e) => {
-      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return false;
-      if (!term?.buffer?.active?.baseY) return false;
-      return true;
-    });
-    let touchStartX = 0, touchStartY = 0, touchAxis = "";
-    el.addEventListener("touchstart", (e) => {
-      if (e.touches.length !== 1) return;
-      touchStartX = e.touches[0].pageX;
-      touchStartY = e.touches[0].pageY;
-      touchAxis = "";
-    }, { capture: true, passive: true });
-    el.addEventListener("touchmove", (e) => {
-      if (e.touches.length !== 1) return;
-      if (!touchAxis) {
-        const dx = Math.abs(e.touches[0].pageX - touchStartX);
-        const dy = Math.abs(e.touches[0].pageY - touchStartY);
-        if (dx > 6 || dy > 6) touchAxis = dx > dy ? "x" : "y";
-      }
-      if (touchAxis === "x" || !term?.buffer?.active?.baseY) e.stopPropagation();
-    }, { capture: true, passive: true });
+    bindTermScrollUX(term, el);
     term.open(el);
     term.onData(typeIntoPane);
     term.onScroll(handleScreenScrollChange);
@@ -42075,7 +42186,7 @@
     term.textarea?.setAttribute("enterkeyhint", "enter");
     term.textarea?.addEventListener("focus", () => $("#viewer").classList.add("typing"));
     term.textarea?.addEventListener("blur", () => $("#viewer").classList.remove("typing"));
-    matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { term.options.theme = termTheme(); });
+    darkMQ?.addEventListener?.("change", () => { term.options.theme = termTheme(); });
     addEventListener("collie:theme", () => { term.options.theme = termTheme(); });
     if (typeof ResizeObserver === "function") {
       let fitRAF = 0;
@@ -42089,17 +42200,34 @@
       try { ro.observe(el); } catch {}
     }
   }
+  function isLightColorValue(raw) {
+    const s = String(raw || "").trim(), m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(s) || /^rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/i.exec(s);
+    if (!m) { const th = document.documentElement?.getAttribute?.("data-theme"); return th ? th !== "dark" : !darkMQ?.matches; }
+    const h = m[2] === undefined ? (m[1].length === 3 ? m[1].replace(/./g, "$&$&") : m[1]) : "";
+    const [r, g, b] = h ? [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16)) : [+m[1], +m[2], +m[3]];
+    return r * 299 + g * 587 + b * 114 > 155000;
+  }
+  function syncScreenOverflowX(el) {
+    if (!el?.classList) return;
+    const maxX = Math.max(0, (el.scrollWidth || 0) - (el.clientWidth || 0)), over = maxX > 2;
+    el.classList.toggle("is-overflow", over);
+    el.classList.toggle("more-start", over && (el.scrollLeft || 0) > 2);
+    el.classList.toggle("more-end", over && (el.scrollLeft || 0) < maxX - 2);
+  }
   function termTheme() {
     const cs = getComputedStyle(document.documentElement);
-    const fg = cs.getPropertyValue("--term-fg").trim();
-    const bg = cs.getPropertyValue("--term-bg").trim();
-    return {
-      background: "rgba(0,0,0,0)",
-      foreground: fg,
-      cursor: fg,
-      ...(bg ? { cursorAccent: bg } : {}),
-      selectionBackground: "rgba(127,127,127,.3)",
-    };
+    const bg0 = cs.getPropertyValue("--term-bg").trim(), light = isLightColorValue(bg0);
+    const bg = bg0 || (light ? "#fbfbfa" : "#131316"), fg = cs.getPropertyValue("--term-fg").trim() || (light ? "#1b1b1b" : "#e6e6e3");
+    const base = "black red green yellow blue magenta cyan white".split(" ");
+    const vals = (light
+      ? "#1b1b1b #b91c1c #156a36 #855200 #1d4ed8 #7e22ce #0e6b7f #4b5563 #52525b #c81e1e #157347 #945a00 #2563eb #86198f #0369a1 #27272a"
+      : "#27272a #f87171 #4ade80 #e5c07b #60a5fa #c084fc #38bdf8 #d4d4d8 #8e8e93 #fca5a5 #86efac #f3d289 #93c5fd #d8b4fe #7dd3fc #f4f4f5").split(" ");
+    const out = { background: bg, foreground: fg, cursor: fg, cursorAccent: bg, selectionBackground: "rgba(127,127,127,.26)" };
+    for (let i = 0; i < 8; i++) {
+      out[base[i]] = vals[i];
+      out["bright" + base[i][0].toUpperCase() + base[i].slice(1)] = vals[i + 8];
+    }
+    return out;
   }
   const narrowScreen = matchMedia("(max-width: 760px)");
   narrowScreen.addEventListener?.("change", () => {
@@ -42172,6 +42300,7 @@
     }
     $("#term-fit").textContent = overview ? tx("detail.termFitZoom", "放大") : tx("detail.termFitOverview", "全览");
     $("#term-fit").hidden = !narrowScreen.matches || fitW >= 11;
+    syncScreenOverflowX(el);
   }
   let fitTermResizeRAF = 0;
   addEventListener("resize", () => {
@@ -42485,6 +42614,7 @@
       if (seq !== screenSeq) return;
       screenWriting = false;
       applyScroll();
+      syncScreenOverflowX(el);
       if (screenQueuedFrame) {
         const nextF = screenQueuedFrame;
         screenQueuedFrame = null;
@@ -42517,6 +42647,7 @@
     if (atBottom) { el.scrollTop = el.scrollHeight; hideJump(); } else $("#jump").hidden = false;
   }
   $("#screen").addEventListener("scroll", () => {
+    syncScreenOverflowX($("#screen"));
     if (curMode() !== "screen" || term?.buffer?.active) return;
     handleScreenScrollChange();
   }, { passive: true });
@@ -57540,7 +57671,7 @@
   let notebookData = null, notebookFetching = false, notebookRefreshTimer = 0, notebookLastRefreshSig = "";
   let threadsExpanded = false, _npHasExtraThreads = false, _npHasExtraPlans = false;
   var notesExpanded = false, _npHasExtraPins = false, _lastNotesDrawerMode = null, _nbTaskStuckCount = 0;
-  let _npRefExtras = { plans: 0, files: 0, timers: 0 }, _lastCollieTopH = 0, _lastNotebookRenderKey = "", _lastNbTasksKey = "";
+  let _npRefExtras = { plans: 0, files: 0, timers: 0 }, _npPlansMoreDoneOnly = false, _lastCollieTopH = 0, _lastNotebookRenderKey = "", _lastNbTasksKey = "";
   const notesExpandedTasks = new Set();
   const notesCollapsedTasks = new Set();
   function isAdHocNotebookTask(tk) {
@@ -57872,7 +58003,9 @@
         moreBtn.setAttribute("aria-hidden", hideMore ? "true" : "false");
         moreBtn.setAttribute("aria-expanded", refOpen ? "true" : "false");
         if (!hideMore) {
-          moreBtn.textContent = refOpen ? tx("notes.shrink", "收起") : `+${rem}`;
+          moreBtn.textContent = refOpen
+            ? tx("notes.shrink", "收起")
+            : (key === "plans" && _npPlansMoreDoneOnly ? tx("notes.morePlansDone", "+{n} 已完成", { n: rem }) : `+${rem}`);
           moreBtn.title = refOpen ? tx("notes.shrink", "收起") : tx(titleKey, titleDef, { n: total });
         }
       }
@@ -58110,12 +58243,15 @@
     const hasGoals = allPlans.length > 0;
     if (npSecPlansEl) npSecPlansEl.hidden = !hasGoals;
     const topPlans = hasGoals ? pickCompactGoals(allPlans, NOTES_COMPACT_PLANS) : [];
-    _npRefExtras.plans = hasGoals ? Math.max(0, allPlans.length - topPlans.length) : 0;
+    const activePlansCnt = hasGoals ? allPlans.filter((p) => p && p.status !== "done" && p.state !== "done").length : 0;
+    const donePlansCnt = hasGoals ? Math.max(0, allPlans.length - activePlansCnt) : 0;
+    const extraActivePlans = activePlansCnt > 0 ? Math.max(0, activePlansCnt - topPlans.length) : 0;
+    _npPlansMoreDoneOnly = hasGoals && activePlansCnt > 0 && extraActivePlans === 0 && donePlansCnt > 0;
+    _npRefExtras.plans = !hasGoals ? 0 : (activePlansCnt > 0 ? (extraActivePlans || donePlansCnt) : Math.max(0, allPlans.length - topPlans.length));
     _npHasExtraPlans = _npRefExtras.plans > 0;
     const okrFilePath = okr?.file_path || "", okrDoneFilePath = okr?.done_file_path || "";
     if (npPlansCountEl) {
-      const activeCnt = okr?.counts ? ((okr.counts.doing || 0) + (okr.counts.todo || 0)) : allPlans.filter((p) => p && p.status !== "done").length;
-      const cnt = activeCnt > 0 ? activeCnt : (okr?.counts?.total || allPlans.length);
+      const cnt = activePlansCnt || allPlans.length;
       npPlansCountEl.textContent = hasGoals && cnt > 0 ? String(cnt) : "";
     }
     const planRowHTML = (p) => {
@@ -61283,8 +61419,11 @@
               ? `<button type="button" class="td-branch-ref" data-jump-drawer="${esc(entryKey(parent))}" title="${esc(tx("drawer.threadBranchJumpTitle", "跳到分支来源消息"))}">` +
           `<span>${esc(tx("drawer.threadBranchRef", "↳ 回复 {at}{who}「{snip}」", { at: +new Date(parent.at) ? sepTime(+new Date(parent.at)) + " " : "", who: threadWhoLabel(parent), snip: threadSnippet(threadCleanText(parent), 24) }))}</span></button>`
               : "";
+            const rootQuoteFmt = hasRootQuote
+              ? formatQuoteSnippet(m.re.text || "", m.re.entry ? (info.byId.get(m.re.entry) || null) : null)
+              : null;
             const rootQuoteHtml = hasRootQuote
-              ? `<div class="re" title="${esc(m.re.text)}"><span class="re-who">${esc(m.re.who || "")}</span>${esc(plainLine(m.re.text))}</div>`
+              ? `<div class="re" title="${esc(rootQuoteFmt.plain || m.re.text || "")}"><span class="re-who">${esc(m.re.who || "")}</span><span class="re-snip">${rootQuoteFmt.html}</span></div>`
               : "";
             const artifactsHtml = renderEntryArtifacts(m);
             const srcBadgeHtml = renderSourceBadgeHtml(m, "td-src-badge");
@@ -63325,6 +63464,7 @@
       if (!buf || buf.viewportY !== buf.baseY) wdTerm.scrollToBottom?.();
       if (wdJumpBtn) wdJumpBtn.hidden = true;
     }
+    syncScreenOverflowX(wdScreenEl);
   }
   function ensureWdTerm(initCols = 0, initPaneRows = 0) {
     if (wdTerm || !window.Terminal || !wdScreenEl) return;
@@ -63336,7 +63476,7 @@
     wdTerm = new Terminal({
       cols, rows: initRows,
       fontFamily: css.getPropertyValue("--mono"), fontSize: initFs, lineHeight: 1.15,
-      cursorBlink: termCursorBlink(), scrollback: TERM_SCROLLBACK, allowTransparency: true, theme: termTheme(),
+      cursorBlink: termCursorBlink(), scrollback: TERM_SCROLLBACK, allowTransparency: false, minimumContrastRatio: 4.5, theme: termTheme(),
       linkHandler: {
         activate(ev, url) {
           if (ev && typeof ev.button === "number" && ev.button !== 0) return;
@@ -63345,11 +63485,10 @@
         },
       },
     });
-    wdTerm.attachCustomWheelEventHandler((e) => {
-      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return false;
-      if (!wdTerm?.buffer?.active?.baseY) return false;
-      return true;
-    });
+    bindTermScrollUX(wdTerm, wdScreenEl);
+    wdScreenEl.addEventListener("scroll", () => {
+      syncScreenOverflowX(wdScreenEl);
+    }, { passive: true });
     wdTerm.open(wdScreenEl);
     // Measure real cell height right after open so initial row count matches the first frame cleanly.
     try { wdTerm._core?._charSizeService?.measure?.(); } catch {}
@@ -63377,7 +63516,7 @@
       },
     });
     wdScreenEl.addEventListener("click", () => { if (!wdTerm.hasSelection()) wdTerm.focus(); });
-    matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (wdTerm) wdTerm.options.theme = termTheme(); });
+    darkMQ?.addEventListener?.("change", () => { if (wdTerm) wdTerm.options.theme = termTheme(); });
     addEventListener("collie:theme", () => { if (wdTerm) wdTerm.options.theme = termTheme(); });
     if (typeof ResizeObserver === "function") {
       let fitRAF = 0, lastW = 0, lastH = 0;
@@ -63485,6 +63624,7 @@
       if (seq !== wdScreenSeq) return;
       wdScreenWriting = false;
       applyScroll();
+      syncScreenOverflowX(wdScreenEl);
       if (wdScreenQueuedFrame) {
         const nextF = wdScreenQueuedFrame;
         wdScreenQueuedFrame = null;

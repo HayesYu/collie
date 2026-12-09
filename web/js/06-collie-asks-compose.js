@@ -576,7 +576,14 @@
     if (e) {
       const whoEl = $(".re-who", box);
       if (whoEl) whoEl.textContent = mode === "supplement" ? tx("collie.replyPrefix", "回复 ·") : replyTo.who;
-      $(".re-t", box).textContent = reLine(e.text);
+      const reTEl = $(".re-t", box);
+      if (reTEl) {
+        if (e.role === "user" && typeof formatQuoteSnippet === "function") {
+          reTEl.innerHTML = formatQuoteSnippet(e.text, e).html;
+        } else {
+          reTEl.textContent = reLine(e.text);
+        }
+      }
       if (opts.focus !== false) $("#super-input").focus({ preventScroll: true });
     }
   };

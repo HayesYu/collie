@@ -94,15 +94,15 @@
         input?.removeAttribute("aria-activedescendant");
         return;
       }
+      const partial = !opts.pendingRemote && (searchHasMore || shownTasks.length < searchTasks.length);
+      const shownCount = opts.pendingRemote ? shownTasks.length : shownCombined;
+      const totalCount = opts.pendingRemote ? searchTasks.length : totalCombined;
       if (metaEl) {
         if (isEmptyQuery) {
           metaEl.hidden = true;
           metaEl.textContent = "";
         } else {
           metaEl.hidden = false;
-          const partial = !opts.pendingRemote && (searchHasMore || shownTasks.length < searchTasks.length);
-          const shownCount = opts.pendingRemote ? shownTasks.length : shownCombined;
-          const totalCount = opts.pendingRemote ? searchTasks.length : totalCombined;
           metaEl.textContent = partial
             ? tx("search.countMore", "{shown}/{total} 条", { shown: shownCount, total: totalCount })
             : tx("search.countTotal", "{total} 条", { total: totalCount });
@@ -111,8 +111,8 @@
       if (hintEl) {
         hintEl.textContent = isEmptyQuery
           ? tx("search.hintArchived", "输入关键词搜索对话或任务 · 回车打开只读归档")
-          : searchHasMore
-            ? tx("search.hintMore", "共 {total} 条命中，展示最近 {shown} 条", { total: chatTotal, shown: searchHits.length })
+          : partial
+            ? tx("search.hintMore", "共 {total} 条命中，当前展示 {shown} 条", { total: totalCount, shown: shownCount })
             : tx("search.hintJump", "回车或点击打开任务或定位消息");
       }
       searchFlat = [];

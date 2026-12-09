@@ -1299,9 +1299,10 @@ a { color: inherit; }
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   height: 34px; padding: 0 14px; border: 1px solid var(--line-2); border-radius: 8px;
   background: var(--bg); font-size: 13px; font-weight: 500; white-space: nowrap;
+  text-decoration: none;
   transition: background .15s, border-color .15s, transform .1s, opacity .15s;
 }
-.btn:hover { background: var(--bg-2); border-color: var(--fg-3); }
+.btn:hover { background: var(--bg-2); border-color: var(--fg-3); text-decoration: none; }
 .btn:active { transform: scale(.98); }
 .btn.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 .btn.primary:hover { background: var(--accent); border-color: var(--accent); opacity: .9; }
@@ -1783,9 +1784,9 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
 .dot.working, .dot.starting { box-shadow: inset 0 0 0 1.5px var(--fg); }
 @media (prefers-reduced-motion: no-preference) {
   .dot.working::after, .dot.starting::after {
-    content: ""; position: absolute; inset: -4px; border-radius: 50%;
+    content: ""; position: absolute; inset: -4px; box-sizing: border-box; border-radius: 50%;
     border: 1.5px solid transparent; border-top-color: var(--fg);
-    contain: strict; animation: spin .9s linear infinite;
+    transform-origin: center; contain: strict; animation: spin .9s linear infinite;
   }
 }
 /* waiting: soft dot + breathing halo */
@@ -1811,9 +1812,9 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
 .dot.retrying { box-shadow: inset 0 0 0 1.5px var(--attn); }
 @media (prefers-reduced-motion: no-preference) {
   .dot.retrying::after {
-    content: ""; position: absolute; inset: -4px; border-radius: 50%;
+    content: ""; position: absolute; inset: -4px; box-sizing: border-box; border-radius: 50%;
     border: 1.5px solid transparent; border-top-color: var(--attn);
-    contain: strict; animation: spin 1.1s linear infinite;
+    transform-origin: center; contain: strict; animation: spin 1.1s linear infinite;
   }
 }
 /* Sidebar concentric 1px spinner (auto-retrying stays calm & monochrome like working) */
@@ -1824,51 +1825,39 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
 }
 @media (prefers-reduced-motion: no-preference) {
   .side .dot.working::after, .side .dot.starting::after, .side .dot.retrying::after {
-    inset: 0;
+    inset: 0; box-sizing: border-box;
     border: 1.15px solid transparent; border-top-color: var(--fg); border-right-color: color-mix(in srgb, var(--fg) 36%, transparent);
-    animation: spin .95s linear infinite;
+    transform-origin: center; animation: spin .95s linear infinite;
   }
 }
 #worker-drawer .dot.working, #worker-drawer .dot.starting,
+.td-worker .dot.working, .td-worker .dot.starting,
 .live-working .dot.working, .live-working .dot.starting,
 .wd-startup-note .dot.working, .wd-startup-note .dot.starting,
 #detail .d-meta .dot.working, #detail .d-meta .dot.starting,
 #v-collie .d-meta .dot.working, #v-collie .d-meta .dot.starting {
-  width: 10px; height: 10px;
-  background: transparent;
+  width: 10px; height: 10px; background: transparent;
   box-shadow: inset 0 0 0 1.2px color-mix(in srgb, var(--fg) 18%, transparent);
 }
-#worker-drawer .dot.retrying,
-.live-working .dot.retrying,
-#detail .d-meta .dot.retrying,
-#v-collie .d-meta .dot.retrying {
-  width: 10px; height: 10px;
-  background: transparent;
+#worker-drawer .dot.retrying, .td-worker .dot.retrying, .live-working .dot.retrying, #detail .d-meta .dot.retrying, #v-collie .d-meta .dot.retrying {
+  width: 10px; height: 10px; background: transparent;
   box-shadow: inset 0 0 0 1.2px color-mix(in oklab, var(--attn) 26%, transparent);
 }
 @media (prefers-reduced-motion: no-preference) {
   #worker-drawer .dot.working::after, #worker-drawer .dot.starting::after,
+  .td-worker .dot.working::after, .td-worker .dot.starting::after,
   .live-working .dot.working::after, .live-working .dot.starting::after,
   .wd-startup-note .dot.working::after, .wd-startup-note .dot.starting::after,
   #detail .d-meta .dot.working::after, #detail .d-meta .dot.starting::after,
   #v-collie .d-meta .dot.working::after, #v-collie .d-meta .dot.starting::after {
-    inset: 0;
-    box-sizing: border-box;
-    border: 1.2px solid transparent;
-    border-top-color: var(--fg);
-    border-right-color: color-mix(in srgb, var(--fg) 36%, transparent);
-    animation: spin .95s linear infinite;
+    inset: 0; box-sizing: border-box; border: 1.2px solid transparent;
+    border-top-color: var(--fg); border-right-color: color-mix(in srgb, var(--fg) 36%, transparent);
+    transform-origin: center; animation: spin .95s linear infinite;
   }
-  #worker-drawer .dot.retrying::after,
-  .live-working .dot.retrying::after,
-  #detail .d-meta .dot.retrying::after,
-  #v-collie .d-meta .dot.retrying::after {
-    inset: 0;
-    box-sizing: border-box;
-    border: 1.2px solid transparent;
-    border-top-color: var(--attn);
-    border-right-color: color-mix(in oklab, var(--attn) 40%, transparent);
-    animation: spin 1.1s linear infinite;
+  #worker-drawer .dot.retrying::after, .td-worker .dot.retrying::after, .live-working .dot.retrying::after, #detail .d-meta .dot.retrying::after, #v-collie .d-meta .dot.retrying::after {
+    inset: 0; box-sizing: border-box; border: 1.2px solid transparent;
+    border-top-color: var(--attn); border-right-color: color-mix(in oklab, var(--attn) 40%, transparent);
+    transform-origin: center; animation: spin 1.1s linear infinite;
   }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -2050,8 +2039,14 @@ html.is-idle .working-row .wk-t {
 .viewer[data-mode="chat"] > .chat { display: flex; }
 .viewer[data-mode="chat"] { background: var(--bg); }
 .viewer[data-mode="chat"] ~ .keys:not(.open) { display: none; }
-.screen { position: absolute; inset: 0; overflow-x: auto; overflow-y: hidden; overscroll-behavior: contain; overflow-anchor: none; padding: 14px 16px 14px; outline: none; contain: layout style; }
-.screen .xterm { width: max-content; min-width: 100%; }
+.screen {
+  position: absolute; inset: 0; overflow-x: auto; overflow-y: hidden; overscroll-behavior: contain; overflow-anchor: none;
+  padding: 14px 16px 14px; outline: none; contain: layout style;
+  scrollbar-width: thin; scrollbar-color: var(--scroll-thumb) transparent;
+  -webkit-overflow-scrolling: touch;
+  --fade-size: 20px; --fade-dir: right; --fade-start-pos: 0; --fade-end-pos: 100%;
+}
+.screen .xterm { width: max-content; min-width: 100%; padding-right: 16px; box-sizing: content-box; }
 .screen .xterm-viewport { background: transparent !important; overflow-y: auto !important; overflow-x: hidden !important; overscroll-behavior-y: contain; }
 .log {
   position: absolute; inset: 0; margin: 0; overflow: auto; overscroll-behavior-y: contain; scrollbar-gutter: stable; padding: 16px 18px 28px; outline: none;

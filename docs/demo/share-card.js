@@ -762,12 +762,118 @@
     return items.length ? items : null;
   }
 
+  const SC_IMG_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|avif|heic|heif|svg)(?:[?#].*)?$/i;
+  const SC_UPLOAD_PATH_RE = /(?:~\/|\/(?:home|Users|var|tmp|private|data\d*)\/|[A-Za-z]:\\)[^\s"'`<>]*?\.collie[\\/]uploads[\\/][^\s"'`<>]+/gi;
+
+  function looksLikeAttachPath(line) {
+    return /^(?:\/|~\/|\.\.?\/|[A-Za-z]:\\)/.test(String(line || "").trim());
+  }
+
+  function classifyAttachPaths(paths) {
+    let imageCount = 0;
+    let fileCount = 0;
+    const seen = new Set();
+    for (const raw of paths || []) {
+      const p = String(raw || "").trim().replace(/^[ \t]*[-•]\s+/, "").trim();
+      if (!p) continue;
+      const k = p.toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      if (SC_IMG_EXT_RE.test(p)) imageCount++;
+      else fileCount++;
+    }
+    return { imageCount, fileCount, attachCount: imageCount + fileCount };
+  }
+
+  function formatUserAttachLabel(info) {
+    const imgN = Number(info?.imageCount) || 0;
+    const fileN = Number(info?.fileCount) || 0;
+    const total = Number(info?.count ?? info?.attachCount) || (imgN + fileN);
+    const parts = [];
+    if (imgN > 0) {
+      parts.push(imgN === 1
+        ? tr("share.imageTagSingle", "[图片]")
+        : tr("share.imageTagMulti", "[图片 ×{n}]", { n: imgN }));
+    }
+    if (fileN > 0) {
+      parts.push(fileN === 1
+        ? tr("share.attachTagSingle", "[附件]")
+        : tr("share.attachTagMulti", "[附件 ×{n}]", { n: fileN }));
+    }
+    if (!parts.length && total > 0) {
+      parts.push(total === 1
+        ? tr("share.attachTagSingle", "[附件]")
+        : tr("share.attachTagMulti", "[附件 ×{n}]", { n: total }));
+    }
+    return parts.join(" ");
+  }
+
   function stripUserAttachHeader(rawText) {
-    const s = String(rawText ?? "").replace(/\r\n?/g, "\n");
-    const m = s.match(/^(?:Attached files?|附件):\s*\n((?:[ \t]*[-•]\s+.+\n?)+)(?:\n([\s\S]*))?$/i);
-    if (!m) return { body: s, attachCount: 0 };
-    const paths = m[1].trim().split("\n").filter(Boolean);
-    return { body: (m[2] || "").trim(), attachCount: paths.length };
+    let s = String(rawText ?? "").replace(/\r\n?/g, "\n");
+    const pickCut = s.indexOf("\n\n[The human picked");
+    if (pickCut >= 0) s = s.slice(0, pickCut);
+
+    let body = s;
+    const paths = [];
+    const leadMatch = s.match(/^(?:Attached files?|附件)[：:]\s*\n((?:[ \t]*[-•]\s+.+\n?)+)(?:\n([\s\S]*))?$/i);
+    if (leadMatch) {
+      for (const line of leadMatch[1].trim().split("\n")) {
+        const clean = line.replace(/^[ \t]*[-•]\s+/, "").trim();
+        if (clean) paths.push(clean);
+      }
+      body = (leadMatch[2] || "").trim();
+    } else {
+      const mlIdx = Math.max(
+        s.lastIndexOf("附件：\n"),
+        s.lastIndexOf("附件:\n"),
+        s.lastIndexOf("Attached files:\n"),
+        s.lastIndexOf("Attached file:\n")
+      );
+      if (mlIdx >= 0 && (mlIdx === 0 || s[mlIdx - 1] === "\n")) {
+        const nl = s.indexOf("\n", mlIdx);
+        const after = nl >= 0 ? s.slice(nl + 1) : "";
+        const cand = after.split("\n").map((l) => l.replace(/^[ \t]*[-•]\s+/, "").trim()).filter(Boolean);
+        if (cand.length > 0 && cand.every((line) => looksLikeAttachPath(line) && !line.startsWith("[The human picked"))) {
+          body = s.slice(0, mlIdx).trimEnd();
+          paths.push(...cand);
+        }
+      } else {
+        const slMatch = s.match(/(?:^|\n)(?:Attached files?|附件)[：:][ \t]*((?:\/|~\/|\.\.?\/|[A-Za-z]:\\)[^\n]*(?:\n(?:[ \t]*[-•]\s+)?(?:\/|~\/|\.\.?\/|[A-Za-z]:\\)[^\n]*)*)\s*$/i);
+        if (slMatch && slMatch[1]) {
+          const cand = slMatch[1].split("\n").map((l) => l.replace(/^[ \t]*[-•]\s+/, "").trim()).filter((line) => line && looksLikeAttachPath(line));
+          if (cand.length > 0) {
+            body = s.slice(0, slMatch.index).trimEnd();
+            paths.push(...cand);
+          }
+        }
+      }
+    }
+
+    if (body.includes("[image:")) {
+      body = body.replace(/\[image:([^\]]+)\]/gi, (_, p) => {
+        const cleaned = String(p || "").trim();
+        if (cleaned) paths.push(cleaned);
+        return "";
+      }).replace(/^\n+|\n+$/g, "");
+    }
+
+    if (SC_UPLOAD_PATH_RE.test(body)) {
+      SC_UPLOAD_PATH_RE.lastIndex = 0;
+      body = body.replace(SC_UPLOAD_PATH_RE, (m) => (
+        SC_IMG_EXT_RE.test(m)
+          ? tr("share.imageTagSingle", "[图片]")
+          : tr("share.attachTagSingle", "[附件]")
+      ));
+    }
+    SC_UPLOAD_PATH_RE.lastIndex = 0;
+
+    const counts = classifyAttachPaths(paths);
+    return {
+      body: body.trim(),
+      attachCount: counts.attachCount,
+      imageCount: counts.imageCount,
+      fileCount: counts.fileCount,
+    };
   }
 
   function parseTableRowCells(line) {
@@ -1772,7 +1878,11 @@
     if (role === "user") {
       const split = stripUserAttachHeader(entry?.text || "");
       const body = split.body.trim();
-      const totalAttach = Math.max(split.attachCount, fileCount);
+      const entryFiles = Array.isArray(entry?.files) ? entry.files : [];
+      const entryCounts = classifyAttachPaths(entryFiles);
+      const imageCount = Math.max(split.imageCount, entryCounts.imageCount);
+      const nonImgCount = Math.max(split.fileCount, entryCounts.fileCount);
+      const totalAttach = Math.max(split.attachCount, fileCount, imageCount + nonImgCount);
       const blocks = [];
       if (body) {
         const paras = body.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
@@ -1781,7 +1891,7 @@
         });
       }
       if (totalAttach > 0) {
-        blocks.push({ type: "attach", rid: `${msgPrefix}-att`, count: totalAttach });
+        blocks.push({ type: "attach", rid: `${msgPrefix}-att`, count: totalAttach, imageCount, fileCount: nonImgCount });
       }
       if (!blocks.length) {
         blocks.push({ type: "paragraph", rid: `${msgPrefix}-p0`, text: "…" });
@@ -1851,7 +1961,8 @@
   }
 
   function snippetOf(entry) {
-    const raw = entry?.role === "user" ? stripUserAttachHeader(entry?.text || "").body : String(entry?.text || "");
+    const split = entry?.role === "user" ? stripUserAttachHeader(entry?.text || "") : null;
+    const raw = split ? split.body : String(entry?.text || "");
     const clean = raw
       .replace(/```[\s\S]*?```/g, " [code] ")
       .replace(/<\/?(?:details|summary)(?:\s+[^>]*)?>/gi, " ")
@@ -1859,7 +1970,11 @@
       .replace(/[#>*`*_~]/g, "")
       .replace(/\s+/g, " ")
       .trim();
-    if (!clean) return entry?.files?.length ? tr("share.attachChip", "附件 · {n} 个文件", { n: entry.files.length }) : "…";
+    if (!clean) {
+      if (split && split.attachCount > 0) return formatUserAttachLabel(split);
+      if (entry?.files?.length) return formatUserAttachLabel(classifyAttachPaths(entry.files));
+      return "…";
+    }
     return clean.length > 48 ? clean.slice(0, 48) + "…" : clean;
   }
 
@@ -2223,7 +2338,7 @@
         const singleBlock = m.blocks.length === 1;
         const bubbleBody = m.blocks.map((b) => {
           if (b.type === "attach") {
-            const label = tr("share.attachChip", "附件 · {n} 个文件", { n: b.count });
+            const label = formatUserAttachLabel(b);
             return singleBlock
               ? `<span>${esc(label)}</span>`
               : `<span${rCls("sc-user-p", b.rid)}>${esc(label)}</span>`;
@@ -3332,7 +3447,7 @@
         let totalTextH = 0;
         for (let bi = 0; bi < m.blocks.length; bi++) {
           const b = m.blocks[bi];
-          const txt = b.type === "attach" ? tr("share.attachChip", "附件 · {n} 个文件", { n: b.count }) : b.text;
+          const txt = b.type === "attach" ? formatUserAttachLabel(b) : b.text;
           const lines = layoutInlineLines(mCtx, txt, maxBubInnerW, 13.5, pal, model.sanitize, 400);
           for (const ln of lines) {
             const lw = ln.reduce((acc, seg) => acc + seg.w, 0);

@@ -20,7 +20,7 @@
   let notebookData = null, notebookFetching = false, notebookRefreshTimer = 0, notebookLastRefreshSig = "";
   let threadsExpanded = false, _npHasExtraThreads = false, _npHasExtraPlans = false;
   var notesExpanded = false, _npHasExtraPins = false, _lastNotesDrawerMode = null, _nbTaskStuckCount = 0;
-  let _npRefExtras = { plans: 0, files: 0, timers: 0 }, _lastCollieTopH = 0, _lastNotebookRenderKey = "", _lastNbTasksKey = "";
+  let _npRefExtras = { plans: 0, files: 0, timers: 0 }, _npPlansMoreDoneOnly = false, _lastCollieTopH = 0, _lastNotebookRenderKey = "", _lastNbTasksKey = "";
   const notesExpandedTasks = new Set();
   const notesCollapsedTasks = new Set();
   function isAdHocNotebookTask(tk) {
@@ -352,7 +352,9 @@
         moreBtn.setAttribute("aria-hidden", hideMore ? "true" : "false");
         moreBtn.setAttribute("aria-expanded", refOpen ? "true" : "false");
         if (!hideMore) {
-          moreBtn.textContent = refOpen ? tx("notes.shrink", "收起") : `+${rem}`;
+          moreBtn.textContent = refOpen
+            ? tx("notes.shrink", "收起")
+            : (key === "plans" && _npPlansMoreDoneOnly ? tx("notes.morePlansDone", "+{n} 已完成", { n: rem }) : `+${rem}`);
           moreBtn.title = refOpen ? tx("notes.shrink", "收起") : tx(titleKey, titleDef, { n: total });
         }
       }
@@ -590,12 +592,15 @@
     const hasGoals = allPlans.length > 0;
     if (npSecPlansEl) npSecPlansEl.hidden = !hasGoals;
     const topPlans = hasGoals ? pickCompactGoals(allPlans, NOTES_COMPACT_PLANS) : [];
-    _npRefExtras.plans = hasGoals ? Math.max(0, allPlans.length - topPlans.length) : 0;
+    const activePlansCnt = hasGoals ? allPlans.filter((p) => p && p.status !== "done" && p.state !== "done").length : 0;
+    const donePlansCnt = hasGoals ? Math.max(0, allPlans.length - activePlansCnt) : 0;
+    const extraActivePlans = activePlansCnt > 0 ? Math.max(0, activePlansCnt - topPlans.length) : 0;
+    _npPlansMoreDoneOnly = hasGoals && activePlansCnt > 0 && extraActivePlans === 0 && donePlansCnt > 0;
+    _npRefExtras.plans = !hasGoals ? 0 : (activePlansCnt > 0 ? (extraActivePlans || donePlansCnt) : Math.max(0, allPlans.length - topPlans.length));
     _npHasExtraPlans = _npRefExtras.plans > 0;
     const okrFilePath = okr?.file_path || "", okrDoneFilePath = okr?.done_file_path || "";
     if (npPlansCountEl) {
-      const activeCnt = okr?.counts ? ((okr.counts.doing || 0) + (okr.counts.todo || 0)) : allPlans.filter((p) => p && p.status !== "done").length;
-      const cnt = activeCnt > 0 ? activeCnt : (okr?.counts?.total || allPlans.length);
+      const cnt = activePlansCnt || allPlans.length;
       npPlansCountEl.textContent = hasGoals && cnt > 0 ? String(cnt) : "";
     }
     const planRowHTML = (p) => {

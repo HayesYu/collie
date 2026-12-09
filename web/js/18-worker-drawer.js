@@ -1179,6 +1179,7 @@
       if (!buf || buf.viewportY !== buf.baseY) wdTerm.scrollToBottom?.();
       if (wdJumpBtn) wdJumpBtn.hidden = true;
     }
+    syncScreenOverflowX(wdScreenEl);
   }
   function ensureWdTerm(initCols = 0, initPaneRows = 0) {
     if (wdTerm || !window.Terminal || !wdScreenEl) return;
@@ -1190,7 +1191,7 @@
     wdTerm = new Terminal({
       cols, rows: initRows,
       fontFamily: css.getPropertyValue("--mono"), fontSize: initFs, lineHeight: 1.15,
-      cursorBlink: termCursorBlink(), scrollback: TERM_SCROLLBACK, allowTransparency: true, theme: termTheme(),
+      cursorBlink: termCursorBlink(), scrollback: TERM_SCROLLBACK, allowTransparency: false, minimumContrastRatio: 4.5, theme: termTheme(),
       linkHandler: {
         activate(ev, url) {
           if (ev && typeof ev.button === "number" && ev.button !== 0) return;
@@ -1199,11 +1200,10 @@
         },
       },
     });
-    wdTerm.attachCustomWheelEventHandler((e) => {
-      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return false;
-      if (!wdTerm?.buffer?.active?.baseY) return false;
-      return true;
-    });
+    bindTermScrollUX(wdTerm, wdScreenEl);
+    wdScreenEl.addEventListener("scroll", () => {
+      syncScreenOverflowX(wdScreenEl);
+    }, { passive: true });
     wdTerm.open(wdScreenEl);
     // Measure real cell height right after open so initial row count matches the first frame cleanly.
     try { wdTerm._core?._charSizeService?.measure?.(); } catch {}
@@ -1231,7 +1231,7 @@
       },
     });
     wdScreenEl.addEventListener("click", () => { if (!wdTerm.hasSelection()) wdTerm.focus(); });
-    matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (wdTerm) wdTerm.options.theme = termTheme(); });
+    darkMQ?.addEventListener?.("change", () => { if (wdTerm) wdTerm.options.theme = termTheme(); });
     addEventListener("collie:theme", () => { if (wdTerm) wdTerm.options.theme = termTheme(); });
     if (typeof ResizeObserver === "function") {
       let fitRAF = 0, lastW = 0, lastH = 0;
@@ -1339,6 +1339,7 @@
       if (seq !== wdScreenSeq) return;
       wdScreenWriting = false;
       applyScroll();
+      syncScreenOverflowX(wdScreenEl);
       if (wdScreenQueuedFrame) {
         const nextF = wdScreenQueuedFrame;
         wdScreenQueuedFrame = null;

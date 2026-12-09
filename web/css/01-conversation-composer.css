@@ -407,6 +407,14 @@
 }
 #v-collie :is(.re-topic, .re-who):has(+ .re-snip) { flex: none; max-width: 10em; }
 #v-collie .re-snip { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.re-att-ico {
+  width: 12.5px; height: 12.5px; flex: none; display: inline-block;
+  vertical-align: -2px; margin-inline-end: 3.5px;
+  fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round;
+  opacity: .84;
+}
+.re-att-ico.is-trailing { margin-inline-start: 4px; margin-inline-end: 0; }
+.re-att-lbl { vertical-align: baseline; }
 #v-collie :is(.re-topic, .re-who) + .re-snip::before { content: "·"; margin: 0 6px; color: var(--fg-3); }
 #v-collie .re-tail {
   flex: none; display: inline-flex; align-items: center; gap: 1px; margin-left: 6px;
@@ -2526,15 +2534,15 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   --fade-end-pos: 100%;
   scroll-padding-inline: var(--fade-size);
 }
-.td-workers.is-overflow {
+.td-workers.is-overflow, .screen.is-overflow {
   -webkit-mask-image: linear-gradient(to right, transparent 0, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent 100%);
   mask-image: linear-gradient(to right, transparent 0, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent 100%);
   transition: --fade-start .16s ease, --fade-end .16s ease;
 }
-.td-workers.more-start { --fade-start: var(--fade-size); }
-.td-workers.more-end { --fade-end: var(--fade-size); }
+.td-workers.more-start, .screen.more-start { --fade-start: var(--fade-size); }
+.td-workers.more-end, .screen.more-end { --fade-end: var(--fade-size); }
 @supports (animation-timeline: scroll(self inline)) and (mask-composite: subtract) and (mask-clip: no-clip) {
-  .td-workers.is-overflow {
+  .td-workers.is-overflow, .screen.is-overflow {
     transition: none;
     mask:
       linear-gradient(#000, #000) no-clip subtract,
@@ -2544,7 +2552,7 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
     animation-timeline: scroll(self inline);
     animation-range: 0 var(--fade-size), calc(100% - var(--fade-size)) 100%;
   }
-  .td-workers.is-overflow:dir(rtl) {
+  .td-workers.is-overflow:dir(rtl), .screen.is-overflow:dir(rtl) {
     --fade-dir: left;
     --fade-start-pos: 100%;
     --fade-end-pos: 0;
@@ -2794,10 +2802,11 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 #v-collie .composer { background: var(--bg); z-index: 4; }
 .super-jump {
   position: absolute;
-  left: 50%;
-  bottom: calc(100% + 8px);
+  left: auto;
+  right: max(12px, calc((100% - var(--col) - 24px) / 2));
+  bottom: calc(100% + 10px);
   opacity: 1;
-  translate: -50% 0;
+  translate: 0 0;
   scale: 1;
   z-index: var(--z-super-jump);
   width: 34px;
@@ -2824,13 +2833,13 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 @starting-style {
   .super-jump {
     opacity: 0;
-    translate: -50% 7px;
+    translate: 0 7px;
     scale: .92;
   }
 }
 .super-jump:where([hidden], [data-closing]) {
   opacity: 0;
-  translate: -50% 7px;
+  translate: 0 7px;
   scale: .92;
   pointer-events: none;
   transition-duration: 140ms;
@@ -2894,7 +2903,8 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 .super-jump .sj-badge {
   position: absolute;
   top: -5px;
-  left: 21px;
+  left: auto;
+  right: -4px;
   min-width: 16px;
   height: 16px;
   padding: 0 4.5px;
@@ -2960,32 +2970,12 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   .super-jump.nudge-b svg { animation: cm-arrow-nod-b 240ms var(--ease-out-expo); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .super-jump { translate: -50% 0; scale: 1; transition-duration: 90ms; }
-  @starting-style { .super-jump { translate: -50% 0; scale: 1; } }
-  .super-jump:where([hidden], [data-closing]) { translate: -50% 0; scale: 1; }
+  .super-jump { translate: 0 0; scale: 1; transition-duration: 90ms; }
+  @starting-style { .super-jump { translate: 0 0; scale: 1; } }
+  .super-jump:where([hidden], [data-closing]) { translate: 0 0; scale: 1; }
 }
 @media (max-width: 760px) {
-  .super-jump {
-    left: 50%;
-    right: auto;
-    bottom: calc(100% + 8px);
-    translate: -50% 0;
-  }
-  @starting-style {
-    .super-jump {
-      opacity: 0;
-      translate: -50% 7px;
-      scale: .92;
-    }
-  }
-  .super-jump:where([hidden], [data-closing]) {
-    translate: -50% 7px;
-  }
-}
-@media (max-width: 760px) and (prefers-reduced-motion: reduce) {
-  .super-jump,
-  .super-jump:where([hidden], [data-closing]) { translate: -50% 0; scale: 1; }
-  @starting-style { .super-jump { translate: -50% 0; scale: 1; } }
+  .super-jump { left: auto; right: 14px; bottom: calc(100% + 10px); }
 }
 @keyframes cm-badge-pop-a {
   0% { transform: scale(.84); }

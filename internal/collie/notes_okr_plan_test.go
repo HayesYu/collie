@@ -494,12 +494,12 @@ async function runSuite(label, appSrc) {
   });
   T.renderNotebook();
 
-  // Standalone visibility on default 话题 tab + collapsed state: strictly top 2 core items ([~] doing -> [ ] ready) + unified +4 pill
+  // Standalone visibility on default 话题 tab + collapsed state: strictly top 2 core items ([~] doing -> [ ] ready) + aligned +3 pill (2 visible + 3 = 5 active)
   assert.equal(T.getMode(), "threads", label + ": stays on default 话题 tab");
   assert.equal(getEl("#np-sec-plans").hidden, false, label + ": Goals section visible permanently even on 话题 tab");
   assert.equal(getEl("#np-plans-count").textContent, "5", label + ": header count shows active unfinished count (doing + todo)");
   assert.equal(getEl("#np-plans-more").hidden, false, label + ": +N pill visible when compact hides overflow goals");
-  assert.equal(getEl("#np-plans-more").textContent, "+4", label + ": +N pill shows +4 matching other sections");
+  assert.equal(getEl("#np-plans-more").textContent, "+3", label + ": +N pill aligns strictly with active count (2 visible + 3 = 5)");
   assert.equal(getEl("#np-plans-list").hidden, false);
   assert.equal(getEl("#np-plans-tree").hidden, true);
   const compactHtml = getEl("#np-plans-list").innerHTML;
@@ -572,10 +572,10 @@ async function runSuite(label, appSrc) {
   getEl("#notes-pane").dispatch("click", { target: refMoreTarget });
   assert.equal(getEl("#np-plans-list").hidden, false);
   assert.equal(getEl("#np-plans-tree").hidden, true);
-  assert.equal(getEl("#np-plans-more").textContent, "+4");
+  assert.equal(getEl("#np-plans-more").textContent, "+3");
   assert.equal(getEl("#np-plans-more").getAttribute("aria-hidden"), "false");
 
-  // Global expand opens lower reference sections in one shot (full OKR tree, hides +N) and collapsing restores compact list + +4 pill
+  // Global expand opens lower reference sections in one shot (full OKR tree, hides +N) and collapsing restores compact list + +3 pill
   T.setNotesExpanded(true);
   assert.equal(getEl("#np-ref").hidden, false, label + ": global expand MUST keep lower reference zone visible");
   assert.equal(getEl("#np-sec-plans").hidden, false, label + ": Goals section remains visible when expanded");
@@ -587,9 +587,9 @@ async function runSuite(label, appSrc) {
   assert.equal(getEl("#np-ref").hidden, false);
   assert.equal(getEl("#np-plans-list").hidden, false, label + ": collapsing restores compact 2-row Goals list");
   assert.equal(getEl("#np-plans-tree").hidden, true, label + ": collapsing hides OKR Goals tree");
-  assert.equal(getEl("#np-plans-more").hidden, false, label + ": collapsing restores Goals +4 pill");
+  assert.equal(getEl("#np-plans-more").hidden, false, label + ": collapsing restores Goals +3 pill");
 
-  // 1 active + 1 done case: compact view shows strictly 1 active row (does not pad with [x] done), with +1 pill
+  // 1 active + 1 done case: compact view shows strictly 1 active row (does not pad with [x] done), with explicit +1 已完成 pill
   T.setNotebookData({
     date: "2026-12-03",
     tasks: [],
@@ -604,8 +604,8 @@ async function runSuite(label, appSrc) {
   T.renderNotebook();
   const oneActiveRows = getEl("#np-plans-list").innerHTML.match(/class="np-plan-row/g) || [];
   assert.equal(oneActiveRows.length, 1, label + ": 1 active + 1 done renders strictly 1 compact row without done padding");
-  assert.equal(getEl("#np-plans-more").hidden, false, label + ": +1 pill shown for remaining archived/done goal");
-  assert.equal(getEl("#np-plans-more").textContent, "+1", label + ": pill text is +1");
+  assert.equal(getEl("#np-plans-more").hidden, false, label + ": +1 done pill shown for remaining completed goal");
+  assert.equal(getEl("#np-plans-more").textContent, "+1 已完成", label + ": pill labels completed overflow distinctly");
 
   // Bilingual i18n check (zh 目标 / en Goals)
   assert.equal(ctx.window.CollieI18n.t("notes.plans"), "目标", label + ": zh Goals label");

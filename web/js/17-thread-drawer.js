@@ -1,6 +1,63 @@
   // ───────────────────────────── natural reply-chain thread drawer
-  let thPopSig = "";
+  var thPopSig = "";
   let inactiveThreadsOpen = false;
+  function invalidateCollieThreadsMenu() {
+    thPopSig = "";
+    _thPopInputSig = "";
+    _thMenuRowsCache = { key: "", allRows: [], activeRows: [] };
+  }
+  async function toggleTopicPin(pinKey, rootId = "", topic = "", title = "") {
+    const key = String(pinKey || "").trim() || normalizePinnedTopicToken(topic) || String(rootId || "").trim();
+    if (!key) return;
+    const fakeTh = { rootId: String(rootId || "").trim(), topic: cleanTopicText(topic), topicKey: normalizeTopicKey(topic), _pinKey: key };
+    const cands = topicCandidatePinKeys(fakeTh);
+    const curPinned = isTopicRowPinned(fakeTh);
+    const nextPinned = !curPinned;
+    const prevLocal = pinnedTopicsLocal.has(key) ? { ...pinnedTopicsLocal.get(key) } : null;
+    const prevFallback = loadPinnedTopicsFallback().map((x) => ({ ...x }));
+    for (const [lk, lv] of [...pinnedTopicsLocal.entries()]) {
+      if (cands.some((ck) => lv.keys.includes(ck))) pinnedTopicsLocal.delete(lk);
+    }
+    pinnedTopicsLocal.set(key, { pinned: nextPinned, keys: cands.length ? cands : [key], rootId: fakeTh.rootId, topic: fakeTh.topic });
+    const nextFallback = prevFallback.filter((item) => {
+      const ks = extractPinnedTopicKeys(item);
+      return !cands.some((ck) => ks.includes(ck));
+    });
+    if (nextPinned) nextFallback.unshift({ key, root_id: fakeTh.rootId, topic: fakeTh.topic });
+    savePinnedTopicsFallback(nextFallback);
+    invalidateCollieThreadsMenu();
+    renderCollieThreadsMenu();
+    const dispTitle = cleanTopicText(title) || fakeTh.topic || key;
+    if (typeof toast === "function") {
+      toast(nextPinned
+        ? tx("notes.topicPinnedToast", "已置顶「{title}」", { title: dispTitle })
+        : tx("notes.topicUnpinnedToast", "已取消置顶「{title}」", { title: dispTitle }));
+    }
+    try {
+      const res = await api("/api/super/topics/pin", {
+        body: { key, root_id: fakeTh.rootId, topic: fakeTh.topic, pinned: nextPinned },
+      });
+      if (res && Array.isArray(res.pinned_topics)) {
+        serverHasPinnedTopics = true;
+        sup.pinned_topics = res.pinned_topics;
+        const srvSet = serverPinnedTopicKeySet(res.pinned_topics);
+        for (const [lk, lv] of [...pinnedTopicsLocal.entries()]) {
+          if (lv.keys.some((ck) => srvSet.has(ck)) === lv.pinned) pinnedTopicsLocal.delete(lk);
+        }
+        invalidateCollieThreadsMenu();
+        renderCollieThreadsMenu();
+      }
+    } catch (err) {
+      // Keep local optimistic + localStorage fallback smoothly if backend endpoint is not yet deployed.
+      if (err && (err.status === 404 || err.status === 405 || err.status === 501)) return;
+      if (prevLocal) pinnedTopicsLocal.set(key, prevLocal);
+      else pinnedTopicsLocal.delete(key);
+      savePinnedTopicsFallback(prevFallback);
+      invalidateCollieThreadsMenu();
+      renderCollieThreadsMenu();
+      if (typeof toast === "function" && err?.message) toast(err.message, "attn");
+    }
+  }
 
   function openThreadFromAnywhere(rootId, focusId = "") {
     if (!rootId) return;
@@ -73,7 +130,7 @@
     // Threads now live inside #notes-pane's in-card 话题 tab; no standalone dropdown popover exists.
   }
   let _thMenuRowsCache = { key: "", allRows: [], activeRows: [] };
-  let _thPopInputSig = "";
+  var _thPopInputSig = "";
   let _nextTopicRecentExpireAt = 0;
   function validWaitingTimerTime(raw) {
     if (typeof raw !== "string") return "";
@@ -100,6 +157,7 @@
       if (t.pending_kind) h = fnvHashStr(h, t.pending_kind);
       if (t.router_busy) h = Math.imul(h ^ 1, 16777619);
       if (t.has_waiting_timer) h = Math.imul(h ^ 2, 16777619);
+      if (t.pinned) h = Math.imul(h ^ 4, 16777619);
       const wtNext = validWaitingTimerTime(t.waiting_timer_next_run);
       if (wtNext) h = fnvHashStr(h, wtNext);
       if (Array.isArray(t.workers) && t.workers.length) h = fnvHashStr(h, t.workers.join(","));
@@ -188,7 +246,9 @@
     const decayBucket = _hasAnyTopicCursorUnread ? Math.floor(now / 60000) : 0;
     const srvTopics = Array.isArray(sup.topics) ? sup.topics : [];
     const srvWaitingTimers = Array.isArray(sup.waiting_timers) ? sup.waiting_timers : [];
-    const rowsKey = `${entriesFingerprint(entries)}|${workerStateFingerprint()}|${pendKey}|ms:${msgStatesFingerprint(sup.msg_states)}|tp:${supTopicsFingerprint(srvTopics)}|wt:${waitingTimersFingerprint(srvWaitingTimers)}|tr:${_topicReadGen}|rc:${readCursorId || ""}|db:${decayBucket}`;
+    const nbTasksFp = typeof notebookTasksFingerprint === "function" ? notebookTasksFingerprint() : "0";
+    const pinTopicsFp = typeof pinnedTopicsFingerprint === "function" ? pinnedTopicsFingerprint() : "";
+    const rowsKey = `${entriesFingerprint(entries)}|${workerStateFingerprint()}|${pendKey}|ms:${msgStatesFingerprint(sup.msg_states)}|tp:${supTopicsFingerprint(srvTopics)}|wt:${waitingTimersFingerprint(srvWaitingTimers)}|tr:${_topicReadGen}|rc:${readCursorId || ""}|db:${decayBucket}|nt:${nbTasksFp}|pt:${pinTopicsFp}`;
     const fullInputSig = `${curLang()}|${rowsKey}|${activeThreadRoot || ""}|${dayBounds()}`;
     if (fullInputSig === _thPopInputSig) return;
     _thPopInputSig = fullInputSig;
@@ -208,6 +268,7 @@
         if (entries[i]?.id) byId.set(entries[i].id, entries[i]);
       }
       const wCtx = makeWorkerExtractCtx(entries);
+      const srvPinSet = typeof serverPinnedTopicKeySet === "function" ? serverPinnedTopicKeySet(sup.pinned_topics) : new Set();
       const waitingByTopicKey = new Map();
       const pickEarlierTime = (a, b) => {
         if (!a) return b || "";
@@ -224,14 +285,16 @@
         if (!tk || !nr) continue;
         waitingByTopicKey.set(tk, pickEarlierTime(waitingByTopicKey.get(tk), nr));
       }
-      const rowTierOf = (hasBlockedWorker, pending, unread, isStub, hasActiveWorker, hasCollieBusy, hasWaitingTimer, isRecentlyActive) => (
+      const rowTierOf = (hasBlockedWorker, pending, unread, isStub, hasActiveWorker, hasCollieBusy, hasWaitingTimer, isRecentlyActive, hasActiveTask = false, standaloneWorker = false, hasIdleTask = false) => (
         hasBlockedWorker ? 0
           : pending ? 1
             : (unread && !isStub) ? 2
-              : (hasActiveWorker || hasCollieBusy) ? 3
+              : (hasActiveWorker || hasCollieBusy || hasActiveTask) ? 3
                 : hasWaitingTimer ? 4
-                  : isRecentlyActive ? 5
-                    : !isStub ? 6 : 7
+                  : standaloneWorker ? 5
+                    : hasIdleTask ? 5.5
+                      : isRecentlyActive ? 6
+                        : !isStub ? 7 : 8
       );
       allRows = [];
       let anyCursorUnread = false;
@@ -252,8 +315,9 @@
         const cursorUnread = isTopicCursorUnread(th);
         if (cursorUnread) anyCursorUnread = true;
         const unread = cursorUnread && isTopicVisuallyUnread(th);
+        const isPinned = isTopicRowPinned(th, null, srvPinSet);
         const isStub = th.totalCount < 3 && !inProgress;
-        if (th.totalCount < 3 && !inProgress && !unread && !th.topic) continue;
+        if (th.totalCount < 3 && !inProgress && !unread && !th.topic && !isPinned) continue;
         const latestAt = +new Date(th.latest?.at || 0) || 0;
         const isRecentlyActive = !isStub && latestAt > 0 && (now - latestAt) <= TOPIC_RECENT_ACTIVE_MS;
         const tier = rowTierOf(hasBlockedWorker, pending, unread, isStub, hasActiveWorker, hasCollieBusy, hasWaitingTimer, isRecentlyActive);
@@ -263,6 +327,7 @@
         allRows.push({
           th,
           tier,
+          isPinned,
           isStub,
           hasTopic: isTopicHasOwningThread(th),
           pending,
@@ -279,16 +344,23 @@
           latestAt,
           isRecentlyActive,
           inProgress,
+          task: null,
+          hasTask: false,
+          standaloneTask: false,
+          standaloneWorker: false,
         });
       }
+      const rowByRoot = new Map();
+      const rowByTopicKey = new Map();
+      const rowByNormTitle = new Map();
+      const indexRow = (r) => {
+        if (r.th.rootId && !rowByRoot.has(r.th.rootId)) rowByRoot.set(r.th.rootId, r);
+        if (r.th.topicKey && !rowByTopicKey.has(r.th.topicKey)) rowByTopicKey.set(r.th.topicKey, r);
+        const nt = normalizeTopicKey(r.th.title);
+        if (nt && !rowByNormTitle.has(nt)) rowByNormTitle.set(nt, r);
+      };
+      for (let i = 0; i < allRows.length; i++) indexRow(allRows[i]);
       if (srvTopics.length) {
-        const rowByRoot = new Map();
-        const rowByTopicKey = new Map();
-        for (let i = 0; i < allRows.length; i++) {
-          const r = allRows[i];
-          if (r.th.rootId) rowByRoot.set(r.th.rootId, r);
-          if (r.th.topicKey && !rowByTopicKey.has(r.th.topicKey)) rowByTopicKey.set(r.th.topicKey, r);
-        }
         const collectActiveTopicWorkers = (st, tk) => {
           const seen = new Set();
           const out = [];
@@ -302,7 +374,7 @@
             const ended = w ? !!w.ended : !live;
             if (ended) return;
             const status = resolveEffectiveWorkerStatus(w, live);
-            const obj = { name, ended, status };
+            const obj = { name, label: String(w?.label || live?.label || "").trim(), ended, status };
             if (isWorkerActiveStatus(obj) || status === "error") out.push(obj);
           };
           if (Array.isArray(st.workers)) for (const wn of st.workers) checkName(wn);
@@ -340,6 +412,7 @@
           );
           const stHasWaitingTimer = !!st.has_waiting_timer || !!stWaitingNextRun;
           if (existing) {
+            existing.isPinned = isTopicRowPinned(existing.th, st, srvPinSet);
             if (stPendingKind && (!existing.pending || (stPendingKind === "opt" && existing.pendingKind !== "opt"))) {
               existing.pending = true;
               existing.pendingKind = stPendingKind;
@@ -408,14 +481,16 @@
           const cursorUnread = isTopicCursorUnread(th);
           if (cursorUnread) anyCursorUnread = true;
           const unread = cursorUnread && isTopicVisuallyUnread(th);
+          const isPinned = isTopicRowPinned(th, st, srvPinSet);
           const isStub = totalCount < 3 && !inProgress;
-          if (totalCount < 3 && !inProgress && !unread && !topicStr) continue;
+          if (totalCount < 3 && !inProgress && !unread && !topicStr && !isPinned) continue;
           const latestAt = +new Date(latestEnt.at || 0) || 0;
           const isRecentlyActive = !isStub && latestAt > 0 && (now - latestAt) <= TOPIC_RECENT_ACTIVE_MS;
           const tier = rowTierOf(hasBlockedWorker, pending, unread, isStub, hasActiveWorker, hasCollieBusy, hasWaitingTimer, isRecentlyActive);
           const row = {
             th,
             tier,
+            isPinned,
             isStub,
             hasTopic: !!topicStr || totalCount >= 2,
             pending,
@@ -432,10 +507,194 @@
             latestAt,
             isRecentlyActive,
             inProgress,
+            task: null,
+            hasTask: false,
+            standaloneTask: false,
+            standaloneWorker: false,
           };
           allRows.push(row);
-          rowByRoot.set(th.rootId, row);
-          if (stTk) rowByTopicKey.set(stTk, row);
+          indexRow(row);
+        }
+      }
+      // Fuse cross-day task cards (memory/tasks/*.md) into matching topic rows, and surface
+      // unmatched tasks & unowned ad-hoc running workers alongside active topics without dropping work.
+      const resolvedNbTasks = (notebookData && Array.isArray(notebookData.tasks) && notebookData.tasks.length && typeof resolveNotebookTasks === "function")
+        ? resolveNotebookTasks(notebookData.tasks)
+        : [];
+      if (resolvedNbTasks.length) {
+        const rowByWorker = new Map();
+        for (let i = 0; i < allRows.length; i++) {
+          const r = allRows[i];
+          for (const w of r.activeWorkers || []) {
+            if (w?.name && !rowByWorker.has(w.name)) rowByWorker.set(w.name, r);
+          }
+          if (r.th.rootId) {
+            for (const [wn] of (wCtx.workersByOriginEntry.get(r.th.rootId) || [])) {
+              if (wn && !rowByWorker.has(wn)) rowByWorker.set(wn, r);
+            }
+          }
+          if (r.th.topicKey) {
+            for (const [wn] of (wCtx.workersByTopic.get(r.th.topicKey) || [])) {
+              if (wn && !rowByWorker.has(wn)) rowByWorker.set(wn, r);
+            }
+          }
+        }
+        const findMatchingTopicRow = (nt) => {
+          if (nt.threadRootId) {
+            const hit = rowByRoot.get(nt.threadRootId);
+            if (hit) return hit;
+          }
+          for (const w of nt.workers || []) {
+            if (w?.name && rowByWorker.has(w.name)) return rowByWorker.get(w.name);
+          }
+          if (nt.titleKey) {
+            const byTk = rowByTopicKey.get(nt.titleKey) || rowByNormTitle.get(nt.titleKey);
+            if (byTk) return byTk;
+          }
+          return null;
+        };
+        for (const nt of resolvedNbTasks) {
+          if (!nt || !nt.tk) continue;
+          if (!nt.adHoc) {
+            const matched = findMatchingTopicRow(nt);
+            if (matched && !matched.task) {
+              matched.task = nt;
+              matched.hasTask = true;
+              const ntActive = nt.state === "active" || nt.state === "stuck" || nt.state === "attn" || (nt.runningCount || 0) > 0;
+              if (nt.state === "stuck") {
+                matched.hasBlockedWorker = true;
+                if (nt.targetEntryId && (!matched.urgentTargetId || matched.urgentTargetId === matched.th.rootId)) matched.urgentTargetId = nt.targetEntryId;
+              }
+              if (nt.state === "attn" && !matched.pending) {
+                matched.pending = true;
+                matched.pendingKind = nt.pendingKind || "opt";
+                if (nt.targetEntryId && !matched.pendingTargetId) {
+                  matched.pendingTargetId = nt.targetEntryId;
+                  if (!matched.hasBlockedWorker) matched.urgentTargetId = nt.targetEntryId;
+                }
+              }
+              if (nt.workers?.length) {
+                const haveW = new Set(matched.activeWorkers.map((w) => w.name));
+                for (const w of nt.workers) {
+                  if (w?.name && !haveW.has(w.name)) {
+                    haveW.add(w.name);
+                    matched.activeWorkers.push({ name: w.name, label: w.label || "", ended: false, status: w.status || "" });
+                    if (!rowByWorker.has(w.name)) rowByWorker.set(w.name, matched);
+                  }
+                }
+                if (nt.runningCount > 0 || nt.stuckCount > 0) matched.hasActiveWorker = true;
+              }
+              if (ntActive) matched.inProgress = true;
+              matched.isStub = false;
+              const tkAt = +new Date(nt.tk.updated_at || 0) || 0;
+              if (tkAt > (matched.latestAt || 0)) matched.latestAt = tkAt;
+              matched.tier = rowTierOf(matched.hasBlockedWorker, matched.pending, matched.unread, matched.isStub, matched.hasActiveWorker, matched.hasCollieBusy, matched.hasWaitingTimer, matched.isRecentlyActive, ntActive, false, !ntActive);
+            } else if (!matched) {
+              const title = cleanTopicText(nt.tk.title) || nt.tk.id || tx("notes.tabActive", "进行中");
+              const tkKey = normalizeTopicKey(title);
+              const pinKey = `task:${nt.tk.id || tkKey}`;
+              const th = {
+                rootId: nt.threadRootId || "",
+                root: null,
+                missingRoot: null,
+                list: [],
+                latest: { id: nt.targetEntryId || nt.tk.entry_id || "", at: nt.tk.updated_at || "" },
+                replyCount: 0,
+                totalCount: 0,
+                branchCount: 0,
+                hasInPlace: false,
+                topic: title,
+                topicKey: tkKey,
+                title,
+                fullTitle: title,
+                preview: nt.tk.note || "",
+                _pinKey: pinKey,
+              };
+              const isStuck = nt.state === "stuck";
+              const isPending = nt.state === "attn";
+              const taskActive = isStuck || isPending || nt.state === "active" || (nt.runningCount || 0) > 0;
+              const isPinned = isTopicRowPinned(th, null, srvPinSet);
+              const row = {
+                th,
+                tier: rowTierOf(isStuck, isPending, false, false, nt.runningCount > 0 || isStuck, false, false, false, taskActive, false, !taskActive),
+                isPinned,
+                isStub: false,
+                hasTopic: !!nt.threadRootId,
+                pending: isPending,
+                pendingKind: isPending ? (nt.pendingKind || "opt") : "",
+                pendingTargetId: nt.targetEntryId || "",
+                urgentTargetId: nt.targetEntryId || nt.tk.entry_id || "",
+                unread: false,
+                activeWorkers: (nt.workers || []).map((w) => ({ name: w.name, label: w.label || "", ended: false, status: w.status || "" })),
+                hasActiveWorker: nt.runningCount > 0 || isStuck,
+                hasBlockedWorker: isStuck,
+                hasCollieBusy: false,
+                hasWaitingTimer: false,
+                waitingTimerNextRun: "",
+                latestAt: +new Date(nt.tk.updated_at || 0) || 0,
+                isRecentlyActive: false,
+                inProgress: taskActive,
+                task: nt,
+                hasTask: true,
+                standaloneTask: true,
+                standaloneWorker: false,
+              };
+              allRows.push(row);
+              for (const w of nt.workers || []) if (w?.name && !rowByWorker.has(w.name)) rowByWorker.set(w.name, row);
+            }
+          } else {
+            // Standalone ad-hoc worker: only surface if not already owned by a topic or task row.
+            const owned = findMatchingTopicRow(nt);
+            if (owned) continue;
+            const wName = nt.primaryWorker || nt.workers?.[0]?.name || "";
+            if (!wName) continue;
+            const dispTitle = cleanTopicText(nt.tk.title || nt.workers?.[0]?.displayName || wName) || wName;
+            const isStuck = nt.state === "stuck";
+            const th = {
+              rootId: "",
+              root: null,
+              missingRoot: null,
+              list: [],
+              latest: { id: nt.targetEntryId || nt.tk.entry_id || "", at: nt.tk.updated_at || "" },
+              replyCount: 0,
+              totalCount: 0,
+              branchCount: 0,
+              hasInPlace: false,
+              topic: "",
+              topicKey: "",
+              title: dispTitle,
+              fullTitle: dispTitle,
+              preview: nt.tk.note || "",
+              _pinKey: `worker:${wName}`,
+            };
+            const row = {
+              th,
+              tier: rowTierOf(isStuck, false, false, false, false, false, false, false, false, true),
+              isPinned: false,
+              isStub: false,
+              hasTopic: false,
+              pending: false,
+              pendingKind: "",
+              pendingTargetId: "",
+              urgentTargetId: nt.targetEntryId || nt.tk.entry_id || "",
+              unread: false,
+              activeWorkers: [{ name: wName, label: nt.workers?.[0]?.label || "", ended: false, status: nt.workers?.[0]?.status || (isStuck ? "blocked" : "working") }],
+              hasActiveWorker: true,
+              hasBlockedWorker: isStuck,
+              hasCollieBusy: false,
+              hasWaitingTimer: false,
+              waitingTimerNextRun: "",
+              latestAt: +new Date(nt.tk.updated_at || 0) || 0,
+              isRecentlyActive: false,
+              inProgress: true,
+              task: nt,
+              hasTask: false,
+              standaloneTask: false,
+              standaloneWorker: true,
+            };
+            allRows.push(row);
+            rowByWorker.set(wName, row);
+          }
         }
       }
       _hasAnyTopicCursorUnread = anyCursorUnread;
@@ -448,6 +707,7 @@
       }
       _nextTopicRecentExpireAt = nextRecentExpireAt;
       allRows.sort((a, b) => {
+        if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
         if (a.tier !== b.tier) return a.tier - b.tier;
         if (a.isStub && b.isStub && a.unread !== b.unread) return a.unread ? -1 : 1;
         const ta = a.latestAt || (+new Date(a.th.latest?.at || 0) || 0);
@@ -455,25 +715,25 @@
         if (tb !== ta) return tb - ta;
         return String(b.th.latest?.id || "").localeCompare(String(a.th.latest?.id || ""));
       });
-      activeRows = allRows.filter((r) => r.inProgress || (r.unread && !r.isStub) || r.isRecentlyActive);
+      activeRows = allRows.filter((r) => r.isPinned || r.inProgress || r.hasTask || r.standaloneWorker || (r.unread && !r.isStub) || r.isRecentlyActive);
       _thMenuRowsCache = { key: rowsKey, allRows, activeRows };
     }
     const thCntEl = $("#np-threads-cnt");
     if (thCntEl) thCntEl.textContent = activeRows.length > 0 ? String(activeRows.length) : "";
-    const inactiveRows = allRows.filter((r) => !r.inProgress && (!r.unread || r.isStub) && !r.isRecentlyActive);
+    const inactiveRows = allRows.filter((r) => !r.isPinned && !r.inProgress && !r.hasTask && !r.standaloneWorker && (!r.unread || r.isStub) && !r.isRecentlyActive);
     const stuckRowsCount = allRows.filter((r) => r.hasBlockedWorker).length;
     const pendingRowsCount = allRows.filter((r) => r.pending).length;
     const unreadRowsCount = allRows.filter((r) => r.unread).length;
     _nbTopicStuckRows = stuckRowsCount;
     _nbTopicPendingRows = pendingRowsCount;
     _nbTopicUnreadRows = unreadRowsCount;
-    if (notesOpen && sidePaneActiveMode === "notes" && notebookData && typeof renderNotebook === "function") renderNotebook();
     syncNotebookPendingIndicators();
     const shownActive = activeRows.slice(0, 20);
     const shownInactive = inactiveRows.slice(0, Math.max(0, 30 - shownActive.length));
-    const rowSigOf = ({ th, tier, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, activeWorkers, hasBlockedWorker, hasCollieBusy, hasWaitingTimer, waitingTimerNextRun, isRecentlyActive, inProgress }) => [
-      th.rootId,
+    const rowSigOf = ({ th, tier, isPinned, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, activeWorkers, hasBlockedWorker, hasCollieBusy, hasWaitingTimer, waitingTimerNextRun, isRecentlyActive, inProgress, hasTask, standaloneTask, standaloneWorker, task }) => [
+      th.rootId || th._pinKey || "",
       tier,
+      isPinned ? 1 : 0,
       isStub ? 1 : 0,
       hasTopic ? 1 : 0,
       th.replyCount,
@@ -486,13 +746,17 @@
       pendingKind || "",
       urgentTargetId || "",
       unread ? 1 : 0,
-      activeWorkers.length,
+      activeWorkers.map((w) => `${w.name}:${w.status || ""}:${w.label || ""}`).join(","),
       hasBlockedWorker ? 1 : 0,
       hasCollieBusy ? 1 : 0,
       hasWaitingTimer ? 1 : 0,
       waitingTimerNextRun || "",
       isRecentlyActive ? 1 : 0,
       inProgress ? 1 : 0,
+      hasTask ? 1 : 0,
+      standaloneTask ? 1 : 0,
+      standaloneWorker ? 1 : 0,
+      task ? `${task.tk?.id || ""}:${task.progressDone}/${task.progressInProgress}/${task.progressTotal}:${task.phases?.map((p) => `${p.status}:${p.text}`).join(";") || ""}:${task.filePath || ""}` : "",
     ];
     // Stable DOM signature: intentionally excludes notesExpanded so CSS 0fr -> 1fr runs without DOM rebuild.
     const sig = JSON.stringify([
@@ -516,8 +780,15 @@
       if (done) done();
       return;
     }
-    const renderRow = ({ th, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, hasActiveWorker, hasBlockedWorker, hasCollieBusy, hasWaitingTimer, waitingTimerNextRun, inProgress }, foldPreview) => {
-      const isAct = activeThreadRoot === th.rootId, stuck = !!hasBlockedWorker;
+    const phaseMarkSVG = (st) => {
+      if (st === "done") {
+        return '<svg class="np-phase-ico" viewBox="0 0 10 10" aria-hidden="true"><path d="M2.2 5.2l1.9 1.9 3.7-4"/></svg>';
+      }
+      return `<span class="np-phase-dot is-${st}" aria-hidden="true"></span>`;
+    };
+    const renderRow = (r, foldPreview) => {
+      const { th, isPinned, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, activeWorkers, hasActiveWorker, hasBlockedWorker, hasCollieBusy, hasWaitingTimer, waitingTimerNextRun, inProgress, hasTask, standaloneTask, standaloneWorker, task } = r;
+      const isAct = !!th.rootId && activeThreadRoot === th.rootId, stuck = !!hasBlockedWorker;
       const waitingNextText = hasWaitingTimer && waitingTimerNextRun ? when(waitingTimerNextRun) : "";
       const waitingCueActive = !!hasWaitingTimer && !stuck && !pending && !hasCollieBusy && !hasActiveWorker;
       const dotCls = stuck ? "is-stuck" : pending ? "is-attn" : hasCollieBusy ? "is-collie-busy" : unread ? "is-unread" : hasActiveWorker ? "" : hasWaitingTimer ? "is-waiting" : inProgress ? "" : "is-idle";
@@ -531,7 +802,7 @@
                 ? tx("notes.waitingAtCue", "等待 {time}", { time: waitingNextText })
                 : tx("notes.waitingCue", "等待中"),
             }
-          : null));
+          : (standaloneWorker ? { kind: "check", label: tx("notes.standaloneRunning", "在跑") } : null)));
       const srPrefix = urgentCue
         ? urgentCue.prefix
         : hasCollieBusy
@@ -543,15 +814,114 @@
                 ? tx("notes.waitingAtPrefix", "等待定时 {time}，", { time: waitingNextText })
                 : tx("notes.waitingPrefix", "等待定时，"))
               : "";
-      const dotHtml = `<span class="th-pop-dot${dotCls ? " " + dotCls : ""}" aria-hidden="true"></span>${srPrefix ? `<span class="visually-hidden">${esc(srPrefix)}</span>` : ""}`;
-      const cueHtml = cue ? `<span class="th-pop-cue is-${cue.kind}" aria-hidden="true">${esc(cue.label)}</span>` : "";
-      const previewInner = th.preview ? `<div class="th-pop-preview" title="${esc(th.preview)}">${esc(th.preview)}</div>` : "";
+      const hasProgress = !!(hasTask && task && task.progressTotal > 0);
+      const taskRingState = stuck ? "stuck" : pending ? "attn" : (hasActiveWorker || hasCollieBusy || task?.runningCount > 0 || task?.state === "active") ? "active" : "idle";
+      const leadHtml = hasProgress
+        ? `${taskRingSVG(task.progressDone, task.progressInProgress, task.progressTotal, taskRingState, (task.runningCount || 0) > 0 || hasActiveWorker)}${srPrefix ? `<span class="visually-hidden">${esc(srPrefix)}</span>` : ""}`
+        : standaloneWorker
+          ? `<span class="th-pop-dot is-worker${stuck ? " is-stuck" : ""}" aria-hidden="true"></span>${srPrefix ? `<span class="visually-hidden">${esc(srPrefix)}</span>` : ""}`
+          : `<span class="th-pop-dot${dotCls ? " " + dotCls : ""}" aria-hidden="true"></span>${srPrefix ? `<span class="visually-hidden">${esc(srPrefix)}</span>` : ""}`;
+      let cueHtml = "";
+      if (hasTask && task) {
+        const tailParts = [];
+        if (cue) tailParts.push(`<span class="th-pop-cue is-${cue.kind}" aria-hidden="true">${esc(cue.label)}</span>`);
+        if (hasProgress) {
+          tailParts.push(`<span class="th-pop-cue is-stat" aria-hidden="true">${task.progressDone}/${task.progressTotal}</span>`);
+        } else if (!cue && task.runningCount > 1) {
+          tailParts.push(`<span class="th-pop-cue is-stat" aria-hidden="true">${esc(tx("notes.runningCount", "{n} 在跑", { n: task.runningCount }))}</span>`);
+        }
+        if (tailParts.length) cueHtml = `<span class="th-tail">${tailParts.slice(0, 2).join("")}</span>`;
+      } else if (cue) {
+        cueHtml = `<span class="th-pop-cue is-${cue.kind}" aria-hidden="true">${esc(cue.label)}</span>`;
+      }
+
+      // Task card accordion details (phases + Continue / Run details / Task file footer)
+      let taskExpHtml = "";
+      let taskHasExp = false;
+      let taskIsOpen = false;
+      const taskId = hasTask && task?.tk?.id ? String(task.tk.id) : "";
+      if (hasTask && task) {
+        const phasesHtml = task.phases?.length
+          ? `<ul class="np-task-phases" role="list">${task.phases.map((ph) => `<li class="np-phase is-${ph.status}" title="${esc(ph.text)}">${phaseMarkSVG(ph.status)}<span class="np-phase-txt">${esc(ph.text)}</span></li>`).join("")}</ul>`
+          : "";
+        const stageHtml = (!phasesHtml && task.tk?.note) ? `<div class="np-item-note np-task-stage">${esc(task.tk.note)}</div>` : "";
+        const footLeft = [];
+        if (th.rootId) {
+          const contTitle = tx("notes.taskContinueTitle", "在右侧话题抽屉继续对话");
+          const focusId = urgentTargetId || entryKey(th.latest) || th.rootId;
+          const urgencyAttr = stuck ? "stuck" : (pending ? "attn" : "");
+          footLeft.push(`<button type="button" class="np-task-foot-btn np-task-jump${pending ? " is-attn" : ""}" data-th-continue="${esc(th.rootId)}" data-th-focus="${esc(focusId)}" data-np-urgency="${esc(urgencyAttr)}" title="${esc(contTitle)}">${esc(tx("notes.taskContinue", "续聊"))}</button>`);
+        } else if (task.targetEntryId || task.tk?.entry_id) {
+          const eid = task.targetEntryId || task.tk.entry_id;
+          const jumpLabel = stuck ? tx("notes.locateStuck", "定位") : pending ? tx("notes.handlePending", "去处理") : tx("notes.taskContinue", "续聊");
+          footLeft.push(`<button type="button" class="np-task-foot-btn np-task-jump${stuck ? " is-stuck" : pending ? " is-attn" : ""}" data-np-task-jump="${esc(taskId)}" data-np-urgency="${esc(task.state)}" data-np-thread-root="" data-np-target-entry="${esc(eid)}" data-np-entry="${esc(task.tk?.entry_id || "")}">${esc(jumpLabel)}</button>`);
+        }
+        const taskWorkers = task.workers?.length ? task.workers : activeWorkers;
+        if (taskWorkers && taskWorkers.length > 0) {
+          const primaryW = taskWorkers[0];
+          const wkTip = taskWorkers.map((w) => (w.label && w.label !== w.name ? `${w.label} (${w.name})` : w.name)).join(" · ");
+          footLeft.push(`<button type="button" class="np-task-foot-btn${stuck || task.stuckCount > 0 ? " is-stuck" : ""}" data-np-task-worker="${esc(primaryW.name)}" data-np-worker="${esc(primaryW.name)}" data-np-title="${esc(task.tk?.title || th.title)}" data-np-note="${esc(task.tk?.note || "")}" data-np-entry="${esc(task.tk?.entry_id || "")}" data-np-path="${esc(task.tk?.path || "")}" title="${esc(wkTip)}">${esc(tx("notes.taskWorkerView", "运行详情"))}</button>`);
+        }
+        const footDocHtml = task.filePath
+          ? `<button type="button" class="np-task-foot-btn np-task-doc" data-np-task-doc="${esc(task.filePath)}" title="${esc(task.filePath)}">${esc(tx("notes.taskFile", "任务文件"))}</button>`
+          : "";
+        const footParts = [];
+        if (footLeft.length) footParts.push(footLeft.join('<span class="np-task-foot-sep" aria-hidden="true">·</span>'));
+        if (footDocHtml) footParts.push(footDocHtml);
+        const footHtml = footParts.length ? `<div class="np-task-foot">${footParts.join("")}</div>` : "";
+        taskHasExp = !!(phasesHtml || stageHtml || footHtml);
+        taskIsOpen = taskHasExp && isTaskOpen(taskId);
+        if (taskHasExp) {
+          taskExpHtml = `<div class="np-task-exp" aria-hidden="${taskIsOpen ? "false" : "true"}"${taskIsOpen ? "" : " inert"}><div class="np-task-exp-inner"><div class="np-task-detail">${phasesHtml}${stageHtml}${footHtml}</div></div></div>`;
+        }
+      }
+
+      // Non-task topic live worker quick sub-row (1-click read-only worker peek)
+      let workerSubHtml = "";
+      if (!hasTask && !standaloneWorker && activeWorkers && activeWorkers.length > 0) {
+        const pw = activeWorkers.find(isWorkerStuckStatus) || activeWorkers[0];
+        if (pw?.name) {
+          const wkDisp = pw.label && pw.label !== pw.name ? `${pw.name} · ${pw.label}` : pw.name;
+          workerSubHtml = `<button type="button" class="th-wk-sub" data-th-worker="${esc(pw.name)}" data-np-title="${esc(th.title)}" title="${esc(tx("notes.workerRunDetailsTitle", "点击查看后台任务只读运行详情"))}"><span class="th-pop-dot is-worker${isWorkerStuckStatus(pw) ? " is-stuck" : ""}" aria-hidden="true"></span><span class="th-wk-sub-txt">${esc(wkDisp)}</span></button>`;
+        }
+      }
+
+      const previewInner = (!hasTask && !standaloneWorker && th.preview) ? `<div class="th-pop-preview" title="${esc(th.preview)}">${esc(th.preview)}</div>` : "";
       const previewHtml = previewInner ? (foldPreview ? `<div class="np-fold" style="--stagger: 35ms"><div class="np-fold-inner">${previewInner}</div></div>` : previewInner) : "";
-      const cls = `th-pop-item${isAct ? " active" : ""}${stuck ? " is-stuck" : ""}${pending ? ` is-pending is-pending-${pendingKind}` : ""}${hasCollieBusy && !pending && !stuck ? " is-collie-busy" : ""}${unread && !pending && !stuck ? " is-unread" : ""}${waitingCueActive && !unread ? " is-waiting" : ""}${(inProgress || (unread && !isStub)) ? " is-active" : " is-inactive"}`;
-      return `<button type="button" class="${cls}" role="listitem" data-th-pick="${esc(th.rootId)}" data-th-latest="${esc(entryKey(th.latest))}" data-th-focus="${esc(urgentTargetId || entryKey(th.latest))}"${hasTopic ? ' data-th-has-topic="1"' : ""}${stuck ? ' data-th-stuck="1"' : ""}${pending ? ` data-th-pending="1" data-th-pending-kind="${pendingKind}"` : ""}${hasCollieBusy ? ' data-th-collie-busy="1"' : ""}${hasWaitingTimer ? ' data-th-waiting="1"' : ""}${waitingTimerNextRun ? ` data-th-waiting-next="${esc(waitingTimerNextRun)}"` : ""}${unread ? ' data-th-unread="1"' : ""}${inProgress ? ' data-th-active="1"' : ""}${isStub ? ' data-th-stub="1"' : ""}>
-        <div class="th-pop-main${cueHtml ? " has-cue" : ""}">${dotHtml}<div class="th-pop-title" title="${esc(th.fullTitle || th.title)}">${esc(th.title)}</div>${cueHtml}</div>
-        ${previewHtml}
-      </button>`;
+
+      const canPin = !standaloneWorker && !!(th.rootId || th.topicKey || th._pinKey);
+      const pinKey = canPin ? topicPrimaryPinKey(th) : "";
+      const pinTip = isPinned ? tx("notes.unpinTopicTitle", "取消置顶话题") : tx("notes.pinTopicTitle", "置顶此话题防沉底");
+      const pinAria = isPinned ? tx("notes.unpinTopic", "取消置顶话题") : tx("notes.pinTopic", "置顶话题");
+      const pinBtnHtml = canPin
+        ? `<button type="button" class="th-pin-btn${isPinned ? " is-pinned" : ""}" data-th-pin="${esc(pinKey)}" data-th-pin-root="${esc(th.rootId || "")}" data-th-pin-topic="${esc(th.topic || "")}" data-th-pin-title="${esc(th.title)}" aria-pressed="${isPinned ? "true" : "false"}" title="${esc(pinTip)}" aria-label="${esc(pinAria)}">${isPinned ? ICON_TOPIC_PIN_FILLED : ICON_TOPIC_PIN}</button>`
+        : "";
+      // Alignment polish: place subtle pinned thumbtack AFTER the title so ALL topic titles align on the exact same left edge.
+      const pinMarkHtml = isPinned ? `<span class="th-pin-mark" aria-hidden="true">${ICON_TOPIC_PIN_FILLED}</span>` : "";
+
+      const cls = `th-pop-item${isAct ? " active" : ""}${stuck ? " is-stuck" : ""}${pending ? ` is-pending is-pending-${pendingKind}` : ""}${hasCollieBusy && !pending && !stuck ? " is-collie-busy" : ""}${unread && !pending && !stuck ? " is-unread" : ""}${waitingCueActive && !unread ? " is-waiting" : ""}${(isPinned || inProgress || hasTask || standaloneWorker || (unread && !isStub)) ? " is-active" : " is-inactive"}${hasTask ? " has-task" : ""}`;
+      const rowAttrs = standaloneWorker && activeWorkers[0]?.name
+        ? `data-th-standalone-worker="${esc(activeWorkers[0].name)}" data-np-title="${esc(th.title)}" data-np-note="${esc(task?.tk?.note || "")}" data-np-entry="${esc(task?.tk?.entry_id || "")}"`
+        : (hasTask && taskHasExp)
+          ? `${th.rootId ? `data-th-pick="${esc(th.rootId)}" ` : ""}data-np-task-toggle="${esc(taskId)}" data-np-task="${esc(taskId)}" aria-expanded="${taskIsOpen ? "true" : "false"}"`
+          : `data-th-pick="${esc(th.rootId)}"`;
+      const rowMetaAttrs = `${th.rootId ? ` data-th-latest="${esc(entryKey(th.latest))}" data-th-focus="${esc(urgentTargetId || entryKey(th.latest))}"` : ""}${hasTopic ? ' data-th-has-topic="1"' : ""}${stuck ? ' data-th-stuck="1"' : ""}${pending ? ` data-th-pending="1" data-th-pending-kind="${pendingKind}"` : ""}${hasCollieBusy ? ' data-th-collie-busy="1"' : ""}${hasWaitingTimer ? ' data-th-waiting="1"' : ""}${waitingTimerNextRun ? ` data-th-waiting-next="${esc(waitingTimerNextRun)}"` : ""}${unread ? ' data-th-unread="1"' : ""}${inProgress ? ' data-th-active="1"' : ""}${isStub ? ' data-th-stub="1"' : ""}${isPinned ? ' data-th-pinned="1"' : ""}`;
+      const rowTitleTip = (hasTask && taskHasExp)
+        ? (taskIsOpen ? tx("notes.taskToggleCollapse", "{title} · 点击收起任务步骤", { title: th.title }) : tx("notes.taskToggleExpand", "{title} · 点击展开任务步骤", { title: th.title }))
+        : (th.fullTitle || th.title);
+      const cardAttr = hasTask ? ` data-np-task-card="${esc(taskId)}" data-np-has-exp="${taskHasExp ? "1" : "0"}"` : "";
+
+      return `<div class="th-card${hasTask ? " has-task" : ""}${taskIsOpen ? " is-open" : ""}${isPinned ? " is-pinned" : ""}${standaloneTask ? " is-standalone-task" : ""}${standaloneWorker ? " is-standalone-worker" : ""}" role="listitem"${cardAttr}>
+        <div class="th-row-wrap${isAct ? " is-active" : ""}${isPinned ? " is-pinned" : ""}${!canPin ? " no-pin" : ""}">
+          ${pinBtnHtml}
+          <button type="button" class="${cls}" ${rowAttrs}${rowMetaAttrs} title="${esc(rowTitleTip)}">
+            <div class="th-pop-main${cueHtml ? " has-cue" : ""}">${leadHtml}<div class="th-title-box"><div class="th-pop-title">${esc(th.title)}</div>${pinMarkHtml}</div>${cueHtml}</div>
+            ${previewHtml}
+          </button>
+        </div>
+        ${workerSubHtml}
+        ${taskExpHtml}
+      </div>`;
     };
     const primaryActive = shownActive.slice(0, THREADS_COMPACT_ACTIVE);
     const extraActive = shownActive.slice(THREADS_COMPACT_ACTIVE);
@@ -592,6 +962,13 @@
     renderSuper(keep ? { restore: { ...keep, atBottom: false }, once: true, noEnterAnim: true } : { noEnterAnim: true });
   }
   thPopList?.addEventListener("click", (e) => {
+    const pinBtn = e.target.closest("[data-th-pin]");
+    if (pinBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleTopicPin(pinBtn.dataset.thPin, pinBtn.dataset.thPinRoot || "", pinBtn.dataset.thPinTopic || "", pinBtn.dataset.thPinTitle || "");
+      return;
+    }
     const toggleBtn = e.target.closest("[data-th-inactive-toggle]");
     if (toggleBtn) {
       e.preventDefault();
@@ -611,6 +988,39 @@
       if (typeof runNotebookMorph === "function") {
         runNotebookMorph(mutate, { isCollapse: !willOpen, skipRowFlip: true, collapseHold: !willOpen ? sec : null });
       } else mutate();
+      return;
+    }
+    const contBtn = e.target.closest("[data-th-continue]");
+    if (contBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const rootId = contBtn.dataset.thContinue || "";
+      const focusId = contBtn.dataset.thFocus || rootId;
+      const urgentTone = contBtn.dataset.npUrgency || "";
+      if (rootId) {
+        const ret = captureNotesReturnTo();
+        DrawerShell.clearNotesOverlay();
+        openThreadDrawer(rootId, focusId, focusId, { ...(ret ? { returnTo: ret } : {}), ...(urgentTone ? { urgentTone } : {}) });
+      }
+      return;
+    }
+    const wkSubBtn = e.target.closest("[data-th-worker], [data-th-standalone-worker]");
+    if (wkSubBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const worker = wkSubBtn.dataset.thWorker || wkSubBtn.dataset.thStandaloneWorker || "";
+      if (worker) {
+        const { npTitle: taskTitle = "", npNote: taskNote = "", npEntry: entryId = "" } = wkSubBtn.dataset;
+        openFromNotebook((ret) => openWorkerDrawer({ worker, title: taskTitle, note: taskNote, entryId, ...(ret ? { returnTo: ret } : {}) }));
+      }
+      return;
+    }
+    if (e.target.closest("[data-np-task-worker], [data-np-task-doc], [data-np-task-jump]")) return;
+    const taskToggleBtn = e.target.closest("[data-np-task-toggle]");
+    if (taskToggleBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleNotebookTaskExpand(taskToggleBtn.dataset.npTaskToggle || taskToggleBtn.dataset.npTask || "");
       return;
     }
     const item = e.target.closest("[data-th-pick]");

@@ -42,7 +42,7 @@ for (const [name, src] of [["web/app.js", webApp], ["docs/demo/app.js", demoApp]
   assert.ok(!/const\s+isWideNotesViewport\s*=/.test(src), name + ": isWideNotesViewport must be a hoisted function, not a late const arrow");
   assert.match(src, /function\s+currentColW\s*\(\s*\)\s*\{/, name + ": currentColW function declaration missing");
   assert.match(src, /function\s+isWideNotesViewport\s*\(\s*\)\s*\{/, name + ": isWideNotesViewport function declaration missing");
-  const minIdx = src.indexOf("const NOTES_WIDE_MIN = 1360");
+  const minIdx = src.indexOf("const NOTES_WIDE_MIN = 1280");
   const callIdx = src.indexOf("if (sideCollapsed) setSideCollapsed(true");
   assert.ok(minIdx > 0 && callIdx > 0, name + ": NOTES_WIDE_MIN declaration or sidebar boot call not found");
   assert.ok(minIdx < callIdx, name + ": NOTES_WIDE_MIN must initialize before the early setSideCollapsed boot call (TDZ)");
@@ -242,7 +242,7 @@ for (const c of cases) {
   assert.equal(T.getSideCollapsed(), c.expectCollapsed, c.name + ": sideCollapsed state mismatch");
   const colW = T.currentColW();
   assert.ok(Number.isFinite(colW) && colW >= 780 && colW <= 880, c.name + ": currentColW() out of range: " + colW);
-  assert.equal(T.isWideNotesViewport(), c.width >= 1360, c.name + ": isWideNotesViewport() mismatch at width " + c.width);
+  assert.equal(T.isWideNotesViewport(), c.width >= 1280, c.name + ": isWideNotesViewport() mismatch at width " + c.width);
   const shift = T.computeCollieShiftPx(280);
   assert.ok(Number.isFinite(shift) && shift <= 0, c.name + ": computeCollieShiftPx(280) must be a non-positive shift, got " + shift);
   // The restored state must be re-assertable through the real setters without TDZ.

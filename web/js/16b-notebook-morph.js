@@ -40,9 +40,7 @@
     for (const s of refSecs) { const y = snapY(s); if (y !== null) refSecBefore.set(s, y); }
     if (!opts.skipRowFlip) {
       if (sidePaneActiveMode === "threads" && thPopList) {
-        for (const r of thPopList.children || []) if (r.classList?.contains("th-pop-item")) { const y = snapY(r); if (y !== null) rowBefore.set(r, y); }
-      } else if (sidePaneActiveMode === "notes") {
-        for (const r of $("#np-tasks-list")?.children || []) if (!r.classList?.contains("np-fold-more")) { const y = snapY(r); if (y !== null) rowBefore.set(r, y); }
+        for (const r of thPopList.children || []) if (r.classList?.contains("th-card") || r.classList?.contains("th-pop-item")) { const y = snapY(r); if (y !== null) rowBefore.set(r, y); }
       } else if (sidePaneActiveMode === "pins") {
         for (const r of $("#np-pins-list")?.querySelectorAll?.(".np-pin-row") || []) { const p = r.dataset?.gotoPin, y = p ? snapY(r) : null; if (y !== null) pinBefore.set(p, y); }
       }

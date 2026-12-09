@@ -333,8 +333,8 @@ async function runSuite(label, appSrc) {
   ctx.window.CollieI18n.setLang("en");
   T.renderSuper({ force: true });
   T.renderPinsUI();
-  assert.ok(threadEl.innerHTML.includes('title="Unpin"'), label + ": en active pin title reads Unpin");
-  assert.ok(getEl("#np-pins-list").innerHTML.includes('title="Unpin"'), label + ": en notebook pins list uses Unpin");
+  assert.ok(threadEl.innerHTML.includes('title="Remove bookmark"'), label + ": en active bookmark title reads Remove bookmark");
+  assert.ok(getEl("#np-pins-list").innerHTML.includes('title="Remove bookmark"'), label + ": en notebook bookmarks list uses Remove bookmark");
   ctx.window.CollieI18n.setLang("zh");
 
   // D) Quoted follow-up reply does NOT auto-clear pinned bookmarks (bookmarks stay until manually unpinned)

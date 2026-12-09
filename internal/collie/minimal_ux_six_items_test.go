@@ -230,8 +230,8 @@ for (const [name, html] of [["web/index.html", htmlSrc], ["docs/demo/index.html"
   assert.ok(prefsTabs, name + ": #prefs-tabs must exist");
   assert.deepEqual([...prefsTabs[1].matchAll(/data-prefs-tab="([^"]+)"/g)].map((m) => m[1]), ["collie", "notify", "appearance"], name + ": #prefs-tabs strictly collie/notify/appearance");
 
-  // Item 3: Notebook 进行中 preserved 100% untouched; duplicate #crew removed
-  assert.ok(html.includes('id="np-tab-notes"') && html.includes('id="np-panel-tasks"') && html.includes('id="np-tasks-list"'), name + ": Notebook 进行中 (memory/tasks) must stay completely intact");
+  // Item 3: Notebook memory/tasks fused intact inside 话题 (#collie-threads-list); duplicate #crew removed
+  assert.ok(html.includes('id="np-tab-threads"') && html.includes('id="np-panel-threads"') && html.includes('id="collie-threads-list"'), name + ": Notebook memory/tasks container (#collie-threads-list) must stay intact");
   assert.ok(!html.includes('id="crew"'), name + ": duplicate top #crew strip removed from HTML");
 
   // Item 4: Worker drawer header compressed to 2 lines + topbar linked topic + slimmed More & Close
@@ -493,7 +493,7 @@ assert.ok(!liveHtml.includes("item-close-btn") && !liveHtml.includes("item-th-bt
 assert.equal(getEl("#recent-group").hidden, false, "Item 6: empty Strays group keeps heading visible for manual +");
 assert.equal(getEl("#shell-group").hidden, false, "Item 6: empty Terminals group keeps heading visible for manual +");
 
-// Item 3 critical human override: Notebook 进行中 (memory/tasks) still renders task cards untouched
+// Item 3 critical human override: Notebook memory/tasks still renders task cards untouched inside 话题
 T.setNotebookData({
   date: "2026-12-05",
   tasks: [{ id: "mem-t1", title: "长期语料清洗主线", note: "等待阶段三校验", tone: "live" }],
@@ -501,8 +501,7 @@ T.setNotebookData({
   timers: [],
 });
 T.syncNotebookVisibility({ immediate: true });
-T.switchNotebookTab("notes");
-assert.ok(getEl("#np-tasks-list").innerHTML.includes("长期语料清洗主线"), "Item 3: Notebook 进行中 memory/tasks cards remain 100% intact");
+assert.ok(getEl("#collie-threads-list").innerHTML.includes("长期语料清洗主线"), "Item 3: Notebook memory/tasks cards remain 100% intact inside 话题");
 
 // Item 4: Worker drawer renders 2-line minimal header; second line = 状态 · 引擎 · 模型
 T.openWorkerDrawer({ worker: "wk-run", immediate: true });

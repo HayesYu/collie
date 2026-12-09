@@ -447,7 +447,7 @@ function visibleDrawerCount() {
   if (getEl("#app").classList.contains("has-worker") && !wdDrawer.hidden) n++;
   return n;
 }
-function openMobileNotes(tab = "notes", scrollTop = 0) {
+function openMobileNotes(tab = "threads", scrollTop = 0) {
   ctx.innerWidth = 390; ctx.innerHeight = 844;
   ctx.location.hash = "#/collie";
   T.route();
@@ -468,7 +468,7 @@ function dragDownDrawer(handleEl, drawerEl) {
 }
 
 // ── Case 1: 小本本 (进行中 Tab + scrollTop=148) -> Worker -> < 小本本 / close / swipe-down / Browser Back ──
-openMobileNotes("notes", 148);
+openMobileNotes("threads", 148);
 const npTask = makeEl("np-t1", "BUTTON");
 npTask.dataset.npTask = "t1";
 npTask.dataset.npWorker = "fix-alpha";
@@ -482,7 +482,7 @@ assert.equal(visibleDrawerCount(), 1, "zero stacked drawers: notes hidden immedi
 assert.equal(wdBack.hidden, false, "#wd-back visible when opened from notes");
 assert.equal(getEl("#wd-return-label").textContent, "小本本");
 assert.equal(wdBack.getAttribute("aria-label"), "返回小本本");
-assert.deepEqual(T.getReturnStack(), [{ kind: "notes", tab: "notes", scrollTop: 148 }]);
+assert.deepEqual(T.getReturnStack(), [{ kind: "notes", tab: "threads", scrollTop: 148 }]);
 assert.equal(histIdx, histBefore1 + 1, "drill-down pushes one history state");
 
 // Clicking < 小本本 restores notes with original tab & scrollTop, unwinds history
@@ -490,7 +490,7 @@ wdBack.focus();
 wdBack.dispatch("click");
 assert.equal(T.getActiveWorkerKey(), null);
 assert.equal(T.getNotesOpen(), true);
-assert.equal(T.getSidePaneActiveMode(), "notes");
+assert.equal(T.getSidePaneActiveMode(), "threads");
 assert.equal(npBody.scrollTop, 148, "restores notes scrollTop");
 assert.equal(visibleDrawerCount(), 1, "only notes visible after return");
 assert.equal(T.getReturnStack().length, 0);
@@ -509,7 +509,7 @@ assert.equal(wdBack.hidden, true, "swiping down hides #wd-return");
 assert.equal(histIdx, histBefore1, "swiping down unwinds pushed drawer history");
 
 // Re-enter Worker from notes, then Browser Back (history.back -> popstate) -> returns to notes
-openMobileNotes("notes", 166);
+openMobileNotes("threads", 166);
 notesPane.dispatch("click", { target: npTask, button: 0 });
 assert.equal(T.getActiveWorkerKey(), "fix-alpha");
 ctx.history.back();
@@ -554,7 +554,7 @@ assert.equal(tdBack.hidden, true);
 assert.equal(histIdx, histBefore2, "clicking #td-close unwinds synthetic drawer history");
 
 // ── Case 3: 小本本 (进行中 Tab + scrollTop=92) -> 文件预览抽屉 -> < 小本本 返回 / × 一键关闭 ──
-openMobileNotes("notes", 92);
+openMobileNotes("threads", 92);
 const npFile = makeEl("np-f1", "BUTTON");
 npFile.dataset.npFile = "/tmp/demo/plan.md";
 npFile.closest = (sel) => (sel === "[data-np-file]" ? npFile : null);
@@ -567,7 +567,7 @@ assert.equal(getEl("#fv-return-label").textContent, "小本本");
 fvBack.dispatch("click");
 assert.equal(getEl("#app").classList.contains("has-file"), false);
 assert.equal(T.getNotesOpen(), true, "clicking < 小本本 returns to notes");
-assert.equal(T.getSidePaneActiveMode(), "notes");
+assert.equal(T.getSidePaneActiveMode(), "threads");
 assert.equal(npBody.scrollTop, 92);
 assert.equal(histIdx, histBefore3);
 
@@ -581,7 +581,7 @@ assert.equal(T.getReturnStack().length, 0);
 assert.equal(histIdx, histBefore3);
 
 // ── Case 3b: 小本本「进行中」无 Worker (空心点) 任务 -> 直接在 #file-view 打开任务 .md + < 小本本 返回 ──
-openMobileNotes("notes", 124);
+openMobileNotes("threads", 124);
 fetchedFileUrls.length = 0;
 const npIdleTask = makeEl("np-idle-task", "BUTTON");
 npIdleTask.dataset.npTask = "no-worker";
@@ -601,7 +601,7 @@ assert.equal(visibleDrawerCount(), 1, "zero stacked drawers when task opens #fil
 assert.equal(fvBack.hidden, false, "#fv-return visible for hollow-dot task opened from 小本本");
 assert.equal(getEl("#fv-return-label").textContent, "小本本");
 assert.equal(fvBack.getAttribute("aria-label"), "返回小本本");
-assert.deepEqual(T.getReturnStack(), [{ kind: "notes", tab: "notes", scrollTop: 124 }]);
+assert.deepEqual(T.getReturnStack(), [{ kind: "notes", tab: "threads", scrollTop: 124 }]);
 assert.equal(histIdx, histBeforeIdleTask + 1);
 assert.equal(fetchedFileUrls.length, 1, "must fetch task markdown via /api/file");
 assert.ok(decodeURIComponent(fetchedFileUrls[0]).includes("path=~/.collie/router/memory/tasks/no-worker.md"), "must pass full ~/ or absolute file_path to /api/file: " + fetchedFileUrls[0]);
@@ -610,7 +610,7 @@ assert.ok(decodeURIComponent(fetchedFileUrls[0]).includes("path=~/.collie/router
 fvBack.dispatch("click");
 assert.equal(getEl("#app").classList.contains("has-file"), false);
 assert.equal(T.getNotesOpen(), true, "clicking < 小本本 restores 小本本");
-assert.equal(T.getSidePaneActiveMode(), "notes");
+assert.equal(T.getSidePaneActiveMode(), "threads");
 assert.equal(npBody.scrollTop, 124, "restores 小本本 scrollTop after viewing task markdown");
 assert.equal(T.getReturnStack().length, 0);
 assert.equal(histIdx, histBeforeIdleTask);
@@ -743,7 +743,7 @@ assert.equal(wdBack.hidden, true, "new top-level drawer has no ghost back button
 T.closeWorkerDrawer({ immediate: true });
 
 // Opening a new top-level entry while a return stack exists wipes the old stack cleanly
-openMobileNotes("notes", 77);
+openMobileNotes("threads", 77);
 notesPane.dispatch("click", { target: npTask, button: 0 });
 assert.equal(T.getReturnStack().length, 1);
 // Simulate top-level main chat opening a thread directly (no returnTo)
@@ -770,7 +770,7 @@ function resetWideDrawers() {
 }
 function openNotesAtWidth(w, h, tab, scrollTop) {
   setWideViewport(w, h);
-  T.setSidePanePref(tab === "threads" ? "threads" : "notes");
+  T.setSidePanePref(tab === "pins" ? "pins" : "threads");
   T.syncNotebookVisibility({ immediate: true });
   if (tab !== T.getSidePaneActiveMode()) T.switchNotebookTab(tab);
   npBody.scrollTop = scrollTop;
@@ -809,11 +809,11 @@ function wideWorkerFileRoundTrip(w, h, scrollTop) {
 
 // 7A) Desktop 1440x900: 小本本(scroll 303) -> Worker -> ← 小本本 with scroll kept;
 //     the wide flow creates zero synthetic history entries.
-openNotesAtWidth(1440, 900, "notes", 303);
+openNotesAtWidth(1440, 900, "threads", 303);
 const hist7A = histIdx;
 notesPane.dispatch("click", { target: npTask, button: 0 });
 assert.equal(T.getActiveWorkerKey(), "fix-alpha", "1440 notes->Worker opens Worker");
-assert.deepEqual(T.getReturnStack(), [{ kind: "notes", tab: "notes", scrollTop: 303 }], "1440 captures 小本本 return origin");
+assert.deepEqual(T.getReturnStack(), [{ kind: "notes", tab: "threads", scrollTop: 303 }], "1440 captures 小本本 return origin");
 assert.equal(wdBack.hidden, false, "1440 #wd-return visible after 小本本->Worker");
 assert.equal(getEl("#wd-return-label").textContent, "小本本");
 assert.equal(wdBack.getAttribute("aria-label"), "返回小本本");
@@ -822,7 +822,7 @@ assert.equal(histIdx, hist7A, "1440 notes->Worker pushes no drawer history");
 wdBack.dispatch("click");
 assert.equal(T.getActiveWorkerKey(), null, "1440 ← leaves the Worker drawer");
 assert.equal(T.getNotesOpen(), true, "1440 ← returns to 小本本");
-assert.equal(T.getSidePaneActiveMode(), "notes");
+assert.equal(T.getSidePaneActiveMode(), "threads");
 assert.equal(npBody.scrollTop, 303, "1440 小本本 scroll preserved");
 assert.equal(T.getReturnStack().length, 0);
 assert.equal(wdBack.hidden, true, "restored top-level 小本本 flow hides #wd-return");
@@ -864,7 +864,7 @@ T.closeThreadDrawer({ immediate: true });
 
 // 7D) Desktop 1440: a hollow-dot 小本本 task whose only path is a task .md
 //     opens #file-viewer with ← 小本本 (pre-fix the button was force-hidden).
-openNotesAtWidth(1440, 900, "notes", 271);
+openNotesAtWidth(1440, 900, "threads", 271);
 fetchedFileUrls.length = 0;
 notesPane.dispatch("click", { target: npIdleTask, button: 0 });
 assert.equal(ctx.location.hash, "#/collie", "1440 hollow-dot task stays on #/collie");
@@ -873,7 +873,7 @@ assert.equal(getEl("#app").classList.contains("has-file"), true, "1440 hollow-do
 assert.equal(fvBack.hidden, false, "1440 hollow-dot task shows #fv-return");
 assert.equal(getEl("#fv-return-label").textContent, "小本本");
 assert.equal(fvBack.getAttribute("aria-label"), "返回小本本");
-assert.deepEqual(T.getReturnStack()[0], { kind: "notes", tab: "notes", scrollTop: 271 });
+assert.deepEqual(T.getReturnStack()[0], { kind: "notes", tab: "threads", scrollTop: 271 });
 assert.equal(fetchedFileUrls.length, 1, "task markdown fetched once");
 fvBack.dispatch("click");
 assert.equal(getEl("#app").classList.contains("has-file"), false);
@@ -886,7 +886,7 @@ T.closeFilePane({ immediate: true });
 //     the memory stack and ← survive the resize (rotation continuity) and the
 //     button still performs the pure-memory return with scroll; the narrow
 //     history lineage is detached at the 1000px boundary.
-openMobileNotes("notes", 50);
+openMobileNotes("threads", 50);
 notesPane.dispatch("click", { target: npTask, button: 0 });
 assert.equal(T.getReturnStack().length, 1, "phone notes->worker stack exists before rotation");
 assert.equal(wdBack.hidden, false);

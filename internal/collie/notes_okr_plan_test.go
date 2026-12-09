@@ -280,7 +280,7 @@ for (const [label, src] of [["web/index.html", htmlSrc], ["docs/demo/index.html"
   const tabsBlock = src.match(/<div class="np-slash-tabs" id="np-tabs"[\s\S]*?<\/div>/);
   assert.ok(tabsBlock, label + ": #np-tabs exists");
   const tabMatches = tabsBlock[0].match(/role="tab"/g) || [];
-  assert.equal(tabMatches.length, 3, label + ": #np-tabs has 3 upper tabs (话题 / 进行中 / 钉住)");
+  assert.equal(tabMatches.length, 2, label + ": #np-tabs has 2 upper tabs (话题 / 书签)");
   assert.ok(!tabsBlock[0].includes("np-tab-plans"), label + ": rejected Scheme B plans tab must not exist");
   assert.ok(src.includes('id="np-tab-threads" role="tab" aria-selected="true"'), label + ": 话题 remains default selected tab");
 
@@ -305,9 +305,9 @@ for (const [label, src] of [["web/index.html", htmlSrc], ["docs/demo/index.html"
 assert.ok(cssSrc.includes(".np-sec[hidden], .np-ref[hidden] { display: none !important; }"), "standalone hidden section must collapse cleanly");
 assert.ok(cssSrc.includes(".np-okr-obj") && cssSrc.includes(".np-okr-obj-btn") && cssSrc.includes(".np-okr-group + .np-okr-group"), "frameless clickable OKR group subheadings defined");
 assert.ok(cssSrc.includes(".np-ring { width: 12px; height: 12px;") && cssSrc.includes(".np-plan-row.is-ready .np-ring .np-ring-fl"), "12px SVG progress ring styles defined");
-assert.ok(cssSrc.includes("max-height: min(62vh, 520px)") && cssSrc.includes("max-height: min(78vh, 720px)"), "compact keeps 62vh/520px while expanded relaxes max-height to 78vh/720px");
+assert.ok(cssSrc.includes("max-height: min(calc(100% - var(--collie-top-h, var(--head-h, 60px)) - 16px), 560px)") && cssSrc.includes("max-height: min(calc(100% - var(--collie-top-h, var(--head-h, 60px)) - 16px), 760px)"), "compact keeps 560px cap while expanded relaxes max-height to 760px");
 const expNotepaneRule = (cssSrc.match(/\.notepane\.is-expanded\s*\{[^}]*\}/) || [""])[0];
-assert.ok(expNotepaneRule.includes("width: var(--notes-w);") && expNotepaneRule.includes("max-height: min(78vh, 720px);"), ".notepane.is-expanded keeps original 248px width and relaxes max-height");
+assert.ok(expNotepaneRule.includes("width: var(--notes-w);") && expNotepaneRule.includes("max-height: min(calc(100% - var(--collie-top-h, var(--head-h, 60px)) - 16px), 760px);"), ".notepane.is-expanded keeps fixed 256px width and relaxes max-height");
 assert.ok(
   cssSrc.includes(".fv-md .is-anchor-pulse")
     && cssSrc.includes("isolation: isolate;")
@@ -462,7 +462,7 @@ async function runSuite(label, appSrc) {
   T.syncNotebookVisibility({ immediate: true });
   assert.equal(T.getMode(), "threads", label + ": default tab must remain threads (话题)");
   assert.equal(getEl("#np-panel-threads").hidden, false, label + ": threads panel visible by default");
-  assert.equal(getEl("#np-panel-tasks").hidden, true, label + ": tasks panel hidden by default");
+  assert.equal(getEl("#np-panel-pins").hidden, true, label + ": bookmarks panel hidden by default");
   assert.equal(getEl("#np-sec-plans").hidden, true, label + ": empty Goals section MUST be hidden");
   assert.equal(getEl("#np-plans-more").hidden, true, label + ": +N pill hidden when empty");
 
@@ -563,11 +563,11 @@ async function runSuite(label, appSrc) {
   assert.equal(ctx.__openedFile?.path, okrFile, label + ": clicking Objective opens memory/okr.md preview");
   assert.deepEqual({ ...(ctx.__openedFile?.opts?.anchor || {}) }, { kind: "heading", title: "O2 · 运维自动化", objective: "", line: 11 }, label + ": clicking Objective passes heading anchor metadata");
 
-  // Switching to 进行中 tab keeps Goals in-place expanded tree intact; collapsing Goals returns cleanly to 2-row compact + +4 pill
-  getEl("#np-tab-notes").dispatch("click");
-  assert.equal(T.getMode(), "notes", label + ": switched to 进行中 tab");
-  assert.equal(getEl("#np-sec-plans").hidden, false, label + ": Goals remains visible on 进行中 tab");
-  assert.equal(getEl("#np-plans-tree").hidden, false, label + ": Goals tree stays expanded on 进行中 tab");
+  // Switching to 书签 tab keeps Goals in-place expanded tree intact; collapsing Goals returns cleanly to 2-row compact + +4 pill
+  getEl("#np-tab-pins").dispatch("click");
+  assert.equal(T.getMode(), "pins", label + ": switched to 书签 tab");
+  assert.equal(getEl("#np-sec-plans").hidden, false, label + ": Goals remains visible on 书签 tab");
+  assert.equal(getEl("#np-plans-tree").hidden, false, label + ": Goals tree stays expanded on 书签 tab");
 
   getEl("#notes-pane").dispatch("click", { target: refMoreTarget });
   assert.equal(getEl("#np-plans-list").hidden, false);

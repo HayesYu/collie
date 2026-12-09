@@ -638,7 +638,7 @@
   }
   const PIN_EYEBROW_FALLBACK_MS = 260;
   function renderPinEyebrowHtml(open = true) {
-    const lbl = esc(tx("collie.pinned", "已钉住"));
+    const lbl = esc(tx("collie.pinned", "书签"));
     return `<div class="pin-eyebrow${open ? " is-open" : ""}"${open ? "" : ' aria-hidden="true"'}><div class="pin-eyebrow-inner"><div class="pin-ind">${ICON_PIN}<span>${lbl}</span></div></div></div>`;
   }
   function findDirectPinEyebrow(hostEl) {
@@ -667,7 +667,7 @@
   function syncPinEyebrowLabel(pinEl) {
     const span = pinEl?.querySelector?.(".pin-ind span");
     if (!span) return;
-    const want = tx("collie.pinned", "已钉住");
+    const want = tx("collie.pinned", "书签");
     if (span.textContent !== want) span.textContent = want;
   }
   function patchPinEyebrowInPlace(hostEl, wantPinned, opts = null) {
@@ -919,7 +919,7 @@
         const wantPin = !!item.pinned;
         pinBtn.classList?.toggle?.("on", wantPin);
         pinBtn.setAttribute?.("aria-pressed", String(wantPin));
-        const pinLbl = wantPin ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住");
+        const pinLbl = wantPin ? tx("collie.unpin", "取消书签") : tx("collie.pin", "加入书签");
         if (pinBtn.getAttribute?.("title") !== pinLbl) {
           pinBtn.setAttribute?.("title", pinLbl);
           pinBtn.setAttribute?.("aria-label", pinLbl);
@@ -1049,7 +1049,7 @@
       oldPinBtn.classList?.toggle?.("on", wantPinned);
       const wantPressed = String(wantPinned);
       if (oldPinBtn.getAttribute?.("aria-pressed") !== wantPressed) oldPinBtn.setAttribute?.("aria-pressed", wantPressed);
-      const pinLbl = wantPinned ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住");
+      const pinLbl = wantPinned ? tx("collie.unpin", "取消书签") : tx("collie.pin", "加入书签");
       if (oldPinBtn.getAttribute?.("title") !== pinLbl) {
         oldPinBtn.setAttribute?.("title", pinLbl);
         oldPinBtn.setAttribute?.("aria-label", pinLbl);

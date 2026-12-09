@@ -1,5 +1,5 @@
-  // ───────────────────────────── Notebook Pins Tab (紧凑单行 / 展开分组 / 跳回微闪)
-  var NOTES_COMPACT_PINS = 5;
+  // ───────────────────────────── Notebook Bookmarks Tab (紧凑单行 / 展开分组 / 跳回微闪)
+  var NOTES_COMPACT_PINS = 3;
   var notesCurPinId = "";
   var _npPinsSig = "";
   var _npPinJumpTimer = 0;
@@ -20,12 +20,12 @@
     return { grp: "earlier", when: d.getFullYear() === y ? md : `${d.getFullYear()}/${md}` };
   }
   function notebookPinRowHTML(p, grouped) {
-    const sum = p.summary || tx("collie.pinnedMsg", "已钉住消息");
+    const sum = p.summary || tx("collie.pinnedMsg", "书签消息");
     const ti = pinTimeInfo(p.at, grouped);
     const topic = cleanTopicText(p.topic);
     const tip = topic ? `${sum} · ${topic}` : sum;
-    const unpinLbl = tx("collie.unpin", "取消钉住");
-    return `<div class="np-pin-row${notesCurPinId === p.id ? " is-cur" : ""}" role="listitem" tabindex="0" data-goto-pin="${esc(p.id)}" title="${esc(tip)}" aria-label="${esc(sum.slice(0, 48))}"><span class="np-pin-txt">${esc(sum)}</span>${ti.when ? `<span class="np-pin-time">${esc(ti.when)}</span>` : ""}<button type="button" class="np-pin-unpin" data-unpin="${esc(p.id)}" title="${esc(unpinLbl)}" aria-label="${esc(unpinLbl)}">${ICON_X}</button></div>`;
+    const unpinLbl = tx("collie.unpin", "取消书签");
+    return `<div class="np-pin-row${notesCurPinId === p.id ? " is-cur" : ""}" role="listitem" tabindex="0" data-goto-pin="${esc(p.id)}" title="${esc(tip)}" aria-label="${esc(sum.slice(0, 48))}">${ICON_BOOKMARK_SM}<span class="np-pin-txt">${esc(sum)}</span>${ti.when ? `<span class="np-pin-time">${esc(ti.when)}</span>` : ""}<button type="button" class="np-pin-unpin" data-unpin="${esc(p.id)}" title="${esc(unpinLbl)}" aria-label="${esc(unpinLbl)}">${ICON_X}</button></div>`;
   }
   function syncNotebookPinCurrentMark() {
     for (const row of $("#np-pins-list")?.querySelectorAll?.(".np-pin-row") || []) {
@@ -45,7 +45,7 @@
     if (moreEl) {
       if (extra > 0) {
         moreEl.textContent = `+${extra}`;
-        moreEl.title = tx("notes.morePinsTitle", "展开查看全部 {n} 条钉住", { n: total });
+        moreEl.title = tx("notes.morePinsTitle", "展开查看全部 {n} 条书签", { n: total });
       }
       const hideMore = !isPins || expanded || extra <= 0;
       moreEl.hidden = hideMore;
@@ -58,7 +58,7 @@
     if (!opts.force && sig === _npPinsSig) return;
     _npPinsSig = sig;
     if (!total) {
-      listEl.innerHTML = `<div class="np-empty" role="status">${esc(tx("notes.pinEmpty", "还没有钉住的消息。悬停消息点图钉即可钉住。"))}</div>`;
+      listEl.innerHTML = `<div class="np-empty" role="status">${esc(tx("notes.pinEmpty", "暂无书签消息。悬停消息点书签即可收藏。"))}</div>`;
       return;
     }
     if (!expanded) {

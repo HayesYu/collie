@@ -475,6 +475,18 @@
         return item;
       });
     }
+    if (Array.isArray(rawSup.pinned_topics)) {
+      const seenTopicPins = new Set();
+      const pt = [];
+      for (const item of rawSup.pinned_topics.slice(0, 64)) {
+        const raw = typeof item === "string" ? item : (item && typeof item === "object" ? (item.root_id || item.rootId || item.topic || item.key || item.id || "") : "");
+        const key = clipChars(String(raw || "").trim(), 80);
+        if (!key || seenTopicPins.has(key)) continue;
+        seenTopicPins.add(key);
+        pt.push(key);
+      }
+      compactSup.pinned_topics = pt;
+    }
     if (Array.isArray(rawSup.waiting_timers) && rawSup.waiting_timers.length) {
       const wts = rawSup.waiting_timers
         .slice(0, 30)

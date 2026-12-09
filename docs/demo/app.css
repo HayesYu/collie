@@ -136,8 +136,8 @@
   --col: clamp(780px, calc(480px + 20.8333vw), 880px); /* continuous conversation column width */
   --head-h: 60px;
   --strip-h: 38px;
-  --notes-w: 248px;
-  --notes-gap: 32px;
+  --notes-w: 256px;
+  --notes-gap: 24px;
   /* Overlay z-index ladder (local z<=8 stays inline; .wd-dock-wrap stays z=14) */
   --z-jump: 10;
   --z-ack-pop: 12;
@@ -1410,7 +1410,7 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
   .app > .main { height: 100%; }
   .app > .main, .side-drawer { padding-top: var(--kb-top, 0px); padding-bottom: var(--kb-inset, 0px); }
 }
-@media (min-width: 761px) and (max-width: 1359px), (min-width: 761px) and (hover: none), (min-width: 761px) and (pointer: coarse) {
+@media (min-width: 761px) and (max-width: 1279px), (min-width: 761px) and (hover: none), (min-width: 761px) and (pointer: coarse) {
   .notepane { padding-top: var(--kb-top, 0px); padding-bottom: var(--kb-inset, 0px); }
 }
 @media (max-width: 760px) {
@@ -2589,7 +2589,7 @@ html.is-idle .working-row .wk-t {
 .msg-acts button.pin-btn .pin-body { fill: transparent; transition: fill .16s ease; }
 .msg-acts button.pin-btn.on { color: var(--pin); background: var(--st-tint); }
 .msg-acts button.pin-btn.on:hover { color: var(--fg); background: var(--st-tint-strong); }
-.msg-acts button.pin-btn.on .pin-body { fill: currentColor; }
+.msg-acts button.pin-btn.on .pin-body { fill: currentColor; fill-opacity: .18; }
 .msg-acts button.focus-btn.active { color: var(--fg); background: var(--st-tint-strong); }
 .msg-acts svg { width: 15.5px; height: 15.5px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 .msg-acts .t { margin-left: 10px; font-size: 12px; font-variant-numeric: tabular-nums; opacity: .82; }
@@ -3175,7 +3175,7 @@ html.is-idle .working-row .wk-t {
   font-size: 11.5px; font-weight: 500; line-height: 16px; color: var(--pin); user-select: none;
 }
 .pin-ind svg { width: 13px; height: 13px; stroke-width: 1.6; }
-.pin-ind .pin-body { fill: currentColor; }
+.pin-ind .pin-body { fill: currentColor; fill-opacity: .18; }
 #v-collie .mine > .pin-ind,
 #v-collie .mine > .pin-eyebrow .pin-ind { align-self: flex-end; margin: 0 2px 4px; }
 .src-badge {
@@ -12119,6 +12119,16 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
   .np-th-inactive-body-inner { transition: opacity 150ms var(--np-ease-close, cubic-bezier(.28, .76, .28, 1)); }
   .np-th-sec-inactive.is-open .np-th-inactive-body-inner { transition: opacity 230ms var(--np-ease, cubic-bezier(.24, .82, .30, 1)) 25ms; }
 }
+.th-card { min-width: 0; }
+.th-row-wrap {
+  position: relative;
+  display: flex; align-items: center; min-width: 0;
+  width: calc(100% + 12px); max-width: calc(100% + 12px); margin: 0 -6px;
+  border-radius: 7px;
+  transition: background-color .12s ease;
+}
+.th-row-wrap:hover, .th-row-wrap.is-active { background: var(--bg-2); }
+.th-row-wrap.is-active:hover { background: var(--bg-3); }
 .th-pop-item {
   position: relative;
   display: block;
@@ -12127,6 +12137,12 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
   background: transparent; color: var(--fg); text-align: left;
   cursor: pointer; transition: background .12s ease;
 }
+.th-row-wrap > .th-pop-item {
+  flex: 1; width: 100%; max-width: 100%; margin: 0; padding: 3.5px 6px;
+}
+.th-row-wrap > .th-pop-item:hover,
+.th-row-wrap > .th-pop-item.active,
+.th-row-wrap > .th-pop-item.active:hover { background: transparent; }
 .th-pop-item + .th-pop-item { margin-top: 0; }
 .th-pop-item:hover { background: var(--bg-2); }
 .th-pop-item.active { background: var(--bg-2); }
@@ -12138,6 +12154,13 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
 .th-pop-main.has-cue {
   grid-template-columns: 10px minmax(0, 1fr) auto; gap: 6px;
 }
+.th-pop-main > .np-task-ring { justify-self: center; overflow: visible; }
+.th-pop-item .np-task-ring .np-ring-fl { stroke: var(--fg); transform-box: fill-box; }
+.th-pop-item.is-inactive .np-task-ring .np-ring-fl,
+.th-pop-item.is-idle .np-task-ring .np-ring-fl { stroke: var(--fg-3); }
+.th-pop-item.is-pending .np-task-ring .np-ring-fl,
+.th-pop-item.is-attn .np-task-ring .np-ring-fl { stroke: var(--attn); }
+.th-pop-item.is-stuck .np-task-ring .np-ring-fl { stroke: var(--danger); }
 .th-pop-dot {
   width: 5px; height: 5px; border-radius: 50%; justify-self: center;
   background: var(--fg-2); opacity: .72;
@@ -12163,27 +12186,57 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
   background: var(--fg-2);
   opacity: .78;
 }
+.th-pop-dot.is-worker {
+  position: relative; width: 9px; height: 9px;
+  background: transparent; opacity: 1;
+  box-shadow: inset 0 0 0 1.15px color-mix(in srgb, var(--fg) 18%, transparent);
+}
+.th-pop-dot.is-worker::after {
+  content: ""; position: absolute; inset: 0; border-radius: 50%;
+  border: 1.15px solid transparent; border-top-color: var(--fg);
+  animation: spin .95s linear infinite;
+}
+.th-pop-dot.is-worker.is-stuck {
+  width: 5.5px; height: 5.5px; background: var(--danger);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--danger) 16%, transparent);
+}
+.th-pop-dot.is-worker.is-stuck::after { display: none; }
 @media (prefers-reduced-motion: no-preference) {
   .th-pop-dot.is-collie-busy {
     animation: auto-queue-breathe 2.4s ease-in-out infinite;
   }
 }
 html.is-bg .th-pop-dot.is-collie-busy,
-html.is-idle .th-pop-dot.is-collie-busy {
+html.is-idle .th-pop-dot.is-collie-busy,
+html.is-bg .th-pop-dot.is-worker::after,
+html.is-idle .th-pop-dot.is-worker::after {
   animation: none;
 }
 .th-pop-dot.is-waiting { background: transparent; box-shadow: inset 0 0 0 1.35px var(--fg-2); opacity: .68; }
 .th-pop-dot.is-idle { background: transparent; box-shadow: inset 0 0 0 1.25px var(--fg-3); opacity: .85; }
+.th-title-box {
+  display: flex; align-items: center; gap: 3.5px; min-width: 0;
+}
 .th-pop-title {
-  min-width: 0;
+  min-width: 0; flex: 0 1 auto;
   font-size: 12px; font-weight: 450; line-height: 1.42; color: var(--fg);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+.th-pin-mark {
+  width: 10.5px; height: 10.5px; flex: none;
+  display: inline-grid; place-items: center;
+  color: var(--fg-3); opacity: .78; pointer-events: none;
+}
+.th-pin-mark svg { width: 10.5px; height: 10.5px; stroke-width: 1.75; }
 .th-pop-item.is-stuck .th-pop-title,
 .th-pop-item.is-pending .th-pop-title { font-weight: 520; }
 .th-pop-item.is-unread .th-pop-title { color: var(--fg); font-weight: 500; }
 .th-pop-item.is-inactive .th-pop-title { color: var(--fg-2); }
 .th-pop-item.active .th-pop-title { color: var(--fg); font-weight: 550; }
+.th-tail {
+  display: inline-flex; align-items: center; justify-content: flex-end; gap: 5px;
+  flex: none; justify-self: end; min-width: 0;
+}
 .th-pop-cue {
   flex: none; justify-self: end; white-space: nowrap; pointer-events: none;
   font-size: 10px; font-weight: 520; line-height: 1.2; letter-spacing: .01em;
@@ -12194,6 +12247,42 @@ html.is-idle .th-pop-dot.is-collie-busy {
 .th-pop-cue.is-check { color: var(--fg-3); font-weight: 450; }
 .th-pop-cue.is-unread { color: var(--fg-3); color: color-mix(in oklab, var(--fg-2) 48%, var(--fg-3)); font-weight: 450; }
 .th-pop-cue.is-waiting { color: var(--fg-3); font-weight: 450; font-variant-numeric: tabular-nums; }
+.th-pop-cue.is-stat { font: 450 10px/1.2 var(--mono); font-variant-numeric: tabular-nums; color: var(--fg-3); letter-spacing: 0; }
+.th-pin-btn {
+  position: absolute; top: 50%; left: 2px; transform: translateY(-50%); z-index: 2;
+  width: 18px; height: 18px; padding: 0; border: 0; border-radius: 5px;
+  background: var(--bg-2); color: var(--fg-3);
+  display: grid; place-items: center; cursor: pointer;
+  opacity: 0; pointer-events: none;
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+.th-pin-btn svg { width: 11px; height: 11px; stroke-width: 1.75; }
+.th-pin-btn.is-pinned { color: var(--fg); }
+.th-pin-btn:hover { background: var(--bg-3); color: var(--fg); }
+.th-pin-btn:focus-visible { opacity: 1; pointer-events: auto; outline: 1.5px solid color-mix(in srgb, var(--fg) 40%, transparent); outline-offset: -1px; color: var(--fg); }
+@media (hover: hover) {
+  .th-row-wrap:hover .th-pin-btn,
+  .th-row-wrap:focus-within .th-pin-btn { opacity: 1; pointer-events: auto; }
+}
+.th-wk-sub {
+  display: flex; align-items: center; gap: 5px;
+  width: calc(100% + 12px); max-width: calc(100% + 12px); margin: -1px -6px 2px;
+  padding: 2px 6px 3px 23px; border: 0; border-radius: 6px;
+  background: transparent; text-align: left; cursor: pointer;
+  font-family: inherit; font-size: 11px; line-height: 1.38; color: var(--fg-3);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.th-wk-sub:hover { background: var(--bg-2); color: var(--fg-2); }
+.th-wk-sub:focus-visible { outline: 1.5px solid color-mix(in srgb, var(--fg) 38%, transparent); outline-offset: -1px; color: var(--fg); }
+.th-wk-sub-txt { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.th-card.is-open > .np-task-exp { grid-template-rows: 1fr; pointer-events: auto; }
+.th-card.is-np-folding > .np-task-exp { grid-template-rows: 1fr; pointer-events: none; }
+.th-card.is-open > .np-task-exp > .np-task-exp-inner { opacity: 1; }
+@media (prefers-reduced-motion: no-preference) {
+  .th-card.is-open > .np-task-exp > .np-task-exp-inner {
+    transition: opacity 200ms var(--np-ease);
+  }
+}
 .th-pop-preview {
   display: block;
   min-width: 0;
@@ -12248,7 +12337,11 @@ html.is-idle .th-pop-dot.is-collie-busy {
   .th-pop-dot.is-idle, .np-dot.is-idle { background: transparent; border: 1.25px solid GrayText; box-shadow: none; forced-color-adjust: none; }
   .np-plan-row.is-ready .np-ring .np-ring-fl,
   .np-item.is-stuck .np-task-ring .np-ring-fl,
-  .np-item.is-attn .np-task-ring .np-ring-fl { stroke: Highlight; forced-color-adjust: none; }
+  .np-item.is-attn .np-task-ring .np-ring-fl,
+  .th-pop-item.is-stuck .np-task-ring .np-ring-fl,
+  .th-pop-item.is-pending .np-task-ring .np-ring-fl,
+  .th-pop-item.is-attn .np-task-ring .np-ring-fl { stroke: Highlight; forced-color-adjust: none; }
+  .th-pin-btn.is-pinned, .th-pin-mark { color: Highlight; opacity: 1; }
   .np-pin-row.is-cur::before { background: Highlight; forced-color-adjust: none; }
   .th-pop-cue, .np-item-cue, .np-item-stat { border: 0; color: CanvasText; background: transparent; }
   .th-pop-cue.is-stuck, .th-pop-cue.is-opt, .np-item-cue.is-stuck, .np-item-cue.is-opt, .np-task-foot-btn.is-stuck, .np-task-foot-btn.np-task-jump.is-attn, .np-adhoc-link.is-stuck { color: Highlight; }
@@ -12260,7 +12353,8 @@ html.is-idle .th-pop-dot.is-collie-busy {
 @media (prefers-reduced-motion: reduce) {
   .head-text-btn, .notes-head-btn, .item-th-btn, .item-close-btn,
   .np-th-chev, .np-th-inactive-body-inner { transition: none; }
-  .th-pop-dot.is-collie-busy { animation: none; }
+  .th-row-wrap, .th-pin-btn, .th-wk-sub { transition: none; }
+  .th-pop-dot.is-collie-busy, .th-pop-dot.is-worker::after { animation: none; }
   .notes-head-btn.is-card-open { transform: none; }
   .item-th-btn:active, .item-close-btn:active { transform: none; }
 }
@@ -15257,7 +15351,7 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   left: auto;
   right: var(--notes-right, 24px);
   width: var(--notes-w);
-  max-height: min(62vh, 520px);
+  max-height: min(calc(100% - var(--collie-top-h, var(--head-h, 60px)) - 16px), 560px);
   z-index: var(--z-notes-card);
   contain: layout style paint;
   display: flex; flex-direction: column;
@@ -15267,6 +15361,7 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   box-shadow: none;
   overflow: hidden;
   overscroll-behavior: contain;
+  cursor: default;
   transform-origin: right top;
   opacity: 1;
   visibility: visible;
@@ -15281,7 +15376,7 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
 .notepane.is-expanded {
   --np-border: var(--line-2);
   width: var(--notes-w);
-  max-height: min(78vh, 720px);
+  max-height: min(calc(100% - var(--collie-top-h, var(--head-h, 60px)) - 16px), 760px);
   border-color: var(--line-2);
 }
 .np-body {
@@ -15289,7 +15384,7 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   overflow-y: auto; overflow-x: hidden;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
-  padding: 5px 13px 11px;
+  padding: 2px 13px 10px;
   scrollbar-width: none;
   -ms-overflow-style: none;
   opacity: 1;
@@ -15337,8 +15432,8 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   from { opacity: 0; }
   to { opacity: 1; }
 }
-@media (min-width: 1360px) {
-  .notepane { cursor: pointer; }
+@media (min-width: 1280px) {
+  .notepane { cursor: default; }
   .notepane:not(.is-hidden):not(.is-expanded):hover { border-color: var(--line-2); }
 }
 .np-inner { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; width: 100%; }
@@ -15353,7 +15448,7 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
 /* Header: 小本本 + date + expand/collapse + close */
 .np-head {
   display: flex; align-items: center; gap: 6px;
-  height: 42px; padding: 4px 9px 0 13px; flex: none; min-width: 0;
+  height: 36px; padding: 4px 8px 0 13px; flex: none; min-width: 0;
   user-select: none;
 }
 .np-title-row { display: flex; align-items: baseline; gap: 6px; flex: 1; min-width: 0; overflow: hidden; }
@@ -15367,23 +15462,30 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
 .np-act-btn:hover { background: var(--bg-2); color: var(--fg); }
 .np-act-btn svg { width: 14px; height: 14px; stroke-width: 1.8; }
 
-/* Inline 3-tab slash switcher: 话题 / 进行中 / 钉住 */
+/* Inline 2-tab slash switcher: 话题 / 书签 */
 .np-slash-tabs {
-  display: inline-flex; align-items: center; flex-wrap: nowrap; gap: 3px;
+  display: inline-flex; align-items: center; flex-wrap: nowrap; gap: 4px;
   min-width: 0; max-width: 100%; flex: 0 1 auto; white-space: nowrap;
   overflow-x: auto; scrollbar-width: none;
   user-select: none;
 }
 .np-slash-tabs::-webkit-scrollbar { display: none; }
 .np-slash-tab {
-  position: relative; display: inline-flex; align-items: baseline; flex: none; gap: 2.5px;
+  position: relative; display: inline-flex; align-items: center; flex: none; gap: 3px;
   padding: 2px 0; margin: 0; border: 0; border-radius: 4px;
   background: transparent;
-  font-family: inherit; font-size: 11px; font-weight: 450; line-height: 1.3;
+  font-family: inherit; font-size: 11.5px; font-weight: 450; line-height: 1.3;
   letter-spacing: 0; color: var(--fg-3);
   cursor: pointer; white-space: nowrap;
   transition: color 130ms ease-out;
 }
+.np-slash-tab .np-tab-ico {
+  width: 11px; height: 11px; flex: none;
+  fill: none; stroke: currentColor; stroke-width: 1.75;
+  stroke-linecap: round; stroke-linejoin: round;
+  opacity: .78; transition: opacity 130ms ease-out;
+}
+.np-slash-tab[aria-selected="true"] .np-tab-ico { opacity: 1; }
 .np-slash-tab:hover { color: var(--fg-2); }
 .np-slash-tab[aria-selected="true"] { color: var(--fg); font-weight: 600; }
 .np-slash-tab:focus-visible { outline: 1.5px solid color-mix(in srgb, var(--fg) 38%, transparent); outline-offset: -1px; color: var(--fg); }
@@ -15459,7 +15561,6 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   @starting-style {
     .np-more-pill:not([hidden]) {
       opacity: 0;
-      transform: scale(.9);
     }
   }
 }
@@ -15467,8 +15568,8 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
 /* Notebook sections & reference zone */
 .np-sec, .np-sec-panel { min-width: 0; }
 .np-sec[hidden], .np-ref[hidden] { display: none !important; }
-.np-ref { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); min-width: 0; }
-.np-ref-sec + .np-ref-sec { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.np-ref { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); min-width: 0; }
+.np-ref-sec + .np-ref-sec { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
 .np-sec-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: nowrap; gap: 4px; margin-bottom: 3px; min-width: 0; }
 .np-sec-title { margin: 0; font-size: 10.5px; font-weight: 600; letter-spacing: .04em; color: var(--fg-3); display: inline-flex; align-items: center; gap: 5px; min-width: 0; white-space: nowrap; }
 .np-sec-toggle {
@@ -15503,14 +15604,14 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
 .np-sec-acts:not(:has(> :not([hidden]))),
 .notepane.is-expanded .np-sec-acts { display: none; }
 .np-more-pill {
-  flex: none; border: 0; border-radius: 999px; padding: 1px 5px;
+  flex: none; border: 0; border-radius: 999px; padding: 1px 6px;
   background: var(--bg-2); color: var(--fg-3); font-size: 10.5px; font-weight: 500;
   font-variant-numeric: tabular-nums; line-height: 1.45; white-space: nowrap; cursor: pointer;
-  opacity: 1; transform: scale(1);
-  transition: opacity 150ms ease, transform 180ms var(--ease-out-expo), background .12s, color .12s;
+  opacity: 1;
+  transition: opacity 150ms ease, background .12s, color .12s;
 }
 .np-more-pill:hover { background: var(--bg-3); color: var(--fg); }
-.notepane.is-expanded .np-more-pill { opacity: 0; transform: scale(.86); pointer-events: none; }
+.notepane.is-expanded .np-more-pill { opacity: 0; pointer-events: none; }
 .np-sec-acts > .np-more-pill { max-inline-size: 96px; overflow: hidden; }
 .notepane.is-expanded .np-sec-acts > .np-more-pill { max-inline-size: 0; padding-inline: 0; }
 
@@ -15724,7 +15825,7 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   overflow: hidden;
 }
 
-/* Pins tab inside upper layer (#np-panel-pins): single-line density aligned with 话题 / 进行中 */
+/* Bookmarks tab inside upper layer (#np-panel-pins): single-line density aligned with 话题 */
 .np-pins-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; min-width: 0; }
 .np-pin-grp {
   display: flex; align-items: center; justify-content: space-between;
@@ -15736,11 +15837,20 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
 .np-pin-grp > span:last-child { opacity: .68; }
 .np-pin-row {
   position: relative;
-  display: flex; align-items: center; gap: 8px;
+  display: flex; align-items: center; gap: 6px;
   width: calc(100% + 12px); max-width: calc(100% + 12px); min-width: 0;
   margin: 0 -6px; padding: 4px 6px; border-radius: 7px;
   cursor: pointer; transition: background-color .12s ease;
 }
+.np-bm-ico {
+  width: 11px; height: 11px; flex: none;
+  fill: none; stroke: currentColor; stroke-width: 1.7;
+  stroke-linecap: round; stroke-linejoin: round;
+  color: var(--fg-3); opacity: .75;
+  transition: color .12s ease, opacity .12s ease;
+}
+.np-pin-row:hover .np-bm-ico,
+.np-pin-row.is-cur .np-bm-ico { color: var(--fg-2); opacity: 1; }
 .np-pin-row:hover { background: var(--bg-2); }
 .np-pin-row:focus-visible { outline: 1.5px solid color-mix(in srgb, var(--fg) 38%, transparent); outline-offset: -1.5px; }
 .np-pin-row.is-cur { background: var(--bg-2); }
@@ -15873,6 +15983,20 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
   gap: 0 7px; align-items: baseline; padding: 3px 0; min-width: 0;
 }
+.np-timer-btn {
+  width: calc(100% + 12px); max-width: calc(100% + 12px); margin: 0 -6px; padding: 3.5px 6px;
+  border: 0; border-radius: 7px; background: transparent; text-align: left;
+  font-family: inherit; cursor: pointer;
+  transition: background-color .12s ease;
+}
+.np-timer-btn:hover { background: var(--bg-2); }
+.np-timer-btn:focus-visible { outline: 1.5px solid color-mix(in srgb, var(--fg) 40%, transparent); outline-offset: -1px; }
+@keyframes np-timer-focus-fade {
+  0% { background-color: color-mix(in oklab, var(--attn) 14%, transparent); }
+  75% { background-color: color-mix(in oklab, var(--attn) 9%, transparent); }
+  100% { background-color: transparent; }
+}
+.tm-row.is-timer-focus { animation: np-timer-focus-fade 1500ms ease-out; }
 .np-timer-at { font-size: 11.5px; font-weight: 550; color: var(--fg); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .np-timer-txt {
   min-width: 0;
@@ -15893,7 +16017,7 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   #v-collie .viewer.chatbg { contain: style; will-change: auto; }
   #v-collie .composer { contain: style; }
 }
-@media (min-width: 1360px) and (hover: hover) and (pointer: fine) {
+@media (min-width: 1280px) and (hover: hover) and (pointer: fine) {
   #v-collie {
     --notes-reserve: calc(var(--notes-w) + var(--notes-gap));
     /* Viewport-right anchor independent of --side-w so left-sidebar expand/collapse keeps #notes-pane rock-solid (dx=0, dy=0). */
@@ -15912,6 +16036,7 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
         calc((var(--np-ref-right-space) - var(--notes-w)) * 0.45)
       )
     );
+    --notes-safe-right: calc(var(--notes-w) + var(--notes-right) + 20px);
   }
   #v-collie :is(#super-thread, #super-working, #super-composer) {
     --side-w: clamp(268px, calc(108px + 16vw), 300px);
@@ -15931,6 +16056,15 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   .app.side-collapsed:not(.is-side-closing) :is(#super-thread, #super-working, #super-composer),
   .app.side-collapsed:not(.is-side-closing) #v-collie :is(#super-thread, #super-working, #super-composer) {
     --side-w: 54px;
+  }
+  /* Reserve safe right clearance on 1280px–1399px so bubbles & composer never overlap the constant-width 256px card; invariant across compact <-> expanded */
+  #v-collie.has-notes #super-thread,
+  #v-collie.has-notes #super-working {
+    padding-right: max(20px, calc((100% - var(--col)) / 2), calc(var(--notes-safe-right) - var(--notes-shift-abs)));
+  }
+  #v-collie.has-notes #super-composer {
+    padding-left: max(12px, calc((100% - var(--col) - 24px) / 2), calc(16px + var(--notes-shift-abs)));
+    padding-right: max(12px, calc((100% - var(--col) - 24px) / 2), calc(var(--notes-safe-right) - var(--notes-shift-abs)));
   }
   #v-collie.has-notes.is-collie-gliding .thread,
   #v-collie.has-notes.is-collie-gliding .working-row,
@@ -15973,8 +16107,8 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   .notepane.is-np-morph #np-sec-plans { z-index: 1; }
   .notepane.is-np-morph #np-sec-files { z-index: 2; }
   .notepane.is-np-morph #np-sec-timers { z-index: 3; }
-  .notepane.is-np-morph :is(.th-pop-item, .np-item, .np-adhoc-toggle, .np-pin-row) { position: relative; z-index: 2; }
-  .notepane.is-np-morph :is(.th-pop-item:not(.active):not(:hover), .np-item:not(:hover), .np-adhoc-toggle:not(:hover), .np-pin-row:not(.is-cur):not(:hover)) { background: var(--np-bg); }
+  .notepane.is-np-morph :is(.th-card, .th-row-wrap, .th-pop-item, .np-item, .np-adhoc-toggle, .np-pin-row, .np-timer-btn) { position: relative; z-index: 2; }
+  .notepane.is-np-morph :is(.th-row-wrap:not(.is-active):not(:hover), .th-pop-item:not(.active):not(:hover), .np-item:not(:hover), .np-adhoc-toggle:not(:hover), .np-pin-row:not(.is-cur):not(:hover), .np-timer-btn:not(:hover)) { background: var(--np-bg); }
 }
 /* Instant steady-state snap when returning to #/collie from another route (zero replay flicker) */
 #v-collie.no-notes-anim .notes-scrim,
@@ -15988,9 +16122,9 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   animation: none !important;
 }
 
-/* Narrow desktop & tablet (< 1360px): plus touch tablets including 13" iPad 1366x1024;
+/* Narrow desktop & tablet (< 1280px): plus touch tablets including 13" iPad 1366x1024;
    auto-yields floating card; opens on demand as unified slide-in sheet (#t21025) */
-@media (max-width: 1359px), (hover: none), (pointer: coarse) {
+@media (max-width: 1279px), (hover: none), (pointer: coarse) {
   #v-collie.has-notes:not(.is-parked),
   #v-collie.is-notes-closing:not(.is-parked) {
     contain: style;
@@ -16039,8 +16173,21 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   .notepane .np-list { gap: 2px; }
   .notepane .np-sec-head { gap: 8px; }
   .notepane .th-pop-item { padding: 6px 8px; }
+  .notepane .th-row-wrap > .th-pop-item { padding: 6px 8px 6px 2px; }
+  .notepane .th-row-wrap.no-pin > .th-pop-item { padding-left: 28px; }
+  .notepane .th-pin-btn {
+    position: static; transform: none; flex: none;
+    width: 22px; height: 26px; margin-left: 4px;
+    background: transparent; opacity: .34; pointer-events: auto;
+  }
+  .notepane .th-pin-btn.is-pinned { opacity: 1; color: var(--fg); }
+  .notepane .th-pin-mark { display: none; }
+  .notepane .th-wk-sub { padding-left: 42px; font-size: 12px; }
+  .notepane .th-card .np-task-detail { padding-left: 42px; }
   .notepane .th-pop-main { align-items: start; }
   .notepane .th-pop-dot { margin-top: 7px; }
+  .notepane .th-pop-dot.is-worker { margin-top: 5px; }
+  .notepane .th-pop-main > .np-task-ring { margin-top: 3.5px; }
   .notepane .th-pop-cue { margin-top: 2px; font-size: 10.5px; }
   .notepane .th-pop-title {
     font-size: 13px; line-height: 1.45;
@@ -16052,7 +16199,8 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   .notepane .np-item,
   .notepane .np-file,
   .notepane .np-plan-row,
-  .notepane .np-pin-row { padding: 6px 8px; }
+  .notepane .np-pin-row,
+  .notepane .np-timer-btn { padding: 6px 8px; }
   .notepane .np-pin-txt { font-size: 13px; line-height: 1.45; }
   .notepane .np-pin-time { font-size: 11.5px; }
   .notepane .np-pin-grp { font-size: 10.5px; }
@@ -16100,7 +16248,7 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   .notepane .np-fold > .np-fold-inner,
   .notepane.is-expanded .np-fold > .np-fold-inner { display: block; opacity: 1; transform: none; transition: none !important; }
 }
-@media (max-width: 1359px) and (prefers-color-scheme: dark), (hover: none) and (prefers-color-scheme: dark), (pointer: coarse) and (prefers-color-scheme: dark) {
+@media (max-width: 1279px) and (prefers-color-scheme: dark), (hover: none) and (prefers-color-scheme: dark), (pointer: coarse) and (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .notepane,
   :root:not([data-theme="light"]) .notepane.is-expanded {
     background: var(--bg);
@@ -16212,7 +16360,8 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   .np-fold, .np-fold > .np-fold-inner, .np-task-exp > .np-task-exp-inner,
   .np-adhoc-body > .np-adhoc-body-inner, .np-task-foot-btn, .np-adhoc-link, .np-adhoc-toggle,
   .np-more-pill, .np-sec-chev, .notes-scrim,
-  .np-plan-row, .np-okr-obj-btn, .np-plan-src-link, .np-pin-row, .np-pin-time, .np-pin-unpin {
+  .np-plan-row, .np-okr-obj-btn, .np-plan-src-link, .np-pin-row, .np-pin-time, .np-pin-unpin,
+  .np-timer-btn, .tm-row.is-timer-focus, .np-bm-ico, .np-slash-tab .np-tab-ico {
     transition: none !important;
     animation: none !important;
   }

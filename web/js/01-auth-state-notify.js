@@ -1333,12 +1333,56 @@
   // Optimistic pin toggles before the hub's next stream frame lands: id -> { pinned, item }.
   const pinnedLocal = new Map();
   // Optimistic topic pin toggles + localStorage fallback for transition before/after server pinned_topics support.
-  const pinnedTopicsLocal = new Map(); // canonicalKey -> { pinned, keys, rootId, topic }
+  const PINNED_TOPICS_MIGRATED_KEY = "collie_pinned_topics_migrated_v1";
+  const pinnedTopicsLocal = new Map(); // canonicalKey -> { canonKey, pinned, seq, inflight, keys, rootId, topic }
+  const _topicPinChainByKey = new Map(); // canonicalKey -> Promise (per-topic serialization)
+  const _topicPinSettledSeq = new Map(); // canonicalKey -> last settled opSeq
+  var _topicPinSeq = 0;
+  var _topicPinAppliedSeq = 0;
+  var _pinnedTopicsMigrating = false;
+  var _pinnedTopicsMigrationPromise = null;
   var serverHasPinnedTopics = false;
   var _pinnedTopicsFallback = null;
+  var _pinnedTopicsCommittedFallback = null;
+  function hasExplicitPinnedTopics(raw) {
+    return !!(raw && typeof raw === "object" && Object.prototype.hasOwnProperty.call(raw, "pinned_topics") && Array.isArray(raw.pinned_topics));
+  }
+  function isPinnedTopicsMigrated() {
+    try { return localStorage.getItem(PINNED_TOPICS_MIGRATED_KEY) === "1"; } catch { return false; }
+  }
+  function markPinnedTopicsMigrated() {
+    try { localStorage.setItem(PINNED_TOPICS_MIGRATED_KEY, "1"); } catch {}
+  }
+  function normalizePinnedTopicKey(raw) {
+    if (typeof raw !== "string") return "";
+    return raw.trim().toLowerCase();
+  }
   function normalizePinnedTopicToken(raw) {
     if (typeof raw !== "string") return "";
     return raw.replace(/[\r\n\t]+/g, " ").replace(/[\u0000-\u001F\u007F-\u009F]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+  }
+  function extractPinnedTopicDisplay(entry) {
+    if (typeof entry === "string") {
+      const s = entry.trim();
+      if (!s) return "";
+      const low = s.toLowerCase();
+      if (low.startsWith("topic:")) return s.slice(6).trim();
+      if (low.startsWith("root:") || low.startsWith("task:") || low.startsWith("worker:")) return "";
+      return s;
+    }
+    if (entry && typeof entry === "object") {
+      const t = String(entry.topic || "").trim();
+      if (t) return t;
+      const k = String(entry.key || entry.id || "").trim();
+      const rid = String(entry.root_id || entry.rootId || "").trim();
+      if (k) {
+        const low = k.toLowerCase();
+        if (low.startsWith("topic:")) return k.slice(6).trim();
+        if (low.startsWith("root:") || low.startsWith("task:") || low.startsWith("worker:")) return "";
+        if (!rid || low !== rid.toLowerCase()) return k;
+      }
+    }
+    return "";
   }
   function extractPinnedTopicKeys(entry) {
     const keys = [];
@@ -1346,56 +1390,259 @@
       if (typeof val !== "string") return;
       const s = val.trim();
       if (!s) return;
-      if (!keys.includes(s)) keys.push(s);
-      const low = normalizePinnedTopicToken(s);
+      const low = s.toLowerCase();
       if (low && !keys.includes(low)) keys.push(low);
-      if (s.startsWith("topic:")) {
-        const sub = normalizePinnedTopicToken(s.slice(6));
-        if (sub && !keys.includes(sub)) keys.push(sub);
-      } else if (s.startsWith("root:")) {
-        const sub = s.slice(5).trim();
-        if (sub && !keys.includes(sub)) keys.push(sub);
+      const tok = normalizePinnedTopicToken(s);
+      if (tok && !keys.includes(tok)) keys.push(tok);
+      if (low.startsWith("topic:")) {
+        const subLow = low.slice(6).trim();
+        if (subLow && !keys.includes(subLow)) keys.push(subLow);
+        const subTok = normalizePinnedTopicToken(s.slice(6));
+        if (subTok && !keys.includes(subTok)) keys.push(subTok);
+      } else if (low.startsWith("root:")) {
+        const subLow = low.slice(5).trim();
+        if (subLow && !keys.includes(subLow)) keys.push(subLow);
       }
     };
     if (typeof entry === "string") {
       add(entry);
     } else if (entry && typeof entry === "object") {
-      for (const f of [entry.key, entry.id, entry.root_id, entry.rootId, entry.topic_key, entry.topicKey, entry.topic]) add(f);
+      for (const f of [entry.topic, entry.topic_key, entry.topicKey, entry.key, entry.id, entry.root_id, entry.rootId]) add(f);
     }
     return keys;
   }
-  function loadPinnedTopicsFallback() {
-    if (_pinnedTopicsFallback) return _pinnedTopicsFallback;
-    const raw = store.get("pinnedTopics", []);
+  function normalizePinnedFallbackRecord(item) {
+    const ks = extractPinnedTopicKeys(item);
+    if (!ks.length) return null;
+    const primary = ks[0];
+    const dispTopic = extractPinnedTopicDisplay(item);
+    const rootId = (item && typeof item === "object") ? String(item.root_id || item.rootId || "").trim() : "";
+    return { key: primary, root_id: rootId, topic: dispTopic };
+  }
+  function dedupPinnedFallbackList(rawList) {
     const out = [];
     const seen = new Set();
-    if (Array.isArray(raw)) {
-      for (const item of raw) {
-        const ks = extractPinnedTopicKeys(item);
-        if (!ks.length) continue;
-        const primary = ks[0];
-        if (seen.has(primary)) continue;
-        seen.add(primary);
-        if (typeof item === "string") out.push({ key: primary, root_id: "", topic: "" });
-        else out.push({ key: primary, root_id: String(item.root_id || item.rootId || "").trim(), topic: String(item.topic || "").trim() });
-      }
+    if (!Array.isArray(rawList)) return out;
+    for (const item of rawList) {
+      const rec = normalizePinnedFallbackRecord(item);
+      if (!rec) continue;
+      const ks = extractPinnedTopicKeys(rec);
+      if (!ks.length || ks.some((k) => seen.has(k))) continue;
+      for (const k of ks) seen.add(k);
+      out.push(rec);
     }
-    _pinnedTopicsFallback = out;
     return out;
   }
+  function loadPinnedTopicsFallback() {
+    if (_pinnedTopicsFallback) return _pinnedTopicsFallback;
+    const out = dedupPinnedFallbackList(store.get("pinnedTopics", []));
+    _pinnedTopicsFallback = out;
+    if (!_pinnedTopicsCommittedFallback) _pinnedTopicsCommittedFallback = out.map((x) => ({ ...x }));
+    return out;
+  }
+  function loadCommittedPinnedTopicsFallback() {
+    if (!_pinnedTopicsCommittedFallback) loadPinnedTopicsFallback();
+    return _pinnedTopicsCommittedFallback || [];
+  }
   function savePinnedTopicsFallback(list) {
-    _pinnedTopicsFallback = Array.isArray(list) ? list.slice(0, 120) : [];
+    _pinnedTopicsFallback = dedupPinnedFallbackList(list).slice(0, 120);
     store.set("pinnedTopics", _pinnedTopicsFallback);
+  }
+  function computeEffectivePinnedTopicsRecords(serverListOverride = undefined) {
+    const srvList = serverListOverride !== undefined ? serverListOverride : sup?.pinned_topics;
+    const base = (serverHasPinnedTopics && Array.isArray(srvList))
+      ? dedupPinnedFallbackList(srvList)
+      : loadCommittedPinnedTopicsFallback().map((x) => ({ ...x }));
+    const filtered = base.filter((item) => {
+      const ks = extractPinnedTopicKeys(item);
+      for (const loc of pinnedTopicsLocal.values()) {
+        if (ks.some((k) => loc.keys.includes(k))) return false;
+      }
+      return true;
+    });
+    const pendingPins = [...pinnedTopicsLocal.values()]
+      .filter((loc) => loc && loc.pinned)
+      .sort((a, b) => (b.seq || 0) - (a.seq || 0));
+    const out = [];
+    const seen = new Set();
+    for (const loc of pendingPins) {
+      const rec = { key: loc.canonKey || loc.keys?.[0] || "", root_id: loc.rootId || "", topic: loc.topic || "" };
+      const ks = extractPinnedTopicKeys(rec);
+      if (!ks.length || ks.some((k) => seen.has(k))) continue;
+      for (const k of ks) seen.add(k);
+      out.push(rec);
+    }
+    for (const item of filtered) {
+      const ks = extractPinnedTopicKeys(item);
+      if (!ks.length || ks.some((k) => seen.has(k))) continue;
+      for (const k of ks) seen.add(k);
+      out.push(item);
+    }
+    return out;
+  }
+  function syncPinnedTopicsFallbackFromState(serverListOverride = undefined) {
+    savePinnedTopicsFallback(computeEffectivePinnedTopicsRecords(serverListOverride));
+  }
+  function applySingleTopicPinToServerList(cands, displayTopic, pinned) {
+    const cur = Array.isArray(sup.pinned_topics) ? sup.pinned_topics : [];
+    const candSet = new Set(cands);
+    const next = [];
+    const seen = new Set();
+    for (const item of cur) {
+      const ks = extractPinnedTopicKeys(item);
+      if (ks.some((k) => candSet.has(k))) continue;
+      if (!ks.length || ks.some((k) => seen.has(k))) continue;
+      for (const k of ks) seen.add(k);
+      next.push(item);
+    }
+    if (pinned && displayTopic) next.unshift(displayTopic);
+    sup.pinned_topics = next;
+  }
+  function applySingleTopicPinToCommittedFallback(cands, rec, pinned) {
+    const cur = loadCommittedPinnedTopicsFallback();
+    const candSet = new Set(cands);
+    const next = cur.filter((item) => !extractPinnedTopicKeys(item).some((k) => candSet.has(k)));
+    if (pinned && rec) next.unshift(rec);
+    _pinnedTopicsCommittedFallback = dedupPinnedFallbackList(next).slice(0, 120);
+  }
+  function resolveLegacyMigratableTopics(legacyList, supPayload = null) {
+    const out = [];
+    const seen = new Set();
+    const topicByRoot = new Map();
+    if (supPayload && typeof supPayload === "object") {
+      for (const st of Array.isArray(supPayload.topics) ? supPayload.topics : []) {
+        const rid = String(st?.root_id || "").trim().toLowerCase();
+        const tp = cleanTopicText(st?.topic);
+        if (rid && tp && !topicByRoot.has(rid)) topicByRoot.set(rid, tp);
+      }
+      for (const e of Array.isArray(supPayload.entries) ? supPayload.entries : []) {
+        const eid = String(e?.id || "").trim().toLowerCase();
+        const tp = cleanTopicText(e?.topic);
+        if (eid && tp && !topicByRoot.has(eid)) topicByRoot.set(eid, tp);
+      }
+    }
+    for (const item of Array.isArray(legacyList) ? legacyList : []) {
+      let tp = cleanTopicText(extractPinnedTopicDisplay(item));
+      const rid = (item && typeof item === "object") ? String(item.root_id || item.rootId || "").trim() : "";
+      if (!tp && rid) tp = topicByRoot.get(rid.toLowerCase()) || "";
+      if (!tp && item && typeof item === "object" && item.key) tp = topicByRoot.get(String(item.key).trim().toLowerCase()) || "";
+      if (!tp) continue;
+      const norm = normalizePinnedTopicKey(tp);
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      out.push({ key: norm, root_id: rid, topic: tp });
+    }
+    return out;
+  }
+  function migrateLegacyPinnedTopics(items) {
+    if (_pinnedTopicsMigrating || !Array.isArray(items) || !items.length) return _pinnedTopicsMigrationPromise;
+    _pinnedTopicsMigrating = true;
+    const seqAtStart = _topicPinSeq;
+    const p = (async () => {
+      let anySucceeded = false;
+      let anyUnsupported = false;
+      let latestServerList = null;
+      try {
+        for (const item of items) {
+          const tp = cleanTopicText(item?.topic);
+          if (!tp) continue;
+          const canonKey = normalizePinnedTopicKey(tp);
+          try {
+            const res = await api("/api/super/topics/pin", {
+              body: { key: canonKey, root_id: item.root_id || "", topic: tp, pinned: true },
+            });
+            anySucceeded = true;
+            if (res && Array.isArray(res.pinned_topics)) {
+              latestServerList = res.pinned_topics.slice();
+            }
+          } catch (err) {
+            if (err && (err.status === 404 || err.status === 405 || err.status === 501)) {
+              anyUnsupported = true;
+              break;
+            }
+          }
+        }
+        if (!anyUnsupported && anySucceeded) {
+          serverHasPinnedTopics = true;
+          markPinnedTopicsMigrated();
+          if (latestServerList && _topicPinSeq === seqAtStart) {
+            sup.pinned_topics = latestServerList;
+          } else if (latestServerList) {
+            const merged = Array.isArray(sup.pinned_topics) ? sup.pinned_topics.slice() : [];
+            const seen = serverPinnedTopicKeySet(merged);
+            for (const entry of latestServerList) {
+              const ks = extractPinnedTopicKeys(entry);
+              if (!ks.length || ks.some((k) => seen.has(k))) continue;
+              if (ks.some((k) => _topicPinSettledSeq.has(k) || pinnedTopicsLocal.has(k))) continue;
+              for (const k of ks) seen.add(k);
+              merged.push(entry);
+            }
+            sup.pinned_topics = merged;
+          } else {
+            for (const item of items) {
+              const tp = cleanTopicText(item?.topic);
+              if (!tp) continue;
+              const canonKey = normalizePinnedTopicKey(tp);
+              if (_topicPinSettledSeq.has(canonKey) || pinnedTopicsLocal.has(canonKey)) continue;
+              applySingleTopicPinToServerList(extractPinnedTopicKeys(item), tp, true);
+            }
+          }
+          syncPinnedTopicsFallbackFromState();
+          if (typeof invalidateCollieThreadsMenu === "function") invalidateCollieThreadsMenu();
+          if (typeof renderCollieThreadsMenu === "function") renderCollieThreadsMenu();
+        }
+      } finally {
+        _pinnedTopicsMigrating = false;
+        _pinnedTopicsMigrationPromise = null;
+      }
+    })();
+    _pinnedTopicsMigrationPromise = p;
+    return p;
+  }
+  function reconcileNotebookPinnedTopics(rawList) {
+    if (!Array.isArray(rawList) || _pinnedTopicsMigrating) return;
+    if (rawList.length > 0) {
+      serverHasPinnedTopics = true;
+      markPinnedTopicsMigrated();
+      sup.pinned_topics = rawList.slice();
+      syncPinnedTopicsFallbackFromState();
+      if (typeof invalidateCollieThreadsMenu === "function") invalidateCollieThreadsMenu();
+      if (typeof renderCollieThreadsMenu === "function") renderCollieThreadsMenu();
+      return;
+    }
+    if (isPinnedTopicsMigrated()) {
+      serverHasPinnedTopics = true;
+      sup.pinned_topics = [];
+      syncPinnedTopicsFallbackFromState();
+      if (typeof invalidateCollieThreadsMenu === "function") invalidateCollieThreadsMenu();
+      if (typeof renderCollieThreadsMenu === "function") renderCollieThreadsMenu();
+      return;
+    }
+    const legacy = loadCommittedPinnedTopicsFallback();
+    const toMigrate = resolveLegacyMigratableTopics(legacy, sup);
+    if (toMigrate.length > 0) {
+      migrateLegacyPinnedTopics(toMigrate);
+      return;
+    }
+    serverHasPinnedTopics = true;
+    markPinnedTopicsMigrated();
+    sup.pinned_topics = [];
+    syncPinnedTopicsFallbackFromState();
+    if (typeof invalidateCollieThreadsMenu === "function") invalidateCollieThreadsMenu();
+    if (typeof renderCollieThreadsMenu === "function") renderCollieThreadsMenu();
   }
   function topicCandidatePinKeys(th) {
     const keys = [];
     const push = (v) => {
       if (typeof v !== "string") return;
-      const s = v.trim();
-      if (s && !keys.includes(s)) keys.push(s);
+      const low = v.trim().toLowerCase();
+      if (low && !keys.includes(low)) keys.push(low);
     };
-    const tk = th?.topicKey || normalizePinnedTopicToken(th?.topic || "");
-    if (tk) { push(tk); push("topic:" + tk); }
+    const rawTopic = typeof th?.topic === "string" ? th.topic : "";
+    const lowTopic = normalizePinnedTopicKey(rawTopic);
+    const tokTopic = th?.topicKey || normalizePinnedTopicToken(rawTopic);
+    if (lowTopic) { push(lowTopic); push("topic:" + lowTopic); }
+    if (tokTopic) { push(tokTopic); push("topic:" + tokTopic); }
     const rid = typeof th?.rootId === "string" ? th.rootId.trim() : "";
     if (rid) { push(rid); push("root:" + rid); }
     const pk = typeof th?._pinKey === "string" ? th._pinKey.trim() : "";
@@ -1403,11 +1650,14 @@
     return keys;
   }
   function topicPrimaryPinKey(th) {
-    const tk = th?.topicKey || normalizePinnedTopicToken(th?.topic || "");
+    const rawTopic = typeof th?.topic === "string" ? th.topic : "";
+    const lowTopic = normalizePinnedTopicKey(rawTopic);
+    if (lowTopic) return lowTopic;
+    const tk = th?.topicKey || normalizePinnedTopicToken(rawTopic);
     if (tk) return tk;
     const rid = typeof th?.rootId === "string" ? th.rootId.trim() : "";
-    if (rid) return rid;
-    return typeof th?._pinKey === "string" ? th._pinKey.trim() : "";
+    if (rid) return rid.toLowerCase();
+    return typeof th?._pinKey === "string" ? th._pinKey.trim().toLowerCase() : "";
   }
   function serverPinnedTopicKeySet(list = sup?.pinned_topics) {
     const set = new Set();
@@ -1423,11 +1673,11 @@
     for (const loc of pinnedTopicsLocal.values()) {
       if (cands.some((k) => loc.keys.includes(k))) return !!loc.pinned;
     }
-    if (srvTopic && srvTopic.pinned === true) return true;
     if (serverHasPinnedTopics) {
       const set = srvPinSet || serverPinnedTopicKeySet();
       return cands.some((k) => set.has(k));
     }
+    if (srvTopic && srvTopic.pinned === true) return true;
     const fb = loadPinnedTopicsFallback();
     for (let i = 0; i < fb.length; i++) {
       const ks = extractPinnedTopicKeys(fb[i]);
@@ -2868,9 +3118,46 @@
       opts = { ...opts, skipSpill: true };
     }
     s.hasPending = Array.isArray(s.pending);
-    const hasSrvPinnedTopics = Array.isArray(s.pinned_topics);
-    if (hasSrvPinnedTopics) serverHasPinnedTopics = true;
-    s.entries ||= []; s.workers ||= []; s.pending ||= []; s.pinned = Array.isArray(s.pinned) ? s.pinned : []; s.topics = Array.isArray(s.topics) ? s.topics : []; s.pinned_topics = hasSrvPinnedTopics ? s.pinned_topics : (Array.isArray(sup.pinned_topics) ? sup.pinned_topics : []); s.router ||= { status: "asleep" };
+    const hasOwnPinned = (raw) => !!(raw && typeof raw === "object" && Object.prototype.hasOwnProperty.call(raw, "pinned_topics") && Array.isArray(raw.pinned_topics));
+    const hasSrvPinnedTopics = hasOwnPinned(s);
+    const isHydrating = !!opts?.hydrating;
+    let shouldMigrateLegacyPins = false;
+    let legacyPinsToMigrate = [];
+    if (hasSrvPinnedTopics) {
+      if (s.pinned_topics.length > 0) {
+        serverHasPinnedTopics = true;
+        if (!isHydrating && typeof markPinnedTopicsMigrated === "function") markPinnedTopicsMigrated();
+      } else if (typeof _pinnedTopicsMigrating !== "undefined" && _pinnedTopicsMigrating) {
+        if (hasOwnPinned(sup)) s.pinned_topics = sup.pinned_topics;
+        else delete s.pinned_topics;
+      } else if (typeof isPinnedTopicsMigrated === "function" && !isPinnedTopicsMigrated()) {
+        const legacy = typeof loadCommittedPinnedTopicsFallback === "function" ? loadCommittedPinnedTopicsFallback() : [];
+        if (legacy.length > 0) {
+          if (isHydrating) {
+            delete s.pinned_topics;
+          } else {
+            legacyPinsToMigrate = typeof resolveLegacyMigratableTopics === "function" ? resolveLegacyMigratableTopics(legacy, s) : [];
+            if (legacyPinsToMigrate.length > 0) {
+              shouldMigrateLegacyPins = true;
+              delete s.pinned_topics;
+            } else {
+              serverHasPinnedTopics = true;
+              markPinnedTopicsMigrated();
+            }
+          }
+        } else {
+          serverHasPinnedTopics = true;
+          if (!isHydrating) markPinnedTopicsMigrated();
+        }
+      } else {
+        serverHasPinnedTopics = true;
+      }
+    } else if (hasOwnPinned(sup)) {
+      s.pinned_topics = sup.pinned_topics;
+    } else {
+      delete s.pinned_topics;
+    }
+    s.entries ||= []; s.workers ||= []; s.pending ||= []; s.pinned = Array.isArray(s.pinned) ? s.pinned : []; s.topics = Array.isArray(s.topics) ? s.topics : []; s.router ||= { status: "asleep" };
     s.msg_states = (s.msg_states && typeof s.msg_states === "object" && !Array.isArray(s.msg_states)) ? s.msg_states : {};
     // Migrate legacy kind="later" pending items into pinned.
     if (s.pending.some((p) => p?.kind === "later")) {
@@ -2958,22 +3245,17 @@
       const inSrv = s.pinned.some((p) => p?.id === id);
       if (inSrv === loc.pinned) pinnedLocal.delete(id);
     }
-    if (hasSrvPinnedTopics) {
+    if (hasSrvPinnedTopics && serverHasPinnedTopics && hasOwnPinned(s) && !shouldMigrateLegacyPins && !(typeof _pinnedTopicsMigrating !== "undefined" && _pinnedTopicsMigrating)) {
       const srvTopicPinSet = serverPinnedTopicKeySet(s.pinned_topics);
       for (const [k, loc] of pinnedTopicsLocal) {
+        if (loc.inflight) continue;
         const inSrv = loc.keys.some((ck) => srvTopicPinSet.has(ck));
         if (inSrv === loc.pinned) pinnedTopicsLocal.delete(k);
       }
-      if (!pinnedTopicsLocal.size) {
-        const mirrored = [];
-        for (const item of s.pinned_topics) {
-          const ks = extractPinnedTopicKeys(item);
-          if (!ks.length) continue;
-          if (typeof item === "string") mirrored.push({ key: ks[0], root_id: "", topic: "" });
-          else mirrored.push({ key: ks[0], root_id: String(item.root_id || item.rootId || "").trim(), topic: String(item.topic || "").trim() });
-        }
-        savePinnedTopicsFallback(mirrored);
-      }
+      syncPinnedTopicsFallbackFromState(s.pinned_topics);
+    }
+    if (shouldMigrateLegacyPins && legacyPinsToMigrate.length) {
+      migrateLegacyPinnedTopics(legacyPinsToMigrate);
     }
     reconcileClapLocal(s.entries);
     reconcileDownvoteLocal(s.entries);

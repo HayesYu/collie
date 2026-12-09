@@ -1212,6 +1212,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     ];
     return {
       date: today,
+      pinned_topics: [...pinnedTopics],
       tasks: [
         {
           id: "v1.4-release",
@@ -1590,12 +1591,19 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     }
     if (p === "/api/super/topics/pin") {
       const on = typeof body.pinned === "boolean" ? body.pinned : !!body.on;
-      const key = String(body.topic || body.root_id || body.key || "").trim();
-      const idx = pinnedTopics.indexOf(key);
-      if (on && key && idx < 0) pinnedTopics.push(key);
-      else if (!on && idx >= 0) pinnedTopics.splice(idx, 1);
+      const topic = String(body.topic || "").trim();
+      if (!topic) return json({ error: "topic is required" }, 400);
+      const norm = topic.toLowerCase();
+      if (on) {
+        const idx = pinnedTopics.findIndex((t) => String(t || "").trim().toLowerCase() === norm);
+        if (idx < 0) pinnedTopics.push(topic);
+      } else {
+        for (let i = pinnedTopics.length - 1; i >= 0; i--) {
+          if (String(pinnedTopics[i] || "").trim().toLowerCase() === norm) pinnedTopics.splice(i, 1);
+        }
+      }
       pushAll();
-      return json({ ok: true, pinned: on, pinned_topics: [...pinnedTopics] });
+      return json({ ok: true, topic, pinned: on, pinned_topics: [...pinnedTopics] });
     }
     if (p === "/api/super/earlier") { // earlier history pages, anchor window, after pagination, + legacy `until`
       const idN = (id) => parseInt(String(id || "").replace(/^[a-z]+/i, ""), 10) || 0;

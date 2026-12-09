@@ -475,14 +475,15 @@
         return item;
       });
     }
-    if (Array.isArray(rawSup.pinned_topics)) {
+    if (Object.prototype.hasOwnProperty.call(rawSup, "pinned_topics") && Array.isArray(rawSup.pinned_topics)) {
       const seenTopicPins = new Set();
       const pt = [];
       for (const item of rawSup.pinned_topics.slice(0, 64)) {
-        const raw = typeof item === "string" ? item : (item && typeof item === "object" ? (item.root_id || item.rootId || item.topic || item.key || item.id || "") : "");
+        const raw = typeof item === "string" ? item : (item && typeof item === "object" ? (item.topic || item.root_id || item.rootId || item.key || item.id || "") : "");
         const key = clipChars(String(raw || "").trim(), 80);
-        if (!key || seenTopicPins.has(key)) continue;
-        seenTopicPins.add(key);
+        const norm = key.toLowerCase();
+        if (!key || seenTopicPins.has(norm)) continue;
+        seenTopicPins.add(norm);
         pt.push(key);
       }
       compactSup.pinned_topics = pt;

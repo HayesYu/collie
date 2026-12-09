@@ -15705,6 +15705,28 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   display: flex; flex-direction: column; gap: 5px;
   min-width: 0;
 }
+.np-task-sub {
+  display: flex; flex-direction: column; gap: 4px;
+  min-width: 0; max-width: 100%;
+}
+.np-task-sub + .np-task-sub {
+  margin-top: 3px; padding-top: 5px;
+  border-top: 1px solid var(--line);
+}
+.np-task-sub-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 6px;
+  min-width: 0;
+}
+.np-task-sub-title {
+  min-width: 0; flex: 1 1 auto;
+  font-size: 11px; font-weight: 500; line-height: 1.38; color: var(--fg-2);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.np-task-sub-stat {
+  flex: none;
+  font: 450 10px/1.2 var(--mono); font-variant-numeric: tabular-nums;
+  color: var(--fg-3);
+}
 .np-task-phases {
   list-style: none; margin: 0; padding: 0;
   display: flex; flex-direction: column; gap: 3px;
@@ -16219,6 +16241,8 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   .notepane .np-item-cue { margin-top: 2px; font-size: 10.5px; }
   .notepane .np-item-stat { margin-top: 2px; font-size: 10.5px; }
   .notepane .np-task-detail { margin: 1px 0 7px 0; padding: 2px 2px 2px 21px; gap: 6px; }
+  .notepane .np-task-sub-title { font-size: 12px; line-height: 1.42; }
+  .notepane .np-task-sub-stat { font-size: 10.5px; }
   .notepane .np-task-phases { gap: 4px; }
   .notepane .np-phase { font-size: 12px; line-height: 1.45; }
   .notepane .np-task-foot-btn { font-size: 11.5px; line-height: 1.45; min-block-size: 26px; }

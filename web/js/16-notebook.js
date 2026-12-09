@@ -824,10 +824,14 @@
   async function loadNotebook(force = false) {
     if (notebookFetching && !force) return;
     notebookFetching = true;
+    const pinSeqBefore = _topicPinSeq;
     try {
       const r = await api("/api/super/notebook");
       if (r && typeof r === "object") {
         notebookData = r;
+        if (hasExplicitPinnedTopics(r) && _topicPinSeq === pinSeqBefore && !pinnedTopicsLocal.size && !_pinnedTopicsMigrating) {
+          reconcileNotebookPinnedTopics(r.pinned_topics);
+        }
         if (notesOpen) {
           const remain = notesPane?._slideSettleAt ? (notesPane._slideSettleAt - performance.now()) : 0;
           if (remain > 16 && _lastNotebookRenderKey) {

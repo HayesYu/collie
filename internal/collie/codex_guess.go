@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -243,6 +246,199 @@ func claimTranscript(path, pane string) {
 	claimed.m[path] = pane
 }
 
+type sessionIDCacheKey struct {
+	root string
+	id   string
+}
+
+var codexRolloutIDCache = struct {
+	sync.RWMutex
+	m map[sessionIDCacheKey]string
+}{m: map[sessionIDCacheKey]string{}}
+
+func resetCodexRolloutCache() {
+	codexRolloutIDCache.Lock()
+	codexRolloutIDCache.m = map[sessionIDCacheKey]string{}
+	codexRolloutIDCache.Unlock()
+}
+
+func isASCIIFixedDigits(s string, n int) bool {
+	if len(s) != n {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func sortDirEntriesByName(entries []os.DirEntry) {
+	if len(entries) <= 1 {
+		return
+	}
+	sorted := true
+	for i := 1; i < len(entries); i++ {
+		if entries[i-1].Name() > entries[i].Name() {
+			sorted = false
+			break
+		}
+	}
+	if !sorted {
+		sort.Slice(entries, func(i, j int) bool {
+			return entries[i].Name() < entries[j].Name()
+		})
+	}
+}
+
+// walkCodexRolloutsRecent traverses <root>/sessions/YYYY/MM/DD/rollout-*.jsonl
+// in reverse lexicographical (newest-first) order using per-level ReadDir calls.
+// When since is non-zero, year/month/day directories strictly earlier than
+// (since - 24h) in UTC are skipped without descending into historical trees.
+// Returning false from fn stops the walk immediately.
+func walkCodexRolloutsRecent(root string, since time.Time, fn func(path string, entry os.DirEntry) bool) {
+	if root == "" || fn == nil {
+		return
+	}
+	sessionsRoot := filepath.Join(root, "sessions")
+	if tccPermGuard.isDenied(sessionsRoot) {
+		return
+	}
+	hasFloor := !since.IsZero()
+	var minY, minM, minD string
+	if hasFloor {
+		floor := since.UTC().Add(-24 * time.Hour)
+		minY = fmt.Sprintf("%04d", floor.Year())
+		minM = fmt.Sprintf("%02d", int(floor.Month()))
+		minD = fmt.Sprintf("%02d", floor.Day())
+	}
+
+	years, err := tccPermGuard.readDir(sessionsRoot)
+	if err != nil {
+		return
+	}
+	sortDirEntriesByName(years)
+	for yi := len(years) - 1; yi >= 0; yi-- {
+		ye := years[yi]
+		if !ye.IsDir() && ye.Type()&fs.ModeSymlink == 0 {
+			continue
+		}
+		yName := ye.Name()
+		if hasFloor && isASCIIFixedDigits(yName, 4) && yName < minY {
+			continue
+		}
+		yDir := filepath.Join(sessionsRoot, yName)
+		if tccPermGuard.isDenied(yDir) {
+			continue
+		}
+		months, err := tccPermGuard.readDir(yDir)
+		if err != nil {
+			continue
+		}
+		sortDirEntriesByName(months)
+		for mi := len(months) - 1; mi >= 0; mi-- {
+			me := months[mi]
+			if !me.IsDir() && me.Type()&fs.ModeSymlink == 0 {
+				continue
+			}
+			mName := me.Name()
+			if hasFloor && yName == minY && isASCIIFixedDigits(mName, 2) && mName < minM {
+				continue
+			}
+			mDir := filepath.Join(yDir, mName)
+			if tccPermGuard.isDenied(mDir) {
+				continue
+			}
+			days, err := tccPermGuard.readDir(mDir)
+			if err != nil {
+				continue
+			}
+			sortDirEntriesByName(days)
+			for di := len(days) - 1; di >= 0; di-- {
+				de := days[di]
+				if !de.IsDir() && de.Type()&fs.ModeSymlink == 0 {
+					continue
+				}
+				dName := de.Name()
+				if hasFloor && yName == minY && mName == minM && isASCIIFixedDigits(dName, 2) && dName < minD {
+					continue
+				}
+				dDir := filepath.Join(mDir, dName)
+				if tccPermGuard.isDenied(dDir) {
+					continue
+				}
+				files, err := tccPermGuard.readDir(dDir)
+				if err != nil {
+					continue
+				}
+				sortDirEntriesByName(files)
+				for fi := len(files) - 1; fi >= 0; fi-- {
+					fe := files[fi]
+					if fe.IsDir() {
+						continue
+					}
+					name := fe.Name()
+					if !strings.HasPrefix(name, "rollout-") || !strings.HasSuffix(name, ".jsonl") {
+						continue
+					}
+					if !fn(filepath.Join(dDir, name), fe) {
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+// findCodexRolloutByID resolves an explicit Codex session ID via an in-memory
+// path cache (verified with isFile in O(1)) and falls back to a newest-first
+// YYYY/MM/DD reverse scan that stops immediately on the first match.
+func findCodexRolloutByID(root, id string) string {
+	if root == "" || id == "" || strings.ContainsAny(id, "/*?[\\") {
+		return ""
+	}
+	key := sessionIDCacheKey{root: filepath.Clean(root), id: id}
+	codexRolloutIDCache.RLock()
+	cached := codexRolloutIDCache.m[key]
+	codexRolloutIDCache.RUnlock()
+	if cached != "" {
+		if tccPermGuard.isFile(cached) {
+			return cached
+		}
+		codexRolloutIDCache.Lock()
+		if codexRolloutIDCache.m[key] == cached {
+			delete(codexRolloutIDCache.m, key)
+		}
+		codexRolloutIDCache.Unlock()
+	}
+
+	suffix := id + ".jsonl"
+	minLen := len("rollout-") + len(suffix)
+	var found string
+	walkCodexRolloutsRecent(root, time.Time{}, func(path string, entry os.DirEntry) bool {
+		name := entry.Name()
+		if len(name) >= minLen && strings.HasSuffix(name, suffix) {
+			found = path
+			return false
+		}
+		return true
+	})
+	if found != "" {
+		codexRolloutIDCache.Lock()
+		if len(codexRolloutIDCache.m) >= 4096 {
+			codexRolloutIDCache.m = map[sessionIDCacheKey]string{}
+		}
+		codexRolloutIDCache.m[key] = found
+		codexRolloutIDCache.Unlock()
+	}
+	return found
+}
+
+func isCodexRolloutPath(p string) bool {
+	return strings.HasPrefix(filepath.Base(p), "rollout-")
+}
+
 // canBindCodexTitleSession validates a Codex session ID resolved from a
 // terminal title against the exclusive claimed set, strict birth-time lower
 // bound, cwd, worker identity, and expected prompt before binding it to pane.
@@ -262,10 +458,7 @@ func (s *Server) canBindCodexTitleSession(pane, cwd, id string) (string, bool) {
 	if p == "" {
 		return "", false
 	}
-	claimed.Lock()
-	taken := isPathClaimedByOtherLocked(p, pane)
-	claimed.Unlock()
-	if taken {
+	if isPathClaimedByOther(p, pane) {
 		return "", false
 	}
 	fi, err := tccPermGuard.stat(p)
@@ -306,8 +499,7 @@ func (s *Server) canBindCodexTitleSession(pane, cwd, id string) (string, bool) {
 
 func (s *Server) guessCodex(root, pane, cwd string) string {
 	if sess := s.boundSessionFor("codex", pane); sess != "" {
-		if m, _ := tccPermGuard.glob(filepath.Join(root, "sessions", "*", "*", "*", "rollout-*"+sess+".jsonl")); len(m) > 0 {
-			p := m[len(m)-1]
+		if p := findCodexRolloutByID(root, sess); p != "" {
 			claimTranscript(p, pane)
 			return p
 		}
@@ -323,12 +515,9 @@ func (s *Server) guessCodex(root, pane, cwd string) string {
 	expectedPrompt := s.expectedPromptFor(pane, wantName)
 	excluded := s.collectExcludedSessions("codex", pane)
 
-	claimed.Lock()
-	defer claimed.Unlock()
-	for p, owner := range claimed.m {
-		if owner == pane && strings.HasPrefix(filepath.Base(p), "rollout-") && tccPermGuard.isFile(p) {
-			return p
-		}
+	snap := takeClaimedSnapshot(pane, isCodexRolloutPath)
+	if existing := snap.existingOwnedFile(); existing != "" {
+		return existing
 	}
 	if cwd == "" {
 		return ""
@@ -339,7 +528,6 @@ func (s *Server) guessCodex(root, pane, cwd string) string {
 		modFloor = since.Truncate(time.Second)
 	}
 
-	files, _ := tccPermGuard.glob(filepath.Join(root, "sessions", "*", "*", "*", "rollout-*.jsonl"))
 	type cand struct {
 		path        string
 		born        time.Time
@@ -348,40 +536,43 @@ func (s *Server) guessCodex(root, pane, cwd string) string {
 		promptScore int
 	}
 	var cs []cand
-	for _, f := range files {
-		if isPathClaimedByOtherLocked(f, pane) {
-			continue
+	walkCodexRolloutsRecent(root, modFloor, func(f string, _ os.DirEntry) bool {
+		if snap.isClaimedByOther(f) {
+			return true
+		}
+		if sid := sessionID("path", f); sid != "" && excluded[sid] {
+			return true
 		}
 		fi, err := tccPermGuard.stat(f)
 		if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 || fi.ModTime().Before(modFloor) {
-			continue
+			return true
 		}
 		meta := codexRolloutMetaFull(f, fi)
 		if meta.subagent {
-			continue
+			return true
 		}
 		if meta.id != "" && excluded[meta.id] {
-			continue
+			return true
 		}
 		if !sameDir(meta.cwd, cwd) {
-			continue
+			return true
 		}
 		if known {
 			if bornBeforeStart(meta.born, since) {
-				continue
+				return true
 			}
 		} else if meta.born.Before(cutoff6h) {
-			continue
+			return true
 		}
 		if wantName != "" {
 			if meta.workerName != "" && meta.workerName != wantName {
-				continue
+				return true
 			}
 			if meta.isRouter && wantName != routerName {
-				continue
+				return true
 			}
 			if wantName == routerName && meta.workerName != "" {
-				continue
+				return true
 			}
 		}
 		pm := 0
@@ -389,16 +580,17 @@ func (s *Server) guessCodex(root, pane, cwd string) string {
 			if !meta.hasPrompt {
 				// Wait for the initial user prompt to land before claiming so
 				// concurrent header-only rollouts in the same dir never swap.
-				continue
+				return true
 			}
 			pm = promptMatch(expectedPrompt, meta.firstPrompt)
 			if pm < 0 {
-				continue
+				return true
 			}
 		}
 		exact := wantName != "" && (meta.workerName == wantName || (wantName == routerName && meta.isRouter))
 		cs = append(cs, cand{path: f, born: meta.born, mod: fi.ModTime(), exact: exact, promptScore: pm})
-	}
+		return true
+	})
 	if len(cs) == 0 {
 		return ""
 	}
@@ -421,6 +613,9 @@ func (s *Server) guessCodex(root, pane, cwd string) string {
 		}
 		return cs[i].born.After(cs[j].born)
 	})
-	claimed.m[cs[0].path] = pane
-	return cs[0].path
+	paths := make([]string, len(cs))
+	for i, c := range cs {
+		paths[i] = c.path
+	}
+	return claimBestCandidate(pane, isCodexRolloutPath, paths, snap)
 }

@@ -1256,14 +1256,29 @@ func (sp *Super) readLocalWorkerTranscriptSnap(ctx context.Context, w *Worker) (
 			Value string `json:"value"`
 		}{Kind: "id", Value: w.Session}
 	}
+	ck, kind, sessKind, value := sp.s.transcriptCacheKey(w.Name, w.PaneID, info.Agent)
 	sp.transcriptsMu.Lock()
-	defer sp.transcriptsMu.Unlock()
-	if sp.transcripts == nil {
-		sp.transcripts = map[string]*transcript{}
-	}
-	tr := sp.s.transcriptFor(w.Name, w.PaneID, info.Agent, sp.transcripts)
+	tr := sp.transcripts[ck]
+	sp.transcriptsMu.Unlock()
 	if tr == nil {
-		return base, snap
+		path, format := sp.s.findTranscript(kind, sessKind, value, w.PaneID, deref(info.Agent.Cwd))
+		if path == "" {
+			return base, snap
+		}
+		sp.transcriptsMu.Lock()
+		if sp.transcripts == nil {
+			sp.transcripts = map[string]*transcript{}
+		}
+		if existing := sp.transcripts[ck]; existing != nil {
+			tr = existing
+		} else {
+			tr = newTranscript(path, format)
+			sp.transcripts[ck] = tr
+		}
+		defer sp.transcriptsMu.Unlock()
+	} else {
+		sp.transcriptsMu.Lock()
+		defer sp.transcriptsMu.Unlock()
 	}
 	tr.update()
 	msgs := tr.view()

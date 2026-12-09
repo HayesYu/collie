@@ -45,6 +45,14 @@ const NEW_KEYS = [
   "collie.head.engineForceConfirm",
   "collie.head.engineForceHint",
   "collie.head.engineForceSwitched",
+  "collie.head.engineQueuedTitle",
+  "collie.head.engineQueuedTarget",
+  "collie.head.engineQueuedToast",
+  "collie.head.engineQueuedSub",
+  "collie.head.engineQueueCancel",
+  "collie.head.engineQueueCanceling",
+  "collie.head.engineQueueCanceled",
+  "collie.head.engineQueueCancelFailed",
   "collie.head.engineSwitchFailed",
   "collie.head.engineErrInvalid",
   "collie.head.engineErrNotInstalled",
@@ -54,9 +62,10 @@ const NEW_KEYS = [
 // ─── 1. Frontend API contract (unchanged by the dropdown redesign) ──────
 assert.ok(app.includes('api("/api/super/engines")'), "ensureChpEngines must GET /api/super/engines");
 assert.ok(app.includes('api("/api/super/router/engine", {'), "chpConfirmEngineSwitch must POST /api/super/router/engine");
-assert.ok(app.includes('{ kind, model, effort: "", confirm: true }'), "switch POST must send kind/model/effort and explicit confirm:true");
-assert.ok(app.includes('{ kind, model, effort: "", confirm: true, force: true }'), "forced switch POST must send force:true alongside confirm:true");
-assert.ok(demoApp.includes('data-engine-force="1"') && demoApp.includes('{ kind, model, effort: "", confirm: true, force: true }'), "docs/demo/app.js must stay synced with force-switch flow");
+assert.ok(app.includes('{ kind, model, effort, confirm: true }'), "switch POST must send kind/model/effort and explicit confirm:true");
+assert.ok(app.includes('if (explicitDefault) body.effort_explicit = true;'), "explicit default preview effort must send effort_explicit:true");
+assert.ok(app.includes('if (force) body.force = true;'), "forced switch POST must attach force:true alongside confirm:true");
+assert.ok(demoApp.includes('data-engine-force="1"') && demoApp.includes('{ kind, model, effort, confirm: true }') && demoApp.includes('if (force) body.force = true;'), "docs/demo/app.js must stay synced with effort + force-switch flow");
 assert.strictEqual(demoI18nSrc, i18nSrc, "docs/demo/i18n.js must stay synced with web/i18n.js");
 assert.ok(app.includes(WARN_ZH), "app.js inline default must carry the exact mandated Chinese warning");
 assert.ok(i18nSrc.includes('"collie.head.engineSwitchConfirm": "' + WARN_ZH + '"'), "zh i18n must carry the exact mandated warning wording");
@@ -68,8 +77,11 @@ for (const hook of [
   "data-engine-menu",
   "data-engine-opt",
   "data-preview-model",
+  "data-preview-effort",
   "data-engine-confirm",
   "data-engine-cancel",
+  "data-engine-queue-cancel",
+  "data-engine-queue-force",
 ]) {
   assert.ok(app.includes(hook), "missing dropdown DOM hook " + hook);
 }
@@ -83,9 +95,16 @@ for (const fn of [
   "function chpToggleEngineMenu",
   "function chpEngineMenuKey",
   "async function chpChooseEngine",
+  "function chpAlignEffort",
   "function chpPickPreviewModel",
+  "function chpPickPreviewEffort",
   "function chpCancelEnginePreview",
+  "function chpQueuedSwitch",
+  "function chpQueuedSwitchTarget",
+  "function chpApplyEngineSwitchSuccess",
   "async function chpConfirmEngineSwitch",
+  "async function chpCancelQueuedEngineSwitch",
+  "async function chpForceQueuedEngineSwitch",
 ]) {
   assert.ok(app.includes(fn), "missing engine-switch function: " + fn);
 }
@@ -104,8 +123,8 @@ assert.ok(
   "single-engine/loading fallback must keep the static 引擎 · {engine} label",
 );
 assert.ok(app.includes('class="pop-id-engine chp-engine-static"'), "static branch must carry the chp-engine-static class");
-// Clicking the current engine's row dismisses preview instead of switching.
-assert.match(app, /if \(kind === cur\) \{ chpCancelEnginePreview\(\); return; \}/);
+// Clicking the current engine's row dismisses preview and cancels any queued switch.
+assert.ok(app.includes("if (chpEnginePreview) chpCancelEnginePreview();") && app.includes("if (chpQueuedSwitch(sup.router)) chpCancelQueuedEngineSwitch();"), "clicking current engine must cancel preview and queued switch");
 // Async catalog loads are superseded by newer option/cancel actions.
 assert.ok(app.includes("if (chpEnginePreview !== kind) return;"), "stale preview catalog load must not overwrite newer state");
 // Document-level delegation must scope clicks to the live pop and respect disabled.
@@ -118,6 +137,7 @@ assert.ok(app.includes('e.target.closest("[data-engine-confirm]")') && app.inclu
 assert.ok(app.includes('e.target.closest("[data-engine-cancel]")') && app.includes("!engCancel.disabled"), "cancel delegation must respect disabled state");
 // Focus/scroll preservation across wholesale re-renders covers every new control.
 assert.ok(app.includes('data-preview-model="${chpCssEsc(activeEl.dataset.previewModel)}"'), "focus restore must cover preview model rows");
+assert.ok(app.includes('data-preview-effort="${chpCssEsc(activeEl.dataset.previewEffort)}"'), "focus restore must cover preview effort pills");
 assert.ok(app.includes('activeSel = "[data-engine-menu-toggle]"'), "focus restore must cover the engine trigger");
 assert.ok(app.includes('data-engine-opt="${chpCssEsc(activeEl.dataset.engineOpt)}"'), "focus restore must cover engine option rows");
 assert.ok(app.includes('activeSel = "[data-engine-confirm]"') && app.includes('activeSel = "[data-engine-cancel]"'), "focus restore must cover confirm/cancel");
@@ -189,6 +209,11 @@ for (const sel of [
   ".chp-eng-confirm-err",
   ".chp-eng-confirm-acts",
   ".chp-eng-confirm-primary",
+  ".chp-eng-queued",
+  ".chp-eng-queued-head",
+  ".chp-eng-queued-title",
+  ".chp-eng-queued-target",
+  ".chp-pop .pop-sec-models:has(.chp-eng-queued)",
   ".chp-pop .pop-head.is-long-badge .chp-eng-trigger",
   ".chp-pop .pop-state-badge-txt",
 ]) {
@@ -371,7 +396,10 @@ assert.ok(hx.indexOf("<img src=x") === -1, "raw markup must not survive into the
 // ─── 7. Go route + handler wiring (backend contract unchanged) ───────────
 assert.ok(apiGo.includes('api("GET /api/super/engines", s.superRouterEngines)'), "superapi must register GET /api/super/engines");
 assert.ok(apiGo.includes('api("POST /api/super/router/engine", s.superSwitchRouterEngine)'), "superapi must register POST /api/super/router/engine");
+assert.ok(apiGo.includes('api("POST /api/super/router/engine/cancel", s.superCancelSwitchRouterEngine)'), "superapi must register POST /api/super/router/engine/cancel");
+assert.match(engGo, /EffortExplicit\s+bool\s+\x60json:"effort_explicit,omitempty"\x60/, "switchRouterEngineRequest must expose optional effort_explicit field");
 assert.match(engGo, /Force\s+bool\s+\x60json:"force,omitempty"\x60/, "switchRouterEngineRequest must expose optional force field");
+assert.match(engGo, /Cancel\s+bool\s+\x60json:"cancel,omitempty"\x60/, "switchRouterEngineRequest must expose optional cancel field");
 assert.ok(engGo.includes("func (s *Server) superRouterEngines"), "engine_switch.go must implement superRouterEngines");
 assert.ok(engGo.includes("func (s *Server) superSwitchRouterEngine"), "engine_switch.go must implement superSwitchRouterEngine");
 assert.ok(engGo.includes('var routerEngineWebKinds = []string{"claude", "codex", "antigravity", "cursor"}'), "router engine web kinds must include claude/codex/antigravity/cursor");
@@ -538,6 +566,7 @@ async function runSuite(label, appSrc) {
     visualViewport: { height: 900, offsetTop: 0, addEventListener() {} },
     CSS: { escape: (s) => String(s), supports: () => true },
     HTMLDialogElement: { prototype: {} },
+    HTMLElement: { prototype: { showPopover() {} } },
     Blob, Uint8Array, TextEncoder, atob, AbortController,
     crypto: { randomUUID: () => "force-switch-uuid" },
     performance: { now: () => 0 },
@@ -686,6 +715,294 @@ async function runSuite(label, appSrc) {
 	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("force engine switch VM test failed: %v\n%s", err, string(out))
+	}
+	t.Logf("%s", strings.TrimSpace(string(out)))
+}
+
+// TestWebEngineSwitchBusyQueueVM exercises the busy-queue UX in both web/app.js
+// and docs/demo/app.js: confirming while busy transitions calmly into the
+// queued card (zero red error), reflects queued target in topbar + popover,
+// supports canceling via button or selecting the running engine, supports
+// force-switching directly from the queued card (preserving effort/explicit
+// default), and updates seamlessly when SSE delivers handover -> new engine.
+func TestWebEngineSwitchBusyQueueVM(t *testing.T) {
+	t.Parallel()
+	requireNode(t)
+	script := `
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert/strict");
+
+const webAppSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
+const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
+const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
+
+async function runSuite(label, appSrc) {
+  function makeClassList() {
+    const set = new Set();
+    return {
+      add: (...cs) => cs.forEach((c) => c && set.add(c)),
+      remove: (...cs) => cs.forEach((c) => set.delete(c)),
+      toggle: (c, f) => { const on = f === undefined ? !set.has(c) : !!f; if (on) set.add(c); else set.delete(c); return on; },
+      contains: (c) => set.has(c),
+      toString: () => [...set].join(" "),
+    };
+  }
+  function makeEl(id = "") {
+    const listeners = new Map(), attrs = new Map(), styles = new Map();
+    const el = {
+      id, tagName: "DIV", value: "", textContent: "", innerHTML: "",
+      hidden: false, disabled: false, checked: false, open: false,
+      className: "", title: "",
+      style: {
+        setProperty(k, v) { styles.set(k, String(v)); },
+        getPropertyValue(k) { return styles.get(k) || ""; },
+        removeProperty(k) { styles.delete(k); },
+      },
+      dataset: {}, classList: makeClassList(), children: [], selectedOptions: [], options: [],
+      scrollTop: 0, scrollHeight: 200, clientHeight: 200, scrollWidth: 400, clientWidth: 400,
+      offsetWidth: 400, offsetHeight: 60, offsetParent: {}, isConnected: true,
+      _rect: { top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 },
+      _qs: {}, _qsa: {}, _popoverOpen: false,
+      showPopover() { el._popoverOpen = true; },
+      hidePopover() { el._popoverOpen = false; },
+      matches(sel) { return sel === ":popover-open" ? el._popoverOpen : false; },
+      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+      removeEventListener() {},
+      querySelector(sel) { if (el._qs[sel]) return el._qs[sel]; const c = makeEl(id + ":" + sel); el._qs[sel] = c; return c; },
+      querySelectorAll(sel) { return el._qsa[sel] || []; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? ""; },
+      removeAttribute(k) { attrs.delete(k); },
+      hasAttribute(k) { return attrs.has(k); },
+      closest() { return null; }, contains(node) { return node === el || Object.values(el._qs).includes(node); },
+      append(...nodes) {
+        for (const n of nodes) { if (!n) continue; n.parentNode = el; el.children.push(n); }
+        el.firstElementChild = el.children[0] || null;
+      },
+      appendChild(n) { if (n) { n.parentNode = el; el.children.push(n); el.firstElementChild = el.children[0] || null; } return n; },
+      remove() {
+        if (el.parentNode && Array.isArray(el.parentNode.children)) {
+          const i = el.parentNode.children.indexOf(el);
+          if (i >= 0) el.parentNode.children.splice(i, 1);
+          el.parentNode.firstElementChild = el.parentNode.children[0] || null;
+        }
+      },
+      after() {}, focus() {}, click() {}, scrollIntoView() {},
+      showModal() { el.open = true; }, close() { el.open = false; },
+      getBoundingClientRect() { return el._rect; },
+    };
+    return el;
+  }
+
+  const bySel = new Map();
+  function getEl(sel) {
+    if (!bySel.has(sel)) {
+      const el = makeEl(sel);
+      el.parentElement = makeEl(sel + ":parent");
+      bySel.set(sel, el);
+    }
+    return bySel.get(sel);
+  }
+  for (const [formSel, inputSel] of [["#super-composer", "#super-input"], ["#composer", "#input"], ["#x-composer", "#x-input"], ["#td-composer", "#td-input"]]) {
+    const f = getEl(formSel);
+    f._qs["textarea"] = getEl(inputSel);
+    f._qs[".send"] = formSel === "#td-composer" ? getEl("#td-send") : makeEl(formSel + " .send");
+    f._qs[".files"] = makeEl(formSel + " .files");
+    f._qs[".attach"] = makeEl(formSel + " .attach");
+    f._qs['input[type="file"]'] = makeEl(formSel + " input[type=file]");
+  }
+  getEl("#re-draft")._qs[".re-t"] = makeEl("#re-draft .re-t");
+  getEl("#re-draft")._qs["button"] = makeEl("#re-draft button");
+
+  const docListeners = new Map();
+  const storage = new Map();
+  const doc = {
+    documentElement: makeEl("html"),
+    body: makeEl("body"),
+    hidden: false, activeElement: null, hasFocus: () => true, ariaNotify() {},
+    createElement: (tag) => makeEl(tag),
+    getElementById: (id) => getEl("#" + id),
+    querySelector: (sel) => (sel === "dialog[open]" ? null : getEl(sel)),
+    querySelectorAll: () => [],
+    addEventListener(type, fn) { if (!docListeners.has(type)) docListeners.set(type, []); docListeners.get(type).push(fn); },
+    removeEventListener() {},
+    dispatch(type, ev = {}) {
+      const e = { type, target: makeEl("doc-target"), defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {}, composedPath: () => [], ...ev };
+      for (const fn of [...(docListeners.get(type) || [])]) fn(e);
+      return e;
+    },
+  };
+
+  const enginePosts = [];
+  const cancelPosts = [];
+  let superResp = {
+    router: { alive: true, status: "working", kind: "claude", model: "claude-opus-4-6", effort: "high", pending: false, handover: false, context: 20 },
+    entries: [], pending: [], pinned: [], workers: [],
+  };
+  let curSettings = { router_kind: "claude", router_model: "claude-opus-4-6", router_effort: "high" };
+
+  const ctx = {
+    console, Math, Date, JSON, Set, Map, RegExp, Error, Promise, URL, URLSearchParams, Object, Array, Number, String, Boolean,
+    Intl: { DateTimeFormat: function () { return { resolvedOptions: () => ({ locale: "zh-CN" }) }; } },
+    setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {}, queueMicrotask,
+    requestAnimationFrame: (fn) => { fn(Date.now()); return 1; }, cancelAnimationFrame() {},
+    document: doc,
+    location: { hash: "#/collie", origin: "http://127.0.0.1:7788", href: "http://127.0.0.1:7788/#/collie", pathname: "/", search: "" },
+    history: { state: null, pushState() {}, replaceState() {}, back() {} },
+    navigator: { language: "zh-CN", languages: ["zh-CN"], platform: "MacIntel", clipboard: { writeText: async () => {} } },
+    isSecureContext: true, innerWidth: 1200, innerHeight: 900,
+    visualViewport: { height: 900, offsetTop: 0, addEventListener() {} },
+    CSS: { escape: (s) => String(s), supports: () => true },
+    HTMLDialogElement: { prototype: {} },
+    HTMLElement: { prototype: { showPopover() {} } },
+    Blob, Uint8Array, TextEncoder, atob, AbortController,
+    crypto: { randomUUID: () => "queue-switch-uuid" }, performance: { now: () => 0 },
+    Event: class Event { constructor(t) { this.type = t; } },
+    CustomEvent: class CustomEvent { constructor(t, d) { this.type = t; this.detail = d?.detail; } },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    IntersectionObserver: class { observe() {} disconnect() {} },
+    EventSource: class { addEventListener() {} close() {} },
+    Notification: class { static permission = "default"; static async requestPermission() { return "default"; } },
+    localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => storage.set(k, String(v)), removeItem: (k) => storage.delete(k) },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    getSelection: () => ({ isCollapsed: true, toString: () => "" }),
+    confirm: () => true,
+    addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
+    fetch: async (url, init = {}) => {
+      const u = String(url);
+      const body = init.body ? JSON.parse(init.body) : null;
+      if (u === "/api/super/engines") {
+        return { ok: true, status: 200, json: async () => ({ engines: [{ kind: "claude", label: "Claude", installed: true }, { kind: "codex", label: "Codex", installed: true }], current: curSettings.router_kind }) };
+      }
+      if (u.startsWith("/api/models")) {
+        return { ok: true, status: 200, json: async () => ({ default: "gpt-5.4", models: [{ id: "gpt-5.4", label: "GPT-5.4", efforts: ["low", "medium", "high", "xhigh"] }], efforts: ["low", "medium", "high", "xhigh"] }) };
+      }
+      if (u === "/api/super/settings") {
+        return { ok: true, status: 200, json: async () => ({ settings: curSettings }) };
+      }
+      if (u === "/api/super/router/engine/cancel") {
+        cancelPosts.push(body || {});
+        superResp = { ...superResp, router: { ...superResp.router, pending_switch: null } };
+        return { ok: true, status: 200, json: async () => ({ ok: true, canceled: true, queued: false, current: curSettings.router_kind, settings: curSettings }) };
+      }
+      if (u === "/api/super/router/engine") {
+        enginePosts.push(body);
+        if (body.force) {
+          curSettings = { router_kind: body.kind, router_model: body.model || "", ...(body.effort ? { router_effort: body.effort } : {}) };
+          superResp = { ...superResp, router: { ...superResp.router, kind: body.kind, model: body.model || "", effort: body.effort || "", status: "idle", pending_switch: null } };
+          return { ok: true, status: 202, json: async () => ({ ok: true, switched: true, mode: "restart", kind: body.kind, current: body.kind, settings: curSettings }) };
+        }
+        const ps = { kind: body.kind, label: body.kind === "codex" ? "Codex" : "Claude", model: body.model || "", effort: body.effort || "", effort_explicit: !!body.effort_explicit };
+        superResp = { ...superResp, router: { ...superResp.router, pending_switch: ps } };
+        return { ok: true, status: 202, json: async () => ({ ok: true, queued: true, switched: false, mode: "queued", kind: body.kind, current: curSettings.router_kind, pending_switch: ps, settings: curSettings }) };
+      }
+      if (u === "/api/super") return { ok: true, status: 200, json: async () => superResp };
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+  };
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+
+  vm.runInNewContext(i18nSrc, ctx, { filename: "web/i18n.js" });
+  const marker = "  boot();\n})();";
+  const instrumented = appSrc.replace(
+    marker,
+    "  globalThis.__test = { setSup: (s) => { sup = normSup(s); renderCollieHead(); }, setSettings: (s) => { chpSyncSettingsBase(s, sup.router); }, setChpOpen: (v) => { chpOpen = !!v; }, ensureChpEngines, chpChooseEngine, chpPickPreviewEffort, chpConfirmEngineSwitch, chpCancelQueuedEngineSwitch, chpForceQueuedEngineSwitch, renderCollieHead, renderCollieHeadPop, getRouter: () => sup.router };\n})();"
+  );
+  vm.runInNewContext(instrumented, ctx, { filename: label });
+  const T = ctx.__test;
+  const pop = getEl("#collie-head-pop");
+  const toasts = getEl("#toasts");
+
+  T.setSup(superResp);
+  T.setSettings(curSettings);
+  T.setChpOpen(true);
+  await T.ensureChpEngines(true);
+
+  // 1) Busy confirm queues cleanly: zero red error, calm toast, queued card with 2 clean buttons, topbar shows target.
+  await T.chpChooseEngine("codex");
+  T.chpPickPreviewEffort("low");
+  await T.chpConfirmEngineSwitch();
+  assert.equal(enginePosts.length, 1);
+  assert.deepEqual(enginePosts[0], { kind: "codex", model: "gpt-5.4", effort: "low", confirm: true });
+  assert.ok(pop.innerHTML.includes("chp-eng-queued"), label + ": queued card renders");
+  assert.ok(!pop.innerHTML.includes("chp-eng-confirm-err"), label + ": no red error text when queued");
+  assert.ok(pop.innerHTML.includes("data-engine-queue-cancel") && pop.innerHTML.includes("取消排队"), label + ": cancel queue button rendered");
+  assert.ok(pop.innerHTML.includes("data-engine-queue-force") && pop.innerHTML.includes("不等了，强制切换"), label + ": force switch button rendered");
+  assert.ok(pop.innerHTML.includes("Codex · GPT-5.4 · 低"), label + ": queued card shows target engine + model + effort");
+  assert.ok(getEl("#collie-head-model").textContent.includes("本轮后切至 Codex · GPT-5.4 · 低"), label + ": topbar indicates queued switch target");
+  const qToast = toasts.children[toasts.children.length - 1];
+  assert.ok(qToast && qToast.dataset.msg.includes("已排队，本轮结束后自动切换到 Codex · GPT-5.4 · 低"), label + ": calm queued toast shown");
+  assert.equal(qToast.classList.contains("attn"), false, label + ": queued toast must not use attn/error tone");
+
+  // 2) Clicking cancel button via DOM delegation calls /api/super/router/engine/cancel and clears UI.
+  const cancelBtn = makeEl("q-cancel");
+  cancelBtn.dataset = { engineQueueCancel: "" };
+  cancelBtn.disabled = false;
+  cancelBtn.closest = (sel) => (sel === "[data-engine-queue-cancel]" ? cancelBtn : sel === "#collie-head-pop" ? pop : null);
+  pop._qs["__qc"] = cancelBtn;
+  doc.dispatch("click", { target: cancelBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(cancelPosts.length, 1, label + ": cancel button POSTs /api/super/router/engine/cancel");
+  assert.ok(!pop.innerHTML.includes("chp-eng-queued"), label + ": queued card disappears after cancel");
+  assert.ok(!getEl("#collie-head-model").textContent.includes("本轮后切至"), label + ": topbar restores normal model text after cancel");
+
+  // 3) Re-queue with explicit default (effort_explicit: true), then click [data-engine-queue-force].
+  await T.chpChooseEngine("codex");
+  T.chpPickPreviewEffort("");
+  await T.chpConfirmEngineSwitch();
+  assert.ok(pop.innerHTML.includes("chp-eng-queued"));
+  enginePosts.length = 0;
+  const forceBtn = makeEl("q-force");
+  forceBtn.dataset = { engineQueueForce: "" };
+  forceBtn.disabled = false;
+  forceBtn.closest = (sel) => (sel === "[data-engine-queue-force]" ? forceBtn : sel === "#collie-head-pop" ? pop : null);
+  pop._qs["__qf"] = forceBtn;
+  doc.dispatch("click", { target: forceBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(enginePosts.length, 1, label + ": force button submits force switch POST");
+  assert.deepEqual(enginePosts[0], { kind: "codex", model: "gpt-5.4", effort: "", effort_explicit: true, confirm: true, force: true }, label + ": force from queued card preserves effort_explicit");
+  assert.ok(!pop.innerHTML.includes("chp-eng-queued"), label + ": queued card clears after force switch");
+  assert.equal(T.getRouter().kind, "codex");
+
+  // 4) SSE transition from queued -> handover -> completed new engine updates topbar and popover automatically.
+  curSettings = { router_kind: "claude", router_model: "claude-opus-4-6", router_effort: "high" };
+  superResp = { router: { alive: true, status: "working", kind: "claude", model: "claude-opus-4-6", effort: "high", pending_switch: { kind: "codex", label: "Codex", model: "gpt-5.4", effort: "low" }, context: 20 }, entries: [], pending: [], pinned: [], workers: [] };
+  T.setSup(superResp);
+  T.setSettings(curSettings);
+  T.renderCollieHead();
+  assert.ok(pop.innerHTML.includes("chp-eng-queued"), label + ": SSE pending_switch surfaces queued card on other clients");
+  assert.ok(getEl("#collie-head-model").textContent.includes("本轮后切至 Codex · GPT-5.4 · 低"));
+
+  // Turn ends -> handover starts
+  T.setSup({ ...superResp, router: { alive: true, status: "working", kind: "claude", model: "claude-opus-4-6", handover: true, pending_switch: null, context: 20 } });
+  assert.ok(!pop.innerHTML.includes("chp-eng-queued"), label + ": handover clears queued card");
+
+  // New engine comes online
+  curSettings = { router_kind: "codex", router_model: "gpt-5.4", router_effort: "low" };
+  T.setSup({ ...superResp, router: { alive: true, status: "idle", kind: "codex", model: "gpt-5.4", effort: "low", handover: false, pending_switch: null, context: 5 } });
+  T.setSettings(curSettings);
+  T.renderCollieHead();
+  assert.equal(getEl("#collie-head-effort").textContent, "· 低", label + ": completed auto-switch updates topbar effort");
+}
+
+(async () => {
+  await runSuite("web/app.js", webAppSrc);
+  await runSuite("docs/demo/app.js", demoAppSrc);
+  console.log("engine switch busy-queue VM ok (web/app.js + docs/demo/app.js)");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
+	if err != nil {
+		t.Fatalf("engine switch busy-queue VM test failed: %v\n%s", err, string(out))
 	}
 	t.Logf("%s", strings.TrimSpace(string(out)))
 }

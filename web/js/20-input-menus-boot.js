@@ -3524,7 +3524,7 @@
         hydratedFromCache = true;
         userScrolledSinceCacheHydrate = false;
         collieUserGestureSinceHydrate = false;
-        sup = normSup(snap.sup, { skipSpill: true });
+        sup = normSup(snap.sup, { skipSpill: true, hydrating: true });
         if (snap.state) setLocalState(snap.state);
         cachedUnreadFirstId = computeUnreadInfo(sup.entries, readCursorId).firstUnreadId || "";
         syncCollieNotifyWatermark(sup.entries, false);

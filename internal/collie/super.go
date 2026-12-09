@@ -254,6 +254,8 @@ func (sp *Super) isWorkerSpawningLocked(w *Worker) bool {
 type dreamHandover struct {
 	handover                  *handover                // set while the router writes its memory before a fresh session
 	pendingHandoverRetryAfter time.Time                // backoff gate before retrying auto-handover for pending router config
+	pendingEngineSwitch       *pendingEngineSwitch     // queued cross-engine switch waiting for active router turn to finish
+	pendingEngineSwitchSeq    uint64                   // monotonic sequence for queued cross-engine switch instances
 	dream                     *dreamRun                // set while Collie sleeps and a dream session tidies its memory
 	activeDreamPending        bool                     // persisted active_dream marker waiting for restart cleanup
 	dreamRetryAfter           time.Time                // backoff gate before retrying a deferred nightly dream
@@ -278,23 +280,31 @@ type dreamHandover struct {
 // /say deduplication, approval tokens, entry cache, away notification outbox,
 // and browser presence. Guarded by Super.mu.
 type deliveryQueue struct {
-	routerDelivering       map[string]bool         // trigger IDs currently mid-flight in deliverWithLive for router
-	routerPendingAck       []pendingRouterDelivery // post-delivery consumption verification queue for the router
-	routerAckSeq           uint64                  // monotonic id generator for pendingRouterDelivery entries
-	routerAckDelay         time.Duration           // optional test override for router post-delivery ack delay
-	routerDebounceDisabled bool                    // optional test override to bypass router delivery debounce
-	webTypingUntil         time.Time               // deadline until which Web UI reports active typing/upload
-	routerWakeCh           chan struct{}           // non-blocking wake signal for Run() on immediate/debounce-due delivery
-	routerDebounceTimer    *time.Timer             // one-shot wake timer aligned to the next router debounce deadline
-	routerDebounceDueAt    time.Time               // scheduled fire time of routerDebounceTimer
-	entryCache             map[string]*Entry       // older later/pending entries resolved from SQLite
-	sayDedup               map[string]sayReceipt   // client_msg_id → recent /api/super/say receipt
-	approvalTokens         map[string]*approvalToken
-	approvalLoaded         bool
-	notifyBuf              []notice
-	notifyAt               time.Time
-	seenAt                 time.Time // when a page of Collie was last open in front of you
-	seenURL                string    // where that page was, for the link in a notification
+	routerDelivering             map[string]bool         // trigger IDs currently mid-flight in deliverWithLive for router
+	routerPendingAck             []pendingRouterDelivery // post-delivery consumption verification queue for the router
+	routerAckSeq                 uint64                  // monotonic id generator for pendingRouterDelivery entries
+	routerAckDelay               time.Duration           // optional test override for router post-delivery ack delay
+	routerDebounceDisabled       bool                    // optional test override to bypass router delivery debounce
+	deliveryBaselineTimeout      time.Duration           // optional test override for pre-delivery baseline read timeout
+	deliveryPromptTimeout        time.Duration           // optional test override for herdr.Prompt guaranteed timeout budget
+	deliveryBaselineWarnInterval time.Duration           // optional test override for rate-limited baseline timeout warning interval
+	baselineMu                   sync.Mutex              // guards baselineInFlight and baselineWarnAt outside Super.mu
+	baselineInFlight             map[string]bool         // key → whether a pre-delivery baseline read is currently executing
+	baselineWarnAt               map[string]time.Time    // key → last time a baseline timeout warning was emitted
+	webTypingUntil               time.Time               // deadline until which Web UI reports active typing/upload
+	routerWakeCh                 chan struct{}           // non-blocking wake signal for Run() on immediate/debounce-due delivery
+	routerDebounceTimer          *time.Timer             // one-shot wake timer aligned to the next router debounce deadline
+	routerDebounceDueAt          time.Time               // scheduled fire time of routerDebounceTimer
+	lastChatDelete               []string
+	lastChatDeleteUntil          time.Time
+	entryCache                   map[string]*Entry     // older later/pending entries resolved from SQLite
+	sayDedup                     map[string]sayReceipt // client_msg_id → recent /api/super/say receipt
+	approvalTokens               map[string]*approvalToken
+	approvalLoaded               bool
+	notifyBuf                    []notice
+	notifyAt                     time.Time
+	seenAt                       time.Time // when a page of Collie was last open in front of you
+	seenURL                      string    // where that page was, for the link in a notification
 }
 
 // searchSync isolates memory file I/O locks, memory metadata caching, FTS5
@@ -714,6 +724,7 @@ func cloneStateForFlush(st *State) *State {
 	}
 	cp := &State{
 		Seq:             st.Seq,
+		ChatRevision:    st.ChatRevision,
 		Pinned:          slices.Clone(st.Pinned),
 		PendingIDs:      slices.Clone(st.PendingIDs),
 		LastReadEntryID: st.LastReadEntryID,
@@ -1329,6 +1340,14 @@ func (sp *Super) ReplyWithSource(thread, text, reID string, options []string, ch
 // it is persisted on the reply and auto-backbound to the originating untagged
 // message (from --re or the unique active trigger on thread).
 func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, check bool, files []string, src SourceMeta, noCopyOpen bool, topic string, reversible ...bool) (*Entry, string) {
+	return sp.ReplyWithTopicWorker(thread, text, reID, "", options, check, files, src, noCopyOpen, topic, reversible...)
+}
+
+// ReplyWithTopicWorker posts Collie's message like ReplyWithTopic, additionally
+// accepting an optional worker name when --re is omitted. Provenance resolves
+// strictly in priority order: explicit --re > explicit --worker / single-worker
+// active turn (tracing OriginEntry first, falling back to worker label) > topic.
+func (sp *Super) ReplyWithTopicWorker(thread, text, reID, worker string, options []string, check bool, files []string, src SourceMeta, noCopyOpen bool, topic string, reversible ...bool) (*Entry, string) {
 	isReversible := len(reversible) > 0 && reversible[0]
 	text = strings.TrimSpace(text)
 	if thread == "" {
@@ -1345,8 +1364,26 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 	now := time.Now()
 	limit := sp.st.Settings.ReplyChars
 	re, effReID, reWarn := sp.resolveReplyQuoteLocked(reID, tp)
-	if re == nil && strings.TrimSpace(reID) == "" && sm.URL == "" && normalizeThreadID(thread) == mainThread {
-		re = sp.autoExternalSourceQuoteLocked(now, tp)
+	var workerWarn, resolvedWorker string
+	if re == nil && strings.TrimSpace(reID) == "" {
+		if wn := strings.TrimSpace(worker); wn != "" {
+			re, workerWarn = sp.workerProvenanceQuoteLocked(wn, tp, true)
+			if re != nil {
+				resolvedWorker = wn
+			}
+		} else {
+			if sm.URL == "" && normalizeThreadID(thread) == mainThread {
+				re = sp.autoExternalSourceQuoteLocked(now, tp)
+			}
+			if re == nil {
+				if wn := sp.singleTurnWorkerLocked(thread, tp); wn != "" {
+					re, _ = sp.workerProvenanceQuoteLocked(wn, tp, false)
+					if re != nil {
+						resolvedWorker = wn
+					}
+				}
+			}
+		}
 	}
 	originChain := sp.originEntryChainLocked(re, effReID)
 	reFromFeishu := false
@@ -1366,6 +1403,9 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 	externalOrigin := sp.isExternalReplyOriginLocked(thread, tp, re, effReID, originChain, sm, reFromFeishu, now)
 	peerRef, suppressMention := sp.peerReplyMetaLocked(effReID, re)
 	e := sp.addEntryReplyWithOriginLocked("collie", thread, text, peerRef, "", re, opts, check, externalOrigin, fs...)
+	if re == nil && reID == "" && thread == mainThread {
+		e.TurnOrigin = sp.captureDeliveredReplyOriginLocked(thread, tp)
+	}
 	sp.routerErr = nil
 	sp.routerRetries = 0
 	sp.routerSilentAck = nil
@@ -1444,11 +1484,27 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 			if trig := sp.findTriggerLocked(tid); trig != nil {
 				if ttp := cleanTopic(trig.Topic); ttp != "" {
 					effectiveTopic = ttp
+					if trig.Source == "timer" && cleanTopic(e.Topic) == "" {
+						e.Topic = ttp
+					}
+				}
+			}
+		}
+	}
+	if effectiveTopic == "" && strings.TrimSpace(reID) == "" && strings.TrimSpace(effReID) == "" {
+		if trig := sp.uniquePureTimerTurnTriggerLocked(); trig != nil && trig.Source == "timer" {
+			if ttp := cleanTopic(trig.Topic); ttp != "" {
+				effectiveTopic = ttp
+				if cleanTopic(e.Topic) == "" {
+					e.Topic = ttp
 				}
 			}
 		}
 	}
 	effectiveWorkerLabel := sp.effectiveEntryWorkerLabelLocked(e)
+	if effectiveWorkerLabel == "" && resolvedWorker != "" {
+		effectiveWorkerLabel = sp.readableWorkerLabelLocked(resolvedWorker)
+	}
 	if effectiveWorkerLabel == "" {
 		if tid := strings.TrimPrefix(strings.TrimSpace(effReID), "#"); tid != "" {
 			if trig := sp.findTriggerLocked(tid); trig != nil && trig.Source == "worker" {
@@ -1504,9 +1560,10 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 	if strings.TrimSpace(eCopy.feishuWorkerLabel) == "" && effectiveWorkerLabel != "" {
 		eCopy.feishuWorkerLabel = effectiveWorkerLabel
 	}
+	wroteTopic := tp != "" || cleanTopic(e.Topic) != ""
 	dir := sp.dir
 	sp.mu.Unlock()
-	if tp != "" && dir != "" {
+	if wroteTopic && dir != "" {
 		sp.writeMessages()
 	}
 	if instant && sp.integrations != nil {
@@ -1537,6 +1594,8 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 	var warn string
 	if reWarn != "" {
 		warn = reWarn
+	} else if workerWarn != "" {
+		warn = workerWarn
 	} else if strings.TrimSpace(reID) != "" && re == nil {
 		warn = "--re " + reID + " is not an event or message I know; the reply went out without it"
 	}

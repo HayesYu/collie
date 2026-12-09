@@ -2817,6 +2817,14 @@
     return changed;
   }
   function normSup(s, opts = null) {
+    // A cache can outlive a restored Hub database. Only discard out-of-order
+    // revisions after the first live snapshot has established the baseline.
+    const revision = s.chat_revision || 0, previous = sup.chat_revision || 0;
+    if (liveSuperSynced && revision < previous) return sup;
+    if (!opts?.hydrating && (liveSuperSynced || hydratedFromCache) && revision !== previous) {
+      reconcileChatDeletion(s);
+      opts = { ...opts, skipSpill: true };
+    }
     s.hasPending = Array.isArray(s.pending);
     s.entries ||= []; s.workers ||= []; s.pending ||= []; s.pinned = Array.isArray(s.pinned) ? s.pinned : []; s.topics = Array.isArray(s.topics) ? s.topics : []; s.router ||= { status: "asleep" };
     s.msg_states = (s.msg_states && typeof s.msg_states === "object" && !Array.isArray(s.msg_states)) ? s.msg_states : {};

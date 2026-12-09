@@ -30,14 +30,18 @@ const (
 	memStaleTTL          = 60 * time.Second
 	memRemoteTimeout     = 2 * time.Second
 	memAlertCooldown     = 15 * time.Minute
+	memWarnAlertCooldown = 2 * time.Hour
 	memRSSNormalInterval = 30 * time.Second
 	memConfirmSamples    = 2
 	memWarnIdleLimit     = 2 * time.Minute
 	memCritIdleLimit     = 30 * time.Second
 	memWarnFloorLarge    = 4 * herdrGiB
 	memWarnFloorSmall    = 2 * herdrGiB
+	memWarnFloorDesktop  = 1536 * herdrMiB
+	memWarnDesktopMax    = 16 * herdrGiB
 	memWarnSmallHostMax  = 32 * herdrGiB
 	memCritFloor         = 2 * herdrGiB
+	memCritFloorDesktop  = 1 * herdrGiB
 	memWorkerRSSWarnCap  = 48 * herdrGiB
 	memWorkerRSSHardCap  = 64 * herdrGiB
 	memHysteresisMinGap  = 512 * herdrMiB
@@ -118,6 +122,7 @@ type machineMemState struct {
 	pendingStreak             int
 	transitionSeq             uint64
 	lastWarnAlert, lastCritAt time.Time
+	lastWarnAlertSeq          uint64
 	lastRSSWarn               map[string]time.Time
 	rssHardStreak             map[string]int
 	rssCursor                 int
@@ -132,6 +137,7 @@ type memGuardState struct {
 	mu                                              sync.Mutex
 	machines                                        map[string]*machineMemState
 	cacheTTL, staleTTL, alertCooldown, rssNormalInt time.Duration // optional test overrides
+	warnAlertCooldown                               time.Duration // optional test override
 	readHostFn                                      func() (HostMemorySample, bool)
 	readTreeRSSFn                                   func([]int) map[int]uint64
 	getenvFn                                        func(string) string
@@ -269,7 +275,7 @@ func parseDarwinVMStat(raw string, memTotal uint64) (HostMemorySample, bool) {
 		return HostMemorySample{}, false
 	}
 	pageSize := uint64(4096)
-	var freeP, inactiveP, specP uint64
+	var freeP, inactiveP, specP, purgeableP uint64
 	found := false
 	for _, line := range strings.Split(raw, "\n") {
 		if idx := strings.Index(line, "page size of "); idx >= 0 {
@@ -295,12 +301,24 @@ func parseDarwinVMStat(raw string, memTotal uint64) (HostMemorySample, bool) {
 			inactiveP, found = n, true
 		case "Pages speculative":
 			specP, found = n, true
+		case "Pages purgeable":
+			purgeableP, found = n, true
 		}
 	}
 	if !found {
 		return HostMemorySample{}, false
 	}
-	return HostMemorySample{TotalBytes: memTotal, AvailableBytes: min((freeP+inactiveP+specP)*pageSize, memTotal)}, true
+	// Include instantly reclaimable purgeable pages on macOS while clamping to
+	// physical RAM in an overflow-safe way.
+	var availBytes uint64
+	for _, pages := range []uint64{freeP, inactiveP, specP, purgeableP} {
+		if pages > memTotal/pageSize || pages*pageSize >= memTotal-availBytes {
+			availBytes = memTotal
+			break
+		}
+		availBytes += pages * pageSize
+	}
+	return HostMemorySample{TotalBytes: memTotal, AvailableBytes: availBytes}, true
 }
 
 func readCgroupV2BudgetForRelPath(cgroupRoot, rel string) (limitBytes, currentBytes, availBytes uint64, ok bool) {
@@ -683,14 +701,26 @@ func calcMemThresholds(totalBytes uint64, warnPctEnv string) (memThresholds, boo
 	if totalBytes == 0 {
 		return memThresholds{}, false
 	}
+	isDesktop := totalBytes <= memWarnDesktopMax
 	warnPct := 15.0
+	warnExitDelta := 4.0
+	if isDesktop {
+		// Small desktop/laptop hosts (<=16 GiB) routinely sit around 12-19%
+		// available RAM under browser + IM workloads; relax Warning hysteresis
+		// to avoid chronic false positives while preserving reliable Critical
+		// OOM protection.
+		warnPct = 10.0
+		warnExitDelta = 3.0
+	}
 	if s := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(warnPctEnv), "%")); s != "" {
 		if v, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 && v <= 95 {
 			warnPct = v
 		}
 	}
 	warnFloor := memWarnFloorLarge
-	if totalBytes < memWarnSmallHostMax {
+	if isDesktop {
+		warnFloor = memWarnFloorDesktop
+	} else if totalBytes < memWarnSmallHostMax {
 		warnFloor = memWarnFloorSmall
 	}
 	warnFloor = min(warnFloor, totalBytes/3)
@@ -701,23 +731,28 @@ func calcMemThresholds(totalBytes uint64, warnPctEnv string) (memThresholds, boo
 		critPct = warnPct * 0.6
 	}
 	// Guarantee a non-empty Warning band between Critical and Warning even on
-	// 6–13.3 GiB hosts while preserving the 2 GiB Critical floor on >= 16 GiB.
+	// small hosts while preserving the 2 GiB Critical floor on > 16 GiB hosts.
 	minBand := min(400*herdrMiB, max(uint64(2), warnEnter/4))
 	critCap := warnEnter - minBand
-	critFloor := min(memCritFloor, critCap)
+	baseCritFloor := uint64(memCritFloor)
+	if isDesktop {
+		baseCritFloor = memCritFloorDesktop
+	}
+	critFloor := min(baseCritFloor, critCap)
 	critEnter := min(max(pctBytes(totalBytes, critPct), critFloor), critCap)
 	if critEnter == 0 {
 		critEnter = max(uint64(1), warnEnter/2)
 	}
 
 	critGap := min(memHysteresisMinGap, max(uint64(1), (warnEnter-critEnter)/2))
-	critExit := max(pctBytes(totalBytes, 12.0), critEnter+critGap)
+	critExitPct := min(12.0, critPct*1.5)
+	critExit := max(pctBytes(totalBytes, critExitPct), critEnter+critGap)
 	if critExit > warnEnter {
 		critExit = warnEnter
 	}
 
 	warnGap := min(memHysteresisMinGap, max(uint64(1), (totalBytes-warnEnter)/4))
-	warnExit := max(pctBytes(totalBytes, min(warnPct+4.0, 98.0)), warnEnter+warnGap)
+	warnExit := max(pctBytes(totalBytes, min(warnPct+warnExitDelta, 98.0)), warnEnter+warnGap)
 	if warnExit >= totalBytes {
 		warnExit = warnEnter + max(uint64(1), (totalBytes-warnEnter)/2)
 	}
@@ -1002,6 +1037,7 @@ func (sp *Super) evaluateMachineMemory(ctx context.Context, machineID, machineNa
 	sample, ok := sp.fetchHostSample(ctx, machineID, sp.memGuard.readHost)
 	staleTTL := gcDur(sp.memGuard.staleTTL, memStaleTTL)
 	alertCD := gcDur(sp.memGuard.alertCooldown, memAlertCooldown)
+	warnAlertCD := gcDur(sp.memGuard.warnAlertCooldown, memWarnAlertCooldown)
 	rssInterval := gcDur(sp.memGuard.rssNormalInt, memRSSNormalInterval)
 	warnPctEnv := sp.memGuard.getenv(memWarnPctEnv)
 
@@ -1017,16 +1053,12 @@ func (sp *Super) evaluateMachineMemory(ctx context.Context, machineID, machineNa
 	if st.lastRSSCheck.IsZero() {
 		st.lastRSSCheck = now
 	}
-	wantWarnAlert := level == memLevelWarning && (changed || st.lastWarnAlert.IsZero() || now.Sub(st.lastWarnAlert) >= alertCD)
-	if wantWarnAlert {
-		st.lastWarnAlert = now
-	}
 	wantCritAlert := level == memLevelCritical && (changed || st.lastCritAt.IsZero() || now.Sub(st.lastCritAt) >= alertCD)
 	if wantCritAlert {
 		st.lastCritAt = now
 	}
-	// Only wake Router on actual level transitions so sustained pressure does not spam Router every 15m.
-	wantRouterHint := changed && level >= memLevelWarning
+	// Only wake Router on actual level transitions so sustained pressure does not spam Router.
+	wantCritRouterHint := changed && level == memLevelCritical
 	wantRSS := level >= memLevelWarning || now.Sub(st.lastRSSCheck) >= rssInterval
 	if wantRSS {
 		st.lastRSSCheck = now
@@ -1035,16 +1067,33 @@ func (sp *Super) evaluateMachineMemory(ctx context.Context, machineID, machineNa
 
 	if level == memLevelWarning {
 		n := sp.maybeRunEmergencyWorkerGC(ctx, live, answered, machineID, memWarnIdleLimit, "宿主机内存告警，紧急无损休眠", now)
-		if wantWarnAlert {
-			msg := fmt.Sprintf("内存告警（%s）：可用 %s / %s（%.1f%%），已触发闲置 ≥2m 的托管 Worker 紧急无损休眠（本轮选中 %d 个）",
-				machineName, formatBytesIEC(sample.AvailableBytes), formatBytesIEC(sample.TotalBytes), memAvailPct(sample), n)
-			hint, hintKey := "", ""
-			if wantRouterHint {
-				hint = fmt.Sprintf("mem-guard warning on %s: available %s / %s (%.1f%%). Emergency lossless hibernation triggered (idle >=2m, selected=%d). Avoid unnecessary parallel spawns on %s and stop finished workers.",
-					machineName, formatBytesIEC(sample.AvailableBytes), formatBytesIEC(sample.TotalBytes), memAvailPct(sample), n, machineName)
-				hintKey = fmt.Sprintf("mem-guard:%s:warning:%d", machineID, transSeq)
+		if n > 0 {
+			// Only notify the main chat when emergency hibernation actually selected
+			// at least one worker, throttled to state transitions or the long 2h
+			// Warning cooldown so sustained Warning pressure never spams chat.
+			sp.memGuard.mu.Lock()
+			st := sp.memGuard.entryLocked(machineID)
+			newTransition := transSeq > st.lastWarnAlertSeq
+			wantWarnAlert := newTransition || st.lastWarnAlert.IsZero() || now.Sub(st.lastWarnAlert) >= warnAlertCD
+			if wantWarnAlert {
+				st.lastWarnAlert = now
+				st.lastWarnAlertSeq = transSeq
 			}
-			sp.emitMemGuardAlert(msg, hint, hintKey, false)
+			sp.memGuard.mu.Unlock()
+			if wantWarnAlert {
+				msg := fmt.Sprintf("内存告警（%s）：可用 %s / %s（%.1f%%），已触发闲置 ≥2m 的托管 Worker 紧急无损休眠（本轮选中 %d 个）",
+					machineName, formatBytesIEC(sample.AvailableBytes), formatBytesIEC(sample.TotalBytes), memAvailPct(sample), n)
+				hint, hintKey := "", ""
+				if newTransition {
+					hint = fmt.Sprintf("mem-guard warning on %s: available %s / %s (%.1f%%). Emergency lossless hibernation triggered (idle >=2m, selected=%d). Avoid unnecessary parallel spawns on %s and stop finished workers.",
+						machineName, formatBytesIEC(sample.AvailableBytes), formatBytesIEC(sample.TotalBytes), memAvailPct(sample), n, machineName)
+					hintKey = fmt.Sprintf("mem-guard:%s:warning:%d", machineID, transSeq)
+				}
+				sp.emitMemGuardAlert(msg, hint, hintKey, false)
+			}
+		} else if changed {
+			log.Printf("mem guard: warning on %s (avail=%s/%s, %.1f%%), 0 workers eligible for emergency hibernation; suppressing chat alert",
+				machineName, formatBytesIEC(sample.AvailableBytes), formatBytesIEC(sample.TotalBytes), memAvailPct(sample))
 		}
 	} else if level == memLevelCritical {
 		sp.maybeRunEmergencyWorkerGC(ctx, live, answered, machineID, memCritIdleLimit, "宿主机内存危急，紧急无损休眠", now)
@@ -1059,7 +1108,7 @@ func (sp *Super) evaluateMachineMemory(ctx context.Context, machineID, machineNa
 		msg := fmt.Sprintf("内存危急（%s）：可用 %s / %s（%.1f%%），已熔断新派 Worker 并触发 ≥30s 紧急无损休眠",
 			machineName, formatBytesIEC(sample.AvailableBytes), formatBytesIEC(sample.TotalBytes), memAvailPct(sample))
 		hint, hintKey := "", ""
-		if wantRouterHint {
+		if wantCritRouterHint {
 			hint = fmt.Sprintf("mem-guard CRITICAL on %s: available %s / %s (%.1f%%). New spawns on %s are circuit-broken and emergency hibernation (idle >=30s) is active.",
 				machineName, formatBytesIEC(sample.AvailableBytes), formatBytesIEC(sample.TotalBytes), memAvailPct(sample), machineName)
 			hintKey = fmt.Sprintf("mem-guard:%s:critical:%d", machineID, transSeq)

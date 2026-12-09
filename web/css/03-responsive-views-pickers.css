@@ -3206,6 +3206,7 @@ html.is-bg .th-pop-dot.is-collie-busy,
 html.is-idle .th-pop-dot.is-collie-busy {
   animation: none;
 }
+.th-pop-dot.is-waiting { background: transparent; box-shadow: inset 0 0 0 1.35px var(--fg-2); opacity: .68; }
 .th-pop-dot.is-idle { background: transparent; box-shadow: inset 0 0 0 1.25px var(--fg-3); opacity: .85; }
 .th-pop-title {
   min-width: 0;
@@ -3226,6 +3227,7 @@ html.is-idle .th-pop-dot.is-collie-busy {
 .th-pop-cue.is-opt { color: var(--attn); }
 .th-pop-cue.is-check { color: var(--fg-3); font-weight: 450; }
 .th-pop-cue.is-unread { color: var(--fg-3); color: color-mix(in oklab, var(--fg-2) 48%, var(--fg-3)); font-weight: 450; }
+.th-pop-cue.is-waiting { color: var(--fg-3); font-weight: 450; font-variant-numeric: tabular-nums; }
 .th-pop-preview {
   display: block;
   min-width: 0;
@@ -3276,6 +3278,7 @@ html.is-idle .th-pop-dot.is-collie-busy {
 @media (forced-colors: active) {
   .th-pop-dot.is-stuck, .th-pop-dot.is-attn, .th-pop-dot.is-collie-busy, .np-dot.is-stuck, .np-dot.is-attn, .th-head-dot, .np-tab-dot { background: Highlight; opacity: 1; box-shadow: none; forced-color-adjust: none; }
   .th-pop-dot.is-unread, .th-head-dot.is-unread-only, .np-tab-dot.is-unread-only { background: CanvasText; opacity: 1; box-shadow: none; forced-color-adjust: none; }
+  .th-pop-dot.is-waiting { background: transparent; border: 1.25px solid CanvasText; box-shadow: none; forced-color-adjust: none; }
   .th-pop-dot.is-idle, .np-dot.is-idle { background: transparent; border: 1.25px solid GrayText; box-shadow: none; forced-color-adjust: none; }
   .np-plan-row.is-ready .np-ring .np-ring-fl,
   .np-item.is-stuck .np-task-ring .np-ring-fl,

@@ -2454,7 +2454,7 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 	pane := firstNonEmpty(a.Pane, pending[0].paneID)
 	kind := normalizeRouterLiveKind(firstNonEmpty(a.Kind, pending[0].kind, effKind))
 	sess := firstNonEmpty(a.Session, pending[0].session)
-	snap := sp.readRouterTranscriptSnap(sp.s, kind, sess, pane, routerDir)
+	snap := sp.readRouterTranscriptSnapBounded(ctx, sp.s, kind, sess, pane, routerDir)
 
 	confirmed := make([]string, len(pending))
 	claimedSeq := map[int]bool{}

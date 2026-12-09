@@ -447,6 +447,7 @@
       queued_router: Number(rawSup.queued_router) || 0,
       paused: !!rawSup.paused,
     };
+    if (rawSup.chat_revision) compactSup.chat_revision = rawSup.chat_revision;
     if (rawSup.last_read_entry_id) compactSup.last_read_entry_id = String(rawSup.last_read_entry_id);
     if (Array.isArray(rawSup.topics) && rawSup.topics.length) {
       compactSup.topics = rawSup.topics.slice(0, 30).filter((t) => t && t.root_id).map((t) => {
@@ -460,8 +461,16 @@
         if (Array.isArray(t.pending_ids) && t.pending_ids.length) item.pending_ids = t.pending_ids.slice(0, 8).map(String);
         if (t.pending_kind) item.pending_kind = String(t.pending_kind);
         if (Array.isArray(t.workers) && t.workers.length) item.workers = t.workers.slice(0, 8).map(String);
+        if (t.has_waiting_timer) item.has_waiting_timer = true;
+        if (t.waiting_timer_next_run) item.waiting_timer_next_run = String(t.waiting_timer_next_run);
         return item;
       });
+    }
+    if (Array.isArray(rawSup.waiting_timers) && rawSup.waiting_timers.length) {
+      compactSup.waiting_timers = rawSup.waiting_timers
+        .slice(0, 30)
+        .filter((wt) => wt && wt.topic && wt.next_run)
+        .map((wt) => ({ topic: clipChars(wt.topic, 64), next_run: String(wt.next_run) }));
     }
     if (typeof rawSup.timers_count === "number" && rawSup.timers_count > 0) compactSup.timers_count = rawSup.timers_count;
     if (rawSup.follow && rawSup.follow.next) {

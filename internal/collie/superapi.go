@@ -31,6 +31,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/later", s.superLater)
 	api("POST /api/super/pin", s.superPin)
 	api("POST /api/chat/read", s.superMarkRead)
+	api("POST /api/chat/delete", s.superDeleteChat)
 	api("POST /api/chat/clap", s.superClap)
 	api("POST /api/chat/downvote", s.superDownvote)
 	api("POST /api/chat/react", s.superReact)
@@ -68,6 +69,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/router/restart", s.superRestartRouter)
 	api("GET /api/super/engines", s.superRouterEngines)
 	api("POST /api/super/router/engine", s.superSwitchRouterEngine)
+	api("POST /api/super/router/engine/cancel", s.superCancelSwitchRouterEngine)
 	api("POST /api/super/router/recover", s.superRecoverRouter)
 	api("GET /api/super/onboarding", s.superOnboarding)
 	api("POST /api/super/onboarding/detect", s.superOnboardingDetect)
@@ -202,6 +204,9 @@ type routerView struct {
 	FallbackActive bool   `json:"fallback_active,omitempty"`
 	PrimaryKind    string `json:"primary_kind,omitempty"`
 	PrimaryModel   string `json:"primary_model,omitempty"`
+	// PendingSwitch is non-nil while a cross-engine switch is queued behind an
+	// active router turn and will automatically hand over once the turn settles.
+	PendingSwitch *PendingEngineSwitchView `json:"pending_switch,omitempty"`
 }
 
 type routerSilentAckState struct {
@@ -213,15 +218,19 @@ type routerSilentAckState struct {
 const routerSilentAckTTL = 15 * time.Second
 
 type superView struct {
-	Router  routerView `json:"router"`
-	Entries []*Entry   `json:"entries"`
-	Earlier bool       `json:"earlier,omitempty"` // older chat than Entries: /api/super/earlier
+	ChatRevision   int        `json:"chat_revision,omitempty"`
+	DeletedEntries []string   `json:"deleted_entries,omitempty"`
+	Router         routerView `json:"router"`
+	Entries        []*Entry   `json:"entries"`
+	Earlier        bool       `json:"earlier,omitempty"` // older chat than Entries: /api/super/earlier
 	// Pending: active Collie --opt and --check messages in chat:main (within 24h).
 	Pending []PendingItem `json:"pending"`
 	// Pinned: messages in chat:main manually pinned by the human (separate from Pending).
 	Pinned []PinnedItem `json:"pinned"`
 	// Topics: compact summaries for recent chat:main topics extending before Entries[0].
 	Topics []SuperTopicView `json:"topics,omitempty"`
+	// WaitingTimers: earliest next_run per topic for active one-shot main-chat timers.
+	WaitingTimers []WaitingTimerView `json:"waiting_timers,omitempty"`
 	// MsgStates maps entry_id -> live lifecycle state (queued | processing | missed)
 	// for unclosed active human chat:main messages. Replied messages are omitted.
 	MsgStates map[string]MsgStateView `json:"msg_states,omitempty"`
@@ -379,6 +388,9 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 		v.Router.PrimaryKind = normalizeRouterWebKind(sp.st.Settings.RouterKind)
 		v.Router.PrimaryModel = sp.st.Settings.RouterModel
 	}
+	if ps := sp.pendingEngineSwitch; ps != nil {
+		v.Router.PendingSwitch = ps.view()
+	}
 	if v.Router.Alive {
 		if run := sp.routerRunLocked(); run != nil {
 			v.Router.Model, v.Router.Effort = run[0], run[1]
@@ -433,6 +445,12 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 		v.Pinned = []PinnedItem{}
 	}
 	v.LastReadEntryID = sp.st.LastReadEntryID
+	v.ChatRevision = sp.st.ChatRevision
+	if now.Before(sp.lastChatDeleteUntil) {
+		v.DeletedEntries = sp.lastChatDelete
+	} else {
+		sp.lastChatDelete = nil
+	}
 	silencedByPane, silencedByName := sp.workerBlockedSilencedSetLocked(now)
 	v.Workers = []*Worker{}
 	for _, w := range sp.st.Workers {
@@ -458,6 +476,7 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 		return v.Workers[i].PaneID < v.Workers[j].PaneID
 	})
 	v.Follow = sp.followLocked()
+	v.WaitingTimers = sp.activeWaitingTimersViewLocked()
 	for _, t := range sp.st.Timers {
 		if t.Enabled {
 			v.TimersCount++
@@ -610,6 +629,7 @@ func (s *Server) superRecoverRouter(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sp.mu.Lock()
+		sp.pendingEngineSwitch = nil
 		respSettings := sp.settingsSnapshotLocked()
 		sp.mu.Unlock()
 		writeJSON(w, http.StatusAccepted, map[string]any{

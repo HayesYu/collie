@@ -826,8 +826,8 @@
           {
             group: "Gemini",
             windows: [
-              { id: "5h", label: "5 小时", remaining_pct: 86, resets_at: later(142) },
-              { id: "weekly", label: "周额度", remaining_pct: 39, resets_at: later(60 * 24 * 5 + 180) },
+              { id: "5h", label: "5 小时", remaining_pct: 86, resets_at: later(142), duration_mins: 300 },
+              { id: "weekly", label: "周额度", remaining_pct: 39, resets_at: later(60 * 24 * 5 + 180), duration_mins: 10080 },
             ],
           },
           {
@@ -851,8 +851,8 @@
           {
             group: "",
             windows: [
-              { id: "5h", label: "5 小时窗口", remaining_pct: 82, resets_at: later(198) },
-              { id: "weekly", label: "周额度", remaining_pct: 64, resets_at: later(60 * 24 * 4 + 320) },
+              { id: "5h", label: "5 小时窗口", remaining_pct: 82, resets_at: later(198), duration_mins: 300 },
+              { id: "weekly", label: "周额度", remaining_pct: 64, resets_at: later(60 * 24 * 4 + 320), duration_mins: 10080 },
             ],
           },
         ],
@@ -922,7 +922,7 @@
                 {
                   group: "",
                   windows: [
-                    { id: "5h", label: "5 小时窗口", remaining_pct: 91, resets_at: later(198) },
+                    { id: "5h", label: "5 小时窗口", remaining_pct: 91, resets_at: later(198), duration_mins: 300 },
                   ],
                 },
               ],

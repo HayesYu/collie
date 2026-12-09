@@ -136,6 +136,7 @@ type QuotaWindow struct {
 	Models       []string `json:"models,omitempty"`
 	RemainingPct int      `json:"remaining_pct"`
 	ResetsAt     *string  `json:"resets_at,omitempty"`
+	DurationMins int      `json:"duration_mins,omitempty"`
 	Enforcing    bool     `json:"enforcing,omitempty"`
 	Over         bool     `json:"over,omitempty"`
 }
@@ -1784,6 +1785,7 @@ func parseAgyUsageOutput(stdout []byte, stderr string, exitCode int, updatedAt s
 					Label:        lbl,
 					RemainingPct: pct,
 					ResetsAt:     normalizeResetISO(b.ResetTime),
+					DurationMins: fixedQuotaWindowMinutes(id),
 				})
 			}
 			if len(wins) == 0 {
@@ -1848,6 +1850,7 @@ func parseAgyUsageTSV(resp string) []QuotaPool {
 			Label:        lbl,
 			RemainingPct: clampPct(int(math.Round(pctFloat))),
 			ResetsAt:     reset,
+			DurationMins: fixedQuotaWindowMinutes(id),
 		})
 	}
 	pools := make([]QuotaPool, 0, len(order))
@@ -1887,6 +1890,17 @@ func normalizeAgyWindow(win, id, name string) (string, string) {
 		return id, orStr(strings.TrimSpace(name), id)
 	default:
 		return "window", orStr(strings.TrimSpace(name), "周期额度")
+	}
+}
+
+func fixedQuotaWindowMinutes(window string) int {
+	switch window {
+	case "5h":
+		return 5 * 60
+	case "weekly":
+		return 7 * 24 * 60
+	default:
+		return 0
 	}
 }
 
@@ -2200,7 +2214,8 @@ func codexWindowsFromRaw(rl *codexRateLimitsRaw) []QuotaWindow {
 		if !ok {
 			return
 		}
-		id, label := codexWindowLabel(rw.durationMins(), fallbackID, fallbackLabel)
+		mins := max(0, rw.durationMins())
+		id, label := codexWindowLabel(mins, fallbackID, fallbackLabel)
 		var resets *string
 		if ts := rw.resetsUnix(); ts > 0 {
 			s := time.Unix(ts, 0).UTC().Format(time.RFC3339)
@@ -2211,6 +2226,7 @@ func codexWindowsFromRaw(rl *codexRateLimitsRaw) []QuotaWindow {
 			Label:        label,
 			RemainingPct: clampPct(100 - int(math.Round(used))),
 			ResetsAt:     resets,
+			DurationMins: mins,
 		})
 	}
 	addWin(rl.Primary, "primary", "主窗口")
@@ -2278,13 +2294,11 @@ func codexWindowLabel(mins int, fallbackID, fallbackLabel string) (string, strin
 }
 
 // readCodexRolloutRateLimits performs a 0ms local read of the newest
-// ~/.codex/sessions/**/rollout-*.jsonl files looking for token_count.rate_limits.
+// ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl files looking for
+// token_count.rate_limits, traversing dates newest-first and stopping as soon
+// as the newest 5 non-empty rollout files have been collected.
 func readCodexRolloutRateLimits(codexHome string) (*codexRateLimitsRaw, time.Time, bool) {
 	if codexHome == "" {
-		return nil, time.Time{}, false
-	}
-	sessionsRoot := filepath.Join(codexHome, "sessions")
-	if tccPermGuard.isDenied(sessionsRoot) {
 		return nil, time.Time{}, false
 	}
 	type cand struct {
@@ -2292,26 +2306,22 @@ func readCodexRolloutRateLimits(codexHome string) (*codexRateLimitsRaw, time.Tim
 		mod  time.Time
 		size int64
 	}
+	const maxCandidates = 5
 	var files []cand
-	_ = tccPermGuard.walkDir(sessionsRoot, func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		name := d.Name()
-		if !strings.HasPrefix(name, "rollout-") || !strings.HasSuffix(name, ".jsonl") {
-			return nil
-		}
-		if fi, e := d.Info(); e == nil && fi.Size() > 0 {
+	walkCodexRolloutsRecent(codexHome, time.Time{}, func(p string, d os.DirEntry) bool {
+		if fi, err := d.Info(); err == nil && fi.Size() > 0 {
 			files = append(files, cand{path: p, mod: fi.ModTime(), size: fi.Size()})
+			if len(files) >= maxCandidates {
+				return false
+			}
 		}
-		return nil
+		return true
 	})
 	if len(files) == 0 {
 		return nil, time.Time{}, false
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].mod.After(files[j].mod) })
-	limit := min(len(files), 5)
-	for _, f := range files[:limit] {
+	for _, f := range files {
 		if rl, ts, ok := parseCodexRolloutFileRateLimits(f.path, f.size, f.mod); ok {
 			return rl, ts, true
 		}
@@ -2467,6 +2477,7 @@ func parseClaudeStatuslineJSON(raw []byte, now time.Time) (AgentQuota, bool) {
 			Label:        "5 小时窗口",
 			RemainingPct: clampPct(100 - int(math.Round(*fh.UsedPercentage))),
 			ResetsAt:     resets,
+			DurationMins: fixedQuotaWindowMinutes("5h"),
 		})
 	}
 	if sd := st.RateLimits.SevenDay; sd != nil && sd.UsedPercentage != nil {
@@ -2480,6 +2491,7 @@ func parseClaudeStatuslineJSON(raw []byte, now time.Time) (AgentQuota, bool) {
 			Label:        "7 天窗口",
 			RemainingPct: clampPct(100 - int(math.Round(*sd.UsedPercentage))),
 			ResetsAt:     resets,
+			DurationMins: fixedQuotaWindowMinutes("weekly"),
 		})
 	}
 	if len(wins) == 0 {
@@ -2596,7 +2608,9 @@ var claudeLimitHitRe = regexp.MustCompile(`(?i)(you'?ve hit your (?:usage |sessi
 
 // scanClaudeRecentRateLimitNote scans the tails of the most recent local Claude
 // session transcripts (within 5h) to detect an explicit rate-limit hit without
-// modifying any files or hitting network endpoints.
+// modifying any files or hitting network endpoints. Project directories are
+// ordered by mtime descending with early stopping so large historical archives
+// never trigger a full directory tree walk.
 func scanClaudeRecentRateLimitNote(configDir string, now time.Time) string {
 	if configDir == "" {
 		return ""
@@ -2606,26 +2620,55 @@ func scanClaudeRecentRateLimitNote(configDir string, now time.Time) string {
 		return ""
 	}
 	cutoff := now.Add(-5 * time.Hour)
+	staleCutoff := now.Add(-48 * time.Hour)
+	deadline := time.Now().Add(claudeFallbackScanBudget)
 	type cand struct {
 		path string
 		mod  time.Time
 		size int64
 	}
+	const (
+		maxRecentFiles = 3
+		maxStaleDirs   = 16
+	)
 	var files []cand
-	_ = tccPermGuard.walkDir(projectsDir, func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
-			return nil
+	staleChecked := 0
+	for _, dir := range claudeProjectSubdirsSorted(projectsDir, time.Time{}) {
+		if time.Now().After(deadline) {
+			break
 		}
-		if fi, e := d.Info(); e == nil && fi.Size() > 0 && fi.ModTime().After(cutoff) {
-			files = append(files, cand{path: p, mod: fi.ModTime(), size: fi.Size()})
+		if !dir.mod.IsZero() && dir.mod.Before(cutoff) {
+			if len(files) >= maxRecentFiles {
+				break
+			}
+			if dir.mod.Before(staleCutoff) {
+				staleChecked++
+				if staleChecked > maxStaleDirs {
+					break
+				}
+			}
 		}
-		return nil
-	})
+		entries, err := tccPermGuard.readDir(dir.path)
+		if err != nil {
+			continue
+		}
+		for i, d := range entries {
+			if i&31 == 31 && time.Now().After(deadline) {
+				break
+			}
+			if d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
+				continue
+			}
+			if fi, e := d.Info(); e == nil && fi.Size() > 0 && fi.ModTime().After(cutoff) {
+				files = append(files, cand{path: filepath.Join(dir.path, d.Name()), mod: fi.ModTime(), size: fi.Size()})
+			}
+		}
+	}
 	if len(files) == 0 {
 		return ""
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].mod.After(files[j].mod) })
-	limit := min(len(files), 3)
+	limit := min(len(files), maxRecentFiles)
 	for _, f := range files[:limit] {
 		if note := extractClaudeLimitFromTranscript(f.path, f.size); note != "" {
 			return note

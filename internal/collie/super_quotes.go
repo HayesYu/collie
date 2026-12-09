@@ -10,6 +10,12 @@ import (
 // quoteLine is a Quote as one line: "你：首页加一个暗色模式…".
 func (q *Quote) line() string {
 	t := strings.Join(strings.Fields(q.Text), " ")
+	if t == "" {
+		return q.Who
+	}
+	if q.Who == "" {
+		return clip(t, 60)
+	}
 	return q.Who + "：" + clip(t, 60)
 }
 
@@ -590,7 +596,13 @@ func (sp *Super) quoteLocked(id string) *Quote {
 		if q := entryQuote(t.Ref, false); q != nil {
 			return q
 		}
-		if e := sp.findEntryLocked(t.Ref); e != nil && e.Role == "collie" && e.Pick != nil && e.Pick.State == "picked" && e.Pick.Text != "" {
+		e := sp.findEntryLocked(t.Ref)
+		// A task may finish after its originating message was deleted. Never
+		// reconstruct that quote from the router's original trigger payload.
+		if e == nil && isValidEntryID(t.Ref) {
+			return nil
+		}
+		if e != nil && e.Role == "collie" && e.Pick != nil && e.Pick.State == "picked" && e.Pick.Text != "" {
 			return &Quote{Entry: e.ID, Who: "你选择了", Text: "「" + e.Pick.Text + "」"}
 		}
 		return &Quote{Who: "你", Text: humanText(t.Text)}
@@ -637,6 +649,111 @@ func (sp *Super) quoteLocked(id string) *Quote {
 		return &Quote{Entry: entryID, Worker: name, Who: name, Text: text}
 	}
 	return nil
+}
+
+// singleTurnWorkerLocked returns the unique worker name driving the Router's
+// active delivered turn on thread when the turn contains only triggers from
+// that single worker (ignoring silent system housekeeping). Mixed turns
+// (human chat, multiple workers, timers, routines, webhooks, peers) or topic
+// conflicts return "" so replies never guess across parallel work.
+func (sp *Super) singleTurnWorkerLocked(thread, replyTopic string) string {
+	if sp == nil || sp.st == nil || len(sp.routerTurnTriggers) == 0 {
+		return ""
+	}
+	wantThread := normalizeThreadID(thread)
+	tp := cleanTopic(replyTopic)
+	var uniqueWorker string
+	for _, tid := range sp.routerTurnTriggers {
+		t := sp.findTriggerLocked(tid)
+		if t == nil || t.Status == "ignored" || t.Source == "router" {
+			continue
+		}
+		if len(t.Targets) > 0 && !contains(t.Targets, routerName) {
+			continue
+		}
+		if t.Source == "system" && !strings.HasPrefix(t.From, "routine:") && t.From != "watchdog" {
+			continue
+		}
+		if normalizeThreadID(t.Thread) != wantThread {
+			return ""
+		}
+		var wName string
+		if t.Source == "worker" {
+			wName = strings.TrimSpace(t.Ref)
+			if wName == "" {
+				wName = strings.TrimSpace(t.From)
+			}
+		} else if t.Source == "system" && t.From == "watchdog" {
+			wName = strings.TrimSpace(t.Ref)
+		} else {
+			return ""
+		}
+		if wName == "" {
+			return ""
+		}
+		if tp != "" {
+			wTopic := cleanTopic(t.Topic)
+			if wTopic == "" {
+				wTopic = sp.workerEventTopicLocked(t.Source, t.From, t.Ref)
+			}
+			if topicsConflict(wTopic, tp) {
+				return ""
+			}
+		}
+		if uniqueWorker == "" {
+			uniqueWorker = wName
+		} else if uniqueWorker != wName {
+			return ""
+		}
+	}
+	return uniqueWorker
+}
+
+// workerProvenanceQuoteLocked builds a provenance Quote for a background
+// worker when --re was omitted: prefer tracing the worker's OriginEntry to its
+// originating chat message; when no origin exists, fall back to a lightweight
+// worker-label quote so UI/multi-end renderers show `topic · <worker label>`
+// without ever inventing a fake link to an unrelated sibling message.
+func (sp *Super) workerProvenanceQuoteLocked(workerName, replyTopic string, explicit bool) (*Quote, string) {
+	name := strings.TrimSpace(workerName)
+	if name == "" || sp == nil || sp.st == nil {
+		return nil, ""
+	}
+	w := sp.st.Workers[name]
+	if w == nil {
+		if explicit {
+			return nil, "--worker " + name + " is not a worker I know; the reply went out without it"
+		}
+		return nil, ""
+	}
+	tp := cleanTopic(replyTopic)
+	if !explicit && tp != "" && topicsConflict(sp.workerTopicLocked(name), tp) {
+		return nil, ""
+	}
+	hq := sp.humanOriginQuoteLocked(name)
+	if hq == nil {
+		if origID := strings.TrimSpace(w.OriginEntry); origID != "" {
+			if orig := sp.findEntryLocked(origID); orig != nil && orig.Role == "collie" {
+				hq = sp.quoteLocked(orig.ID)
+			}
+		}
+	}
+	if hq != nil {
+		if !explicit && tp != "" && hq.Entry != "" {
+			if orig := sp.findEntryLocked(hq.Entry); orig != nil {
+				if topicsConflict(sp.effectiveEntryTopicDisplayLocked(orig), tp) ||
+					(isExternalEntry(orig) && sp.topicConflictsWithExternalEntryLocked(tp, orig)) {
+					return nil, ""
+				}
+			}
+		}
+		return hq, ""
+	}
+	lbl := cleanWorkerLabel(w.Label)
+	if lbl == "" {
+		lbl = w.Name
+	}
+	return &Quote{Worker: w.Name, Who: lbl}, ""
 }
 
 // autoExternalSourceQuoteLocked implements a conservative fallback for unquoted

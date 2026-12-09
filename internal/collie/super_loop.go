@@ -592,7 +592,7 @@ func (sp *Super) tick(parent context.Context) {
 	// Phase 4 (router health + lock-free delivery dispatch):
 	// recover router after herdr restart, reconcile bypass launch flags, detect
 	// stale-working & verify router acks, then deliver trigger batches.
-	routerStale := sp.dispatchTickDeliveries(ctx, live, answered, localOK, &plan, now)
+	routerStale := sp.dispatchTickDeliveries(parent, ctx, live, answered, localOK, &plan, now)
 
 	// Phase 5 (post-delivery router settlement, lifecycle hooks, watchdog & GC):
 	sp.finalizeTickMaintenance(parent, ctx, live, answered, &plan, routerStale, now)
@@ -637,6 +637,9 @@ func (sp *Super) fireDueTimersLocked(now time.Time) {
 			t.advance(now)
 			trig := sp.ingestLocked("timer", t.Thread, t.ID, t.Text, "", t.Target, t.ID)
 			if trig != nil {
+				if tp := cleanTopic(t.Topic); tp != "" {
+					trig.Topic = tp
+				}
 				t.FireCount++
 				run := TimerRun{
 					TriggerID: trig.ID,
@@ -1403,7 +1406,7 @@ func (sp *Super) reconcileStaleWorkingWorker(ctx context.Context, ck tickStaleWo
 // recovers the router after herdr reconnects, reconciles bypass launch flags,
 // checks stale-working/router acks, and delivers queued trigger batches with
 // human chat triggers prioritized ahead of background/remote targets.
-func (sp *Super) dispatchTickDeliveries(ctx context.Context, live map[string]liveAgent, answered map[string]bool, localOK bool, plan *tickPlan, now time.Time) bool {
+func (sp *Super) dispatchTickDeliveries(parent, ctx context.Context, live map[string]liveAgent, answered map[string]bool, localOK bool, plan *tickPlan, now time.Time) bool {
 	if plan.wakeRouterAfterHerdr && !sp.handingOver() && !sp.dreaming() && !sp.isHubUpdating() {
 		sp.ensureRouter(ctx)
 	}
@@ -1442,6 +1445,9 @@ func (sp *Super) dispatchTickDeliveries(ctx context.Context, live map[string]liv
 			continue // events wait for local herdr recovery, ack retry/handoff, fresh session, or hub restart
 		}
 		a, alive := live[target]
+		if target == routerName && sp.hasPendingEngineSwitch() && (!alive || isRouterDeadStatus(a.Status) || a.Status == "idle" || a.Status == "done" || routerStale) {
+			continue // let finalizeTickMaintenance drain the queued engine switch before starting a new turn on the old engine
+		}
 		if !alive {
 			if target == routerName {
 				sp.ensureRouter(ctx)
@@ -1497,9 +1503,9 @@ func (sp *Super) dispatchTickDeliveries(ctx context.Context, live map[string]liv
 			if !routerBusy && sp.maybeRotateIdleColdRouter(ctx, live, routerStale, now) {
 				continue
 			}
-			sp.deliverWithLive(ctx, target, list, &a, routerStale)
+			sp.deliverWithLive(parent, target, list, &a, routerStale)
 		} else {
-			sp.deliverWithLive(ctx, target, list, nil, false)
+			sp.deliverWithLive(parent, target, list, nil, false)
 		}
 	}
 	return routerStale

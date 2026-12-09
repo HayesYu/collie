@@ -1222,6 +1222,46 @@ func TestDetectCLIAuthWallAssistantReplyAndCodeFences(t *testing.T) {
 				"> 1. Google OAuth",
 			}, "\n"),
 		},
+		{
+			name: "fenced code block with Press Esc to cancel before Please sign in to continue",
+			screen: strings.Join([]string{
+				"⏺ Here is the exact terminal sequence captured in the fixture:",
+				"```text",
+				"Press Esc to cancel",
+				"Please sign in to continue",
+				"```",
+				"The worker should keep running normally.",
+			}, "\n"),
+		},
+		{
+			name: "unclosed fenced code block with Press Esc to cancel before Please sign in to continue",
+			screen: strings.Join([]string{
+				"⏺ Streaming fixture snippet:",
+				"```text",
+				"Press Esc to cancel",
+				"Please sign in to continue",
+			}, "\n"),
+		},
+		{
+			name: "fenced code block with quoted TUI footer lines before Please sign in to continue",
+			screen: strings.Join([]string{
+				"Example TUI transcript:",
+				"~~~text",
+				"? for shortcuts",
+				"✻ Thinking… (2s · esc to interrupt)",
+				"esc to cancel        auto · Model",
+				"Please sign in to continue",
+				"~~~",
+			}, "\n"),
+		},
+		{
+			name: "multi-line assistant prose mentioning Press Esc to cancel before Please sign in to continue",
+			screen: strings.Join([]string{
+				"⏺ The prompt footer reads:",
+				"  Press Esc to cancel",
+				"  Please sign in to continue",
+			}, "\n"),
+		},
 	}
 	for _, tc := range negatives {
 		tc := tc
@@ -1297,6 +1337,35 @@ func TestDetectCLIAuthWallAssistantReplyAndCodeFences(t *testing.T) {
 			}, "\n"),
 			wantRule: cliAuthRuleSignInChooser,
 		},
+		{
+			name: "real login wall after closed fence that contained Press Esc to cancel",
+			screen: strings.Join([]string{
+				"```text",
+				"Press Esc to cancel",
+				"```",
+				"Please sign in to continue",
+			}, "\n"),
+			wantRule: cliAuthRuleLoginBanner,
+		},
+		{
+			name: "real standalone login wall with Press Esc to cancel hint below it",
+			screen: strings.Join([]string{
+				"Please sign in to continue",
+				"Press Esc to cancel",
+			}, "\n"),
+			wantRule: cliAuthRuleLoginBanner,
+		},
+		{
+			name: "real login wall after truncated tool output containing unclosed backtick fence",
+			screen: strings.Join([]string{
+				"✓ Command: head -n 5 README.md",
+				"  ```text",
+				"  sample output",
+				"",
+				"Please sign in to continue",
+			}, "\n"),
+			wantRule: cliAuthRuleLoginBanner,
+		},
 	}
 	for _, tc := range positives {
 		tc := tc
@@ -1310,6 +1379,68 @@ func TestDetectCLIAuthWallAssistantReplyAndCodeFences(t *testing.T) {
 				t.Fatalf("detectCLIAuthWall(%q) rule=%q, want %q (reason=%q)", tc.name, wall.Rule, tc.wantRule, wall.Reason)
 			}
 		})
+	}
+}
+
+func TestCLIAuthFencePressEscDoesNotStopHealthyWorker(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	mock := newCLIAuthMockHerdr()
+	mock.panes["ws-fence:p1"] = &workerErrMockPane{
+		name:   "wk-fence-ok",
+		paneID: "ws-fence:p1",
+		wsID:   "ws-fence",
+		kind:   "claude",
+		status: "working",
+		screen: strings.Join([]string{
+			"⏺ Inspecting login prompt fixture:",
+			"```text",
+			"Press Esc to cancel",
+			"Please sign in to continue",
+			"```",
+			"Working on the next step.",
+		}, "\n"),
+	}
+	_, sp := newCLIAuthTestSuper(t, mock, "claude")
+	t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	now := t0
+	sp.nowFn = func() time.Time { return now }
+
+	w := &Worker{
+		Name:        "wk-fence-ok",
+		Kind:        "claude",
+		Thread:      mainThread,
+		PaneID:      "ws-fence:p1",
+		WorkspaceID: "ws-fence",
+		Status:      "working",
+		CreatedAt:   t0.Add(-5 * time.Minute),
+	}
+	sp.mu.Lock()
+	sp.st.Workers[w.Name] = w
+	sp.mu.Unlock()
+
+	live := map[string]liveAgent{
+		"wk-fence-ok": {Name: "wk-fence-ok", Pane: "ws-fence:p1", Kind: "claude", Status: "working"},
+	}
+
+	// Cross the confirmation window across multiple ticks; healthy worker must stay alive.
+	for _, dt := range []time.Duration{0, 3 * time.Second, 10 * time.Second} {
+		now = t0.Add(dt)
+		sp.watchdog(ctx, live, false, false)
+	}
+
+	sp.mu.Lock()
+	status, ended, lastErr, pending := w.Status, w.Ended, w.LastError, len(sp.authWallPending)
+	sp.mu.Unlock()
+	if status != "working" || ended || lastErr != "" || pending != 0 {
+		t.Fatalf("healthy worker falsely stopped on fenced Press Esc + Please sign in: status=%q ended=%v err=%q pending=%d", status, ended, lastErr, pending)
+	}
+	mock.mu.Lock()
+	livePanes := len(mock.panes)
+	mock.mu.Unlock()
+	if livePanes != 1 {
+		t.Fatalf("healthy worker workspace must stay open, livePanes=%d", livePanes)
 	}
 }
 

@@ -197,6 +197,7 @@ var (
 	cliAuthRelayMetaRe    = regexp.MustCompile(`(?i)(?:^\s*(?:[❯›>]\s*)?\[collie\]\s+\d+\s+new\s+event|^\s*report\s+from\s+\S+\s*:|^\s*local\s+collaboration\s+notes\b|^\s*\[approval_token:|^\s*quoted\s+context:|^\s*follow-ups?\s*\(|^\s*ref\s+#t\d+\s*:|\(screen:\s|\(summary:\s*rule=|\(this\s+is\s+the\s+cli\s+(?:login|account),\s*not\s+collie\s+itself\)|do\s+not\s+retry\s+\S+\s+or\s+answer\s+|this\s+is\s+the\s+underlying\s+.+\s+cli\s+\([^)]+\)\s+(?:login|account)\s+on\s+that\s+machine|你已登录\s*Collie，但底层|底层\s+.+\s+CLI（[^）]+）尚未登录)`)
 	cliAuthRouterFootRe   = regexp.MustCompile(`(?i)(?:use\s+\x60[^\x60]*reply\x60\s+only\s+when\s+the\s+human\s+needs\s+a\s+response|only\s+when\s+the\s+human\s+needs\s+a\s+response)`)
 	cliAuthStatusFooterRe = regexp.MustCompile(`(?i)^\s*(?:\?\s*for shortcuts\b|.*%\s+left\b|.*shift\+tab\s+to\s+cycle\b|.*ask\s+codex\s+to\s+do\s+anything\b)`)
+	cliAuthEscFooterRe    = regexp.MustCompile(`(?i)(?:\([^)]*\besc\s+to\s+(?:interrupt|cancel)\b|[·•]\s*esc\s+to\s+(?:interrupt|cancel)\b|^esc\s+to\s+(?:interrupt|cancel)(?:\s{2,}|\s*[·•]|$))`)
 )
 
 func isCodeOrDiffLine(s string) bool {
@@ -271,10 +272,7 @@ func isCLIAuthFooterLine(s string) bool {
 	if t == "" {
 		return false
 	}
-	low := strings.ToLower(t)
-	return cliAuthStatusFooterRe.MatchString(t) ||
-		strings.Contains(low, "esc to interrupt") ||
-		strings.Contains(low, "esc to cancel")
+	return cliAuthStatusFooterRe.MatchString(t) || cliAuthEscFooterRe.MatchString(t)
 }
 
 // parseCodeFenceLine parses a markdown fenced code block delimiter (``` or ~~~).
@@ -533,28 +531,15 @@ func detectCLIAuthWallEx(screen string, opts cliAuthDetectOptions) (cliAuthWall,
 		t := info.trimmed
 		inTail := i >= tailStart
 
-		// Track markdown fenced code blocks (``` / ~~~) before code-line
-		// filtering because isCodeOrDiffLine skips lines starting with '`'.
-		if marker, n, rest, ok := parseCodeFenceLine(t); ok {
-			if fenceMarker == 0 {
-				if !strings.ContainsRune(rest, rune(marker)) {
-					fenceMarker = marker
-					fenceLen = n
-				}
-			} else if marker == fenceMarker && n >= fenceLen && rest == "" {
-				fenceMarker = 0
-				fenceLen = 0
-			}
-			if spanMatcher != nil {
-				spanMatcher.prevHit = false
-			}
-			continue
-		}
+		// While inside an open markdown fenced code block, only a matching
+		// closing fence delimiter (same marker, length >= opening length, no
+		// trailing info text) may exit the fence. Content lines inside the
+		// block (such as "Press Esc to cancel" or quoted TUI footers) must
+		// never terminate the fence early.
 		if fenceMarker != 0 {
-			if relayFlags[i] || isCollieRelayEnvelopeStart(t) || isCLIAuthFooterLine(t) {
+			if marker, n, rest, ok := parseCodeFenceLine(t); ok && marker == fenceMarker && n >= fenceLen && rest == "" {
 				fenceMarker = 0
 				fenceLen = 0
-				inAssistantReply = false
 			}
 			if spanMatcher != nil {
 				spanMatcher.prevHit = false
@@ -574,6 +559,21 @@ func detectCLIAuthWallEx(screen string, opts cliAuthDetectOptions) (cliAuthWall,
 		if info.isTool || isToolOutputLine(t) {
 			if isToolCallHeaderLine(t) {
 				inAssistantReply = false
+			}
+			if spanMatcher != nil {
+				spanMatcher.prevHit = false
+			}
+			continue
+		}
+		// Track opening markdown fenced code blocks (``` / ~~~) before
+		// code-line filtering because isCodeOrDiffLine skips lines starting
+		// with '`'. Running after relay/tool filtering prevents truncated
+		// tool output or relayed triggers from leaving an unclosed fence that
+		// could hide a subsequent real terminal login wall.
+		if marker, n, rest, ok := parseCodeFenceLine(t); ok {
+			if marker == '~' || !strings.ContainsRune(rest, '`') {
+				fenceMarker = marker
+				fenceLen = n
 			}
 			if spanMatcher != nil {
 				spanMatcher.prevHit = false

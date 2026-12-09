@@ -351,7 +351,7 @@ func TestSuperTopicsWaitingTimerCacheAnd24hExemption(t *testing.T) {
 	if sp.topicsCache.builds != 2 {
 		t.Fatalf("adding active one-shot timer must invalidate cache: builds=%d, want 2", sp.topicsCache.builds)
 	}
-	if len(got) != 1 || got[0].Topic != "CI Pipeline" || !got[0].HasWaitingTimer || !got[0].WaitingTimerNextRun.Equal(earlierRun) {
+	if len(got) != 1 || got[0].Topic != "CI Pipeline" || !got[0].HasWaitingTimer || got[0].WaitingTimerNextRun == nil || !got[0].WaitingTimerNextRun.Equal(earlierRun) {
 		t.Fatalf("unexpected off-window waiting topic view: %+v", got)
 	}
 
@@ -365,7 +365,7 @@ func TestSuperTopicsWaitingTimerCacheAnd24hExemption(t *testing.T) {
 	newRun := now.Add(15 * time.Minute)
 	st.Timers[len(st.Timers)-2].NextRun = newRun
 	got3 := sp.superTopicsLocked(now, cutStart, nil, nil)
-	if sp.topicsCache.builds != 3 || len(got3) != 1 || !got3[0].WaitingTimerNextRun.Equal(newRun) {
+	if sp.topicsCache.builds != 3 || len(got3) != 1 || got3[0].WaitingTimerNextRun == nil || !got3[0].WaitingTimerNextRun.Equal(newRun) {
 		t.Fatalf("updating NextRun must invalidate cache: builds=%d got=%+v", sp.topicsCache.builds, got3)
 	}
 
@@ -390,5 +390,87 @@ func TestSuperTopicsWaitingTimerCacheAnd24hExemption(t *testing.T) {
 	got4 := sp.superTopicsLocked(now, cutStart, nil, nil)
 	if sp.topicsCache.builds != 4 || len(got4) != 0 {
 		t.Fatalf("disabling waiting timers must clear >24h topic: builds=%d got=%+v", sp.topicsCache.builds, got4)
+	}
+}
+
+func TestSuperTopicViewJSONOmitsZeroWaitingTimerNextRun(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	wantNextRun := now.Add(30 * time.Minute)
+	st := &State{
+		Threads: map[string]*Thread{},
+		Workers: map[string]*Worker{},
+	}
+	// Completed topic within 24h (before cutStart) without any active timer.
+	st.Entries = append(st.Entries,
+		&Entry{ID: "e1", Role: "user", Thread: mainThread, Topic: "Done Topic", Text: "run check", At: now.Add(-3 * time.Hour)},
+		&Entry{ID: "e2", Role: "collie", Thread: mainThread, Topic: "Done Topic", Text: "all green", At: now.Add(-2 * time.Hour), Re: &Quote{Entry: "e1"}},
+		&Entry{ID: "e3", Role: "user", Thread: mainThread, Topic: "Done Topic", Text: "great", At: now.Add(-90 * time.Minute), Re: &Quote{Entry: "e2"}},
+		// Off-window topic with an active one-shot waiting timer.
+		&Entry{ID: "e4", Role: "user", Thread: mainThread, Topic: "Waiting Topic", Text: "kick off job", At: now.Add(-30 * time.Hour)},
+		&Entry{ID: "e5", Role: "collie", Thread: mainThread, Topic: "Waiting Topic", Text: "watching", At: now.Add(-29 * time.Hour), Re: &Quote{Entry: "e4"}},
+		&Entry{ID: "e6", Role: "user", Thread: mainThread, Topic: "Waiting Topic", Text: "ok", At: now.Add(-28 * time.Hour), Re: &Quote{Entry: "e5"}},
+	)
+	for i := 7; i <= 80; i++ {
+		st.Entries = append(st.Entries, &Entry{
+			ID:     fmt.Sprintf("e%d", i),
+			Role:   "user",
+			Thread: mainThread,
+			Text:   fmt.Sprintf("filler %d", i),
+			At:     now.Add(-time.Duration(85-i) * time.Minute),
+		})
+	}
+	st.Timers = []*Timer{
+		{ID: "m1", Spec: "in 30m", Thread: mainThread, Topic: "Waiting Topic", NextRun: wantNextRun, Enabled: true},
+	}
+
+	sp := &Super{st: st, subs: map[chan struct{}]bool{}, nowFn: func() time.Time { return now }}
+	cutStart := len(st.Entries) - 60
+	got := sp.superTopicsLocked(now, cutStart, nil, nil)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 topics, got %d (%+v)", len(got), got)
+	}
+
+	byTopic := map[string]SuperTopicView{}
+	for _, tv := range got {
+		byTopic[tv.Topic] = tv
+	}
+
+	doneView, ok := byTopic["Done Topic"]
+	if !ok {
+		t.Fatalf("missing Done Topic in %+v", got)
+	}
+	if doneView.HasWaitingTimer || doneView.WaitingTimerNextRun != nil {
+		t.Fatalf("Done Topic must not have waiting timer fields set: %+v", doneView)
+	}
+	doneJSON, err := json.Marshal(doneView)
+	if err != nil {
+		t.Fatalf("marshal Done Topic: %v", err)
+	}
+	if strings.Contains(string(doneJSON), "waiting_timer_next_run") || strings.Contains(string(doneJSON), "has_waiting_timer") || strings.Contains(string(doneJSON), "0001-01-01") {
+		t.Fatalf("completed topic JSON must omit waiting timer fields and zero time, got: %s", doneJSON)
+	}
+
+	waitView, ok := byTopic["Waiting Topic"]
+	if !ok {
+		t.Fatalf("missing Waiting Topic in %+v", got)
+	}
+	if !waitView.HasWaitingTimer || waitView.WaitingTimerNextRun == nil || !waitView.WaitingTimerNextRun.Equal(wantNextRun) {
+		t.Fatalf("Waiting Topic missing expected timer fields: %+v", waitView)
+	}
+	waitJSON, err := json.Marshal(waitView)
+	if err != nil {
+		t.Fatalf("marshal Waiting Topic: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(waitJSON, &decoded); err != nil {
+		t.Fatalf("unmarshal Waiting Topic: %v", err)
+	}
+	if decoded["has_waiting_timer"] != true {
+		t.Fatalf("Waiting Topic JSON has_waiting_timer = %v, want true (%s)", decoded["has_waiting_timer"], waitJSON)
+	}
+	if decoded["waiting_timer_next_run"] != wantNextRun.Format(time.RFC3339) {
+		t.Fatalf("Waiting Topic JSON waiting_timer_next_run = %v, want %s (%s)", decoded["waiting_timer_next_run"], wantNextRun.Format(time.RFC3339), waitJSON)
 	}
 }

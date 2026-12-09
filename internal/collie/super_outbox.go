@@ -431,7 +431,7 @@ func (sp *Super) persistEntryMutationLocked(e *Entry) {
 	if sp == nil || e == nil || e.ID == "" {
 		return
 	}
-	cp := *e
+	cp := *cloneEntry(e)
 	if sp.entryCache != nil {
 		if _, ok := sp.entryCache[e.ID]; ok {
 			sp.entryCache[e.ID] = &cp

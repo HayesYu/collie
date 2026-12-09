@@ -198,17 +198,172 @@ type Approval struct {
 }
 
 var (
-	numberedRe           = regexp.MustCompile(`^\s*([❯›>▸●➜→]\s*)?(\d)[.)]\s+(.{1,220}?)\s*$`)
-	cursorRe             = regexp.MustCompile(`^\s*[❯›>▸●➜→]\s+(.{1,220}?)\s*$`)
-	hintRe               = regexp.MustCompile(`(?i)((enter|esc|tab)\b|↑|↓).*(confirm|cancel|select|navigate|continue|back|skip|close|review|amend|dismiss|submit)`)
-	pressEnterOnlyHintRe = regexp.MustCompile(`(?i)^\s*press\s+enter\s+to\s+(?:continue|proceed|restart|retry)\b`)
-	pressEnterMultiKeyRe = regexp.MustCompile(`(?i)(?:\bconfirm\b|\bselect\b|\bnavigate\b|\bcancel\b|\bnumber\b|\besc\b|\btab\b|↑|↓)`)
-	blockArtOnlyRe       = regexp.MustCompile(`^[\s.*░▒▓█▀▄\x{2580}-\x{259F}╔╗╚╝═║╭╮╰╯┌┐└┘─━│┃]+$`)
-	blockArtGlyphRe      = regexp.MustCompile(`[░▒▓█▀▄\x{2580}-\x{259F}╔╗╚╝]|(?:[.*]\s*){4,}`)
-	idleBelowRe          = regexp.MustCompile(`(?i)^\s*[❯›>]\s*$`)
-	frameRe              = regexp.MustCompile(`^[\s│┃|╭╮╰╯─━═┌┐└┘╌┄┈]*$`)
-	ruleRe               = regexp.MustCompile(`[─━═]{12,}`)
+	numberedRe            = regexp.MustCompile(`^\s*([❯›>▸●➜→]\s*)?(\d)[.)]\s+(.{1,220}?)\s*$`)
+	cursorRe              = regexp.MustCompile(`^\s*[❯›>▸●➜→]\s+(.{1,220}?)\s*$`)
+	hintRe                = regexp.MustCompile(`(?i)((enter|esc|tab)\b|↑|↓).*(confirm|cancel|select|navigate|continue|back|skip|close|review|amend|dismiss|submit)`)
+	pressEnterOnlyHintRe  = regexp.MustCompile(`(?i)^\s*press\s+enter\s+to\s+(?:continue|proceed|restart|retry)\b`)
+	pressEnterMultiKeyRe  = regexp.MustCompile(`(?i)(?:\bconfirm\b|\bselect\b|\bnavigate\b|\bcancel\b|\bnumber\b|\besc\b|\btab\b|↑|↓)`)
+	blockArtOnlyRe        = regexp.MustCompile(`^[\s.*░▒▓█▀▄\x{2580}-\x{259F}╔╗╚╝═║╭╮╰╯┌┐└┘─━│┃]+$`)
+	blockArtGlyphRe       = regexp.MustCompile(`[░▒▓█▀▄\x{2580}-\x{259F}╔╗╚╝]|(?:[.*]\s*){4,}`)
+	idleBelowRe           = regexp.MustCompile(`(?i)^\s*[❯›>]\s*$`)
+	frameRe               = regexp.MustCompile(`^[\s│┃|╭╮╰╯─━═┌┐└┘╌┄┈]*$`)
+	ruleRe                = regexp.MustCompile(`[─━═]{12,}`)
+	titledRuleEdgeRe      = regexp.MustCompile(`^\s*[╭┌├]?[─━═]{1,}\s*(.+?)\s*[─━═]{1,}[╮┐┤]?\s*$`)
+	titledRuleLeftRe      = regexp.MustCompile(`^\s*[╭┌├]?[─━═]{12,}\s+(\S.*)$`)
+	titledRuleRightRe     = regexp.MustCompile(`^\s*([^\s●⏺•○⎿❯›>$#/*\-][^(\[="'{}\n]{0,48}?)\s+[─━═]{12,}[╮┐┤]?\s*$`)
+	approvalTabLineRe     = regexp.MustCompile(`^\s*(?:(?:←\s*)?[☐☒]\s|←\s*✔\s|✔\s+Submit(?:\s|$)|✔\s+.*[☐☒✔]\s)`)
+	approvalToolLeadRe    = regexp.MustCompile(`^\s*[●⏺]\s+(?:[A-Z][A-Za-z0-9 _.-]{0,40}\(|(?:Stop\s+Task|Monitor|Read|Explored|Edited|Wrote|Created|Deleted|Ran|Searched|Listed|Updated|Called|Fetched|Checked|Bash|Task|Agent|Skill|Grep|Glob|Edit|Write|WebFetch|WebSearch|NotebookEdit|TodoWrite|Subagent)\b)`)
+	approvalToolSummaryRe = regexp.MustCompile(`(?i)^\s*(?:[●⏺•]\s+)?(?:Read|Explored|Edited|Wrote|Created|Deleted|Ran|Searched|Listed|Updated|Checked|Fetched)\s+\d+\s+(?:files?|commands?|matches?|patterns?|lines?|tools?|tasks?|searches?)\b`)
+	approvalToolExpandRe  = regexp.MustCompile(`(?i)\(ctrl\+o\s+to\s+expand\)\s*$`)
+	approvalToolResultRe  = regexp.MustCompile(`^\s*⎿`)
 )
+
+type ruleMark struct {
+	idx   int
+	title string
+}
+
+func countRuleChars(s string) int {
+	n := 0
+	for _, r := range s {
+		if r == '─' || r == '━' || r == '═' {
+			n++
+		}
+	}
+	return n
+}
+
+func parseTitledRule(l string) (string, bool) {
+	if countRuleChars(l) < 12 {
+		return "", false
+	}
+	if m := titledRuleEdgeRe.FindStringSubmatch(l); m != nil {
+		title := strings.TrimSpace(strings.Trim(m[1], "─━═╭╮╰╯┌┐└┘├┤│┃ "))
+		if title != "" && cells(title) <= 80 {
+			return title, true
+		}
+	}
+	if m := titledRuleLeftRe.FindStringSubmatch(l); m != nil {
+		title := strings.TrimSpace(strings.Trim(m[1], "─━═╭╮╰╯┌┐└┘├┤│┃ "))
+		if title != "" && cells(title) <= 80 {
+			return title, true
+		}
+	}
+	if m := titledRuleRightRe.FindStringSubmatch(l); m != nil {
+		title := strings.TrimSpace(strings.Trim(m[1], "─━═╭╮╰╯┌┐└┘├┤│┃ "))
+		if title != "" && cells(title) <= 60 {
+			return title, true
+		}
+	}
+	return "", false
+}
+
+func leadingSpaces(s string) int {
+	return len(s) - len(strings.TrimLeft(s, " "))
+}
+
+func isApprovalToolOutputLine(l string) bool {
+	return approvalToolResultRe.MatchString(l) ||
+		approvalToolLeadRe.MatchString(l) ||
+		approvalToolSummaryRe.MatchString(l) ||
+		approvalToolExpandRe.MatchString(l)
+}
+
+func dialogQuestion(lines []string, rules []ruleMark, limit int, allowRuleAtLimit bool) string {
+	if limit < 0 {
+		limit = 0
+	}
+	if limit > len(lines) {
+		limit = len(lines)
+	}
+	floor := limit - 18
+	if floor < 0 {
+		floor = 0
+	}
+	from := floor
+	ruleTitle := ""
+	for i := len(rules) - 1; i >= 0; i-- {
+		r := rules[i]
+		if allowRuleAtLimit {
+			if r.idx > limit {
+				continue
+			}
+		} else {
+			if r.idx >= limit {
+				continue
+			}
+			if r.title == "" && len(stripBlockArtLines(lines[r.idx:limit])) == 0 {
+				continue
+			}
+		}
+		if r.idx >= floor {
+			from = r.idx
+			ruleTitle = r.title
+		}
+		break
+	}
+	foundTab := false
+	for i := limit - 1; i >= from; i-- {
+		if approvalTabLineRe.MatchString(lines[i]) {
+			tabStart := i
+			for tabStart > from && approvalTabLineRe.MatchString(lines[tabStart-1]) {
+				tabStart--
+			}
+			if tabStart > from {
+				from = tabStart
+				ruleTitle = ""
+			}
+			foundTab = true
+			break
+		}
+	}
+	if !foundTab {
+		for i := limit - 1; i >= from; i-- {
+			if isApprovalToolOutputLine(lines[i]) {
+				cut := i + 1
+				if approvalToolResultRe.MatchString(lines[i]) {
+					resInd := leadingSpaces(lines[i])
+					for cut < limit && strings.TrimSpace(lines[cut]) != "" &&
+						!approvalTabLineRe.MatchString(lines[cut]) &&
+						!strings.HasSuffix(strings.TrimSpace(lines[cut]), "?") &&
+						!strings.HasSuffix(strings.TrimSpace(lines[cut]), "？") &&
+						leadingSpaces(lines[cut]) > resInd &&
+						len(stripBlockArtLines(lines[cut+1:limit])) > 0 {
+						cut++
+					}
+				}
+				if len(stripBlockArtLines(lines[cut:limit])) > 0 {
+					from = cut
+					ruleTitle = ""
+				}
+				break
+			}
+		}
+	}
+	body := stripBlockArtLines(lines[from:limit])
+	if ruleTitle != "" {
+		if len(body) == 0 {
+			return ruleTitle
+		}
+		if !strings.EqualFold(strings.TrimSpace(body[0]), ruleTitle) && !approvalTabLineRe.MatchString(body[0]) {
+			minInd := -1
+			for _, l := range body {
+				if strings.TrimSpace(l) == "" {
+					continue
+				}
+				ind := leadingSpaces(l)
+				if minInd < 0 || ind < minInd {
+					minInd = ind
+				}
+			}
+			if minInd < 0 {
+				minInd = 0
+			}
+			body = append([]string{strings.Repeat(" ", minInd) + ruleTitle, ""}, body...)
+		}
+	}
+	return strings.Join(body, "\n")
+}
 
 // isIdleBelowLine reports whether l is a bare idle input prompt or a known
 // agent idle/mode footer (unified with dream.go's idleFooterLineRe so numbered
@@ -271,14 +426,22 @@ func parseApproval(screen string) Approval {
 	// Blank and frame lines become paragraph breaks (""), so the card can
 	// reflow the dialog's text; a long rule marks where the dialog begins.
 	var lines []string
-	top, width := 0, 0
+	var rules []ruleMark
+	width := 0
 	for _, l := range strings.Split(screen, "\n") {
 		width = max(width, cells(strings.TrimRight(l, " ")))
 		l = strings.TrimRight(strings.Trim(strings.TrimRight(l, " "), "│┃"), " ")
 		if frameRe.MatchString(l) {
 			if ruleRe.MatchString(l) {
-				top = len(lines)
+				rules = append(rules, ruleMark{idx: len(lines)})
 			}
+			if len(lines) > 0 && lines[len(lines)-1] != "" {
+				lines = append(lines, "")
+			}
+			continue
+		}
+		if title, ok := parseTitledRule(l); ok {
+			rules = append(rules, ruleMark{idx: len(lines), title: title})
 			if len(lines) > 0 && lines[len(lines)-1] != "" {
 				lines = append(lines, "")
 			}
@@ -311,14 +474,7 @@ func parseApproval(screen string) Approval {
 				}
 			}
 			if !a.idleBelow && a.after <= maxBelowMenu {
-				from := hintIdx - 18
-				if top > from && top < hintIdx {
-					from = top
-				}
-				if from < 0 {
-					from = 0
-				}
-				a.Question = strings.Join(stripBlockArtLines(lines[from:hintIdx]), "\n")
+				a.Question = dialogQuestion(lines, rules, hintIdx, false)
 				a.Choices = []Choice{{Label: "Continue (Enter)", Keys: []string{"enter"}, Current: true}}
 				return a
 			}
@@ -497,28 +653,14 @@ func parseApproval(screen string) Approval {
 		if hintIdx > end {
 			bodyEnd = hintIdx
 		}
-		from := bodyEnd - 18
-		if top > from && top < bodyEnd {
-			from = top
-		}
-		if from < 0 {
-			from = 0
-		}
-		a.Question = strings.Join(stripBlockArtLines(lines[from:bodyEnd]), "\n")
+		a.Question = dialogQuestion(lines, rules, bodyEnd, false)
 		a.Choices = []Choice{{Label: "Continue (Enter)", Keys: []string{"enter"}, Current: true}}
 		return a
 	}
 	if len(a.Choices) < 2 || len(a.Choices) > 9 {
 		a.Choices = nil
 	}
-	from := start - 18
-	if top > from && top < start {
-		from = top
-	}
-	if from < 0 {
-		from = 0
-	}
-	a.Question = strings.Join(stripBlockArtLines(lines[from:start]), "\n")
+	a.Question = dialogQuestion(lines, rules, start, true)
 	return a
 }
 

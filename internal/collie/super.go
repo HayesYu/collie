@@ -130,6 +130,10 @@ type routerRuntime struct {
 	routerNeedsBypassRelaunch bool                 // router pane missing bypass/model flags; heal once idle
 	routerBypassPane          string               // pane ID tied to routerNeedsBypassRelaunch
 	routerBypassSession       string               // session ID tied to routerNeedsBypassRelaunch
+	groundingScanFn           func(ctx context.Context, snap groundingTurnSnap) routerTurnScan
+	groundingScanTimeout      time.Duration
+	groundingBackfillDelay    time.Duration
+	groundingBackfillHook     func(entryID string, g *EntryGrounding)
 }
 
 // workerRuntime holds per-worker and pane-level liveness, turn/prompt/ack
@@ -685,6 +689,8 @@ func cloneEntry(e *Entry) *Entry {
 		ec.Pick = &pk
 	}
 	ec.Files = slices.Clone(e.Files)
+	ec.Reactions = cloneEntryReactions(e.Reactions)
+	ec.Grounding = cloneEntryGrounding(e.Grounding)
 	ec.feishuOriginChain = nil
 	return &ec
 }
@@ -1349,6 +1355,10 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 // active turn (tracing OriginEntry first, falling back to worker label) > topic.
 func (sp *Super) ReplyWithTopicWorker(thread, text, reID, worker string, options []string, check bool, files []string, src SourceMeta, noCopyOpen bool, topic string, reversible ...bool) (*Entry, string) {
 	isReversible := len(reversible) > 0 && reversible[0]
+	return sp.replyWithTopicWorkerGrounding(thread, text, reID, worker, options, check, files, src, noCopyOpen, topic, isReversible, nil)
+}
+
+func (sp *Super) replyWithTopicWorkerGrounding(thread, text, reID, worker string, options []string, check bool, files []string, src SourceMeta, noCopyOpen bool, topic string, isReversible bool, scan *routerTurnScan) (*Entry, string) {
 	text = strings.TrimSpace(text)
 	if thread == "" {
 		thread = mainThread
@@ -1450,6 +1460,7 @@ func (sp *Super) ReplyWithTopicWorker(thread, text, reID, worker string, options
 	if len(opts) > 0 {
 		sp.issueApprovalTokenLocked(e, now)
 	}
+	e.Grounding = sp.resolveReplyGroundingLocked(e, thread, effReID, worker, resolvedWorker, tp, scan)
 	if tp != "" {
 		e.Topic = tp
 		var backbindID string

@@ -10808,6 +10808,66 @@
     };
     return reaches(startId, targetId) || reaches(targetId, startId);
   }
+  var groundingVerifyState = new Map();
+  function resolveEntryGrounding(e) {
+    if (!e || e.role !== "collie" || !e.grounding || typeof e.grounding !== "object") return null;
+    if (e.tone === "quota-switch" || e.tone === "peer-note" || isPeerEventRef(e.ref)) return null;
+    const mode = String(e.grounding.mode || "").trim();
+    // Keep normal live-checked and worker-reported replies completely silent.
+    if (mode !== "memory" && mode !== "no_check") return null;
+    const isMemory = mode === "memory";
+    return {
+      mode,
+      text: isMemory ? tx("grounding.memory", "仅凭记忆") : tx("grounding.noCheck", "未查实况"),
+      title: isMemory
+        ? tx("grounding.memoryTitle", "本条仅凭记忆回复，点击让 Collie 现场核查")
+        : tx("grounding.noCheckTitle", "本条未查实时数据，点击让 Collie 现场核查"),
+      aria: isMemory
+        ? tx("grounding.memoryAria", "仅凭记忆，点击让 Collie 现场核查")
+        : tx("grounding.noCheckAria", "未查实况，点击让 Collie 现场核查"),
+    };
+  }
+  function entryGroundingVerifyState(e) {
+    const id = e?.id ? String(e.id) : "";
+    return id ? (groundingVerifyState.get(id) || "") : "";
+  }
+  function entryGroundingSig(e) {
+    const g = resolveEntryGrounding(e);
+    if (!g) return "";
+    return `${curLang()}|${g.mode}|${entryGroundingVerifyState(e)}`;
+  }
+  function groundingIconSvg(mode, vState = "") {
+    if (vState === "sent") {
+      return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.4 8.4l2.9 3 6.3-6.5"/></svg>`;
+    }
+    if (mode === "memory") {
+      return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.8 3.2h6.4a.8.8 0 0 1 .8.8v8.8L8 10.3l-4 2.5V4a.8.8 0 0 1 .8-.8z"/></svg>`;
+    }
+    return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 5.2v3.3"/><circle cx="8" cy="10.9" r=".6" fill="currentColor" stroke="none"/></svg>`;
+  }
+  function renderGroundingHintBtnHtml(e, variant = "main") {
+    const g = resolveEntryGrounding(e);
+    if (!g || !e.id) return "";
+    const sig = entryGroundingSig(e);
+    const vState = entryGroundingVerifyState(e);
+    const prefixCls = variant === "drawer" ? "td-grounding-btn " : (variant === "meta" ? "meta-grounding-btn " : "");
+    if (vState === "sending") {
+      const lbl = tx("grounding.verifying", "核查中…");
+      const ttl = tx("grounding.verifyingTitle", "正在发送实时核查请求");
+      return `<button type="button" class="${prefixCls}grounding-btn is-${esc(g.mode)} is-verifying" data-grounding-verify="${esc(e.id)}" data-grounding-sig="${esc(sig)}" disabled aria-busy="true" title="${esc(ttl)}"><span class="gr-ico" aria-hidden="true">${groundingIconSvg(g.mode, "sending")}</span><span class="gr-lbl">${esc(lbl)}</span></button>`;
+    }
+    if (vState === "sent") {
+      const lbl = tx("grounding.requested", "已请求核查");
+      const ttl = tx("grounding.requestedTitle", "已向 Collie 发出实时核查请求");
+      return `<button type="button" class="${prefixCls}grounding-btn is-${esc(g.mode)} is-verified-req" data-grounding-verify="${esc(e.id)}" data-grounding-sig="${esc(sig)}" disabled title="${esc(ttl)}"><span class="gr-ico" aria-hidden="true">${groundingIconSvg(g.mode, "sent")}</span><span class="gr-lbl">${esc(lbl)}</span></button>`;
+    }
+    return `<button type="button" class="${prefixCls}grounding-btn is-${esc(g.mode)} is-warn" data-grounding-verify="${esc(e.id)}" data-grounding-sig="${esc(sig)}" title="${esc(g.title)}" aria-label="${esc(g.aria)}"><span class="gr-ico" aria-hidden="true">${groundingIconSvg(g.mode, "")}</span><span class="gr-lbl">${esc(g.text)}</span></button>`;
+  }
+  function renderGroundingMetaHtml(e) {
+    const btn = renderGroundingHintBtnHtml(e, "meta");
+    if (!btn) return "";
+    return `<div class="grounding-meta" data-grounding-sig="${esc(entryGroundingSig(e))}">${btn}</div>`;
+  }
   let openInlineDecisionId = null;
   let lastInlineFocusMeta = null;
   const inlineDecisionDrafts = new Map();
@@ -13223,9 +13283,9 @@
     if (!n) return "0";
     const first = arr[0], last = arr[n - 1];
     const fk = entryKey(first), lk = entryKey(last);
-    const lt = last?.text || "", lre = last?.re?.entry || "", ltp = last?.topic || "", ftp = first?.topic || "";
+    const lt = last?.text || "", lre = last?.re?.entry || "", ltp = last?.topic || "", ftp = first?.topic || "", lgr = last?.grounding?.mode || "";
     const cached = _entriesFpWeak.get(arr);
-    if (cached && cached.n === n && cached.fk === fk && cached.lk === lk && cached.lt === lt && cached.lre === lre && cached.ltp === ltp && cached.ftp === ftp) {
+    if (cached && cached.n === n && cached.fk === fk && cached.lk === lk && cached.lt === lt && cached.lre === lre && cached.ltp === ltp && cached.ftp === ftp && cached.lgr === lgr) {
       return cached.fp;
     }
     let h = 2166136261;
@@ -13257,6 +13317,9 @@
       if (e.claps) h = Math.imul(h ^ (((Number(e.claps) || 0) * 2654435761) >>> 0), 16777619);
       if (e.downvoted) h = Math.imul(h ^ 61, 16777619);
       if (e.silent_ack) h = Math.imul(h ^ 67, 16777619);
+      if (e.grounding && typeof e.grounding === "object") {
+        h = fnvHashStr(h, `\x1fgr:${e.grounding.mode || ""}:${e.grounding.worker || ""}:${Array.isArray(e.grounding.evidence) ? e.grounding.evidence.length : 0}`);
+      }
       if (Array.isArray(e.reactions) && e.reactions.length) {
         h = Math.imul(h ^ 71, 16777619);
         for (let ri = 0; ri < e.reactions.length; ri++) {
@@ -13291,7 +13354,7 @@
       }
     }
     const fp = `${n}:${fk}:${lk}:${h >>> 0}`;
-    _entriesFpWeak.set(arr, { n, fk, lk, lt, lre, ltp, ftp, fp });
+    _entriesFpWeak.set(arr, { n, fk, lk, lt, lre, ltp, ftp, lgr, fp });
     return fp;
   }
   function workerNameRe(name) {
@@ -16675,6 +16738,22 @@
     if (!reBtn || reBtn.parentNode !== actsEl || reBtn.dataset?.re !== item.entryId) return false;
     if (!copyBtn || copyBtn.parentNode !== actsEl || !clapBtn || clapBtn.parentNode !== actsEl || !downvoteBtn || downvoteBtn.parentNode !== actsEl || !dvNoteBtn || dvNoteBtn.parentNode !== actsEl) return false;
 
+    const oldGroundingBtn = actsEl.querySelector?.(":scope > .grounding-btn") || actsEl.querySelector?.(".grounding-btn");
+    const wantGroundingSig = item.hasGrounding ? (item.groundingSig || "") : "";
+    if (!wantGroundingSig) {
+      if (oldGroundingBtn && oldGroundingBtn.parentNode === actsEl) actsEl.removeChild(oldGroundingBtn);
+    } else if (!oldGroundingBtn || oldGroundingBtn.parentNode !== actsEl || (oldGroundingBtn.dataset?.groundingSig || "") !== wantGroundingSig) {
+      const grEntry = item.entry || findChatEntryById(item.entryId);
+      const nextGrHtml = grEntry && typeof renderGroundingHintBtnHtml === "function" ? renderGroundingHintBtnHtml(grEntry, "main") : "";
+      const nextGrBtn = nextGrHtml ? parseSuperNode(nextGrHtml) : null;
+      if (nextGrBtn) {
+        if (oldGroundingBtn && oldGroundingBtn.parentNode === actsEl) actsEl.replaceChild(nextGrBtn, oldGroundingBtn);
+        else actsEl.insertBefore(nextGrBtn, actsEl.firstElementChild || clapBtn);
+      } else if (oldGroundingBtn && oldGroundingBtn.parentNode === actsEl) {
+        actsEl.removeChild(oldGroundingBtn);
+      }
+    }
+
     const oldCopyOpenBtn = actsEl.querySelector?.(".copy-open-btn");
     const wantCopyOpenTarget = item.hasCoCheck ? null : item.copyOpenTarget;
     const wantCopyOpenUrl = item.hasCoCheck ? "" : (item.copyOpenUrl || "");
@@ -16693,7 +16772,7 @@
       const nextCopyOpenBtn = nextCopyOpenHtml ? parseSuperNode(nextCopyOpenHtml) : null;
       if (nextCopyOpenBtn) {
         if (oldCopyOpenBtn && oldCopyOpenBtn.parentNode === actsEl) actsEl.replaceChild(nextCopyOpenBtn, oldCopyOpenBtn);
-        else actsEl.insertBefore(nextCopyOpenBtn, actsEl.firstElementChild || clapBtn);
+        else actsEl.insertBefore(nextCopyOpenBtn, clapBtn || actsEl.firstElementChild);
       } else if (oldCopyOpenBtn && oldCopyOpenBtn.parentNode === actsEl) {
         actsEl.removeChild(oldCopyOpenBtn);
       }
@@ -16944,6 +17023,7 @@
     if (item.attachedWorkers !== undefined) el._collieWorkersCount = item.attachedWorkers.length;
     if (item.optsHtml !== undefined) el._collieOptsHtml = item.optsHtml;
     if (item.optsSig !== undefined) el._collieOptsSig = item.optsSig;
+    if (item.groundingMetaSig !== undefined) el._collieGroundingMetaSig = item.groundingMetaSig;
     if (item.inPlaceHtml !== undefined) el._collieInPlaceHtml = item.inPlaceHtml;
     if (item.entryId !== undefined) el._collieEntryId = item.entryId;
     return { layoutChanged: true };
@@ -17044,13 +17124,17 @@
     const workersChanged = item.workersSig !== undefined && el._collieWorkersSig !== item.workersSig;
     const nextWorkersCount = Array.isArray(item.attachedWorkers) ? item.attachedWorkers.length : 0;
     const workersCountChanged = workersChanged && el._collieWorkersCount !== nextWorkersCount;
+    const prevGroundingMetaSig = el._collieGroundingMetaSig || "";
+    const nextGroundingMetaSig = item.groundingMetaSig || "";
+    const groundingMetaChanged = item.groundingMetaSig !== undefined && prevGroundingMetaSig !== nextGroundingMetaSig;
+    const groundingMetaPresenceChanged = groundingMetaChanged && (!!prevGroundingMetaSig !== !!nextGroundingMetaSig);
     const mayLayoutMutate = prevPinned !== !!item.pinned || prevCont !== !!item.cont || prevHasQuote !== !!item.hasQuote
       || prevHasCopyOpen !== !!item.copyOpenUrl || prevHasCoCheck !== !!item.hasCoCheck
-      || workersCountChanged
+      || workersCountChanged || groundingMetaPresenceChanged
       || (item.inPlaceHtml !== undefined && el._collieInPlaceHtml !== item.inPlaceHtml)
       || (item.optsSig !== undefined ? el._collieOptsSig !== item.optsSig : (item.optsHtml !== undefined && el._collieOptsHtml !== item.optsHtml));
     if (mayLayoutMutate && typeof onBeforeMutate === "function") onBeforeMutate();
-    const nextCls = `say${item.cont ? " cont" : ""}${item.hasQuote ? " has-quote" : ""}${item.pinned ? " is-pinned" : ""}${item.claps > 0 ? " has-claps" : ""}${item.downvoted ? " has-downvote" : ""}${item.copyOpenUrl ? " has-copy-open" : ""}${item.hasCoCheck ? " has-co-check" : ""}`;
+    const nextCls = `say${item.cont ? " cont" : ""}${item.hasQuote ? " has-quote" : ""}${item.pinned ? " is-pinned" : ""}${item.claps > 0 ? " has-claps" : ""}${item.downvoted ? " has-downvote" : ""}${item.copyOpenUrl ? " has-copy-open" : ""}${item.hasCoCheck ? " has-co-check" : ""}${item.hasGrounding ? " has-grounding" : ""}`;
     if (el.className !== nextCls) el.className = nextCls;
     if (prevCont !== !!item.cont) {
       const av = el.querySelector?.(":scope > .avatar") || el.querySelector?.(".avatar");
@@ -17082,11 +17166,38 @@
     }
     const oldFoot = findCollieFootEl(msgEl);
     if (workersChanged) {
-      const beforeWorkersEl = msgEl.querySelector?.(":scope > .decision-wrap, :scope > .reply-opts, :scope > .reply-receipt, :scope > .reply-receipt-wrap, :scope > .inplace-receipts") || oldFoot;
+      const beforeWorkersEl = msgEl.querySelector?.(":scope > .grounding-meta, :scope > .decision-wrap, :scope > .reply-opts, :scope > .reply-receipt, :scope > .reply-receipt-wrap, :scope > .inplace-receipts") || oldFoot;
       const wkRes = patchMsgWorkersInPlace(msgEl, item.attachedWorkers, beforeWorkersEl);
       if (wkRes.layoutChanged) layoutChanged = true;
       el._collieWorkersSig = item.workersSig;
       el._collieWorkersCount = nextWorkersCount;
+    }
+    if (groundingMetaChanged) {
+      const oldMeta = msgEl.querySelector?.(":scope > .grounding-meta");
+      if (!nextGroundingMetaSig) {
+        if (oldMeta && oldMeta.parentNode === msgEl) {
+          msgEl.removeChild(oldMeta);
+          layoutChanged = true;
+        }
+      } else {
+        const grEntry = item.entry || findChatEntryById(item.entryId);
+        const nextMetaHtml = grEntry && typeof renderGroundingMetaHtml === "function" ? renderGroundingMetaHtml(grEntry) : "";
+        const nextMetaEl = nextMetaHtml ? parseSuperNode(nextMetaHtml) : null;
+        if (nextMetaEl) {
+          if (oldMeta && oldMeta.parentNode === msgEl) {
+            msgEl.replaceChild(nextMetaEl, oldMeta);
+          } else {
+            const beforeMetaEl = msgEl.querySelector?.(":scope > .decision-wrap, :scope > .reply-opts, :scope > .reply-receipt, :scope > .reply-receipt-wrap, :scope > .inplace-receipts") || oldFoot;
+            if (beforeMetaEl && beforeMetaEl.parentNode === msgEl) msgEl.insertBefore(nextMetaEl, beforeMetaEl);
+            else msgEl.appendChild(nextMetaEl);
+            layoutChanged = true;
+          }
+        } else if (oldMeta && oldMeta.parentNode === msgEl) {
+          msgEl.removeChild(oldMeta);
+          layoutChanged = true;
+        }
+      }
+      el._collieGroundingMetaSig = nextGroundingMetaSig;
     }
     const optsChanged = item.optsSig !== undefined
       ? el._collieOptsSig !== item.optsSig
@@ -17823,6 +17934,7 @@
         if (it.attachedWorkers !== undefined) el._collieWorkersCount = it.attachedWorkers.length;
         if (it.optsHtml !== undefined) el._collieOptsHtml = it.optsHtml;
         if (it.optsSig !== undefined) el._collieOptsSig = it.optsSig;
+        if (it.groundingMetaSig !== undefined) el._collieGroundingMetaSig = it.groundingMetaSig;
         if (it.inPlaceHtml !== undefined) el._collieInPlaceHtml = it.inPlaceHtml;
         if (it.entryId !== undefined) el._collieEntryId = it.entryId;
         markSuperAnimatedKey(it.key);
@@ -17911,6 +18023,7 @@
         if (it.attachedWorkers !== undefined) el._collieWorkersCount = it.attachedWorkers.length;
         if (it.optsHtml !== undefined) el._collieOptsHtml = it.optsHtml;
         if (it.optsSig !== undefined) el._collieOptsSig = it.optsSig;
+        if (it.groundingMetaSig !== undefined) el._collieGroundingMetaSig = it.groundingMetaSig;
         if (it.inPlaceHtml !== undefined) el._collieInPlaceHtml = it.inPlaceHtml;
         if (it.entryId !== undefined) el._collieEntryId = it.entryId;
         nodeMap.set(it.key, el);
@@ -17993,6 +18106,7 @@
             if (it.attachedWorkers !== undefined) fresh._collieWorkersCount = it.attachedWorkers.length;
             if (it.optsHtml !== undefined) fresh._collieOptsHtml = it.optsHtml;
             if (it.optsSig !== undefined) fresh._collieOptsSig = it.optsSig;
+            if (it.groundingMetaSig !== undefined) fresh._collieGroundingMetaSig = it.groundingMetaSig;
             if (it.inPlaceHtml !== undefined) fresh._collieInPlaceHtml = it.inPlaceHtml;
             if (it.entryId !== undefined) fresh._collieEntryId = it.entryId;
             carryRichVisualState(el, fresh);
@@ -20447,13 +20561,19 @@
     const downvoted = effectiveDownvoted(e.id, e);
     const dvNote = downvoted && isDownvoteNoteActive(e.id);
     const isPinned = !!(e.id && pinIds.has(e.id));
+    const groundingSig = entryGroundingSig(e);
+    const hasGrounding = !!groundingSig;
+    const groundingInMeta = hasGrounding && !!optsSig;
+    const hasGroundingInActs = hasGrounding && !groundingInMeta;
+    const groundingMetaSig = groundingInMeta ? groundingSig : "";
     const msgSig = `c|${curLang()}|${e.id || ""}|${at}|${srcSig}|${artifactsSig}|${e.text || ""}`;
-    const sig = `${msgSig}|q:${qSig}|${curDayStamp}|${cont ? 1 : 0}|wk:${workersSig}|${optsSig}|${inPlaceHtml}|p:${isPinned ? 1 : 0}|${eRoot}|cl:${claps}|dv:${downvoted ? 1 : 0}:${dvNote ? 1 : 0}|co:${copyOpenUrl}:${copyOpenHandoff ? 1 : 0}:${copyOpenUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}|av:${identityProfile.rev}:${peerAvatarVersion}`;
+    const sig = `${msgSig}|q:${qSig}|${curDayStamp}|${cont ? 1 : 0}|wk:${workersSig}|${optsSig}|${inPlaceHtml}|p:${isPinned ? 1 : 0}|${eRoot}|cl:${claps}|dv:${downvoted ? 1 : 0}:${dvNote ? 1 : 0}|co:${copyOpenUrl}:${copyOpenHandoff ? 1 : 0}:${copyOpenUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}|gr:${groundingSig}:${groundingInMeta ? 1 : 0}|av:${identityProfile.rev}:${peerAvatarVersion}`;
     const renderQuote = () => renderSuperQuoteHtml(qi, e, entryById, threadInfo, knownThreadInfo);
-    const renderFoot = () => msgActs(e, at, isPinned, eRoot, claps, actsCopyOpenTarget, downvoted, dvNote);
+    const renderFoot = () => msgActs(e, at, isPinned, eRoot, claps, actsCopyOpenTarget, downvoted, dvNote, hasGroundingInActs);
     return {
       key: eKey,
       role: "collie",
+      entry: e,
       sig,
       msgSig,
       quoteSig: qSig,
@@ -20477,6 +20597,10 @@
       copyOpenHandoff,
       copyOpenUsed,
       hasCoCheck,
+      hasGrounding: hasGroundingInActs,
+      groundingInMeta,
+      groundingMetaSig,
+      groundingSig,
       rootId: eRoot,
       renderFoot,
       render: () => {
@@ -20486,9 +20610,10 @@
         const quoteHtml = renderQuote();
         const artifactsHtml = renderEntryArtifacts(e, "");
         const attachedWorkersHtml = renderAttachedWorkersHtml(attachedWorkers);
+        const groundingMetaHtml = groundingInMeta ? renderGroundingMetaHtml(e) : "";
         const optsHtml = renderOpts();
         const bodyText = e.tone === "quota-switch" && curLang() === "en" ? locEv(e.text) : e.text;
-        return `<div class="say${cont ? " cont" : ""}${quoteHtml ? " has-quote" : ""}${isPinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}${downvoted ? " has-downvote" : ""}${copyOpenTarget ? " has-copy-open" : ""}${hasCoCheck ? " has-co-check" : ""}"${rootAttr}>${pinBadge}<span class="avatar">${cont ? "" : collieRowAvatarHTML(e)}</span><div class="msg assistant${e.tone === "quota-switch" ? " is-quota-switch" : ""}" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${srcBadgeHtml}${quoteHtml}${renderCollieBody(bodyText, e.files, e.tone === "peer-note")}${artifactsHtml}${attachedWorkersHtml}${optsHtml}${inPlaceHtml}${renderFoot()}</div></div>`;
+        return `<div class="say${cont ? " cont" : ""}${quoteHtml ? " has-quote" : ""}${isPinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}${downvoted ? " has-downvote" : ""}${copyOpenTarget ? " has-copy-open" : ""}${hasCoCheck ? " has-co-check" : ""}${hasGroundingInActs ? " has-grounding" : ""}"${rootAttr}>${pinBadge}<span class="avatar">${cont ? "" : collieRowAvatarHTML(e)}</span><div class="msg assistant${e.tone === "quota-switch" ? " is-quota-switch" : ""}" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${srcBadgeHtml}${quoteHtml}${renderCollieBody(bodyText, e.files, e.tone === "peer-note")}${artifactsHtml}${attachedWorkersHtml}${groundingMetaHtml}${optsHtml}${inPlaceHtml}${renderFoot()}</div></div>`;
       },
     };
   }
@@ -23014,6 +23139,7 @@
         at: new Date().toISOString(),
         pending: true,
         ...(isInPlace ? { in_place: true } : {}),
+        ...(opts.topic ? { topic: String(opts.topic) } : {}),
         re: normRe,
       };
       pendingSays.push(mine);
@@ -23078,6 +23204,8 @@
       const payload = {
         text,
         re: normRe?.entry || "",
+        ...(opts.replyTo ? { reply_to: String(opts.replyTo) } : {}),
+        ...(opts.topic ? { topic: String(opts.topic) } : {}),
         client_msg_id: clientMsgID,
         machine: "machine" in p ? (t.machine || "local") : "",
         kind: "kind" in p ? t.kind : "",
@@ -49254,13 +49382,61 @@
   const CJK = /[　-鿿＀-￯]/;
   const BLOCK_ART_ONLY_RE = /^[\s.*░▒▓█▀▄\u2580-\u259F╔╗╚╝═║╭╮╰╯┌┐└┘─━│┃]+$/;
   const BLOCK_ART_GLYPH_RE = /[░▒▓█▀▄\u2580-\u259F╔╗╚╝]|(?:[.*]\s*){4,}/;
+  const DIALOG_TAB_LINE_RE = /^\s*(?:(?:←\s*)?[☐☒]\s|←\s*✔\s|✔\s+Submit(?:\s|$)|✔\s+.*[☐☒✔]\s)/;
+  const DIALOG_TOOL_LEAD_RE = /^\s*[●⏺]\s+(?:[A-Z][A-Za-z0-9 _.-]{0,40}\(|(?:Stop\s+Task|Monitor|Read|Explored|Edited|Wrote|Created|Deleted|Ran|Searched|Listed|Updated|Called|Fetched|Checked|Bash|Task|Agent|Skill|Grep|Glob|Edit|Write|WebFetch|WebSearch|NotebookEdit|TodoWrite|Subagent)\b)/;
+  const DIALOG_TOOL_SUMMARY_RE = /^\s*(?:[●⏺•]\s+)?(?:Read|Explored|Edited|Wrote|Created|Deleted|Ran|Searched|Listed|Updated|Checked|Fetched)\s+\d+\s+(?:files?|commands?|matches?|patterns?|lines?|tools?|tasks?|searches?)\b/i;
+  const DIALOG_TOOL_EXPAND_RE = /\(ctrl\+o\s+to\s+expand\)\s*$/i;
+  const DIALOG_TOOL_RESULT_RE = /^\s*⎿/;
+  const DIALOG_TOOL_GLYPH_RE = /^\s*[●⏺⎿]\s/;
   function isBlockArtLine(l) {
     const t = String(l || "").trim();
     return !!t && BLOCK_ART_ONLY_RE.test(t) && BLOCK_ART_GLYPH_RE.test(t);
   }
+  function isDialogToolOutputLine(l) {
+    return DIALOG_TOOL_RESULT_RE.test(l) || DIALOG_TOOL_LEAD_RE.test(l) || DIALOG_TOOL_SUMMARY_RE.test(l) || DIALOG_TOOL_EXPAND_RE.test(l);
+  }
+  function isDialogToolOutputBlock(b) {
+    const t = String(b?.text || "").trim();
+    if (!t) return false;
+    return DIALOG_TOOL_GLYPH_RE.test(t) || isDialogToolOutputLine(t);
+  }
   function readDialog(text) {
-    const raw = (text || "").split("\n").map((l) => (isBlockArtLine(l) ? "" : l));
+    let raw = (text || "").split("\n").map((l) => (isBlockArtLine(l) ? "" : l));
     const ind = (l) => l.match(/^ */)[0].length;
+    // If Claude's AskUserQuestion tab bar ("☐ Scope  ✔ Submit") is present,
+    // drop everything above it before computing base indentation and title so
+    // column-0 prior tool output never forces indented dialog prose into code
+    // blocks or hijacks the card headline.
+    let tabIdx = -1;
+    for (let i = raw.length - 1; i >= 0; i--) {
+      if (DIALOG_TAB_LINE_RE.test(raw[i])) {
+        tabIdx = i;
+        break;
+      }
+    }
+    if (tabIdx >= 0) {
+      raw = raw.slice(tabIdx + 1).some((l) => l.trim()) ? raw.slice(tabIdx + 1) : raw.slice(tabIdx);
+    } else {
+      let lastTool = -1;
+      for (let i = raw.length - 1; i >= 0; i--) {
+        if (isDialogToolOutputLine(raw[i])) {
+          lastTool = i;
+          break;
+        }
+      }
+      if (lastTool >= 0) {
+        let cut = lastTool + 1;
+        if (DIALOG_TOOL_RESULT_RE.test(raw[lastTool])) {
+          const resInd = ind(raw[lastTool]);
+          while (cut < raw.length && raw[cut].trim() && !/[?？]\s*$/.test(raw[cut]) && ind(raw[cut]) > resInd && raw.slice(cut + 1).some((l) => l.trim())) {
+            cut++;
+          }
+        }
+        if (raw.slice(cut).some((l) => l.trim())) {
+          raw = raw.slice(cut);
+        }
+      }
+    }
     const filled = raw.filter((l) => l.trim());
     const base = filled.length ? Math.min(...filled.map(ind)) : 0;
     const paras = [];
@@ -49301,7 +49477,7 @@
     // The question is the last sentence ending in "?"; it becomes the title.
     for (let i = blocks.length - 1; i >= 0; i--) {
       const b = blocks[i];
-      if (b.code) continue;
+      if (b.code || isDialogToolOutputBlock(b)) continue;
       const ms = [...b.text.matchAll(/[^.!?。！？]*[?？]/g)];
       if (!ms.length) continue;
       const m = ms[ms.length - 1];
@@ -49312,7 +49488,13 @@
       const q = m[0].trim().replace(/^[^:：?？]{1,24}[:：]\s*(?=\S)/, "");
       return { q, blocks: out };
     }
-    const last = blocks.map((b) => !b.code).lastIndexOf(true);
+    let last = -1;
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      if (!blocks[i].code && !isDialogToolOutputBlock(blocks[i])) {
+        last = i;
+        break;
+      }
+    }
     if (last < 0) return { q: tx("collie.askContinue", "要继续吗？"), blocks };
     return { q: blocks[last].text, blocks: blocks.filter((_, k) => k !== last) };
   }
@@ -51393,7 +51575,8 @@
       if (dialog.open) { dialog.close(); toast(chatDeleteError(err), "attn"); }
     }
   }
-  const msgActs = (e, at, pinned = false, focusRoot = "", claps = 0, copyOpenTarget = null, downvoted = false, dvNote = false) => e.id ? `<div class="msg-acts">
+  const msgActs = (e, at, pinned = false, focusRoot = "", claps = 0, copyOpenTarget = null, downvoted = false, dvNote = false, includeGrounding = false) => e.id ? `<div class="msg-acts">
+      ${includeGrounding && typeof renderGroundingHintBtnHtml === "function" ? renderGroundingHintBtnHtml(e, "main") : ""}
       ${copyOpenTarget ? renderCopyOpenBtnHtml(e.id, copyOpenTarget, "main") : ""}
       ${clapActBtn(e.id, claps)}
       ${downvoteActBtn(e.id, downvoted)}
@@ -51692,6 +51875,12 @@
       }
       return;
     }
+    const grb = ev.target.closest("[data-grounding-verify]");
+    if (grb) {
+      ev.preventDefault();
+      if (typeof requestGroundingVerify === "function") requestGroundingVerify(grb);
+      return;
+    }
     const sb = ev.target.closest("[data-share]");
     if (sb) {
       ev.preventDefault();
@@ -51707,6 +51896,72 @@
       toast(ok ? tx("common.copied", "已复制") : tx("common.copyFailed", "复制失败"), ok ? "" : "attn");
     }
   });
+  function findEntryForGrounding(entryId) {
+    if (!entryId) return null;
+    if (typeof findChatEntryById === "function") {
+      const hit = findChatEntryById(entryId);
+      if (hit) return hit;
+    }
+    if (typeof allKnownEntries === "function") {
+      const all = allKnownEntries();
+      for (let i = all.length - 1; i >= 0; i--) {
+        if (all[i]?.id === entryId) return all[i];
+      }
+    }
+    return null;
+  }
+  function resolveEntryTopicForVerify(entry) {
+    if (!entry) return "";
+    const direct = typeof cleanTopicText === "function" ? cleanTopicText(entry.topic) : String(entry.topic || "").trim();
+    if (direct) return direct;
+    if (entry.id && typeof computeReplyThreads === "function" && typeof allKnownEntries === "function") {
+      const info = computeReplyThreads(allKnownEntries());
+      const rootId = info?.allMsgToRoot?.get(entry.id) || "";
+      const th = rootId ? info.allThreads?.get(rootId) : null;
+      const thTopic = typeof cleanTopicText === "function" ? cleanTopicText(th?.topic) : String(th?.topic || "").trim();
+      if (thTopic) return thTopic;
+    }
+    return "";
+  }
+  function refreshGroundingVerifyUi(inDrawer = false) {
+    if (typeof renderSuper === "function") renderSuper();
+    if (typeof renderThreadDrawer === "function" && activeThreadRoot) renderThreadDrawer();
+    if (inDrawer) {
+      const tb = $("#td-body");
+      if (tb) requestAnimationFrame(() => { tb.scrollTop = tb.scrollHeight; });
+    }
+  }
+  async function requestGroundingVerify(triggerEl) {
+    if (!triggerEl || triggerEl.disabled || triggerEl.getAttribute?.("aria-disabled") === "true") return;
+    const entryId = String(triggerEl.dataset?.groundingVerify || "").trim();
+    if (!entryId) return;
+    const curState = groundingVerifyState.get(entryId);
+    if (curState === "sending" || curState === "sent") return;
+    const entry = findEntryForGrounding(entryId);
+    if (!entry || !resolveEntryGrounding(entry)) return;
+    const inDrawer = !!triggerEl.closest?.("#thread-drawer");
+    const promptText = tx("grounding.verifyPrompt", "请实时核查上面这条回复里的关键信息，有出入直接纠正");
+    const entryTopic = resolveEntryTopicForVerify(entry);
+    const reObj = { entry: entry.id, who: "Collie", text: entry.text || "" };
+    const mainSc = view === "collie" ? viewScroller("collie") : null;
+    const commitRead = (!anchorWin && isCollieNearBottom(mainSc)) || computeUnreadInfo().count === 0;
+    groundingVerifyState.set(entryId, "sending");
+    if (typeof renderThreadDrawer === "function" && activeThreadRoot) renderThreadDrawer();
+    try {
+      await sendSuper(promptText, reObj, false, undefined, {
+        replyTo: entry.id,
+        topic: entryTopic,
+        scrollBottom: !inDrawer,
+        commitRead,
+      });
+      groundingVerifyState.set(entryId, "sent");
+      refreshGroundingVerifyUi(inDrawer);
+    } catch (err) {
+      groundingVerifyState.delete(entryId);
+      refreshGroundingVerifyUi(false);
+      toast(err?.message || tx("grounding.verifyFailed", "核查请求发送失败"), "attn");
+    }
+  }
   // A reply's quote: open the reply-thread drawer when part of a chain (or locate in main chat when already open / standalone).
   document.addEventListener("click", (e) => {
     const agentTh = e.target.closest(".item-th-btn[data-agent-thread]");
@@ -58348,6 +58603,13 @@
   }
   let _thMenuRowsCache = { key: "", allRows: [], activeRows: [] };
   let _thPopInputSig = "";
+  function validWaitingTimerTime(raw) {
+    if (typeof raw !== "string") return "";
+    const s = raw.trim();
+    if (!s) return "";
+    const ms = Date.parse(s);
+    return Number.isFinite(ms) && ms > 0 ? s : "";
+  }
   function supTopicsFingerprint(topics) {
     if (!Array.isArray(topics) || !topics.length) return "0";
     let h = 2166136261;
@@ -58366,7 +58628,8 @@
       if (t.pending_kind) h = fnvHashStr(h, t.pending_kind);
       if (t.router_busy) h = Math.imul(h ^ 1, 16777619);
       if (t.has_waiting_timer) h = Math.imul(h ^ 2, 16777619);
-      if (t.waiting_timer_next_run) h = fnvHashStr(h, t.waiting_timer_next_run);
+      const wtNext = validWaitingTimerTime(t.waiting_timer_next_run);
+      if (wtNext) h = fnvHashStr(h, wtNext);
       if (Array.isArray(t.workers) && t.workers.length) h = fnvHashStr(h, t.workers.join(","));
     }
     return `${topics.length}:${h >>> 0}`;
@@ -58378,7 +58641,7 @@
       const t = timers[i];
       if (!t) continue;
       h = fnvHashStr(h, t.topic || "");
-      h = fnvHashStr(h, t.next_run || "");
+      h = fnvHashStr(h, validWaitingTimerTime(t.next_run));
     }
     return `${timers.length}:${h >>> 0}`;
   }
@@ -58479,7 +58742,7 @@
         const wt = srvWaitingTimers[i];
         if (!wt) continue;
         const tk = normalizeTopicKey(cleanTopicText(wt.topic));
-        const nr = typeof wt.next_run === "string" ? wt.next_run : "";
+        const nr = validWaitingTimerTime(wt.next_run);
         if (!tk || !nr) continue;
         waitingByTopicKey.set(tk, pickEarlierTime(waitingByTopicKey.get(tk), nr));
       }
@@ -58589,7 +58852,7 @@
           const stActiveWorkers = collectActiveTopicWorkers(st, stTk);
           const stCollieBusy = !!st.router_busy || !!(st.root_id && isEntryCollieProcessing(st.root_id)) || !!(st.latest_id && isEntryCollieProcessing(st.latest_id));
           const stWaitingNextRun = pickEarlierTime(
-            typeof st.waiting_timer_next_run === "string" ? st.waiting_timer_next_run : "",
+            validWaitingTimerTime(st.waiting_timer_next_run),
             (stTk && waitingByTopicKey.get(stTk)) || "",
           );
           const stHasWaitingTimer = !!st.has_waiting_timer || !!stWaitingNextRun;
@@ -59594,6 +59857,26 @@
       const nextWhen = sepTime(it.at);
       if (whenEl.textContent !== nextWhen) whenEl.textContent = nextWhen;
     }
+    const topEl = el.querySelector?.(".td-node-top");
+    if (topEl && it.groundingSig !== undefined) {
+      const oldGrBtn = topEl.querySelector?.(":scope > .td-grounding-btn");
+      const wantGrSig = it.groundingSig || "";
+      if (!wantGrSig) {
+        if (oldGrBtn && oldGrBtn.parentNode === topEl) topEl.removeChild(oldGrBtn);
+      } else if (!oldGrBtn || oldGrBtn.parentNode !== topEl || (oldGrBtn.dataset?.groundingSig || "") !== wantGrSig) {
+        const grHtml = it.groundingEntry && typeof renderGroundingHintBtnHtml === "function" ? renderGroundingHintBtnHtml(it.groundingEntry, "drawer") : "";
+        const nextGr = grHtml ? parseSuperNode(grHtml) : null;
+        if (nextGr) {
+          if (oldGrBtn && oldGrBtn.parentNode === topEl) topEl.replaceChild(nextGr, oldGrBtn);
+          else {
+            const actsRef = topEl.querySelector?.(".td-node-acts") || null;
+            topEl.insertBefore(nextGr, actsRef);
+          }
+        } else if (oldGrBtn && oldGrBtn.parentNode === topEl) {
+          topEl.removeChild(oldGrBtn);
+        }
+      }
+    }
     el._tdSig = it.sig;
     el._tdKey = it.key;
     return true;
@@ -59854,7 +60137,8 @@
         const hasCoCheck = !!(coTarget && isPureCheckEntry(m));
         const tdMsSig = msgStateSlotSig(resolveEntryMicroState(m, tdMsgCtx));
         const tdWkSig = m.role === "collie" ? (tdWorkersSigByMsgKey.get(k) || "") : "";
-        return [k, m.id || "", m.role, m.text, m.source_label || "", m.source_url || "", m.source_handoff ? 1 : 0, m.no_copy_open ? 1 : 0, m.approval_action || "", coTarget ? `${coTarget.url}:${coTarget.handoff ? 1 : 0}:${coUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}` : "", m.re?.entry || "", m.at || "", hasPendingOpts ? 1 : 0, picked ? `${picked.sending ? 1 : 0}:${picked.state || "picked"}:${picked.text}` : "", srvPick, m.id && m.id === openInlineDecisionId ? 1 : 0, filesSig, m.role === "collie" && m.id ? effectiveClaps(m.id, m) : 0, tdMsSig, tdWkSig];
+        const tdGrSig = m.role === "collie" ? entryGroundingSig(m) : "";
+        return [k, m.id || "", m.role, m.text, m.source_label || "", m.source_url || "", m.source_handoff ? 1 : 0, m.no_copy_open ? 1 : 0, m.approval_action || "", coTarget ? `${coTarget.url}:${coTarget.handoff ? 1 : 0}:${coUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}` : "", m.re?.entry || "", m.at || "", hasPendingOpts ? 1 : 0, picked ? `${picked.sending ? 1 : 0}:${picked.state || "picked"}:${picked.text}` : "", srvPick, m.id && m.id === openInlineDecisionId ? 1 : 0, filesSig, m.role === "collie" && m.id ? effectiveClaps(m.id, m) : 0, tdMsSig, tdWkSig, tdGrSig];
       }),
     ]);
     if (sig !== tdLastSig || opts.force) {
@@ -59922,10 +60206,11 @@
         const workersSig = m.role === "collie" ? (tdWorkersSigByMsgKey.get(k) || "") : "";
         const tdUserMs = m.role === "user" ? resolveEntryMicroState(m, tdMsgCtx) : null;
         const tdUserMsSig = msgStateSlotSig(tdUserMs);
+        const tdGroundingSig = m.role === "collie" ? entryGroundingSig(m) : "";
         const itemSig = [
           k, m.id || "", at ? sepTime(at) : "", msgSig,
           hasPendingOpts ? 1 : 0, pickedSig, srvPickSig, m.id && m.id === openInlineDecisionId ? 1 : 0,
-          copyOpenUsed ? 1 : 0, optsSig, tdUserMsSig, workersSig,
+          copyOpenUsed ? 1 : 0, optsSig, tdUserMsSig, workersSig, tdGroundingSig,
         ].join("\x1f");
         const renderActs = () => m.id
           ? `<div class="td-node-acts">
@@ -59947,6 +60232,8 @@
           renderOpts,
           copyOpenTarget,
           copyOpenUsed,
+          groundingSig: tdGroundingSig,
+          groundingEntry: m.role === "collie" ? m : null,
           msgState: m.role === "user" ? tdUserMs : undefined,
           canPromoteInPlace: m.role === "user",
           canPatchCollieInPlace: m.role === "collie",
@@ -59990,6 +60277,7 @@
               <span class="td-who">${esc(who)}</span>
               ${at ? `<span class="td-when" title="${esc(fullTime(at))}">${esc(sepTime(at))}</span>` : ""}
               ${tagHtml}
+              ${m.role === "collie" ? renderGroundingHintBtnHtml(m, "drawer") : ""}
               ${tdUserPawHtml}
               ${renderActs()}
             </div>

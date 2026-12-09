@@ -1093,3 +1093,63 @@
     };
     return reaches(startId, targetId) || reaches(targetId, startId);
   }
+  var groundingVerifyState = new Map();
+  function resolveEntryGrounding(e) {
+    if (!e || e.role !== "collie" || !e.grounding || typeof e.grounding !== "object") return null;
+    if (e.tone === "quota-switch" || e.tone === "peer-note" || isPeerEventRef(e.ref)) return null;
+    const mode = String(e.grounding.mode || "").trim();
+    // Keep normal live-checked and worker-reported replies completely silent.
+    if (mode !== "memory" && mode !== "no_check") return null;
+    const isMemory = mode === "memory";
+    return {
+      mode,
+      text: isMemory ? tx("grounding.memory", "仅凭记忆") : tx("grounding.noCheck", "未查实况"),
+      title: isMemory
+        ? tx("grounding.memoryTitle", "本条仅凭记忆回复，点击让 Collie 现场核查")
+        : tx("grounding.noCheckTitle", "本条未查实时数据，点击让 Collie 现场核查"),
+      aria: isMemory
+        ? tx("grounding.memoryAria", "仅凭记忆，点击让 Collie 现场核查")
+        : tx("grounding.noCheckAria", "未查实况，点击让 Collie 现场核查"),
+    };
+  }
+  function entryGroundingVerifyState(e) {
+    const id = e?.id ? String(e.id) : "";
+    return id ? (groundingVerifyState.get(id) || "") : "";
+  }
+  function entryGroundingSig(e) {
+    const g = resolveEntryGrounding(e);
+    if (!g) return "";
+    return `${curLang()}|${g.mode}|${entryGroundingVerifyState(e)}`;
+  }
+  function groundingIconSvg(mode, vState = "") {
+    if (vState === "sent") {
+      return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.4 8.4l2.9 3 6.3-6.5"/></svg>`;
+    }
+    if (mode === "memory") {
+      return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.8 3.2h6.4a.8.8 0 0 1 .8.8v8.8L8 10.3l-4 2.5V4a.8.8 0 0 1 .8-.8z"/></svg>`;
+    }
+    return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 5.2v3.3"/><circle cx="8" cy="10.9" r=".6" fill="currentColor" stroke="none"/></svg>`;
+  }
+  function renderGroundingHintBtnHtml(e, variant = "main") {
+    const g = resolveEntryGrounding(e);
+    if (!g || !e.id) return "";
+    const sig = entryGroundingSig(e);
+    const vState = entryGroundingVerifyState(e);
+    const prefixCls = variant === "drawer" ? "td-grounding-btn " : (variant === "meta" ? "meta-grounding-btn " : "");
+    if (vState === "sending") {
+      const lbl = tx("grounding.verifying", "核查中…");
+      const ttl = tx("grounding.verifyingTitle", "正在发送实时核查请求");
+      return `<button type="button" class="${prefixCls}grounding-btn is-${esc(g.mode)} is-verifying" data-grounding-verify="${esc(e.id)}" data-grounding-sig="${esc(sig)}" disabled aria-busy="true" title="${esc(ttl)}"><span class="gr-ico" aria-hidden="true">${groundingIconSvg(g.mode, "sending")}</span><span class="gr-lbl">${esc(lbl)}</span></button>`;
+    }
+    if (vState === "sent") {
+      const lbl = tx("grounding.requested", "已请求核查");
+      const ttl = tx("grounding.requestedTitle", "已向 Collie 发出实时核查请求");
+      return `<button type="button" class="${prefixCls}grounding-btn is-${esc(g.mode)} is-verified-req" data-grounding-verify="${esc(e.id)}" data-grounding-sig="${esc(sig)}" disabled title="${esc(ttl)}"><span class="gr-ico" aria-hidden="true">${groundingIconSvg(g.mode, "sent")}</span><span class="gr-lbl">${esc(lbl)}</span></button>`;
+    }
+    return `<button type="button" class="${prefixCls}grounding-btn is-${esc(g.mode)} is-warn" data-grounding-verify="${esc(e.id)}" data-grounding-sig="${esc(sig)}" title="${esc(g.title)}" aria-label="${esc(g.aria)}"><span class="gr-ico" aria-hidden="true">${groundingIconSvg(g.mode, "")}</span><span class="gr-lbl">${esc(g.text)}</span></button>`;
+  }
+  function renderGroundingMetaHtml(e) {
+    const btn = renderGroundingHintBtnHtml(e, "meta");
+    if (!btn) return "";
+    return `<div class="grounding-meta" data-grounding-sig="${esc(entryGroundingSig(e))}">${btn}</div>`;
+  }

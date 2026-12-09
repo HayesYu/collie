@@ -969,22 +969,22 @@ func (sp *Super) activeWaitingTimersViewLocked() []WaitingTimerView {
 // Notebook "Topics" tab and pending/unread dots stay complete even when the
 // first-screen entry window is tightened to 60 entries or older DOM is trimmed.
 type SuperTopicView struct {
-	RootID              string    `json:"root_id"`
-	LatestID            string    `json:"latest_id"`
-	LatestAt            time.Time `json:"latest_at,omitempty"`
-	LatestRole          string    `json:"latest_role,omitempty"`
-	Topic               string    `json:"topic,omitempty"`
-	Title               string    `json:"title,omitempty"`
-	Preview             string    `json:"preview,omitempty"`
-	TotalCount          int       `json:"total_count"`
-	ReplyCount          int       `json:"reply_count,omitempty"`
-	PendingIDs          []string  `json:"pending_ids,omitempty"`
-	PendingKind         string    `json:"pending_kind,omitempty"` // "opt" | "check" | "later"
-	Workers             []string  `json:"workers,omitempty"`
-	HasInPlace          bool      `json:"has_in_place,omitempty"`
-	RouterBusy          bool      `json:"router_busy,omitempty"`
-	HasWaitingTimer     bool      `json:"has_waiting_timer,omitempty"`
-	WaitingTimerNextRun time.Time `json:"waiting_timer_next_run,omitempty"`
+	RootID              string     `json:"root_id"`
+	LatestID            string     `json:"latest_id"`
+	LatestAt            time.Time  `json:"latest_at,omitempty"`
+	LatestRole          string     `json:"latest_role,omitempty"`
+	Topic               string     `json:"topic,omitempty"`
+	Title               string     `json:"title,omitempty"`
+	Preview             string     `json:"preview,omitempty"`
+	TotalCount          int        `json:"total_count"`
+	ReplyCount          int        `json:"reply_count,omitempty"`
+	PendingIDs          []string   `json:"pending_ids,omitempty"`
+	PendingKind         string     `json:"pending_kind,omitempty"` // "opt" | "check" | "later"
+	Workers             []string   `json:"workers,omitempty"`
+	HasInPlace          bool       `json:"has_in_place,omitempty"`
+	RouterBusy          bool       `json:"router_busy,omitempty"`
+	HasWaitingTimer     bool       `json:"has_waiting_timer,omitempty"`
+	WaitingTimerNextRun *time.Time `json:"waiting_timer_next_run,omitempty"`
 }
 
 func peerThreadKeyGo(raw string) string {
@@ -1880,11 +1880,14 @@ func (sp *Super) superTopicsWithIndexLocked(now time.Time, cutStart int, pending
 		sort.Strings(workers)
 
 		hasWaitingTimer := false
-		var waitingTimerNextRun time.Time
+		var waitingTimerNextRun *time.Time
 		if g.topicKey != "" {
 			if wt, ok := waitingTimersByTopic[g.topicKey]; ok {
 				hasWaitingTimer = true
-				waitingTimerNextRun = wt.NextRun
+				if !wt.NextRun.IsZero() {
+					nr := wt.NextRun
+					waitingTimerNextRun = &nr
+				}
 			}
 		}
 

@@ -20,6 +20,7 @@ type superSayRequest struct {
 	Effort          string             `json:"effort"`
 	Re              string             `json:"re"`                // a message of Collie's this answers
 	ReplyTo         string             `json:"reply_to"`          // optional alias for re
+	Topic           string             `json:"topic"`             // optional explicit topic to preserve on the new user entry/trigger
 	Pick            bool               `json:"pick"`              // true when tapping a --opt button: collapse card in-place without a user bubble
 	InPlace         bool               `json:"in_place"`          // true when replying to an earlier message while scrolled up: settle under target & thread without a main-bottom bubble
 	ClientMsgID     string             `json:"client_msg_id"`     // optional client idempotency token
@@ -245,6 +246,7 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	isInPlace := !isSilentPick && body.InPlace && re != nil && re.Entry != ""
+	sayTopic := cleanTopic(body.Topic)
 	var entryID, recededID, pickedLabel string
 	resolvedPickTarget := false
 	text := body.Text
@@ -266,6 +268,9 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		}
 		if isInPlace {
 			e.InPlace = true
+		}
+		if sayTopic != "" {
+			e.Topic = sayTopic
 		}
 		if srcMeta.Label != "" {
 			e.SourceLabel = srcMeta.Label
@@ -324,6 +329,9 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		sayFrom = trigChannel
 	}
 	t := sp.ingestLocked("chat", mainThread, sayFrom, text, "", "", entryID)
+	if t != nil && sayTopic != "" && cleanTopic(t.Topic) == "" {
+		t.Topic = sayTopic
+	}
 	if sp.routerErr != nil && sp.routerErr.Code == "auth" && !sp.routerLaunching && time.Since(sp.routerErr.At) >= 10*time.Second {
 		// If the user finished signing in to the underlying CLI in their
 		// terminal and sent a new message directly, let the next tick try
@@ -453,11 +461,12 @@ func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "dream session is offline and silent; write findings to dreams/ instead of messaging the human"})
 		return
 	}
-	e, warn := s.sup.ReplyWithTopicWorker(body.Thread, body.Text, body.Re, body.Worker, body.Options, body.Check, body.Files, SourceMeta{
+	scan := s.sup.scanRouterTurnGrounding(r.Context())
+	e, warn := s.sup.replyWithTopicWorkerGrounding(body.Thread, body.Text, body.Re, body.Worker, body.Options, body.Check, body.Files, SourceMeta{
 		Label:   body.SourceLabel,
 		URL:     body.SourceURL,
 		Handoff: body.SourceHandoff,
-	}, body.NoCopyOpen, topic, body.Reversible)
+	}, body.NoCopyOpen, topic, body.Reversible, scan)
 	if len(e.Options) > 0 && (strings.TrimSpace(body.ApprovalAction) != "" || strings.TrimSpace(body.ApprovalTarget) != "" || len(body.ApprovalOptions) > 0) {
 		_ = s.sup.SetApprovalScope(e.ID, body.ApprovalAction, body.ApprovalTarget, body.ApprovalOptions)
 	}

@@ -4,6 +4,32 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.4.7 (2026-12-09)
+
+### Highlights
+
+- **Omit Zero `waiting_timer_next_run` & Guard Zero Timestamps (`#29 by @LuckyCM`) (`internal/collie/{super_topics.go,timer_waiting_topic_test.go}`, `web/{cache.js,js/17-thread-drawer.js,waiting_timer_thread_drawer_test.go}`, `docs/demo/`)**:
+  - Changed `SuperTopicView.WaitingTimerNextRun` from value `time.Time` to `*time.Time` (`omitempty`) populated only when non-zero, fixing the `v0.4.6` regression where topics without active waiting timers serialized `"0001-01-01T00:00:00Z"` and displayed spurious waiting badges (`1/1 08:05` in UTC+8) in the sidebar/topic drawer.
+  - Added defensive `validWaitingTimerTime` guards in `web/cache.js` and `web/js/17-thread-drawer.js` so zero or invalid timestamps from cached snapshots are stripped and never rendered.
+- **Keep Prior Tool Output Out of Confirmation Dialog Cards (`internal/collie/{chat_approval.go,approval_dialog_leak_test.go}`, `web/js/13-worker-timeline.js`, `docs/demo/`)**:
+  - Recorded all horizontal rules (including titled rules) in `parseApproval` so rules inside or below options never overwrite the upper dialog boundary, with tab-bar and prior tool-output fallbacks when no upper rule exists.
+  - Mirrored tab-bar and prior tool-output truncation in `readDialog` before computing base indentation and headline while keeping legitimate dialog prose intact.
+- **Hub-Observed Grounding Hints & Minimal Click-to-Verify Warnings (`internal/collie/{store.go,super.go,super_grounding.go,super_grounding_test.go,super_outbox.go,super_router.go,superapi_chat.go}`, `web/{i18n.js,css/{01-conversation-composer.css,06-rich-rendering-motion.css},js/{04-collie-chat.js,04c-collie-chat-threads.js,05-collie-search.js,06-collie-asks-compose.js,06-super-render.js,14-files-lightbox.js,17-thread-drawer.js}}`, `docs/demo/`)**:
+  - Added objective Hub-observed provenance tracking (`Entry.grounding`) for Collie replies via a bounded 150ms turn transcript/tool scan with one-shot router-settle backfill when `mode == "unknown"`, paired with anti-false-positive gating (exempting user attachment/image triggers, pure opinions/acknowledgments, multi-worker batch sibling topic differences, and pure worker turns with rewritten `--topic` while keeping strict isolation on mixed human+worker turns).
+  - Kept `checked`, `from_task`, and `unknown` replies silent in main chat and thread drawer, rendering only abnormal `memory` and `no_check` warnings as restrained warm-amber click-to-verify prompts (at `.msg-acts` left edge on regular replies and `.grounding-meta` above decision buttons/receipts on decision cards) that send a quoted live-verification request via `POST /api/super/say` preserving `reply_to` and `topic`.
+
+### Client / API Changes
+
+- **Topic Waiting-Timer Timestamp Omission (`GET /api/super`, SSE `super`) — bug fix, backward compatible**:
+  - `SuperTopicView.waiting_timer_next_run` changed from value `time.Time` to `*time.Time` (`omitempty`) and is omitted whenever no active waiting timer exists or its `next_run` is zero (preventing `"0001-01-01T00:00:00Z"` emission from `v0.4.6`).
+- **Hub-Observed Reply Grounding (`GET /api/super`, SSE `super`, `GET /api/super/earlier`) — additive, backward compatible**:
+  - `Entry` adds optional `grounding` (`*EntryGrounding`, `omitempty`): `{mode, label?, worker?, evidence?}`, where `mode` is `"checked" | "from_task" | "memory" | "no_check" | "unknown"` and `evidence` holds up to 5 sanitized `GroundingEvidence` items (`{kind, summary, worker?}`). Omitted on historical or exempt entries; `mode == "unknown"` may be backfilled once when the Router turn settles.
+- **Explicit Topic Preservation on User Say (`POST /api/super/say`) — additive, backward compatible**:
+  - `POST /api/super/say` adds optional `topic` (`string`, normalized via topic validation rules) to preserve an explicit topic on the created user `Entry` and its ingested trigger.
+- **Breaking changes**: None.
+
+---
+
 ## v0.4.6 (2026-12-09)
 
 ### Highlights

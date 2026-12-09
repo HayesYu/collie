@@ -1998,7 +1998,8 @@
       if (dialog.open) { dialog.close(); toast(chatDeleteError(err), "attn"); }
     }
   }
-  const msgActs = (e, at, pinned = false, focusRoot = "", claps = 0, copyOpenTarget = null, downvoted = false, dvNote = false) => e.id ? `<div class="msg-acts">
+  const msgActs = (e, at, pinned = false, focusRoot = "", claps = 0, copyOpenTarget = null, downvoted = false, dvNote = false, includeGrounding = false) => e.id ? `<div class="msg-acts">
+      ${includeGrounding && typeof renderGroundingHintBtnHtml === "function" ? renderGroundingHintBtnHtml(e, "main") : ""}
       ${copyOpenTarget ? renderCopyOpenBtnHtml(e.id, copyOpenTarget, "main") : ""}
       ${clapActBtn(e.id, claps)}
       ${downvoteActBtn(e.id, downvoted)}
@@ -2297,6 +2298,12 @@
       }
       return;
     }
+    const grb = ev.target.closest("[data-grounding-verify]");
+    if (grb) {
+      ev.preventDefault();
+      if (typeof requestGroundingVerify === "function") requestGroundingVerify(grb);
+      return;
+    }
     const sb = ev.target.closest("[data-share]");
     if (sb) {
       ev.preventDefault();
@@ -2312,6 +2319,72 @@
       toast(ok ? tx("common.copied", "已复制") : tx("common.copyFailed", "复制失败"), ok ? "" : "attn");
     }
   });
+  function findEntryForGrounding(entryId) {
+    if (!entryId) return null;
+    if (typeof findChatEntryById === "function") {
+      const hit = findChatEntryById(entryId);
+      if (hit) return hit;
+    }
+    if (typeof allKnownEntries === "function") {
+      const all = allKnownEntries();
+      for (let i = all.length - 1; i >= 0; i--) {
+        if (all[i]?.id === entryId) return all[i];
+      }
+    }
+    return null;
+  }
+  function resolveEntryTopicForVerify(entry) {
+    if (!entry) return "";
+    const direct = typeof cleanTopicText === "function" ? cleanTopicText(entry.topic) : String(entry.topic || "").trim();
+    if (direct) return direct;
+    if (entry.id && typeof computeReplyThreads === "function" && typeof allKnownEntries === "function") {
+      const info = computeReplyThreads(allKnownEntries());
+      const rootId = info?.allMsgToRoot?.get(entry.id) || "";
+      const th = rootId ? info.allThreads?.get(rootId) : null;
+      const thTopic = typeof cleanTopicText === "function" ? cleanTopicText(th?.topic) : String(th?.topic || "").trim();
+      if (thTopic) return thTopic;
+    }
+    return "";
+  }
+  function refreshGroundingVerifyUi(inDrawer = false) {
+    if (typeof renderSuper === "function") renderSuper();
+    if (typeof renderThreadDrawer === "function" && activeThreadRoot) renderThreadDrawer();
+    if (inDrawer) {
+      const tb = $("#td-body");
+      if (tb) requestAnimationFrame(() => { tb.scrollTop = tb.scrollHeight; });
+    }
+  }
+  async function requestGroundingVerify(triggerEl) {
+    if (!triggerEl || triggerEl.disabled || triggerEl.getAttribute?.("aria-disabled") === "true") return;
+    const entryId = String(triggerEl.dataset?.groundingVerify || "").trim();
+    if (!entryId) return;
+    const curState = groundingVerifyState.get(entryId);
+    if (curState === "sending" || curState === "sent") return;
+    const entry = findEntryForGrounding(entryId);
+    if (!entry || !resolveEntryGrounding(entry)) return;
+    const inDrawer = !!triggerEl.closest?.("#thread-drawer");
+    const promptText = tx("grounding.verifyPrompt", "请实时核查上面这条回复里的关键信息，有出入直接纠正");
+    const entryTopic = resolveEntryTopicForVerify(entry);
+    const reObj = { entry: entry.id, who: "Collie", text: entry.text || "" };
+    const mainSc = view === "collie" ? viewScroller("collie") : null;
+    const commitRead = (!anchorWin && isCollieNearBottom(mainSc)) || computeUnreadInfo().count === 0;
+    groundingVerifyState.set(entryId, "sending");
+    if (typeof renderThreadDrawer === "function" && activeThreadRoot) renderThreadDrawer();
+    try {
+      await sendSuper(promptText, reObj, false, undefined, {
+        replyTo: entry.id,
+        topic: entryTopic,
+        scrollBottom: !inDrawer,
+        commitRead,
+      });
+      groundingVerifyState.set(entryId, "sent");
+      refreshGroundingVerifyUi(inDrawer);
+    } catch (err) {
+      groundingVerifyState.delete(entryId);
+      refreshGroundingVerifyUi(false);
+      toast(err?.message || tx("grounding.verifyFailed", "核查请求发送失败"), "attn");
+    }
+  }
   // A reply's quote: open the reply-thread drawer when part of a chain (or locate in main chat when already open / standalone).
   document.addEventListener("click", (e) => {
     const agentTh = e.target.closest(".item-th-btn[data-agent-thread]");

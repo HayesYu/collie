@@ -984,6 +984,7 @@
         at: new Date().toISOString(),
         pending: true,
         ...(isInPlace ? { in_place: true } : {}),
+        ...(opts.topic ? { topic: String(opts.topic) } : {}),
         re: normRe,
       };
       pendingSays.push(mine);
@@ -1048,6 +1049,8 @@
       const payload = {
         text,
         re: normRe?.entry || "",
+        ...(opts.replyTo ? { reply_to: String(opts.replyTo) } : {}),
+        ...(opts.topic ? { topic: String(opts.topic) } : {}),
         client_msg_id: clientMsgID,
         machine: "machine" in p ? (t.machine || "local") : "",
         kind: "kind" in p ? t.kind : "",

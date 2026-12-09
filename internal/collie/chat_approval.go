@@ -27,15 +27,13 @@ var claimed = struct {
 	m map[string]string // transcript path → pane
 }{m: map[string]string{}}
 
-// transcriptFor resolves (and caches) the transcript for the agent in a pane.
-func (s *Server) transcriptFor(key, pane string, a agentDetail, cache map[string]*transcript) *transcript {
+func (s *Server) transcriptCacheKey(key, pane string, a agentDetail) (ck, kind, sessKind, value string) {
 	if pane != "" {
 		if nm := deref(a.Name); nm != "" {
 			s.observePaneName(pane, nm)
 		}
 	}
-	kind := s.resolveTranscriptKind(deref(a.Agent))
-	sessKind, value := "", ""
+	kind = s.resolveTranscriptKind(deref(a.Agent))
 	if a.Session != nil {
 		sessKind, value = a.Session.Kind, a.Session.Value
 	}
@@ -45,7 +43,13 @@ func (s *Server) transcriptFor(key, pane string, a agentDetail, cache map[string
 			epoch = t.UnixNano()
 		}
 	}
-	ck := fmt.Sprintf("%s|%s|%d|%s|%s:%s", key, pane, epoch, kind, sessKind, value)
+	ck = fmt.Sprintf("%s|%s|%d|%s|%s:%s", key, pane, epoch, kind, sessKind, value)
+	return ck, kind, sessKind, value
+}
+
+// transcriptFor resolves (and caches) the transcript for the agent in a pane.
+func (s *Server) transcriptFor(key, pane string, a agentDetail, cache map[string]*transcript) *transcript {
+	ck, kind, sessKind, value := s.transcriptCacheKey(key, pane, a)
 	if tr := cache[ck]; tr != nil {
 		return tr
 	}
@@ -84,22 +88,11 @@ func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, 
 	case "claude":
 		root := s.claudeConfigDir()
 		if value != "" {
-			if cwd != "" {
-				for _, dir := range claudeProjectDirs(root, cwd) {
-					p := filepath.Join(dir, value+".jsonl")
-					if tccPermGuard.isFile(p) {
-						if pane != "" {
-							claimTranscript(p, pane)
-						}
-						return p, "claude"
-					}
-				}
-			}
-			if m, _ := tccPermGuard.glob(filepath.Join(root, "projects", "*", value+".jsonl")); len(m) > 0 {
+			if p := findClaudeSessionByID(root, value, cwd); p != "" {
 				if pane != "" {
-					claimTranscript(m[0], pane)
+					claimTranscript(p, pane)
 				}
-				return m[0], "claude"
+				return p, "claude"
 			}
 			return "", ""
 		}
@@ -109,8 +102,7 @@ func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, 
 	case "codex":
 		root := envOr("CODEX_HOME", filepath.Join(s.home, ".codex"))
 		if value != "" {
-			if m, _ := tccPermGuard.glob(filepath.Join(root, "sessions", "*", "*", "*", "rollout-*"+value+".jsonl")); len(m) > 0 {
-				p := m[len(m)-1]
+			if p := findCodexRolloutByID(root, value); p != "" {
 				if pane != "" {
 					claimTranscript(p, pane)
 				}

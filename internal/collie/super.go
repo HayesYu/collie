@@ -280,23 +280,29 @@ type dreamHandover struct {
 // /say deduplication, approval tokens, entry cache, away notification outbox,
 // and browser presence. Guarded by Super.mu.
 type deliveryQueue struct {
-	routerDelivering       map[string]bool         // trigger IDs currently mid-flight in deliverWithLive for router
-	routerPendingAck       []pendingRouterDelivery // post-delivery consumption verification queue for the router
-	routerAckSeq           uint64                  // monotonic id generator for pendingRouterDelivery entries
-	routerAckDelay         time.Duration           // optional test override for router post-delivery ack delay
-	routerDebounceDisabled bool                    // optional test override to bypass router delivery debounce
-	webTypingUntil         time.Time               // deadline until which Web UI reports active typing/upload
-	routerWakeCh           chan struct{}           // non-blocking wake signal for Run() on immediate/debounce-due delivery
-	routerDebounceTimer    *time.Timer             // one-shot wake timer aligned to the next router debounce deadline
-	routerDebounceDueAt    time.Time               // scheduled fire time of routerDebounceTimer
-	entryCache             map[string]*Entry       // older later/pending entries resolved from SQLite
-	sayDedup               map[string]sayReceipt   // client_msg_id → recent /api/super/say receipt
-	approvalTokens         map[string]*approvalToken
-	approvalLoaded         bool
-	notifyBuf              []notice
-	notifyAt               time.Time
-	seenAt                 time.Time // when a page of Collie was last open in front of you
-	seenURL                string    // where that page was, for the link in a notification
+	routerDelivering             map[string]bool         // trigger IDs currently mid-flight in deliverWithLive for router
+	routerPendingAck             []pendingRouterDelivery // post-delivery consumption verification queue for the router
+	routerAckSeq                 uint64                  // monotonic id generator for pendingRouterDelivery entries
+	routerAckDelay               time.Duration           // optional test override for router post-delivery ack delay
+	routerDebounceDisabled       bool                    // optional test override to bypass router delivery debounce
+	deliveryBaselineTimeout      time.Duration           // optional test override for pre-delivery baseline read timeout
+	deliveryPromptTimeout        time.Duration           // optional test override for herdr.Prompt guaranteed timeout budget
+	deliveryBaselineWarnInterval time.Duration           // optional test override for rate-limited baseline timeout warning interval
+	baselineMu                   sync.Mutex              // guards baselineInFlight and baselineWarnAt outside Super.mu
+	baselineInFlight             map[string]bool         // key → whether a pre-delivery baseline read is currently executing
+	baselineWarnAt               map[string]time.Time    // key → last time a baseline timeout warning was emitted
+	webTypingUntil               time.Time               // deadline until which Web UI reports active typing/upload
+	routerWakeCh                 chan struct{}           // non-blocking wake signal for Run() on immediate/debounce-due delivery
+	routerDebounceTimer          *time.Timer             // one-shot wake timer aligned to the next router debounce deadline
+	routerDebounceDueAt          time.Time               // scheduled fire time of routerDebounceTimer
+	entryCache                   map[string]*Entry       // older later/pending entries resolved from SQLite
+	sayDedup                     map[string]sayReceipt   // client_msg_id → recent /api/super/say receipt
+	approvalTokens               map[string]*approvalToken
+	approvalLoaded               bool
+	notifyBuf                    []notice
+	notifyAt                     time.Time
+	seenAt                       time.Time // when a page of Collie was last open in front of you
+	seenURL                      string    // where that page was, for the link in a notification
 }
 
 // searchSync isolates memory file I/O locks, memory metadata caching, FTS5

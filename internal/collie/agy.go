@@ -454,6 +454,11 @@ func agyPostReportReplyState(path string, reportAt time.Time) (settled, pending 
 	return false, false
 }
 
+func isAgyTranscriptPath(p string) bool {
+	base := filepath.Base(p)
+	return base == "transcript.jsonl" || base == "transcript_full.jsonl"
+}
+
 func (s *Server) guessAgy(brain, pane, cwd string) string {
 	if sess := s.boundSessionFor("agy", pane); sess != "" {
 		if p := s.agyTranscriptByID(brain, sess); p != "" {
@@ -473,21 +478,24 @@ func (s *Server) guessAgy(brain, pane, cwd string) string {
 	expectedPrompt := s.expectedPromptFor(pane, wantName)
 	excluded := s.collectExcludedSessions("agy", pane)
 
-	claimed.Lock()
-	defer claimed.Unlock()
-	for p, owner := range claimed.m {
-		if owner == pane && (filepath.Base(p) == "transcript.jsonl" || filepath.Base(p) == "transcript_full.jsonl") && tccPermGuard.isFile(p) {
-			return p
-		}
+	snap := takeClaimedSnapshot(pane, isAgyTranscriptPath)
+	if existing := snap.existingOwnedFile(); existing != "" {
+		return existing
 	}
-	if cwd == "" {
+	if cwd == "" || brain == "" {
+		return ""
+	}
+	if !tccPermGuard.isDir(brain) {
 		return ""
 	}
 	cwd = normPath(cwd)
 	cutoff6h := time.Now().Add(-6 * time.Hour)
+	modFloor := cutoff6h
+	if known {
+		modFloor = since.Truncate(time.Second)
+	}
 	index := agyWorkspaces(filepath.Dir(brain))
 
-	files, _ := tccPermGuard.glob(filepath.Join(brain, "*", ".system_generated", "logs", "transcript.jsonl"))
 	type cand struct {
 		path        string
 		born        time.Time
@@ -496,17 +504,12 @@ func (s *Server) guessAgy(brain, pane, cwd string) string {
 		promptScore int
 	}
 	var cs []cand
-	for _, f := range files {
-		if isPathClaimedByOtherLocked(f, pane) {
-			continue
-		}
-		dir := filepath.Dir(filepath.Dir(filepath.Dir(f)))
-		sid := filepath.Base(dir)
+	for sid, wss := range index {
 		if excluded[sid] {
 			continue
 		}
 		match := false
-		for _, w := range index[sid] {
+		for _, w := range wss {
 			if normPath(w) == cwd {
 				match = true
 				break
@@ -515,8 +518,19 @@ func (s *Server) guessAgy(brain, pane, cwd string) string {
 		if !match {
 			continue
 		}
+		f := filepath.Join(brain, sid, ".system_generated", "logs", "transcript.jsonl")
+		if snap.isClaimedByOther(f) {
+			continue
+		}
 		fi, err := tccPermGuard.stat(f)
-		if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
+		if err != nil {
+			if isPermError(err) {
+				tccPermGuard.markDenied(brain, err)
+				break
+			}
+			continue
+		}
+		if !fi.Mode().IsRegular() || fi.Size() == 0 || fi.ModTime().Before(modFloor) {
 			continue
 		}
 		meta := agyTranscriptMeta(f)
@@ -580,16 +594,25 @@ func (s *Server) guessAgy(brain, pane, cwd string) string {
 			if !cs[i].born.Equal(cs[j].born) {
 				return cs[i].born.Before(cs[j].born)
 			}
-			return cs[i].mod.After(cs[j].mod)
+			if !cs[i].mod.Equal(cs[j].mod) {
+				return cs[i].mod.After(cs[j].mod)
+			}
+			return cs[i].path < cs[j].path
 		}
 		// Unknown start time (e.g. non-Collie agent): prefer the most recently active.
 		if !cs[i].mod.Equal(cs[j].mod) {
 			return cs[i].mod.After(cs[j].mod)
 		}
-		return cs[i].born.After(cs[j].born)
+		if !cs[i].born.Equal(cs[j].born) {
+			return cs[i].born.After(cs[j].born)
+		}
+		return cs[i].path < cs[j].path
 	})
-	claimed.m[cs[0].path] = pane
-	return cs[0].path
+	paths := make([]string, len(cs))
+	for i, c := range cs {
+		paths[i] = c.path
+	}
+	return claimBestCandidate(pane, isAgyTranscriptPath, paths, snap)
 }
 
 // agyCLIHome is where the agy CLI keeps its conversations. The desktop app

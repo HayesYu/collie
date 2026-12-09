@@ -26,7 +26,8 @@ func writeCodexRolloutWithPrompt(t *testing.T, root, id, cwd string, born, mod t
 	for k, v := range extraMeta {
 		payload[k] = v
 	}
-	dir := filepath.Join(root, "sessions", "2026", "12", "01")
+	day := born.UTC()
+	dir := filepath.Join(root, "sessions", day.Format("2006"), day.Format("01"), day.Format("02"))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}

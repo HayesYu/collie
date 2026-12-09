@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -557,19 +558,194 @@ func pathSessionIDForClaim(path string) (kind, sid string) {
 	return "", ""
 }
 
-// isPathClaimedByOtherLocked reports whether path (or its symlink-resolved
-// equivalent) is already claimed by another pane or retired (owner == "").
-// Caller must hold claimed.Lock().
-func isPathClaimedByOtherLocked(path, pane string) bool {
-	if owner, taken := claimed.m[path]; taken && owner != pane {
-		return true
+// claimedSnapshot holds a point-in-time copy of claimed.m taken under a short
+// lock so transcript scanning and symlink normalization execute completely
+// outside claimed.Lock().
+type claimedSnapshot struct {
+	pane       string
+	owned      []string        // paths currently owned by pane matching predicate
+	deadOwned  map[string]bool // owned paths already verified missing on disk
+	otherExact map[string]bool // exact paths owned by other panes or retired ("")
+	otherCanon map[string]bool // lazily computed normPath() of otherExact
+	canonReady bool
+}
+
+func takeClaimedSnapshot(pane string, matchKind func(string) bool) *claimedSnapshot {
+	snap := &claimedSnapshot{
+		pane:       pane,
+		otherExact: map[string]bool{},
 	}
-	canon := normPath(path)
+	claimed.Lock()
 	for p, owner := range claimed.m {
 		if owner == pane {
-			continue
+			if matchKind == nil || matchKind(p) {
+				snap.owned = append(snap.owned, p)
+			}
+		} else {
+			snap.otherExact[p] = true
 		}
-		if p == path || (canon != "" && normPath(p) == canon) {
+	}
+	claimed.Unlock()
+	if len(snap.owned) > 1 {
+		sort.Strings(snap.owned)
+	}
+	return snap
+}
+
+func (cs *claimedSnapshot) existingOwnedFile() string {
+	for _, p := range cs.owned {
+		if tccPermGuard.isFile(p) {
+			return p
+		}
+		if cs.deadOwned == nil {
+			cs.deadOwned = map[string]bool{}
+		}
+		cs.deadOwned[p] = true
+	}
+	return ""
+}
+
+func (cs *claimedSnapshot) ensureCanon() {
+	if cs.canonReady {
+		return
+	}
+	cs.canonReady = true
+	if len(cs.otherExact) == 0 {
+		return
+	}
+	cs.otherCanon = make(map[string]bool, len(cs.otherExact))
+	for p := range cs.otherExact {
+		if c := normPath(p); c != "" {
+			cs.otherCanon[c] = true
+		}
+	}
+}
+
+func (cs *claimedSnapshot) isClaimedByOther(path string) bool {
+	if path == "" {
+		return false
+	}
+	if cs.otherExact[path] {
+		return true
+	}
+	if len(cs.otherExact) == 0 {
+		return false
+	}
+	cs.ensureCanon()
+	if c := normPath(path); c != "" && cs.otherCanon[c] {
+		return true
+	}
+	return false
+}
+
+// claimBestCandidate atomically validates and claims the highest-ranked
+// candidate path for pane under a short claimed.Lock() with zero disk I/O
+// inside the lock. If a concurrent goroutine claimed candidates[0] first, it
+// falls through to the next available candidate (or returns an existing valid
+// claim for the same pane).
+func claimBestCandidate(pane string, matchKind func(string) bool, candidates []string, snap *claimedSnapshot) string {
+	if pane == "" || len(candidates) == 0 {
+		return ""
+	}
+	if snap == nil {
+		snap = &claimedSnapshot{pane: pane, otherExact: map[string]bool{}}
+	}
+	candCanon := make([]string, len(candidates))
+	for i, p := range candidates {
+		candCanon[i] = normPath(p)
+	}
+	if len(snap.otherExact) > 0 {
+		snap.ensureCanon()
+	}
+
+	const maxAttempts = 8
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var ownedCheck []string
+		var newOthers []string
+
+		claimed.Lock()
+		for p, owner := range claimed.m {
+			if owner == pane {
+				if (matchKind == nil || matchKind(p)) && !snap.deadOwned[p] {
+					ownedCheck = append(ownedCheck, p)
+				}
+			} else if !snap.otherExact[p] {
+				newOthers = append(newOthers, p)
+			}
+		}
+		if len(ownedCheck) == 0 && len(newOthers) == 0 {
+			for i, p := range candidates {
+				if owner, taken := claimed.m[p]; taken && owner != pane {
+					continue
+				}
+				if c := candCanon[i]; c != "" && snap.otherCanon[c] {
+					continue
+				}
+				claimed.m[p] = pane
+				claimed.Unlock()
+				return p
+			}
+			claimed.Unlock()
+			return ""
+		}
+		claimed.Unlock()
+
+		if len(ownedCheck) > 0 {
+			sort.Strings(ownedCheck)
+			for _, p := range ownedCheck {
+				if tccPermGuard.isFile(p) {
+					return p
+				}
+				if snap.deadOwned == nil {
+					snap.deadOwned = map[string]bool{}
+				}
+				snap.deadOwned[p] = true
+			}
+		}
+		if len(newOthers) > 0 {
+			if snap.otherCanon == nil {
+				snap.otherCanon = make(map[string]bool, len(newOthers))
+			}
+			for _, p := range newOthers {
+				snap.otherExact[p] = true
+				if c := normPath(p); c != "" {
+					snap.otherCanon[c] = true
+				}
+			}
+			snap.canonReady = true
+		}
+	}
+	return ""
+}
+
+// isPathClaimedByOther reports whether path (or its symlink-resolved
+// equivalent) is already claimed by another pane or retired (owner == ""),
+// performing all filesystem normalization strictly outside claimed.Lock().
+func isPathClaimedByOther(path, pane string) bool {
+	if path == "" {
+		return false
+	}
+	claimed.Lock()
+	if owner, taken := claimed.m[path]; taken && owner != pane {
+		claimed.Unlock()
+		return true
+	}
+	var others []string
+	for p, owner := range claimed.m {
+		if owner != pane {
+			others = append(others, p)
+		}
+	}
+	claimed.Unlock()
+	if len(others) == 0 {
+		return false
+	}
+	canon := normPath(path)
+	if canon == "" {
+		return false
+	}
+	for _, p := range others {
+		if normPath(p) == canon {
 			return true
 		}
 	}
@@ -586,13 +762,13 @@ func (s *Server) findTranscriptByExplicitID(kind, id string) (path, format strin
 	switch kind {
 	case "claude":
 		root := s.claudeConfigDir()
-		if m, _ := tccPermGuard.glob(filepath.Join(root, "projects", "*", id+".jsonl")); len(m) > 0 {
-			return m[0], "claude"
+		if p := findClaudeSessionByID(root, id, ""); p != "" {
+			return p, "claude"
 		}
 	case "codex":
 		root := envOr("CODEX_HOME", filepath.Join(s.home, ".codex"))
-		if m, _ := tccPermGuard.glob(filepath.Join(root, "sessions", "*", "*", "*", "rollout-*"+id+".jsonl")); len(m) > 0 {
-			return m[len(m)-1], "codex"
+		if p := findCodexRolloutByID(root, id); p != "" {
+			return p, "codex"
 		}
 	case windowsCodexKind:
 		if p := filepath.Join(s.bridgeTranscriptDir(kind), id+".jsonl"); isFile(p) {

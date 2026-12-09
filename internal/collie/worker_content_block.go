@@ -333,15 +333,6 @@ func readClaudeTailContentBlockError(path string) string {
 	return parseClaudeTailContentBlockError(data)
 }
 
-func isPathClaimedByOther(path, pane string) bool {
-	if path == "" {
-		return false
-	}
-	claimed.Lock()
-	defer claimed.Unlock()
-	return isPathClaimedByOtherLocked(path, pane)
-}
-
 // locateClaudeWorkerSessionJSONL resolves the local Claude Code session JSONL
 // for a worker without holding Super.mu. When an explicit session ID is known
 // (either on the Worker or bound to its pane), only that exact session file is
@@ -362,21 +353,7 @@ func (sp *Super) locateClaudeWorkerSessionJSONL(localPane, sess, cwd, workerName
 		explicitSess = strings.TrimSpace(sp.s.boundSessionFor("claude", localPane))
 	}
 	if explicitSess != "" {
-		if strings.ContainsAny(explicitSess, "/*?[\\") {
-			return ""
-		}
-		if cwd != "" {
-			for _, dir := range claudeProjectDirs(root, cwd) {
-				p := filepath.Join(dir, explicitSess+".jsonl")
-				if tccPermGuard.isFile(p) {
-					return p
-				}
-			}
-		}
-		if m, _ := tccPermGuard.glob(filepath.Join(root, "projects", "*", explicitSess+".jsonl")); len(m) > 0 {
-			return m[0]
-		}
-		return ""
+		return findClaudeSessionByID(root, explicitSess, cwd)
 	}
 
 	if localPane != "" {

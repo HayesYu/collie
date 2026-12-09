@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"encoding/json"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -246,12 +248,129 @@ func claudeTranscriptMeta(path string, fi os.FileInfo) claudeMeta {
 	return m
 }
 
+const claudeFallbackScanBudget = 150 * time.Millisecond
+
+var claudeSessionIDCache = struct {
+	sync.RWMutex
+	m map[sessionIDCacheKey]string
+}{m: map[sessionIDCacheKey]string{}}
+
+func resetClaudeSessionCache() {
+	claudeSessionIDCache.Lock()
+	claudeSessionIDCache.m = map[sessionIDCacheKey]string{}
+	claudeSessionIDCache.Unlock()
+}
+
+type projectDirEntry struct {
+	path string
+	mod  time.Time
+}
+
+// claudeProjectSubdirsSorted lists immediate subdirectories under projectsRoot
+// sorted by directory mtime descending (newest first). When minMod is non-zero,
+// directories with known mtime strictly before minMod are pruned.
+func claudeProjectSubdirsSorted(projectsRoot string, minMod time.Time) []projectDirEntry {
+	if projectsRoot == "" || tccPermGuard.isDenied(projectsRoot) {
+		return nil
+	}
+	entries, err := tccPermGuard.readDir(projectsRoot)
+	if err != nil {
+		return nil
+	}
+	hasFloor := !minMod.IsZero()
+	dirs := make([]projectDirEntry, 0, len(entries))
+	for _, ent := range entries {
+		if !ent.IsDir() && ent.Type()&fs.ModeSymlink == 0 {
+			continue
+		}
+		p := filepath.Join(projectsRoot, ent.Name())
+		if tccPermGuard.isDenied(p) {
+			continue
+		}
+		var mod time.Time
+		if fi, err := ent.Info(); err == nil {
+			mod = fi.ModTime()
+		}
+		if hasFloor && !mod.IsZero() && mod.Before(minMod) {
+			continue
+		}
+		dirs = append(dirs, projectDirEntry{path: p, mod: mod})
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		if !dirs[i].mod.Equal(dirs[j].mod) {
+			return dirs[i].mod.After(dirs[j].mod)
+		}
+		return dirs[i].path < dirs[j].path
+	})
+	return dirs
+}
+
+// findClaudeSessionByID resolves an explicit Claude session ID via an in-memory
+// cache (O(1) isFile check on hit), then direct cwd project directories, and
+// finally mtime-sorted project subdirectories.
+func findClaudeSessionByID(root, id, cwd string) string {
+	if root == "" || id == "" || strings.ContainsAny(id, "/*?[\\") {
+		return ""
+	}
+	key := sessionIDCacheKey{root: filepath.Clean(root), id: id}
+	claudeSessionIDCache.RLock()
+	cached := claudeSessionIDCache.m[key]
+	claudeSessionIDCache.RUnlock()
+	if cached != "" {
+		if tccPermGuard.isFile(cached) {
+			return cached
+		}
+		claudeSessionIDCache.Lock()
+		if claudeSessionIDCache.m[key] == cached {
+			delete(claudeSessionIDCache.m, key)
+		}
+		claudeSessionIDCache.Unlock()
+	}
+
+	store := func(p string) string {
+		claudeSessionIDCache.Lock()
+		if len(claudeSessionIDCache.m) >= 4096 {
+			claudeSessionIDCache.m = map[sessionIDCacheKey]string{}
+		}
+		claudeSessionIDCache.m[key] = p
+		claudeSessionIDCache.Unlock()
+		return p
+	}
+
+	checked := map[string]bool{}
+	if cwd != "" {
+		for _, dir := range claudeProjectDirs(root, cwd) {
+			checked[dir] = true
+			p := filepath.Join(dir, id+".jsonl")
+			if tccPermGuard.isFile(p) {
+				return store(p)
+			}
+		}
+	}
+
+	projectsRoot := filepath.Join(root, "projects")
+	for _, d := range claudeProjectSubdirsSorted(projectsRoot, time.Time{}) {
+		if checked[d.path] || tccPermGuard.isDenied(d.path) {
+			continue
+		}
+		p := filepath.Join(d.path, id+".jsonl")
+		fi, err := tccPermGuard.stat(p)
+		if err == nil && fi.Mode().IsRegular() {
+			return store(p)
+		}
+		if isPermError(err) {
+			tccPermGuard.markDenied(d.path, err)
+		}
+	}
+	return ""
+}
+
 func (s *Server) guessClaude(root, pane, cwd string) string {
 	if sess := s.boundSessionFor("claude", pane); sess != "" {
 		if root != "" {
-			if m, _ := tccPermGuard.glob(filepath.Join(root, "projects", "*", sess+".jsonl")); len(m) > 0 {
-				claimTranscript(m[0], pane)
-				return m[0]
+			if p := findClaudeSessionByID(root, sess, cwd); p != "" {
+				claimTranscript(p, pane)
+				return p
 			}
 		}
 		// Explicitly bound session (--session-id or --resume) not on disk yet:
@@ -267,12 +386,9 @@ func (s *Server) guessClaude(root, pane, cwd string) string {
 	expectedPrompt := s.expectedPromptFor(pane, wantName)
 	excluded := s.collectExcludedSessions("claude", pane)
 
-	claimed.Lock()
-	defer claimed.Unlock()
-	for p, owner := range claimed.m {
-		if owner == pane && isClaudeTranscriptPath(p) && tccPermGuard.isFile(p) {
-			return p
-		}
+	snap := takeClaimedSnapshot(pane, isClaudeTranscriptPath)
+	if existing := snap.existingOwnedFile(); existing != "" {
+		return existing
 	}
 	if cwd == "" || root == "" {
 		return ""
@@ -298,7 +414,7 @@ func (s *Server) guessClaude(root, pane, cwd string) string {
 			return
 		}
 		considered[path] = true
-		if isPathClaimedByOtherLocked(path, pane) {
+		if snap.isClaimedByOther(path) {
 			return
 		}
 		if !isClaudeCandidateFile(filepath.Base(path)) {
@@ -356,7 +472,9 @@ func (s *Server) guessClaude(root, pane, cwd string) string {
 
 	// Fast path: check project directories derived directly from cwd (and its
 	// resolved symlink target).
+	checkedDirs := map[string]bool{}
 	for _, dir := range claudeProjectDirs(root, cwd) {
+		checkedDirs[dir] = true
 		entries, err := tccPermGuard.readDir(dir)
 		if err != nil {
 			continue
@@ -370,12 +488,33 @@ func (s *Server) guessClaude(root, pane, cwd string) string {
 	}
 
 	// Fallback scan: if slug encoding differs (e.g. non-standard path chars),
-	// scan recent top-level project JSONL files and require an exact cwd match
+	// scan recently modified project subdirectories (pruned by dir mtime and
+	// bounded by a short per-scan time budget) and require an exact cwd match
 	// from inside the transcript.
 	if len(cs) == 0 {
-		matches, _ := tccPermGuard.glob(filepath.Join(root, "projects", "*", "*.jsonl"))
-		for _, p := range matches {
-			consider(p, true)
+		projectsRoot := filepath.Join(root, "projects")
+		dirFloor := modFloor.Add(-24 * time.Hour)
+		deadline := time.Now().Add(claudeFallbackScanBudget)
+		for _, d := range claudeProjectSubdirsSorted(projectsRoot, dirFloor) {
+			if time.Now().After(deadline) {
+				break
+			}
+			if checkedDirs[d.path] {
+				continue
+			}
+			entries, err := tccPermGuard.readDir(d.path)
+			if err != nil {
+				continue
+			}
+			for i, ent := range entries {
+				if i&31 == 31 && time.Now().After(deadline) {
+					break
+				}
+				if ent.IsDir() || !isClaudeCandidateFile(ent.Name()) {
+					continue
+				}
+				consider(filepath.Join(d.path, ent.Name()), true)
+			}
 		}
 	}
 
@@ -401,6 +540,9 @@ func (s *Server) guessClaude(root, pane, cwd string) string {
 		}
 		return cs[i].born.After(cs[j].born)
 	})
-	claimed.m[cs[0].path] = pane
-	return cs[0].path
+	paths := make([]string, len(cs))
+	for i, c := range cs {
+		paths[i] = c.path
+	}
+	return claimBestCandidate(pane, isClaudeTranscriptPath, paths, snap)
 }

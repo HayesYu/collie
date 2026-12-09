@@ -56,6 +56,8 @@
   border-radius: 0 0 14px 14px;
   border: 1px solid var(--np-border);
   border-top: 0;
+  background: linear-gradient(to bottom, transparent 0%, color-mix(in srgb, var(--np-bg) 70%, transparent) 55%, var(--np-bg) 86%);
+  background-clip: padding-box;
   pointer-events: none;
   z-index: var(--z-menu);
 }
@@ -222,8 +224,6 @@
   grid-template-rows: 1fr;
   pointer-events: auto;
 }
-.notepane.is-np-folding .np-sec-primary .np-fold,
-.notepane.is-np-folding .np-ref-sec:not(.is-folded) .np-fold,
 .np-ref-sec:not(.is-folded).is-np-folding .np-fold,
 .np-ref-sec.is-np-folding-open .np-fold {
   grid-template-rows: 1fr;
@@ -797,13 +797,45 @@
     will-change: transform;
   }
 }
-/* Opaque section/row curtains during WAAPI FLIP so sliding rows never overlap text */
-.notepane.is-np-flip :is(.np-sec-primary, .np-th-list > .th-card, .np-th-list > .np-fold-more, .np-th-sublist > .th-card) { position: relative; z-index: 1; }
-.notepane.is-np-flip :is(.np-th-list > .th-card, .np-th-list > .np-fold-more, .np-th-sublist > .th-card, .np-ref, .np-ref-sec) { background: var(--np-bg); }
-.notepane.is-np-flip.is-np-folding .np-fold, .notepane.is-np-flip .th-card.is-np-folding { z-index: 0; }
-.notepane.is-np-flip .np-ref { position: relative; z-index: 2; }
-.notepane.is-np-flip .np-ref::after { content: ""; position: absolute; left: -6px; right: -6px; top: 100%; height: 48px; background: var(--np-bg); pointer-events: none; }
-.notepane.is-np-flip .np-ref-sec { position: relative; }
+/* Suppress staggered inner opacity lag during whole-card swap so the entire sheet fades uniformly */
+.notepane.is-np-swap :is(.np-fold > .np-fold-inner, .np-task-exp > .np-task-exp-inner, .np-adhoc-body > .np-adhoc-body-inner, .np-th-inactive-body-inner, .np-ref .np-more-pill) {
+  transition: none !important;
+}
+/* Opaque section/row curtains during single-section/single-card WAAPI FLIP so sliding rows never overlap or bleed text */
+.notepane.is-np-flip .np-sec-primary { position: relative; z-index: 1; }
+.notepane.is-np-flip :is(.np-th-list > .th-card, .np-th-sublist > .th-card) {
+  position: relative; z-index: 1;
+  background: var(--np-bg);
+  box-shadow: -8px 0 0 0 var(--np-bg), 8px 0 0 0 var(--np-bg), 0 -1.5px 0 0 var(--np-bg);
+}
+.notepane.is-np-flip .np-th-list > .np-fold-more {
+  position: relative; z-index: 2;
+  background: var(--np-bg);
+}
+.notepane.is-np-flip :is(.th-card.is-np-target, .th-card.is-np-folding, .np-th-sec-inactive.is-np-target, .np-th-sec-inactive.is-np-folding) {
+  z-index: 0;
+  box-shadow: none;
+}
+.notepane.is-np-flip .np-ref {
+  position: relative; z-index: 3;
+  background: var(--np-bg);
+  box-shadow: -8px 0 0 0 var(--np-bg), 8px 0 0 0 var(--np-bg);
+}
+.notepane.is-np-flip .np-ref::before,
+.notepane.is-np-flip .np-ref-sec + .np-ref-sec::before {
+  content: ""; position: absolute; left: -8px; right: -8px; top: -7px; height: 6px;
+  background: var(--np-bg); pointer-events: none;
+}
+.notepane.is-np-flip .np-ref-sec {
+  position: relative;
+  background: var(--np-bg);
+  box-shadow: -8px 0 0 0 var(--np-bg), 8px 0 0 0 var(--np-bg);
+}
+.notepane.is-np-flip .np-ref-sec:last-child::after,
+.notepane.is-np-flip .np-ref::after {
+  content: ""; position: absolute; left: -8px; right: -8px; top: 100%; height: 140px;
+  background: var(--np-bg); pointer-events: none;
+}
 .notepane.is-np-flip #np-sec-plans { z-index: 1; }
 .notepane.is-np-flip #np-sec-files { z-index: 2; }
 .notepane.is-np-flip #np-sec-timers { z-index: 3; }

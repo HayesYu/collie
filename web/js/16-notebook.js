@@ -441,19 +441,14 @@
     }
     notesExpandedTasks.clear();
     notesCollapsedTasks.clear();
-    const hadPlansOpen = notesRefExpanded.has("plans");
     if (!want) notesRefExpanded.clear();
-    const plansSwap = npSecPlansEl && !npSecPlansEl.hidden && !notesFolded.has("plans") && (want ? !hadPlansOpen : true);
     runNotebookMorph(() => {
       syncNotebookExpanded();
       if (typeof renderNotebookPins === "function") renderNotebookPins();
     }, {
+      swapBody: true,
       isCollapse: !want,
       resetScrollTop: true,
-      collapseHold: !want ? notesPane : null,
-      revealNewPins: want && sidePaneActiveMode === "pins",
-      revealEl: plansSwap ? (want ? npPlansTreeEl : npPlansListEl) : null,
-      revealCls: want ? "is-np-reveal" : "is-gm-swap",
     });
   }
   function toggleNotebookRefFold(key) {
@@ -470,6 +465,7 @@
     }, {
       isCollapse: willFold,
       skipRowFlip: true,
+      targetEl: sec,
       collapseHold: holdBody ? sec : null,
       collapseHoldOpen: holdBody && wasRefOpen,
       fadeOutEl: holdBody ? bodyEl : null,
@@ -481,6 +477,7 @@
     if (!NOTES_REF_KEYS.includes(key) || isNotebookExpanded()) return;
     const sec = key === "plans" ? npSecPlansEl : $(`#np-sec-${key}`);
     const willOpen = !notesRefExpanded.has(key);
+    const holdMore = !willOpen && key !== "plans" ? sec : null;
     runNotebookMorph(() => {
       notesFolded.delete(key);
       willOpen ? notesRefExpanded.add(key) : notesRefExpanded.delete(key);
@@ -488,7 +485,9 @@
     }, {
       isCollapse: !willOpen,
       skipRowFlip: true,
-      collapseHold: !willOpen && key !== "plans" ? sec : null,
+      targetEl: sec,
+      collapseHold: holdMore,
+      fadeOutEl: holdMore ? sec?.querySelector?.(".np-fold-more > .np-fold-inner") : null,
       revealEl: key === "plans" ? (willOpen ? npPlansTreeEl : npPlansListEl) : null,
       revealCls: key === "plans" ? (willOpen ? "is-np-reveal" : "is-gm-swap") : "is-np-reveal",
     });
@@ -558,11 +557,14 @@
       }
     };
     if (isLiveCard) {
+      const expInner = card.querySelector?.(".np-task-exp-inner") || null;
       runNotebookMorph(mutate, {
         isCollapse: !willOpen,
+        targetEl: card,
         collapseHold: !willOpen ? card : null,
+        fadeOutEl: !willOpen ? expInner : null,
         flipParent: card.parentElement && card.parentElement !== thPopList ? card.parentElement : null,
-        revealEl: willOpen ? card.querySelector?.(".np-task-exp-inner") : null,
+        revealEl: willOpen ? expInner : null,
         revealCls: "is-np-reveal",
       });
     } else mutate();
@@ -842,7 +844,7 @@
       }
       syncNotebookVisibility({ animateModeSwap: true, skipSwapFlip: shouldMorph });
     };
-    if (shouldMorph) runNotebookMorph(run, { skipRowFlip: true, resetScrollTop: true });
+    if (shouldMorph) runNotebookMorph(run, { swapTab: true, skipRowFlip: true, resetScrollTop: true });
     else { run(); if (npBodyEl) npBodyEl.scrollTop = 0; }
   }
   let _notesDeferredRenderTimer = 0, _notesIdlePreRenderTimer = 0;

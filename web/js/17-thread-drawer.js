@@ -1269,11 +1269,14 @@
         }
       };
       if (typeof runNotebookMorph === "function") {
+        const inner = sec?.querySelector?.(".np-th-inactive-body-inner") || null;
         runNotebookMorph(mutate, {
           isCollapse: !willOpen,
           skipRowFlip: true,
+          targetEl: sec,
           collapseHold: !willOpen ? sec : null,
-          revealEl: willOpen ? sec?.querySelector?.(".np-th-inactive-body-inner") : null,
+          fadeOutEl: !willOpen ? inner : null,
+          revealEl: willOpen ? inner : null,
           revealCls: "is-np-reveal",
         });
       } else mutate();

@@ -434,13 +434,14 @@ function runSuite(label, src) {
   assert.equal(npSecFiles.classList.contains("is-ref-open"), true);
   assert.equal(foldFilesMore.inert, false);
   assert.equal(getEl("#np-files-more").hidden, true);
-  // Collapsing back restores desktop compact truncation & +N pills cleanly after WAAPI collapse hold settles
+  // Collapsing back restores desktop compact truncation & +N pills cleanly via WAAPI morph + unified swap
   T.setNotesExpanded(false);
   assert.equal(notesPane.classList.contains("is-np-morph"), true, label + ": desktop collapse runs WAAPI card morph");
-  assert.equal(notesPane.classList.contains("is-np-folding"), true, label + ": desktop collapse holds .is-np-folding during 240ms WAAPI shrink");
+  assert.equal(notesPane.classList.contains("is-np-swap"), true, label + ": desktop collapse uses unified .is-np-swap fade");
+  assert.equal(notesPane.classList.contains("is-np-folding"), false, label + ": desktop collapse must not set whole-card .is-np-folding");
   drainRAF();
   assert.equal(notesPane.classList.contains("is-np-morph"), false, label + ": desktop collapse clears .is-np-morph cleanly after settle");
-  assert.equal(notesPane.classList.contains("is-np-folding"), false, label + ": desktop collapse clears .is-np-folding cleanly after settle");
+  assert.equal(notesPane.classList.contains("is-np-swap"), false, label + ": desktop collapse clears .is-np-swap cleanly after settle");
   assert.equal(notesPane.classList.contains("is-expanded"), false, label + ": desktop collapses cleanly back to compact");
   assert.equal(getEl("#np-plans-list").hidden, false);
   assert.equal(getEl("#np-plans-tree").hidden, true);
@@ -552,6 +553,7 @@ function runSuite(label, src) {
   fireResize(1100);
   assert.equal(T.getMorph(), null, label + ": resize to narrow aborts WAAPI morph cleanly");
   assert.equal(notesPane.classList.contains("is-np-morph"), false);
+  assert.equal(notesPane.classList.contains("is-np-swap"), false);
   assert.equal(notesPane.classList.contains("is-np-folding"), false);
   assert.equal(notesPane.style.clipPath, "");
   assert.equal(notesPane.style.height, "");

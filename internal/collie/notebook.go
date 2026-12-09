@@ -73,12 +73,13 @@ type notebookTimer struct {
 }
 
 type notebookView struct {
-	Date      string             `json:"date"`
-	Tasks     []notebookTask     `json:"tasks"`
-	Plans     []notebookPlan     `json:"plans"`
-	OKR       *notebookOKR       `json:"okr,omitempty"`
-	Artifacts []notebookArtifact `json:"artifacts"`
-	Timers    []notebookTimer    `json:"timers"`
+	Date         string             `json:"date"`
+	Tasks        []notebookTask     `json:"tasks"`
+	Plans        []notebookPlan     `json:"plans"`
+	OKR          *notebookOKR       `json:"okr,omitempty"`
+	Artifacts    []notebookArtifact `json:"artifacts"`
+	Timers       []notebookTimer    `json:"timers"`
+	PinnedTopics []string           `json:"pinned_topics"`
 }
 
 var (
@@ -449,7 +450,7 @@ func memoryTasksDirSig(memDir string) string {
 
 func (s *Server) superNotebook(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
-	entries, pending, workers, timers, memDir := s.sup.notebookSnapshot(now)
+	entries, pending, workers, timers, pinnedTopics, memDir := s.sup.notebookSnapshot(now)
 	tasksDir := filepath.Join(memDir, "tasks")
 
 	sort.Slice(workers, func(i, j int) bool { return workers[i].CreatedAt.After(workers[j].CreatedAt) })
@@ -704,12 +705,17 @@ func (s *Server) superNotebook(w http.ResponseWriter, r *http.Request) {
 
 	plans, okr := s.readNotebookOKR(memDir)
 
+	if pinnedTopics == nil {
+		pinnedTopics = []string{}
+	}
+
 	writeJSON(w, 200, notebookView{
-		Date:      now.Format("2006-01-02"),
-		Tasks:     taskItems,
-		Plans:     plans,
-		OKR:       okr,
-		Artifacts: artifacts,
-		Timers:    timerItems,
+		Date:         now.Format("2006-01-02"),
+		Tasks:        taskItems,
+		Plans:        plans,
+		OKR:          okr,
+		Artifacts:    artifacts,
+		Timers:       timerItems,
+		PinnedTopics: pinnedTopics,
 	})
 }

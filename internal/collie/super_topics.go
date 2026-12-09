@@ -1044,6 +1044,8 @@ type superTopicsCacheKey struct {
 	waitingTimersCount int
 	waitingTimersSum   uint64
 	waitingTimersXor   uint64
+	pinnedTopicsLen    int
+	pinnedTopicsDigest uint64
 }
 
 // superTopicsCache stores the latest immutable []SuperTopicView computed under
@@ -1315,6 +1317,25 @@ func (sp *Super) superTopicsCacheKeyLocked(cutStart int, pending []PendingItem, 
 		th := h.Sum64()
 		key.waitingTimersSum += th
 		key.waitingTimersXor ^= mixHash64(th)
+	}
+
+	// 6. Pinned topics fingerprint covering trimmed pinned_topics entries.
+	if len(sp.st.PinnedTopics) > 0 {
+		h.Reset()
+		var pthdr [4]byte
+		for _, raw := range sp.st.PinnedTopics {
+			pt := strings.TrimSpace(raw)
+			if pt == "" {
+				continue
+			}
+			key.pinnedTopicsLen++
+			binary.LittleEndian.PutUint32(pthdr[:], uint32(len(pt)))
+			_, _ = h.Write(pthdr[:])
+			_, _ = h.WriteString(pt)
+		}
+		if key.pinnedTopicsLen > 0 {
+			key.pinnedTopicsDigest = h.Sum64()
+		}
 	}
 
 	return key
@@ -1787,7 +1808,9 @@ func (sp *Super) superTopicsWithIndexLocked(now time.Time, cutStart int, pending
 		tier      int
 		latestAt  time.Time
 		latestNum int64
+		pinned    bool
 	}
+	pinnedTopics := normalizePinnedTopics(sp.st.PinnedTopics)
 	var out []scoredTopic
 	var (
 		hasValidAfter bool
@@ -1895,12 +1918,47 @@ func (sp *Super) superTopicsWithIndexLocked(now time.Time, cutStart int, pending
 		if g.missingRoot {
 			totalCount++
 		}
+		root := byID[g.rootID]
+		resolveTitle := func() string {
+			if g.topic != "" {
+				return g.topic
+			}
+			if root != nil {
+				return topicEntrySummaryText(root, 48)
+			}
+			if g.missingRootText != "" {
+				return clip(pendingSummary(g.missingRootText, nil), 48)
+			}
+			return topicEntrySummaryText(g.list[0], 48)
+		}
+		title := ""
+		titleResolved := false
+		isPinned := false
+		if len(pinnedTopics) > 0 {
+			for _, pt := range pinnedTopics {
+				if (g.topic != "" && pinnedTopicEqual(g.topic, pt)) ||
+					(g.rootID != "" && pinnedTopicEqual(g.rootID, pt)) {
+					isPinned = true
+					break
+				}
+			}
+			if !isPinned && g.topic == "" {
+				title = resolveTitle()
+				titleResolved = true
+				for _, pt := range pinnedTopics {
+					if title != "" && pinnedTopicEqual(title, pt) {
+						isPinned = true
+						break
+					}
+				}
+			}
+		}
 		isRecent24h := !latest.At.IsZero() && now.Sub(latest.At) <= superTopicsWindow24
 		isInOld200 := latestIdx >= old200Floor
 		// Match frontend filter: keep >=3 msg, pending, active worker, active router turn,
-		// active one-shot waiting timer, explicit topic, or recent Collie replies that may still carry an unread dot.
-		passesShapeFilter := !(totalCount < 3 && len(pendingIDs) == 0 && !hasActiveWorker && !hasRouterBusy && !hasWaitingTimer && g.topic == "" && latest.Role != "collie")
-		if passesShapeFilter && len(pendingIDs) == 0 && !hasActiveWorker && !hasRouterBusy && !hasWaitingTimer && !isInOld200 && !latest.At.IsZero() {
+		// active one-shot waiting timer, explicit topic, pinned topic, or recent Collie replies that may still carry an unread dot.
+		passesShapeFilter := !(totalCount < 3 && len(pendingIDs) == 0 && !hasActiveWorker && !hasRouterBusy && !hasWaitingTimer && !isPinned && g.topic == "" && latest.Role != "collie")
+		if passesShapeFilter && len(pendingIDs) == 0 && !hasActiveWorker && !hasRouterBusy && !hasWaitingTimer && !isPinned && !isInOld200 && !latest.At.IsZero() {
 			cutoff := latest.At.Add(superTopicsWindow24)
 			if isRecent24h {
 				if !hasValidUntil || cutoff.Before(validUntil) {
@@ -1914,23 +1972,15 @@ func (sp *Super) superTopicsWithIndexLocked(now time.Time, cutStart int, pending
 				}
 			}
 		}
-		if len(pendingIDs) == 0 && !hasActiveWorker && !hasRouterBusy && !hasWaitingTimer && !isRecent24h && !isInOld200 {
+		if len(pendingIDs) == 0 && !hasActiveWorker && !hasRouterBusy && !hasWaitingTimer && !isPinned && !isRecent24h && !isInOld200 {
 			continue
 		}
 		if !passesShapeFilter {
 			continue
 		}
 
-		root := byID[g.rootID]
-		title := g.topic
-		if title == "" {
-			if root != nil {
-				title = topicEntrySummaryText(root, 48)
-			} else if g.missingRootText != "" {
-				title = clip(pendingSummary(g.missingRootText, nil), 48)
-			} else {
-				title = topicEntrySummaryText(g.list[0], 48)
-			}
+		if !titleResolved {
+			title = resolveTitle()
 		}
 		preview := ""
 		if latest != root || g.topic != "" {
@@ -1970,6 +2020,7 @@ func (sp *Super) superTopicsWithIndexLocked(now time.Time, cutStart int, pending
 			tier:      tier,
 			latestAt:  latest.At,
 			latestNum: idNum(latest.ID),
+			pinned:    isPinned,
 		})
 	}
 
@@ -1999,7 +2050,28 @@ func (sp *Super) superTopicsWithIndexLocked(now time.Time, cutStart int, pending
 		return out[i].view.RootID > out[j].view.RootID
 	})
 	if len(out) > superTopicsMax {
-		out = out[:superTopicsMax]
+		pinnedCount := 0
+		for i := range out {
+			if out[i].pinned {
+				pinnedCount++
+			}
+		}
+		if pinnedCount == 0 {
+			out = out[:superTopicsMax]
+		} else {
+			unpinnedBudget := max(0, superTopicsMax-pinnedCount)
+			kept := make([]scoredTopic, 0, max(superTopicsMax, pinnedCount))
+			unpinnedKept := 0
+			for i := range out {
+				if out[i].pinned {
+					kept = append(kept, out[i])
+				} else if unpinnedKept < unpinnedBudget {
+					kept = append(kept, out[i])
+					unpinnedKept++
+				}
+			}
+			out = kept
+		}
 	}
 	res := make([]SuperTopicView, len(out))
 	for i := range out {

@@ -1046,6 +1046,12 @@ func loadStateWithKV(db *sql.DB, home string) (*State, map[string]string, bool, 
 	} else if n := len(st.Pinned); n > maxPinned {
 		st.Pinned = append([]string(nil), st.Pinned[n-maxPinned:]...)
 	}
+	if ptv, hasPinnedTopics := kv["pinned_topics"]; hasPinnedTopics {
+		var topics []string
+		if json.Unmarshal([]byte(ptv), &topics) == nil {
+			st.PinnedTopics = normalizePinnedTopics(topics)
+		}
+	}
 
 	// Load or bootstrap kv.pending_ids, strictly pruning entries older than
 	// pendingMaxAge (24h) or already answered by a subsequent user reply in SQLite.
@@ -1413,6 +1419,8 @@ func saveStateWithChatDelete(db *sql.DB, st *State, deletedTimers []string, cach
 		pinned = pinned[len(pinned)-maxPinned:]
 	}
 	putKV("pinned", js(pinned))
+	pinnedTopics := normalizePinnedTopics(st.PinnedTopics)
+	putKV("pinned_topics", js(pinnedTopics))
 	pendingIDs := st.PendingIDs
 	if pendingIDs == nil {
 		pendingIDs = []string{}

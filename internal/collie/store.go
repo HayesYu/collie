@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -804,6 +805,7 @@ type State struct {
 	Entries         []*Entry           `json:"entries"`
 	Dismissed       map[string]bool    `json:"dismissed,omitempty"`
 	Pinned          []string           `json:"pinned,omitempty"`
+	PinnedTopics    []string           `json:"pinned_topics,omitempty"`
 	PendingIDs      []string           `json:"pending_ids,omitempty"`
 	LastReadEntryID string             `json:"last_read_entry_id,omitempty"`
 	Timers          []*Timer           `json:"timers"`
@@ -912,8 +914,39 @@ func (st *State) nextID(prefix string) string {
 
 const (
 	maxPinned         = 200
+	maxPinnedTopics   = 50
 	maxTrackedPending = 200
 )
+
+func pinnedTopicEqual(a, b string) bool {
+	return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
+}
+
+// normalizePinnedTopics trims whitespace, drops empty entries, deduplicates
+// case-insensitively while preserving pin order and first-seen casing, and
+// keeps the most recent maxPinnedTopics items.
+func normalizePinnedTopics(raw []string) []string {
+	if len(raw) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, min(len(raw), maxPinnedTopics))
+	for _, t := range raw {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		if slices.ContainsFunc(out, func(existing string) bool {
+			return pinnedTopicEqual(existing, t)
+		}) {
+			continue
+		}
+		out = append(out, t)
+	}
+	if n := len(out); n > maxPinnedTopics {
+		out = append([]string(nil), out[n-maxPinnedTopics:]...)
+	}
+	return out
+}
 
 func (st *State) trim() {
 	const keepTriggers, keepEntries = 600, 600
@@ -925,6 +958,9 @@ func (st *State) trim() {
 	}
 	if n := len(st.Pinned); n > maxPinned {
 		st.Pinned = append([]string(nil), st.Pinned[n-maxPinned:]...)
+	}
+	if len(st.PinnedTopics) > 0 {
+		st.PinnedTopics = normalizePinnedTopics(st.PinnedTopics)
 	}
 	if n := len(st.PendingIDs); n > maxTrackedPending {
 		st.PendingIDs = append([]string(nil), st.PendingIDs[n-maxTrackedPending:]...)

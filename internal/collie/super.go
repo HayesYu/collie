@@ -815,6 +815,7 @@ func cloneStateForFlush(st *State) *State {
 		Seq:             st.Seq,
 		ChatRevision:    st.ChatRevision,
 		Pinned:          slices.Clone(st.Pinned),
+		PinnedTopics:    slices.Clone(st.PinnedTopics),
 		PendingIDs:      slices.Clone(st.PendingIDs),
 		LastReadEntryID: st.LastReadEntryID,
 		Settings:        cloneSettingsForFlush(st.Settings),
@@ -920,6 +921,7 @@ func stateSilentlyChangedSinceSnapshot(snap, cur *State) bool {
 		len(cur.Entries) != len(snap.Entries) ||
 		len(cur.Timers) != len(snap.Timers) ||
 		len(cur.Pinned) != len(snap.Pinned) ||
+		!slices.Equal(cur.PinnedTopics, snap.PinnedTopics) ||
 		len(cur.PendingIDs) != len(snap.PendingIDs) ||
 		len(cur.Dismissed) != len(snap.Dismissed) {
 		return true
@@ -946,16 +948,28 @@ func stateSilentlyChangedSinceSnapshot(snap, cur *State) bool {
 }
 
 func (sp *Super) flush() {
+	_ = sp.flushErr()
+}
+
+func (sp *Super) flushErr() error {
 	if sp == nil || sp.db == nil {
-		return
+		return nil
 	}
 	sp.flushMu.Lock()
 	defer sp.flushMu.Unlock()
+	return sp.flushLocked(false, nil, nil)
+}
 
+// flushLocked persists sp.st to SQLite while the caller holds sp.flushMu (and
+// NOT sp.mu). When force is false it skips clean state. Optional mutateSnap
+// stages a candidate change onto the flushed snapshot without exposing
+// uncommitted state in sp.st, and applyOnSuccess commits that change under
+// sp.mu only after the save succeeds.
+func (sp *Super) flushLocked(force bool, mutateSnap func(*State), applyOnSuccess func()) error {
 	sp.mu.Lock()
-	if !sp.dirty || sp.st == nil {
+	if sp.st == nil || (!force && !sp.dirty) {
 		sp.mu.Unlock()
-		return
+		return nil
 	}
 	if sp.saved == nil {
 		sp.saved = newFlushCache()
@@ -963,6 +977,9 @@ func (sp *Super) flush() {
 		sp.saved.ensureMaps()
 	}
 	snap := cloneStateForFlush(sp.st)
+	if mutateSnap != nil {
+		mutateSnap(snap)
+	}
 	delTimers := slices.Clone(sp.deletedTimers)
 	delCount := len(sp.deletedTimers)
 	gen := sp.dirtyGen
@@ -990,7 +1007,7 @@ func (sp *Super) flush() {
 	searchDelta, err := saveFn(sp.db, snap, delTimers, workCache)
 	if err != nil {
 		log.Printf("save state: %v", err)
-		return
+		return err
 	}
 
 	sp.mu.Lock()
@@ -1009,12 +1026,16 @@ func (sp *Super) flush() {
 			sp.deletedTimers = append([]string(nil), sp.deletedTimers[delCount:]...)
 		}
 	}
+	if applyOnSuccess != nil {
+		applyOnSuccess()
+	}
 	if sp.dirtyGen == gen && !stateSilentlyChangedSinceSnapshot(snap, sp.st) {
 		sp.st.trim() // history beyond the working set stays in SQLite
 		sp.saved.prune(sp.st)
 		sp.dirty = false
 	}
 	sp.mu.Unlock()
+	return nil
 }
 
 func (sp *Super) addEntryLocked(role, thread, text, ref, tone string) *Entry {
@@ -2422,9 +2443,9 @@ func (sp *Super) workerStateSnapshot(pollNow time.Time) workerStateSnap {
 	return snap
 }
 
-func (sp *Super) notebookSnapshot(now time.Time) (entries []*Entry, pending []PendingItem, workers []*Worker, timers []*Timer, memDir string) {
+func (sp *Super) notebookSnapshot(now time.Time) (entries []*Entry, pending []PendingItem, workers []*Worker, timers []*Timer, pinnedTopics []string, memDir string) {
 	if sp == nil {
-		return nil, nil, nil, nil, ""
+		return nil, nil, nil, nil, []string{}, ""
 	}
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
@@ -2437,7 +2458,10 @@ func (sp *Super) notebookSnapshot(now time.Time) (entries []*Entry, pending []Pe
 			workers = append(workers, &cp)
 		}
 		timers = sortedTimers(sp.st.Timers)
+		pinnedTopics = sp.pinnedTopicsLocked()
+	} else {
+		pinnedTopics = []string{}
 	}
 	memDir = sp.memDir()
-	return entries, pending, workers, timers, memDir
+	return entries, pending, workers, timers, pinnedTopics, memDir
 }

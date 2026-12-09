@@ -5500,6 +5500,379 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
 .chat-delete button { background: var(--bg-2); color: var(--fg); border: none; border-radius: 9px; padding: 10px 16px; cursor: pointer; }
 .chat-delete .confirm { background: var(--danger-solid-bg); color: var(--danger-solid-fg); }
 .chat-delete .confirm:disabled { opacity: .5; cursor: wait; }
+
+/* Grounding Hint: restrained text-only live-verification provenance in .msg-acts
+   (0px layout shift, zero colored pill fill) and inline inside .td-node-top. */
+.msg-acts button.grounding-btn,
+.td-node-top > button.td-grounding-btn {
+  position: relative;
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 3.5px;
+  width: auto;
+  min-inline-size: 0;
+  height: 20px;
+  min-block-size: 20px;
+  padding: 0 5px 0 6px;
+  margin: 0 3px 0 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  font: 450 11px/1 var(--sans);
+  letter-spacing: -.005em;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
+  transition: color .14s ease, opacity .14s ease, background-color .14s ease;
+}
+.msg-acts button.grounding-btn .gr-ico,
+.td-node-top > button.td-grounding-btn .gr-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.msg-acts button.grounding-btn .gr-ico svg,
+.td-node-top > button.td-grounding-btn .gr-ico svg {
+  width: 11.5px;
+  height: 11.5px;
+  display: block;
+}
+.msg-acts button.grounding-btn.is-live,
+.td-node-top > button.td-grounding-btn.is-live {
+  color: var(--fg-3);
+  opacity: .72;
+  background: transparent;
+}
+.msg-acts button.grounding-btn.is-live:is(:hover, :focus-visible),
+.td-node-top > button.td-grounding-btn.is-live:is(:hover, :focus-visible) {
+  opacity: 1;
+  color: var(--fg-2);
+  background: var(--bg-2);
+}
+.msg-acts button.grounding-btn.is-warn,
+.td-node-top > button.td-grounding-btn.is-warn {
+  color: color-mix(in oklab, var(--attn) 82%, var(--fg-2));
+  opacity: 1;
+  background: transparent;
+}
+.msg-acts button.grounding-btn.is-warn:is(:hover, :focus-visible),
+.td-node-top > button.td-grounding-btn.is-warn:is(:hover, :focus-visible) {
+  color: var(--attn);
+  background: color-mix(in oklab, var(--attn) 10%, transparent);
+}
+.msg-acts button.grounding-btn:focus-visible,
+.td-node-top > button.td-grounding-btn:focus-visible {
+  outline: 2px solid color-mix(in oklab, var(--fg) 42%, transparent);
+  outline-offset: 2px;
+}
+.td-node-top > button.td-grounding-btn {
+  margin: 0;
+  padding: 0 5px 0 4px;
+  height: 20px;
+  min-block-size: 20px;
+  font-size: 11px;
+}
+#v-collie .say.has-grounding .msg-acts,
+#v-collie .say.has-grounding.has-copy-open.has-co-check .msg-acts {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: none;
+}
+#v-collie .say.has-grounding:hover .msg-acts,
+#v-collie .say.has-grounding .msg.show-time .msg-acts,
+#v-collie .say.has-grounding .msg-acts:focus-within {
+  pointer-events: auto;
+}
+#v-collie .say.has-grounding .msg-acts > :not(.dv-note-btn) {
+  opacity: 0;
+  pointer-events: none;
+}
+#v-collie .say.has-grounding .msg-acts > .grounding-btn.is-live {
+  opacity: .72;
+  pointer-events: auto;
+}
+#v-collie .say.has-grounding .msg-acts > .grounding-btn.is-warn,
+#v-collie .say.has-grounding .msg-acts > .grounding-btn:is(:hover, :focus-visible),
+#v-collie .say.has-grounding.has-claps .msg-acts > .clap-btn,
+#v-collie .say.has-grounding.has-downvote .msg-acts > .downvote-btn,
+#v-collie .say.has-grounding.has-copy-open .msg-acts > .copy-open-btn,
+#v-collie .say.has-grounding:hover .msg-acts > :not(.dv-note-btn):not(.grounding-btn.is-live),
+#v-collie .say.has-grounding .msg.show-time .msg-acts > :not(.dv-note-btn):not(.grounding-btn.is-live),
+#v-collie .say.has-grounding .msg-acts:has(:focus-visible) > :not(.dv-note-btn):not(.grounding-btn.is-live) {
+  opacity: 1;
+  pointer-events: auto;
+}
+#v-collie .say.has-grounding:hover .msg-acts > .grounding-btn.is-live,
+#v-collie .say.has-grounding .msg.show-time .msg-acts > .grounding-btn.is-live,
+#v-collie .say.has-grounding .msg-acts:has(:focus-visible) > .grounding-btn.is-live {
+  opacity: .86;
+  pointer-events: auto;
+}
+#v-collie .say.has-grounding .msg-acts > .grounding-btn.is-live:is(:hover, :focus-visible) {
+  opacity: 1;
+}
+@media (hover: hover) {
+  #v-collie .say:is(:not(.has-copy-open), .has-co-check) .msg-acts button.grounding-btn {
+    display: inline-flex;
+    width: auto;
+    min-inline-size: 0;
+    height: 20px;
+    min-block-size: 20px;
+    padding: 0 5px 0 6px;
+  }
+  #v-collie .say:is(:not(.has-copy-open), .has-co-check) .msg-acts button.grounding-btn svg {
+    width: 11.5px;
+    height: 11.5px;
+  }
+  #v-collie .viewer.chatbg.is-scrolling .say.has-grounding:hover .msg:not(.show-time) .msg-acts:not(:has(:focus-visible)) {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: none;
+  }
+  #v-collie .viewer.chatbg.is-scrolling .say.has-grounding:hover .msg:not(.show-time) .msg-acts:not(:has(:focus-visible)) > :not(.dv-note-btn) {
+    opacity: 0;
+    pointer-events: none;
+  }
+  #v-collie .viewer.chatbg.is-scrolling .say.has-grounding:hover .msg:not(.show-time) .msg-acts:not(:has(:focus-visible)) > .grounding-btn.is-live {
+    opacity: .72;
+    pointer-events: auto;
+  }
+  #v-collie .viewer.chatbg.is-scrolling .say.has-grounding:hover .msg:not(.show-time) .msg-acts:not(:has(:focus-visible)) > .grounding-btn.is-warn,
+  #v-collie .viewer.chatbg.is-scrolling .say.has-grounding.has-claps:hover .msg:not(.show-time) .msg-acts:not(:has(:focus-visible)) > .clap-btn,
+  #v-collie .viewer.chatbg.is-scrolling .say.has-grounding.has-downvote:hover .msg:not(.show-time) .msg-acts:not(:has(:focus-visible)) > .downvote-btn,
+  #v-collie .viewer.chatbg.is-scrolling .say.has-grounding.has-copy-open:hover .msg:not(.show-time) .msg-acts:not(:has(:focus-visible)) > .copy-open-btn {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+@media (pointer: coarse) {
+  .msg-acts button.grounding-btn {
+    display: inline-flex;
+    width: auto;
+    min-inline-size: 0;
+    height: 22px;
+    min-block-size: 22px;
+    padding: 0 5px 0 6px;
+    font-size: 11.5px;
+  }
+  .msg-acts button.grounding-btn svg {
+    width: 12px;
+    height: 12px;
+  }
+}
+@media (hover: none) {
+  #v-collie .say.has-grounding { z-index: 2; }
+  #v-collie .say.has-grounding .msg:not(.show-time) .msg-acts:not(:has(:focus-visible)),
+  #v-collie .say.has-grounding.has-copy-open.has-co-check .msg:not(.show-time) .msg-acts:not(:has(:focus-visible)) {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: none;
+    transform: none;
+  }
+  #v-collie .say.has-grounding .msg:not(.show-time) .msg-acts:where(:not(:has(:focus-visible))) > :not(.dv-note-btn) {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+  }
+  #v-collie .say.has-grounding .msg:not(.show-time) .msg-acts > .grounding-btn.is-live {
+    opacity: .72;
+    visibility: visible;
+    pointer-events: auto;
+    transform: none;
+  }
+  #v-collie .say.has-grounding .msg:not(.show-time) .msg-acts > .grounding-btn.is-warn,
+  #v-collie .say.has-grounding.has-claps .msg:not(.show-time) .msg-acts > .clap-btn,
+  #v-collie .say.has-grounding.has-downvote .msg:not(.show-time) .msg-acts > .downvote-btn,
+  #v-collie .say.has-grounding.has-copy-open .msg:not(.show-time) .msg-acts > .copy-open-btn {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: none;
+  }
+  #v-collie .say.has-grounding .msg.show-time .msg-acts > :not(.dv-note-btn),
+  #v-collie .say.has-grounding .msg-acts:has(:focus-visible) > :not(.dv-note-btn) {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: none;
+  }
+  #v-collie .say.has-grounding .msg.show-time .msg-acts > .grounding-btn.is-live,
+  #v-collie .say.has-grounding .msg-acts:has(:focus-visible) > .grounding-btn.is-live {
+    opacity: .86;
+  }
+}
+
+/* Grounding evidence popover (pinned via pinPopoverForClose on dismiss) */
+.grounding-pop {
+  box-sizing: border-box;
+  width: min(312px, calc(100vw - 20px));
+  max-height: min(320px, calc(100dvh - 24px));
+  overflow-y: auto;
+  margin: 0;
+  padding: 11px 12px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .12), 0 1px 3px rgba(0, 0, 0, .06);
+  font: 400 12.5px/1.45 var(--sans);
+  opacity: 0;
+  transform: translateY(-2px);
+  transition: opacity 130ms ease, transform 130ms ease, display 130ms allow-discrete, overlay 130ms allow-discrete;
+}
+.grounding-pop:popover-open,
+.grounding-pop.is-open {
+  opacity: 1;
+  transform: translateY(0);
+}
+@starting-style {
+  .grounding-pop:popover-open {
+    opacity: 0;
+    transform: translateY(-2px);
+  }
+}
+:root[data-theme="dark"] .grounding-pop {
+  background: var(--bg-2);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, .44), 0 1px 2px rgba(0, 0, 0, .28);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .grounding-pop {
+    background: var(--bg-2);
+    box-shadow: 0 12px 34px rgba(0, 0, 0, .44), 0 1px 2px rgba(0, 0, 0, .28);
+  }
+}
+.grounding-pop .gr-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.grounding-pop .gr-head.is-warn {
+  color: color-mix(in oklab, var(--attn) 86%, var(--fg));
+}
+.grounding-pop .gr-head .gr-ico {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.grounding-pop .gr-head .gr-ico svg {
+  width: 13.5px;
+  height: 13.5px;
+  display: block;
+}
+.grounding-pop .gr-desc {
+  margin: 5px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--fg-2);
+}
+.grounding-pop .gr-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.grounding-pop .gr-item,
+.grounding-pop .gr-item-link {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  background: color-mix(in oklab, var(--bg-2) 72%, transparent);
+  color: var(--fg-2);
+  font-size: 11.5px;
+  line-height: 1.4;
+  text-decoration: none;
+}
+:root[data-theme="dark"] .grounding-pop .gr-item,
+:root[data-theme="dark"] .grounding-pop .gr-item-link {
+  background: color-mix(in oklab, var(--bg-3) 68%, transparent);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .grounding-pop .gr-item,
+  :root:not([data-theme="light"]) .grounding-pop .gr-item-link {
+    background: color-mix(in oklab, var(--bg-3) 68%, transparent);
+  }
+}
+.grounding-pop .gr-item-link:is(:hover, :focus-visible) {
+  background: var(--bg-3);
+  color: var(--fg);
+  text-decoration: none;
+}
+.grounding-pop .gr-item-link:focus-visible,
+.grounding-pop .gr-foot-link:focus-visible {
+  outline: 2px solid color-mix(in oklab, var(--fg) 42%, transparent);
+  outline-offset: 2px;
+}
+.grounding-pop .gr-kind {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--fg-3);
+  min-width: 28px;
+}
+.grounding-pop .gr-sum {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.grounding-pop .gr-arr {
+  flex: none;
+  color: var(--fg-3);
+  font-size: 11px;
+}
+.grounding-pop .gr-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.grounding-pop .gr-foot-link {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--fg-2);
+  text-decoration: none;
+  border-radius: 5px;
+  padding: 2px 3px;
+  margin: -2px -3px;
+}
+.grounding-pop .gr-foot-link:is(:hover, :focus-visible) {
+  color: var(--fg);
+  background: var(--bg-2);
+}
+@media (prefers-reduced-motion: reduce) {
+  .grounding-btn,
+  .grounding-pop {
+    transition: none;
+    transform: none;
+  }
+}
+@media (forced-colors: active) {
+  .grounding-btn { color: ButtonText; opacity: 1; }
+  .grounding-btn.is-warn { color: Highlight; }
+  .grounding-btn:focus-visible { outline-color: Highlight; }
+  .grounding-pop { border: 1px solid CanvasText; background: Canvas; color: CanvasText; box-shadow: none; }
+  .grounding-pop .gr-item-link,
+  .grounding-pop .gr-foot-link { color: LinkText; }
+}
 /* ─── automation & unified settings ─── */
 #v-auto .d-head { min-height: 52px; flex: none; }
 #v-auto .d-head .d-name { font-size: 13.5px; font-weight: 500; }

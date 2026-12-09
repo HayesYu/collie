@@ -453,11 +453,12 @@ func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "dream session is offline and silent; write findings to dreams/ instead of messaging the human"})
 		return
 	}
-	e, warn := s.sup.ReplyWithTopicWorker(body.Thread, body.Text, body.Re, body.Worker, body.Options, body.Check, body.Files, SourceMeta{
+	scan := s.sup.scanRouterTurnGrounding(r.Context())
+	e, warn := s.sup.replyWithTopicWorkerGrounding(body.Thread, body.Text, body.Re, body.Worker, body.Options, body.Check, body.Files, SourceMeta{
 		Label:   body.SourceLabel,
 		URL:     body.SourceURL,
 		Handoff: body.SourceHandoff,
-	}, body.NoCopyOpen, topic, body.Reversible)
+	}, body.NoCopyOpen, topic, body.Reversible, scan)
 	if len(e.Options) > 0 && (strings.TrimSpace(body.ApprovalAction) != "" || strings.TrimSpace(body.ApprovalTarget) != "" || len(body.ApprovalOptions) > 0) {
 		_ = s.sup.SetApprovalScope(e.ID, body.ApprovalAction, body.ApprovalTarget, body.ApprovalOptions)
 	}

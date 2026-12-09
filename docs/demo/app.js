@@ -10728,6 +10728,86 @@
     };
     return reaches(startId, targetId) || reaches(targetId, startId);
   }
+  function resolveEntryGrounding(e) {
+    if (!e || e.role !== "collie" || !e.grounding || typeof e.grounding !== "object") return null;
+    if (e.tone === "quota-switch" || e.tone === "peer-note" || isPeerEventRef(e.ref)) return null;
+    const mode = String(e.grounding.mode || "").trim();
+    if (mode !== "checked" && mode !== "from_task" && mode !== "memory" && mode !== "no_check") return null;
+    const isLive = mode === "checked" || mode === "from_task";
+    const isUnchecked = mode === "memory" || mode === "no_check";
+    const text = mode === "checked" ? tx("grounding.checked", "已查工具")
+      : mode === "from_task" ? tx("grounding.fromTask", "来自任务")
+      : mode === "memory" ? tx("grounding.memory", "仅读记忆")
+      : tx("grounding.noCheck", "未查工具");
+    const desc = mode === "checked" ? tx("grounding.checkedDesc", "本轮回复前已通过工具实时查证，以下为脱敏摘要：")
+      : mode === "from_task" ? tx("grounding.fromTaskDesc", "本条结论汇总自后台任务回报：")
+      : mode === "memory" ? tx("grounding.memoryDesc", "本轮仅读取了记忆或历史记录，未执行实时工具查证。")
+      : tx("grounding.noCheckDesc", "本轮直接基于上下文回复，未执行实时工具查证。");
+    const rawEv = Array.isArray(e.grounding.evidence) ? e.grounding.evidence : [];
+    const evidence = [];
+    for (let i = 0; i < rawEv.length && evidence.length < 5; i++) {
+      const it = rawEv[i];
+      if (!it || typeof it !== "object") continue;
+      const summary = String(it.summary || "").trim();
+      if (!summary) continue;
+      evidence.push({
+        kind: String(it.kind || "tool").trim() || "tool",
+        summary,
+        worker: String(it.worker || "").trim(),
+      });
+    }
+    return {
+      mode,
+      isLive,
+      isUnchecked,
+      text,
+      desc,
+      label: String(e.grounding.label || "").trim(),
+      worker: String(e.grounding.worker || "").trim(),
+      evidence,
+    };
+  }
+  function entryGroundingSig(e) {
+    const g = resolveEntryGrounding(e);
+    if (!g) return "";
+    const evSig = g.evidence.map((x) => `${x.kind}:${x.worker}:${x.summary}`).join("\x1e");
+    return `${curLang()}|${g.mode}|${g.worker}|${g.label}|${evSig}`;
+  }
+  function groundingIconSvg(mode) {
+    if (mode === "checked") {
+      return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 8.4l3 3.1 6.6-6.8"/></svg>`;
+    }
+    if (mode === "from_task") {
+      return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 3.5v5a2.5 2.5 0 0 0 2.5 2.5h5.2"/><path d="M9.8 8.5L12.3 11 9.8 13.5"/></svg>`;
+    }
+    if (mode === "memory") {
+      return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.8 3.2h6.4a.8.8 0 0 1 .8.8v8.8L8 10.3l-4 2.5V4a.8.8 0 0 1 .8-.8z"/></svg>`;
+    }
+    return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 5.2v3.3"/><circle cx="8" cy="10.9" r=".6" fill="currentColor" stroke="none"/></svg>`;
+  }
+  function groundingKindLabel(kind) {
+    const k = String(kind || "tool").trim().toLowerCase();
+    const map = {
+      read: ["grounding.kind.read", "读取"],
+      search: ["grounding.kind.search", "检索"],
+      command: ["grounding.kind.command", "命令"],
+      web: ["grounding.kind.web", "联网"],
+      edit: ["grounding.kind.edit", "修改"],
+      worker: ["grounding.kind.worker", "任务"],
+      screen: ["grounding.kind.screen", "看屏"],
+      subagent: ["grounding.kind.subagent", "子代理"],
+      tool: ["grounding.kind.tool", "工具"],
+    };
+    const pair = map[k] || map.tool;
+    return tx(pair[0], pair[1]);
+  }
+  function renderGroundingHintBtnHtml(e, variant = "main") {
+    const g = resolveEntryGrounding(e);
+    if (!g || !e.id) return "";
+    const sig = entryGroundingSig(e);
+    const cls = `${variant === "drawer" ? "td-grounding-btn " : ""}grounding-btn is-${esc(g.mode)}${g.isUnchecked ? " is-warn" : " is-live"}`;
+    return `<button type="button" class="${cls}" data-grounding="${esc(e.id)}" data-grounding-sig="${esc(sig)}" aria-expanded="false" aria-controls="grounding-popover"><span class="gr-ico" aria-hidden="true">${groundingIconSvg(g.mode)}</span><span class="gr-lbl">${esc(g.text)}</span></button>`;
+  }
   let openInlineDecisionId = null;
   let lastInlineFocusMeta = null;
   const inlineDecisionDrafts = new Map();
@@ -13143,9 +13223,9 @@
     if (!n) return "0";
     const first = arr[0], last = arr[n - 1];
     const fk = entryKey(first), lk = entryKey(last);
-    const lt = last?.text || "", lre = last?.re?.entry || "", ltp = last?.topic || "", ftp = first?.topic || "";
+    const lt = last?.text || "", lre = last?.re?.entry || "", ltp = last?.topic || "", ftp = first?.topic || "", lgr = last?.grounding?.mode || "";
     const cached = _entriesFpWeak.get(arr);
-    if (cached && cached.n === n && cached.fk === fk && cached.lk === lk && cached.lt === lt && cached.lre === lre && cached.ltp === ltp && cached.ftp === ftp) {
+    if (cached && cached.n === n && cached.fk === fk && cached.lk === lk && cached.lt === lt && cached.lre === lre && cached.ltp === ltp && cached.ftp === ftp && cached.lgr === lgr) {
       return cached.fp;
     }
     let h = 2166136261;
@@ -13177,6 +13257,9 @@
       if (e.claps) h = Math.imul(h ^ (((Number(e.claps) || 0) * 2654435761) >>> 0), 16777619);
       if (e.downvoted) h = Math.imul(h ^ 61, 16777619);
       if (e.silent_ack) h = Math.imul(h ^ 67, 16777619);
+      if (e.grounding && typeof e.grounding === "object") {
+        h = fnvHashStr(h, `\x1fgr:${e.grounding.mode || ""}:${e.grounding.worker || ""}:${Array.isArray(e.grounding.evidence) ? e.grounding.evidence.length : 0}`);
+      }
       if (Array.isArray(e.reactions) && e.reactions.length) {
         h = Math.imul(h ^ 71, 16777619);
         for (let ri = 0; ri < e.reactions.length; ri++) {
@@ -13211,7 +13294,7 @@
       }
     }
     const fp = `${n}:${fk}:${lk}:${h >>> 0}`;
-    _entriesFpWeak.set(arr, { n, fk, lk, lt, lre, ltp, ftp, fp });
+    _entriesFpWeak.set(arr, { n, fk, lk, lt, lre, ltp, ftp, lgr, fp });
     return fp;
   }
   function workerNameRe(name) {
@@ -16595,6 +16678,22 @@
     if (!reBtn || reBtn.parentNode !== actsEl || reBtn.dataset?.re !== item.entryId) return false;
     if (!copyBtn || copyBtn.parentNode !== actsEl || !clapBtn || clapBtn.parentNode !== actsEl || !downvoteBtn || downvoteBtn.parentNode !== actsEl || !dvNoteBtn || dvNoteBtn.parentNode !== actsEl) return false;
 
+    const oldGroundingBtn = actsEl.querySelector?.(":scope > .grounding-btn") || actsEl.querySelector?.(".grounding-btn");
+    const wantGroundingSig = item.groundingSig || "";
+    if (!wantGroundingSig) {
+      if (oldGroundingBtn && oldGroundingBtn.parentNode === actsEl) actsEl.removeChild(oldGroundingBtn);
+    } else if (!oldGroundingBtn || oldGroundingBtn.parentNode !== actsEl || (oldGroundingBtn.dataset?.groundingSig || "") !== wantGroundingSig) {
+      const grEntry = item.entry || findChatEntryById(item.entryId);
+      const nextGrHtml = grEntry && typeof renderGroundingHintBtnHtml === "function" ? renderGroundingHintBtnHtml(grEntry, "main") : "";
+      const nextGrBtn = nextGrHtml ? parseSuperNode(nextGrHtml) : null;
+      if (nextGrBtn) {
+        if (oldGroundingBtn && oldGroundingBtn.parentNode === actsEl) actsEl.replaceChild(nextGrBtn, oldGroundingBtn);
+        else actsEl.insertBefore(nextGrBtn, actsEl.firstElementChild || clapBtn);
+      } else if (oldGroundingBtn && oldGroundingBtn.parentNode === actsEl) {
+        actsEl.removeChild(oldGroundingBtn);
+      }
+    }
+
     const oldCopyOpenBtn = actsEl.querySelector?.(".copy-open-btn");
     const wantCopyOpenTarget = item.hasCoCheck ? null : item.copyOpenTarget;
     const wantCopyOpenUrl = item.hasCoCheck ? "" : (item.copyOpenUrl || "");
@@ -16613,7 +16712,7 @@
       const nextCopyOpenBtn = nextCopyOpenHtml ? parseSuperNode(nextCopyOpenHtml) : null;
       if (nextCopyOpenBtn) {
         if (oldCopyOpenBtn && oldCopyOpenBtn.parentNode === actsEl) actsEl.replaceChild(nextCopyOpenBtn, oldCopyOpenBtn);
-        else actsEl.insertBefore(nextCopyOpenBtn, actsEl.firstElementChild || clapBtn);
+        else actsEl.insertBefore(nextCopyOpenBtn, clapBtn || actsEl.firstElementChild);
       } else if (oldCopyOpenBtn && oldCopyOpenBtn.parentNode === actsEl) {
         actsEl.removeChild(oldCopyOpenBtn);
       }
@@ -16970,7 +17069,7 @@
       || (item.inPlaceHtml !== undefined && el._collieInPlaceHtml !== item.inPlaceHtml)
       || (item.optsSig !== undefined ? el._collieOptsSig !== item.optsSig : (item.optsHtml !== undefined && el._collieOptsHtml !== item.optsHtml));
     if (mayLayoutMutate && typeof onBeforeMutate === "function") onBeforeMutate();
-    const nextCls = `say${item.cont ? " cont" : ""}${item.hasQuote ? " has-quote" : ""}${item.pinned ? " is-pinned" : ""}${item.claps > 0 ? " has-claps" : ""}${item.downvoted ? " has-downvote" : ""}${item.copyOpenUrl ? " has-copy-open" : ""}${item.hasCoCheck ? " has-co-check" : ""}`;
+    const nextCls = `say${item.cont ? " cont" : ""}${item.hasQuote ? " has-quote" : ""}${item.pinned ? " is-pinned" : ""}${item.claps > 0 ? " has-claps" : ""}${item.downvoted ? " has-downvote" : ""}${item.copyOpenUrl ? " has-copy-open" : ""}${item.hasCoCheck ? " has-co-check" : ""}${item.hasGrounding ? " has-grounding" : ""}`;
     if (el.className !== nextCls) el.className = nextCls;
     if (prevCont !== !!item.cont) {
       const av = el.querySelector?.(":scope > .avatar") || el.querySelector?.(".avatar");
@@ -20367,13 +20466,16 @@
     const downvoted = effectiveDownvoted(e.id, e);
     const dvNote = downvoted && isDownvoteNoteActive(e.id);
     const isPinned = !!(e.id && pinIds.has(e.id));
+    const groundingSig = entryGroundingSig(e);
+    const hasGrounding = !!groundingSig;
     const msgSig = `c|${curLang()}|${e.id || ""}|${at}|${srcSig}|${artifactsSig}|${e.text || ""}`;
-    const sig = `${msgSig}|q:${qSig}|${curDayStamp}|${cont ? 1 : 0}|wk:${workersSig}|${optsSig}|${inPlaceHtml}|p:${isPinned ? 1 : 0}|${eRoot}|cl:${claps}|dv:${downvoted ? 1 : 0}:${dvNote ? 1 : 0}|co:${copyOpenUrl}:${copyOpenHandoff ? 1 : 0}:${copyOpenUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}|av:${identityProfile.rev}:${peerAvatarVersion}`;
+    const sig = `${msgSig}|q:${qSig}|${curDayStamp}|${cont ? 1 : 0}|wk:${workersSig}|${optsSig}|${inPlaceHtml}|p:${isPinned ? 1 : 0}|${eRoot}|cl:${claps}|dv:${downvoted ? 1 : 0}:${dvNote ? 1 : 0}|co:${copyOpenUrl}:${copyOpenHandoff ? 1 : 0}:${copyOpenUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}|gr:${groundingSig}|av:${identityProfile.rev}:${peerAvatarVersion}`;
     const renderQuote = () => renderSuperQuoteHtml(qi, e, entryById, threadInfo, knownThreadInfo);
     const renderFoot = () => msgActs(e, at, isPinned, eRoot, claps, actsCopyOpenTarget, downvoted, dvNote);
     return {
       key: eKey,
       role: "collie",
+      entry: e,
       sig,
       msgSig,
       quoteSig: qSig,
@@ -20397,6 +20499,8 @@
       copyOpenHandoff,
       copyOpenUsed,
       hasCoCheck,
+      hasGrounding,
+      groundingSig,
       rootId: eRoot,
       renderFoot,
       render: () => {
@@ -20408,7 +20512,7 @@
         const attachedWorkersHtml = renderAttachedWorkersHtml(attachedWorkers);
         const optsHtml = renderOpts();
         const bodyText = e.tone === "quota-switch" && curLang() === "en" ? locEv(e.text) : e.text;
-        return `<div class="say${cont ? " cont" : ""}${quoteHtml ? " has-quote" : ""}${isPinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}${downvoted ? " has-downvote" : ""}${copyOpenTarget ? " has-copy-open" : ""}${hasCoCheck ? " has-co-check" : ""}"${rootAttr}>${pinBadge}<span class="avatar">${cont ? "" : collieRowAvatarHTML(e)}</span><div class="msg assistant${e.tone === "quota-switch" ? " is-quota-switch" : ""}" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${srcBadgeHtml}${quoteHtml}${renderCollieBody(bodyText, e.files, e.tone === "peer-note")}${artifactsHtml}${attachedWorkersHtml}${optsHtml}${inPlaceHtml}${renderFoot()}</div></div>`;
+        return `<div class="say${cont ? " cont" : ""}${quoteHtml ? " has-quote" : ""}${isPinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}${downvoted ? " has-downvote" : ""}${copyOpenTarget ? " has-copy-open" : ""}${hasCoCheck ? " has-co-check" : ""}${hasGrounding ? " has-grounding" : ""}"${rootAttr}>${pinBadge}<span class="avatar">${cont ? "" : collieRowAvatarHTML(e)}</span><div class="msg assistant${e.tone === "quota-switch" ? " is-quota-switch" : ""}" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${srcBadgeHtml}${quoteHtml}${renderCollieBody(bodyText, e.files, e.tone === "peer-note")}${artifactsHtml}${attachedWorkersHtml}${optsHtml}${inPlaceHtml}${renderFoot()}</div></div>`;
       },
     };
   }
@@ -51365,6 +51469,7 @@
     }
   }
   const msgActs = (e, at, pinned = false, focusRoot = "", claps = 0, copyOpenTarget = null, downvoted = false, dvNote = false) => e.id ? `<div class="msg-acts">
+      ${typeof renderGroundingHintBtnHtml === "function" ? renderGroundingHintBtnHtml(e, "main") : ""}
       ${copyOpenTarget ? renderCopyOpenBtnHtml(e.id, copyOpenTarget, "main") : ""}
       ${clapActBtn(e.id, claps)}
       ${downvoteActBtn(e.id, downvoted)}
@@ -51663,6 +51768,12 @@
       }
       return;
     }
+    const grb = ev.target.closest("[data-grounding]");
+    if (grb) {
+      ev.preventDefault();
+      if (typeof toggleGroundingPopover === "function") toggleGroundingPopover(grb, ev.detail !== 0);
+      return;
+    }
     const sb = ev.target.closest("[data-share]");
     if (sb) {
       ev.preventDefault();
@@ -51678,6 +51789,213 @@
       toast(ok ? tx("common.copied", "已复制") : tx("common.copyFailed", "复制失败"), ok ? "" : "attn");
     }
   });
+  let groundingPopEl = null;
+  let groundingPopMeta = { trigger: null, entryId: "", fromPointer: false };
+  function isGroundingPopOpen(pop) {
+    if (!pop) return false;
+    try { if (typeof pop.matches === "function" && pop.matches(":popover-open")) return true; } catch {}
+    return pop.classList?.contains("is-open") || false;
+  }
+  function clearGroundingPopTriggerState() {
+    const trig = groundingPopMeta.trigger;
+    if (trig && typeof trig.setAttribute === "function") {
+      trig.setAttribute("aria-expanded", "false");
+    }
+    groundingPopMeta = { trigger: null, entryId: "", fromPointer: false };
+  }
+  function closeGroundingPopover(restoreFocus = false) {
+    const pop = groundingPopEl;
+    if (!pop || !isGroundingPopOpen(pop)) return;
+    const trig = groundingPopMeta.trigger;
+    try {
+      if (typeof pop.hidePopover === "function") {
+        pop.hidePopover();
+      } else {
+        pinPopoverForClose(pop);
+        pop.classList.remove("is-open");
+        pop.hidden = true;
+        clearGroundingPopTriggerState();
+      }
+    } catch {
+      pop.classList?.remove?.("is-open");
+      pop.hidden = true;
+      clearGroundingPopTriggerState();
+    }
+    if (restoreFocus && trig?.isConnected) {
+      try { trig.focus({ preventScroll: true }); } catch {}
+    }
+  }
+  function ensureGroundingPopover(triggerEl = null) {
+    if (typeof document === "undefined" || !document.body) return null;
+    const host = triggerEl?.closest?.("dialog[open]") || document.body;
+    let pop = groundingPopEl && groundingPopEl.isConnected ? groundingPopEl : document.getElementById("grounding-popover");
+    if (!pop) {
+      pop = document.createElement("div");
+      pop.id = "grounding-popover";
+      pop.className = "grounding-pop";
+      pop.setAttribute("popover", "auto");
+      pop.setAttribute("role", "dialog");
+      pop.setAttribute("aria-label", tx("grounding.popAria", "查证来源详情"));
+      host.appendChild(pop);
+    } else if (pop.parentNode !== host) {
+      if (isGroundingPopOpen(pop)) {
+        pop._skipClosePin = true;
+        try { if (typeof pop.hidePopover === "function") pop.hidePopover(); else pop.classList.remove("is-open"); } catch {}
+        pop._skipClosePin = false;
+        clearGroundingPopTriggerState();
+      }
+      host.appendChild(pop);
+    }
+    if (!pop._groundingBound) {
+      pop._groundingBound = true;
+      if (typeof guardPopoverClosePin === "function") guardPopoverClosePin(pop);
+      pop.addEventListener("beforetoggle", (ev) => {
+        if (ev.newState === "closed" && !pop._skipClosePin) {
+          pinPopoverForClose(pop);
+        }
+      });
+      pop.addEventListener("toggle", (ev) => {
+        if (ev.newState !== "closed") return;
+        if (!pop._skipClosePin) pinPopoverForClose(pop);
+        const trig = groundingPopMeta.trigger;
+        const fromPointer = groundingPopMeta.fromPointer;
+        const focusInside = pop.contains(document.activeElement);
+        clearGroundingPopTriggerState();
+        if (trig && trig.isConnected && (focusInside || !fromPointer)) {
+          try { trig.focus(fromPointer ? { preventScroll: true, focusVisible: false } : { preventScroll: true }); }
+          catch { try { trig.focus(); } catch {} }
+        }
+      });
+      pop.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeGroundingPopover(true);
+        }
+      });
+      pop.addEventListener("click", (ev) => {
+        const link = ev.target?.closest?.("a[data-gr-close]");
+        if (link) {
+          closeGroundingPopover(false);
+        }
+      });
+      document.addEventListener("click", (ev) => {
+        if (!pop || typeof pop.showPopover === "function" || !isGroundingPopOpen(pop)) return;
+        if (pop.contains(ev.target) || ev.target?.closest?.("[data-grounding]")) return;
+        closeGroundingPopover(false);
+      });
+    }
+    groundingPopEl = pop;
+    return pop;
+  }
+  function positionGroundingPopover(pop, triggerEl) {
+    if (!pop || !triggerEl || typeof triggerEl.getBoundingClientRect !== "function") return;
+    if (typeof releasePopoverClosePin === "function") releasePopoverClosePin(pop);
+    const pad = 10;
+    const gap = 6;
+    const vw = window.innerWidth || document.documentElement?.clientWidth || 390;
+    const vh = window.innerHeight || document.documentElement?.clientHeight || 844;
+    const tr = triggerEl.getBoundingClientRect();
+    const pr = pop.getBoundingClientRect();
+    const popW = Math.min(pr.width || 296, vw - pad * 2);
+    const popH = pr.height || 140;
+    let left = tr.left;
+    if (left + popW > vw - pad) left = vw - pad - popW;
+    if (left < pad) left = pad;
+    let top = tr.bottom + gap;
+    if (top + popH > vh - pad && tr.top - gap - popH >= pad) {
+      top = tr.top - gap - popH;
+    } else if (top + popH > vh - pad) {
+      top = Math.max(pad, vh - pad - popH);
+    }
+    const s = pop.style;
+    s.setProperty("position", "fixed");
+    s.setProperty("left", `${Math.round(left)}px`);
+    s.setProperty("top", `${Math.round(top)}px`);
+    s.setProperty("right", "auto");
+    s.setProperty("bottom", "auto");
+    s.setProperty("margin", "0");
+    pop._lastOpenRect = { left: Math.round(left), top: Math.round(top), width: Math.round(popW), height: Math.round(popH) };
+  }
+  function findEntryForGrounding(entryId) {
+    if (!entryId) return null;
+    if (typeof findChatEntryById === "function") {
+      const hit = findChatEntryById(entryId);
+      if (hit) return hit;
+    }
+    if (typeof allKnownEntries === "function") {
+      const all = allKnownEntries();
+      for (let i = all.length - 1; i >= 0; i--) {
+        if (all[i]?.id === entryId) return all[i];
+      }
+    }
+    return null;
+  }
+  function toggleGroundingPopover(triggerEl, fromPointer = true) {
+    if (!triggerEl) return;
+    const entryId = triggerEl.dataset?.grounding || "";
+    const pop = ensureGroundingPopover(triggerEl);
+    if (!pop || !entryId) return;
+    if (isGroundingPopOpen(pop) && groundingPopMeta.trigger === triggerEl) {
+      closeGroundingPopover(!fromPointer);
+      return;
+    }
+    const entry = findEntryForGrounding(entryId);
+    const g = resolveEntryGrounding(entry);
+    if (!g) {
+      closeGroundingPopover(false);
+      return;
+    }
+    if (isGroundingPopOpen(pop)) {
+      pop._skipClosePin = true;
+      try { if (typeof pop.hidePopover === "function") pop.hidePopover(); else pop.classList.remove("is-open"); } catch {}
+      pop._skipClosePin = false;
+      clearGroundingPopTriggerState();
+    }
+    pop.setAttribute("aria-label", tx("grounding.popAria", "查证来源详情"));
+    const listHtml = g.evidence.length
+      ? `<ul class="gr-list">${g.evidence.map((ev) => {
+          const kLbl = `<span class="gr-kind">${esc(groundingKindLabel(ev.kind))}</span>`;
+          const sum = `<span class="gr-sum">${esc(ev.summary)}</span>`;
+          if (ev.worker) {
+            return `<li><a class="gr-item-link" href="#/w/${encodeURIComponent(ev.worker)}" data-gr-close>${kLbl}${sum}<span class="gr-arr" aria-hidden="true">→</span></a></li>`;
+          }
+          return `<li class="gr-item">${kLbl}${sum}</li>`;
+        }).join("")}</ul>`
+      : "";
+    const footLinks = [];
+    if (g.worker) {
+      const wLbl = g.label || g.worker;
+      footLinks.push(`<a class="gr-foot-link" href="#/w/${encodeURIComponent(g.worker)}" data-gr-close>${esc(tx("grounding.openWorker", "查看任务"))} · ${esc(wLbl)} →</a>`);
+    }
+    const rPane = typeof paneOf === "function" ? paneOf(ROUTER) : "";
+    const rHist = !rPane && typeof routerHist === "function" ? routerHist(entry?.at) : null;
+    const rHref = rPane ? `#/p/${encodeURIComponent(rPane)}` : (rHist?.id ? `#/h/${encodeURIComponent(rHist.id)}` : "");
+    if (rHref) {
+      footLinks.push(`<a class="gr-foot-link" href="${rHref}" data-gr-close>${esc(tx("grounding.openRouter", "查看主会话记录"))} →</a>`);
+    }
+    const footHtml = footLinks.length ? `<div class="gr-foot">${footLinks.join("")}</div>` : "";
+    pop.innerHTML = `<div class="gr-head is-${esc(g.mode)}${g.isUnchecked ? " is-warn" : " is-live"}"><span class="gr-ico" aria-hidden="true">${groundingIconSvg(g.mode)}</span><span class="gr-title">${esc(g.text)}</span></div><p class="gr-desc">${esc(g.desc)}</p>${listHtml}${footHtml}`;
+    groundingPopMeta = { trigger: triggerEl, entryId, fromPointer: !!fromPointer };
+    triggerEl.setAttribute("aria-expanded", "true");
+    if (typeof releasePopoverClosePin === "function") releasePopoverClosePin(pop);
+    if (typeof pop.showPopover === "function") {
+      try { pop.showPopover(); } catch {}
+    } else {
+      pop.hidden = false;
+      pop.classList.add("is-open");
+    }
+    positionGroundingPopover(pop, triggerEl);
+    requestAnimationFrame(() => {
+      if (isGroundingPopOpen(pop) && groundingPopMeta.trigger === triggerEl) {
+        positionGroundingPopover(pop, triggerEl);
+      }
+    });
+    if (!fromPointer) {
+      const firstFocusable = pop.querySelector("a[href], button:not(:disabled)");
+      firstFocusable?.focus?.({ preventScroll: true });
+    }
+  }
   // A reply's quote: open the reply-thread drawer when part of a chain (or locate in main chat when already open / standalone).
   document.addEventListener("click", (e) => {
     const agentTh = e.target.closest(".item-th-btn[data-agent-thread]");
@@ -59573,6 +59891,26 @@
       const nextWhen = sepTime(it.at);
       if (whenEl.textContent !== nextWhen) whenEl.textContent = nextWhen;
     }
+    const topEl = el.querySelector?.(".td-node-top");
+    if (topEl && it.groundingSig !== undefined) {
+      const oldGrBtn = topEl.querySelector?.(":scope > .td-grounding-btn");
+      const wantGrSig = it.groundingSig || "";
+      if (!wantGrSig) {
+        if (oldGrBtn && oldGrBtn.parentNode === topEl) topEl.removeChild(oldGrBtn);
+      } else if (!oldGrBtn || oldGrBtn.parentNode !== topEl || (oldGrBtn.dataset?.groundingSig || "") !== wantGrSig) {
+        const grHtml = it.groundingEntry && typeof renderGroundingHintBtnHtml === "function" ? renderGroundingHintBtnHtml(it.groundingEntry, "drawer") : "";
+        const nextGr = grHtml ? parseSuperNode(grHtml) : null;
+        if (nextGr) {
+          if (oldGrBtn && oldGrBtn.parentNode === topEl) topEl.replaceChild(nextGr, oldGrBtn);
+          else {
+            const actsRef = topEl.querySelector?.(".td-node-acts") || null;
+            topEl.insertBefore(nextGr, actsRef);
+          }
+        } else if (oldGrBtn && oldGrBtn.parentNode === topEl) {
+          topEl.removeChild(oldGrBtn);
+        }
+      }
+    }
     el._tdSig = it.sig;
     el._tdKey = it.key;
     return true;
@@ -59833,7 +60171,8 @@
         const hasCoCheck = !!(coTarget && isPureCheckEntry(m));
         const tdMsSig = msgStateSlotSig(resolveEntryMicroState(m, tdMsgCtx));
         const tdWkSig = m.role === "collie" ? (tdWorkersSigByMsgKey.get(k) || "") : "";
-        return [k, m.id || "", m.role, m.text, m.source_label || "", m.source_url || "", m.source_handoff ? 1 : 0, m.no_copy_open ? 1 : 0, m.approval_action || "", coTarget ? `${coTarget.url}:${coTarget.handoff ? 1 : 0}:${coUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}` : "", m.re?.entry || "", m.at || "", hasPendingOpts ? 1 : 0, picked ? `${picked.sending ? 1 : 0}:${picked.state || "picked"}:${picked.text}` : "", srvPick, m.id && m.id === openInlineDecisionId ? 1 : 0, filesSig, m.role === "collie" && m.id ? effectiveClaps(m.id, m) : 0, tdMsSig, tdWkSig];
+        const tdGrSig = m.role === "collie" ? entryGroundingSig(m) : "";
+        return [k, m.id || "", m.role, m.text, m.source_label || "", m.source_url || "", m.source_handoff ? 1 : 0, m.no_copy_open ? 1 : 0, m.approval_action || "", coTarget ? `${coTarget.url}:${coTarget.handoff ? 1 : 0}:${coUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}` : "", m.re?.entry || "", m.at || "", hasPendingOpts ? 1 : 0, picked ? `${picked.sending ? 1 : 0}:${picked.state || "picked"}:${picked.text}` : "", srvPick, m.id && m.id === openInlineDecisionId ? 1 : 0, filesSig, m.role === "collie" && m.id ? effectiveClaps(m.id, m) : 0, tdMsSig, tdWkSig, tdGrSig];
       }),
     ]);
     if (sig !== tdLastSig || opts.force) {
@@ -59901,10 +60240,11 @@
         const workersSig = m.role === "collie" ? (tdWorkersSigByMsgKey.get(k) || "") : "";
         const tdUserMs = m.role === "user" ? resolveEntryMicroState(m, tdMsgCtx) : null;
         const tdUserMsSig = msgStateSlotSig(tdUserMs);
+        const tdGroundingSig = m.role === "collie" ? entryGroundingSig(m) : "";
         const itemSig = [
           k, m.id || "", at ? sepTime(at) : "", msgSig,
           hasPendingOpts ? 1 : 0, pickedSig, srvPickSig, m.id && m.id === openInlineDecisionId ? 1 : 0,
-          copyOpenUsed ? 1 : 0, optsSig, tdUserMsSig, workersSig,
+          copyOpenUsed ? 1 : 0, optsSig, tdUserMsSig, workersSig, tdGroundingSig,
         ].join("\x1f");
         const renderActs = () => m.id
           ? `<div class="td-node-acts">
@@ -59926,6 +60266,8 @@
           renderOpts,
           copyOpenTarget,
           copyOpenUsed,
+          groundingSig: tdGroundingSig,
+          groundingEntry: m.role === "collie" ? m : null,
           msgState: m.role === "user" ? tdUserMs : undefined,
           canPromoteInPlace: m.role === "user",
           canPatchCollieInPlace: m.role === "collie",
@@ -59969,6 +60311,7 @@
               <span class="td-who">${esc(who)}</span>
               ${at ? `<span class="td-when" title="${esc(fullTime(at))}">${esc(sepTime(at))}</span>` : ""}
               ${tagHtml}
+              ${m.role === "collie" ? renderGroundingHintBtnHtml(m, "drawer") : ""}
               ${tdUserPawHtml}
               ${renderActs()}
             </div>

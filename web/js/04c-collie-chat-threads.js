@@ -489,9 +489,9 @@
     if (!n) return "0";
     const first = arr[0], last = arr[n - 1];
     const fk = entryKey(first), lk = entryKey(last);
-    const lt = last?.text || "", lre = last?.re?.entry || "", ltp = last?.topic || "", ftp = first?.topic || "";
+    const lt = last?.text || "", lre = last?.re?.entry || "", ltp = last?.topic || "", ftp = first?.topic || "", lgr = last?.grounding?.mode || "";
     const cached = _entriesFpWeak.get(arr);
-    if (cached && cached.n === n && cached.fk === fk && cached.lk === lk && cached.lt === lt && cached.lre === lre && cached.ltp === ltp && cached.ftp === ftp) {
+    if (cached && cached.n === n && cached.fk === fk && cached.lk === lk && cached.lt === lt && cached.lre === lre && cached.ltp === ltp && cached.ftp === ftp && cached.lgr === lgr) {
       return cached.fp;
     }
     let h = 2166136261;
@@ -523,6 +523,9 @@
       if (e.claps) h = Math.imul(h ^ (((Number(e.claps) || 0) * 2654435761) >>> 0), 16777619);
       if (e.downvoted) h = Math.imul(h ^ 61, 16777619);
       if (e.silent_ack) h = Math.imul(h ^ 67, 16777619);
+      if (e.grounding && typeof e.grounding === "object") {
+        h = fnvHashStr(h, `\x1fgr:${e.grounding.mode || ""}:${e.grounding.worker || ""}:${Array.isArray(e.grounding.evidence) ? e.grounding.evidence.length : 0}`);
+      }
       if (Array.isArray(e.reactions) && e.reactions.length) {
         h = Math.imul(h ^ 71, 16777619);
         for (let ri = 0; ri < e.reactions.length; ri++) {
@@ -557,7 +560,7 @@
       }
     }
     const fp = `${n}:${fk}:${lk}:${h >>> 0}`;
-    _entriesFpWeak.set(arr, { n, fk, lk, lt, lre, ltp, ftp, fp });
+    _entriesFpWeak.set(arr, { n, fk, lk, lt, lre, ltp, ftp, lgr, fp });
     return fp;
   }
   function workerNameRe(name) {

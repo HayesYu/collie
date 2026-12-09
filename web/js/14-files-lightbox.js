@@ -1999,6 +1999,7 @@
     }
   }
   const msgActs = (e, at, pinned = false, focusRoot = "", claps = 0, copyOpenTarget = null, downvoted = false, dvNote = false) => e.id ? `<div class="msg-acts">
+      ${typeof renderGroundingHintBtnHtml === "function" ? renderGroundingHintBtnHtml(e, "main") : ""}
       ${copyOpenTarget ? renderCopyOpenBtnHtml(e.id, copyOpenTarget, "main") : ""}
       ${clapActBtn(e.id, claps)}
       ${downvoteActBtn(e.id, downvoted)}
@@ -2297,6 +2298,12 @@
       }
       return;
     }
+    const grb = ev.target.closest("[data-grounding]");
+    if (grb) {
+      ev.preventDefault();
+      if (typeof toggleGroundingPopover === "function") toggleGroundingPopover(grb, ev.detail !== 0);
+      return;
+    }
     const sb = ev.target.closest("[data-share]");
     if (sb) {
       ev.preventDefault();
@@ -2312,6 +2319,213 @@
       toast(ok ? tx("common.copied", "已复制") : tx("common.copyFailed", "复制失败"), ok ? "" : "attn");
     }
   });
+  let groundingPopEl = null;
+  let groundingPopMeta = { trigger: null, entryId: "", fromPointer: false };
+  function isGroundingPopOpen(pop) {
+    if (!pop) return false;
+    try { if (typeof pop.matches === "function" && pop.matches(":popover-open")) return true; } catch {}
+    return pop.classList?.contains("is-open") || false;
+  }
+  function clearGroundingPopTriggerState() {
+    const trig = groundingPopMeta.trigger;
+    if (trig && typeof trig.setAttribute === "function") {
+      trig.setAttribute("aria-expanded", "false");
+    }
+    groundingPopMeta = { trigger: null, entryId: "", fromPointer: false };
+  }
+  function closeGroundingPopover(restoreFocus = false) {
+    const pop = groundingPopEl;
+    if (!pop || !isGroundingPopOpen(pop)) return;
+    const trig = groundingPopMeta.trigger;
+    try {
+      if (typeof pop.hidePopover === "function") {
+        pop.hidePopover();
+      } else {
+        pinPopoverForClose(pop);
+        pop.classList.remove("is-open");
+        pop.hidden = true;
+        clearGroundingPopTriggerState();
+      }
+    } catch {
+      pop.classList?.remove?.("is-open");
+      pop.hidden = true;
+      clearGroundingPopTriggerState();
+    }
+    if (restoreFocus && trig?.isConnected) {
+      try { trig.focus({ preventScroll: true }); } catch {}
+    }
+  }
+  function ensureGroundingPopover(triggerEl = null) {
+    if (typeof document === "undefined" || !document.body) return null;
+    const host = triggerEl?.closest?.("dialog[open]") || document.body;
+    let pop = groundingPopEl && groundingPopEl.isConnected ? groundingPopEl : document.getElementById("grounding-popover");
+    if (!pop) {
+      pop = document.createElement("div");
+      pop.id = "grounding-popover";
+      pop.className = "grounding-pop";
+      pop.setAttribute("popover", "auto");
+      pop.setAttribute("role", "dialog");
+      pop.setAttribute("aria-label", tx("grounding.popAria", "查证来源详情"));
+      host.appendChild(pop);
+    } else if (pop.parentNode !== host) {
+      if (isGroundingPopOpen(pop)) {
+        pop._skipClosePin = true;
+        try { if (typeof pop.hidePopover === "function") pop.hidePopover(); else pop.classList.remove("is-open"); } catch {}
+        pop._skipClosePin = false;
+        clearGroundingPopTriggerState();
+      }
+      host.appendChild(pop);
+    }
+    if (!pop._groundingBound) {
+      pop._groundingBound = true;
+      if (typeof guardPopoverClosePin === "function") guardPopoverClosePin(pop);
+      pop.addEventListener("beforetoggle", (ev) => {
+        if (ev.newState === "closed" && !pop._skipClosePin) {
+          pinPopoverForClose(pop);
+        }
+      });
+      pop.addEventListener("toggle", (ev) => {
+        if (ev.newState !== "closed") return;
+        if (!pop._skipClosePin) pinPopoverForClose(pop);
+        const trig = groundingPopMeta.trigger;
+        const fromPointer = groundingPopMeta.fromPointer;
+        const focusInside = pop.contains(document.activeElement);
+        clearGroundingPopTriggerState();
+        if (trig && trig.isConnected && (focusInside || !fromPointer)) {
+          try { trig.focus(fromPointer ? { preventScroll: true, focusVisible: false } : { preventScroll: true }); }
+          catch { try { trig.focus(); } catch {} }
+        }
+      });
+      pop.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeGroundingPopover(true);
+        }
+      });
+      pop.addEventListener("click", (ev) => {
+        const link = ev.target?.closest?.("a[data-gr-close]");
+        if (link) {
+          closeGroundingPopover(false);
+        }
+      });
+      document.addEventListener("click", (ev) => {
+        if (!pop || typeof pop.showPopover === "function" || !isGroundingPopOpen(pop)) return;
+        if (pop.contains(ev.target) || ev.target?.closest?.("[data-grounding]")) return;
+        closeGroundingPopover(false);
+      });
+    }
+    groundingPopEl = pop;
+    return pop;
+  }
+  function positionGroundingPopover(pop, triggerEl) {
+    if (!pop || !triggerEl || typeof triggerEl.getBoundingClientRect !== "function") return;
+    if (typeof releasePopoverClosePin === "function") releasePopoverClosePin(pop);
+    const pad = 10;
+    const gap = 6;
+    const vw = window.innerWidth || document.documentElement?.clientWidth || 390;
+    const vh = window.innerHeight || document.documentElement?.clientHeight || 844;
+    const tr = triggerEl.getBoundingClientRect();
+    const pr = pop.getBoundingClientRect();
+    const popW = Math.min(pr.width || 296, vw - pad * 2);
+    const popH = pr.height || 140;
+    let left = tr.left;
+    if (left + popW > vw - pad) left = vw - pad - popW;
+    if (left < pad) left = pad;
+    let top = tr.bottom + gap;
+    if (top + popH > vh - pad && tr.top - gap - popH >= pad) {
+      top = tr.top - gap - popH;
+    } else if (top + popH > vh - pad) {
+      top = Math.max(pad, vh - pad - popH);
+    }
+    const s = pop.style;
+    s.setProperty("position", "fixed");
+    s.setProperty("left", `${Math.round(left)}px`);
+    s.setProperty("top", `${Math.round(top)}px`);
+    s.setProperty("right", "auto");
+    s.setProperty("bottom", "auto");
+    s.setProperty("margin", "0");
+    pop._lastOpenRect = { left: Math.round(left), top: Math.round(top), width: Math.round(popW), height: Math.round(popH) };
+  }
+  function findEntryForGrounding(entryId) {
+    if (!entryId) return null;
+    if (typeof findChatEntryById === "function") {
+      const hit = findChatEntryById(entryId);
+      if (hit) return hit;
+    }
+    if (typeof allKnownEntries === "function") {
+      const all = allKnownEntries();
+      for (let i = all.length - 1; i >= 0; i--) {
+        if (all[i]?.id === entryId) return all[i];
+      }
+    }
+    return null;
+  }
+  function toggleGroundingPopover(triggerEl, fromPointer = true) {
+    if (!triggerEl) return;
+    const entryId = triggerEl.dataset?.grounding || "";
+    const pop = ensureGroundingPopover(triggerEl);
+    if (!pop || !entryId) return;
+    if (isGroundingPopOpen(pop) && groundingPopMeta.trigger === triggerEl) {
+      closeGroundingPopover(!fromPointer);
+      return;
+    }
+    const entry = findEntryForGrounding(entryId);
+    const g = resolveEntryGrounding(entry);
+    if (!g) {
+      closeGroundingPopover(false);
+      return;
+    }
+    if (isGroundingPopOpen(pop)) {
+      pop._skipClosePin = true;
+      try { if (typeof pop.hidePopover === "function") pop.hidePopover(); else pop.classList.remove("is-open"); } catch {}
+      pop._skipClosePin = false;
+      clearGroundingPopTriggerState();
+    }
+    pop.setAttribute("aria-label", tx("grounding.popAria", "查证来源详情"));
+    const listHtml = g.evidence.length
+      ? `<ul class="gr-list">${g.evidence.map((ev) => {
+          const kLbl = `<span class="gr-kind">${esc(groundingKindLabel(ev.kind))}</span>`;
+          const sum = `<span class="gr-sum">${esc(ev.summary)}</span>`;
+          if (ev.worker) {
+            return `<li><a class="gr-item-link" href="#/w/${encodeURIComponent(ev.worker)}" data-gr-close>${kLbl}${sum}<span class="gr-arr" aria-hidden="true">→</span></a></li>`;
+          }
+          return `<li class="gr-item">${kLbl}${sum}</li>`;
+        }).join("")}</ul>`
+      : "";
+    const footLinks = [];
+    if (g.worker) {
+      const wLbl = g.label || g.worker;
+      footLinks.push(`<a class="gr-foot-link" href="#/w/${encodeURIComponent(g.worker)}" data-gr-close>${esc(tx("grounding.openWorker", "查看任务"))} · ${esc(wLbl)} →</a>`);
+    }
+    const rPane = typeof paneOf === "function" ? paneOf(ROUTER) : "";
+    const rHist = !rPane && typeof routerHist === "function" ? routerHist(entry?.at) : null;
+    const rHref = rPane ? `#/p/${encodeURIComponent(rPane)}` : (rHist?.id ? `#/h/${encodeURIComponent(rHist.id)}` : "");
+    if (rHref) {
+      footLinks.push(`<a class="gr-foot-link" href="${rHref}" data-gr-close>${esc(tx("grounding.openRouter", "查看主会话记录"))} →</a>`);
+    }
+    const footHtml = footLinks.length ? `<div class="gr-foot">${footLinks.join("")}</div>` : "";
+    pop.innerHTML = `<div class="gr-head is-${esc(g.mode)}${g.isUnchecked ? " is-warn" : " is-live"}"><span class="gr-ico" aria-hidden="true">${groundingIconSvg(g.mode)}</span><span class="gr-title">${esc(g.text)}</span></div><p class="gr-desc">${esc(g.desc)}</p>${listHtml}${footHtml}`;
+    groundingPopMeta = { trigger: triggerEl, entryId, fromPointer: !!fromPointer };
+    triggerEl.setAttribute("aria-expanded", "true");
+    if (typeof releasePopoverClosePin === "function") releasePopoverClosePin(pop);
+    if (typeof pop.showPopover === "function") {
+      try { pop.showPopover(); } catch {}
+    } else {
+      pop.hidden = false;
+      pop.classList.add("is-open");
+    }
+    positionGroundingPopover(pop, triggerEl);
+    requestAnimationFrame(() => {
+      if (isGroundingPopOpen(pop) && groundingPopMeta.trigger === triggerEl) {
+        positionGroundingPopover(pop, triggerEl);
+      }
+    });
+    if (!fromPointer) {
+      const firstFocusable = pop.querySelector("a[href], button:not(:disabled)");
+      firstFocusable?.focus?.({ preventScroll: true });
+    }
+  }
   // A reply's quote: open the reply-thread drawer when part of a chain (or locate in main chat when already open / standalone).
   document.addEventListener("click", (e) => {
     const agentTh = e.target.closest(".item-th-btn[data-agent-thread]");

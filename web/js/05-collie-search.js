@@ -961,6 +961,22 @@
     if (!reBtn || reBtn.parentNode !== actsEl || reBtn.dataset?.re !== item.entryId) return false;
     if (!copyBtn || copyBtn.parentNode !== actsEl || !clapBtn || clapBtn.parentNode !== actsEl || !downvoteBtn || downvoteBtn.parentNode !== actsEl || !dvNoteBtn || dvNoteBtn.parentNode !== actsEl) return false;
 
+    const oldGroundingBtn = actsEl.querySelector?.(":scope > .grounding-btn") || actsEl.querySelector?.(".grounding-btn");
+    const wantGroundingSig = item.groundingSig || "";
+    if (!wantGroundingSig) {
+      if (oldGroundingBtn && oldGroundingBtn.parentNode === actsEl) actsEl.removeChild(oldGroundingBtn);
+    } else if (!oldGroundingBtn || oldGroundingBtn.parentNode !== actsEl || (oldGroundingBtn.dataset?.groundingSig || "") !== wantGroundingSig) {
+      const grEntry = item.entry || findChatEntryById(item.entryId);
+      const nextGrHtml = grEntry && typeof renderGroundingHintBtnHtml === "function" ? renderGroundingHintBtnHtml(grEntry, "main") : "";
+      const nextGrBtn = nextGrHtml ? parseSuperNode(nextGrHtml) : null;
+      if (nextGrBtn) {
+        if (oldGroundingBtn && oldGroundingBtn.parentNode === actsEl) actsEl.replaceChild(nextGrBtn, oldGroundingBtn);
+        else actsEl.insertBefore(nextGrBtn, actsEl.firstElementChild || clapBtn);
+      } else if (oldGroundingBtn && oldGroundingBtn.parentNode === actsEl) {
+        actsEl.removeChild(oldGroundingBtn);
+      }
+    }
+
     const oldCopyOpenBtn = actsEl.querySelector?.(".copy-open-btn");
     const wantCopyOpenTarget = item.hasCoCheck ? null : item.copyOpenTarget;
     const wantCopyOpenUrl = item.hasCoCheck ? "" : (item.copyOpenUrl || "");
@@ -979,7 +995,7 @@
       const nextCopyOpenBtn = nextCopyOpenHtml ? parseSuperNode(nextCopyOpenHtml) : null;
       if (nextCopyOpenBtn) {
         if (oldCopyOpenBtn && oldCopyOpenBtn.parentNode === actsEl) actsEl.replaceChild(nextCopyOpenBtn, oldCopyOpenBtn);
-        else actsEl.insertBefore(nextCopyOpenBtn, actsEl.firstElementChild || clapBtn);
+        else actsEl.insertBefore(nextCopyOpenBtn, clapBtn || actsEl.firstElementChild);
       } else if (oldCopyOpenBtn && oldCopyOpenBtn.parentNode === actsEl) {
         actsEl.removeChild(oldCopyOpenBtn);
       }
@@ -1336,7 +1352,7 @@
       || (item.inPlaceHtml !== undefined && el._collieInPlaceHtml !== item.inPlaceHtml)
       || (item.optsSig !== undefined ? el._collieOptsSig !== item.optsSig : (item.optsHtml !== undefined && el._collieOptsHtml !== item.optsHtml));
     if (mayLayoutMutate && typeof onBeforeMutate === "function") onBeforeMutate();
-    const nextCls = `say${item.cont ? " cont" : ""}${item.hasQuote ? " has-quote" : ""}${item.pinned ? " is-pinned" : ""}${item.claps > 0 ? " has-claps" : ""}${item.downvoted ? " has-downvote" : ""}${item.copyOpenUrl ? " has-copy-open" : ""}${item.hasCoCheck ? " has-co-check" : ""}`;
+    const nextCls = `say${item.cont ? " cont" : ""}${item.hasQuote ? " has-quote" : ""}${item.pinned ? " is-pinned" : ""}${item.claps > 0 ? " has-claps" : ""}${item.downvoted ? " has-downvote" : ""}${item.copyOpenUrl ? " has-copy-open" : ""}${item.hasCoCheck ? " has-co-check" : ""}${item.hasGrounding ? " has-grounding" : ""}`;
     if (el.className !== nextCls) el.className = nextCls;
     if (prevCont !== !!item.cont) {
       const av = el.querySelector?.(":scope > .avatar") || el.querySelector?.(".avatar");

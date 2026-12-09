@@ -1328,6 +1328,26 @@
       const nextWhen = sepTime(it.at);
       if (whenEl.textContent !== nextWhen) whenEl.textContent = nextWhen;
     }
+    const topEl = el.querySelector?.(".td-node-top");
+    if (topEl && it.groundingSig !== undefined) {
+      const oldGrBtn = topEl.querySelector?.(":scope > .td-grounding-btn");
+      const wantGrSig = it.groundingSig || "";
+      if (!wantGrSig) {
+        if (oldGrBtn && oldGrBtn.parentNode === topEl) topEl.removeChild(oldGrBtn);
+      } else if (!oldGrBtn || oldGrBtn.parentNode !== topEl || (oldGrBtn.dataset?.groundingSig || "") !== wantGrSig) {
+        const grHtml = it.groundingEntry && typeof renderGroundingHintBtnHtml === "function" ? renderGroundingHintBtnHtml(it.groundingEntry, "drawer") : "";
+        const nextGr = grHtml ? parseSuperNode(grHtml) : null;
+        if (nextGr) {
+          if (oldGrBtn && oldGrBtn.parentNode === topEl) topEl.replaceChild(nextGr, oldGrBtn);
+          else {
+            const actsRef = topEl.querySelector?.(".td-node-acts") || null;
+            topEl.insertBefore(nextGr, actsRef);
+          }
+        } else if (oldGrBtn && oldGrBtn.parentNode === topEl) {
+          topEl.removeChild(oldGrBtn);
+        }
+      }
+    }
     el._tdSig = it.sig;
     el._tdKey = it.key;
     return true;
@@ -1588,7 +1608,8 @@
         const hasCoCheck = !!(coTarget && isPureCheckEntry(m));
         const tdMsSig = msgStateSlotSig(resolveEntryMicroState(m, tdMsgCtx));
         const tdWkSig = m.role === "collie" ? (tdWorkersSigByMsgKey.get(k) || "") : "";
-        return [k, m.id || "", m.role, m.text, m.source_label || "", m.source_url || "", m.source_handoff ? 1 : 0, m.no_copy_open ? 1 : 0, m.approval_action || "", coTarget ? `${coTarget.url}:${coTarget.handoff ? 1 : 0}:${coUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}` : "", m.re?.entry || "", m.at || "", hasPendingOpts ? 1 : 0, picked ? `${picked.sending ? 1 : 0}:${picked.state || "picked"}:${picked.text}` : "", srvPick, m.id && m.id === openInlineDecisionId ? 1 : 0, filesSig, m.role === "collie" && m.id ? effectiveClaps(m.id, m) : 0, tdMsSig, tdWkSig];
+        const tdGrSig = m.role === "collie" ? entryGroundingSig(m) : "";
+        return [k, m.id || "", m.role, m.text, m.source_label || "", m.source_url || "", m.source_handoff ? 1 : 0, m.no_copy_open ? 1 : 0, m.approval_action || "", coTarget ? `${coTarget.url}:${coTarget.handoff ? 1 : 0}:${coUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}` : "", m.re?.entry || "", m.at || "", hasPendingOpts ? 1 : 0, picked ? `${picked.sending ? 1 : 0}:${picked.state || "picked"}:${picked.text}` : "", srvPick, m.id && m.id === openInlineDecisionId ? 1 : 0, filesSig, m.role === "collie" && m.id ? effectiveClaps(m.id, m) : 0, tdMsSig, tdWkSig, tdGrSig];
       }),
     ]);
     if (sig !== tdLastSig || opts.force) {
@@ -1656,10 +1677,11 @@
         const workersSig = m.role === "collie" ? (tdWorkersSigByMsgKey.get(k) || "") : "";
         const tdUserMs = m.role === "user" ? resolveEntryMicroState(m, tdMsgCtx) : null;
         const tdUserMsSig = msgStateSlotSig(tdUserMs);
+        const tdGroundingSig = m.role === "collie" ? entryGroundingSig(m) : "";
         const itemSig = [
           k, m.id || "", at ? sepTime(at) : "", msgSig,
           hasPendingOpts ? 1 : 0, pickedSig, srvPickSig, m.id && m.id === openInlineDecisionId ? 1 : 0,
-          copyOpenUsed ? 1 : 0, optsSig, tdUserMsSig, workersSig,
+          copyOpenUsed ? 1 : 0, optsSig, tdUserMsSig, workersSig, tdGroundingSig,
         ].join("\x1f");
         const renderActs = () => m.id
           ? `<div class="td-node-acts">
@@ -1681,6 +1703,8 @@
           renderOpts,
           copyOpenTarget,
           copyOpenUsed,
+          groundingSig: tdGroundingSig,
+          groundingEntry: m.role === "collie" ? m : null,
           msgState: m.role === "user" ? tdUserMs : undefined,
           canPromoteInPlace: m.role === "user",
           canPatchCollieInPlace: m.role === "collie",
@@ -1724,6 +1748,7 @@
               <span class="td-who">${esc(who)}</span>
               ${at ? `<span class="td-when" title="${esc(fullTime(at))}">${esc(sepTime(at))}</span>` : ""}
               ${tagHtml}
+              ${m.role === "collie" ? renderGroundingHintBtnHtml(m, "drawer") : ""}
               ${tdUserPawHtml}
               ${renderActs()}
             </div>

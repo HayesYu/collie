@@ -114,6 +114,32 @@ func (s *Server) superPin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "pinned": on, "on": on})
 }
 
+func (s *Server) superTopicPin(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Topic  string `json:"topic"`
+		Pinned *bool  `json:"pinned"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	topic := strings.TrimSpace(body.Topic)
+	if topic == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "topic is required"})
+		return
+	}
+	pinned, topics, err := s.sup.PinTopic(topic, body.Pinned)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"topic":         topic,
+		"pinned":        pinned,
+		"pinned_topics": topics,
+	})
+}
+
 func (s *Server) superMarkRead(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		EntryID         string `json:"entry_id"`

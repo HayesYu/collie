@@ -30,6 +30,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/apply-recommended", s.superApplyRecommended)
 	api("POST /api/super/later", s.superLater)
 	api("POST /api/super/pin", s.superPin)
+	api("POST /api/super/topics/pin", s.superTopicPin)
 	api("POST /api/chat/read", s.superMarkRead)
 	api("POST /api/chat/delete", s.superDeleteChat)
 	api("POST /api/chat/clap", s.superClap)
@@ -227,6 +228,8 @@ type superView struct {
 	Pending []PendingItem `json:"pending"`
 	// Pinned: messages in chat:main manually pinned by the human (separate from Pending).
 	Pinned []PinnedItem `json:"pinned"`
+	// PinnedTopics: topic titles/keys manually pinned by the human, preserving pin order.
+	PinnedTopics []string `json:"pinned_topics"`
 	// Topics: compact summaries for recent chat:main topics extending before Entries[0].
 	Topics []SuperTopicView `json:"topics,omitempty"`
 	// WaitingTimers: earliest next_run per topic for active one-shot main-chat timers.
@@ -444,6 +447,7 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 	if v.Pinned == nil {
 		v.Pinned = []PinnedItem{}
 	}
+	v.PinnedTopics = sp.pinnedTopicsLocked()
 	v.LastReadEntryID = sp.st.LastReadEntryID
 	v.ChatRevision = sp.st.ChatRevision
 	if now.Before(sp.lastChatDeleteUntil) {

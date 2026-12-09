@@ -804,6 +804,7 @@ type State struct {
 	Entries         []*Entry           `json:"entries"`
 	Dismissed       map[string]bool    `json:"dismissed,omitempty"`
 	Pinned          []string           `json:"pinned,omitempty"`
+	PinnedTopics    []string           `json:"pinned_topics,omitempty"`
 	PendingIDs      []string           `json:"pending_ids,omitempty"`
 	LastReadEntryID string             `json:"last_read_entry_id,omitempty"`
 	Timers          []*Timer           `json:"timers"`
@@ -912,8 +913,31 @@ func (st *State) nextID(prefix string) string {
 
 const (
 	maxPinned         = 200
+	maxPinnedTopics   = 50
 	maxTrackedPending = 200
 )
+
+// normalizePinnedTopics trims whitespace, drops empty entries, deduplicates
+// while preserving pin order, and keeps the most recent maxPinnedTopics items.
+func normalizePinnedTopics(raw []string) []string {
+	if len(raw) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, min(len(raw), maxPinnedTopics))
+	seen := make(map[string]bool, len(raw))
+	for _, t := range raw {
+		t = strings.TrimSpace(t)
+		if t == "" || seen[t] {
+			continue
+		}
+		seen[t] = true
+		out = append(out, t)
+	}
+	if n := len(out); n > maxPinnedTopics {
+		out = append([]string(nil), out[n-maxPinnedTopics:]...)
+	}
+	return out
+}
 
 func (st *State) trim() {
 	const keepTriggers, keepEntries = 600, 600
@@ -925,6 +949,9 @@ func (st *State) trim() {
 	}
 	if n := len(st.Pinned); n > maxPinned {
 		st.Pinned = append([]string(nil), st.Pinned[n-maxPinned:]...)
+	}
+	if n := len(st.PinnedTopics); n > maxPinnedTopics {
+		st.PinnedTopics = append([]string(nil), st.PinnedTopics[n-maxPinnedTopics:]...)
 	}
 	if n := len(st.PendingIDs); n > maxTrackedPending {
 		st.PendingIDs = append([]string(nil), st.PendingIDs[n-maxTrackedPending:]...)

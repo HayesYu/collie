@@ -536,6 +536,60 @@ func (sp *Super) Later(id string, on bool) error {
 	return sp.Pin(id, on)
 }
 
+// PinTopic sets or toggles a pinned topic in state, persists it to SQLite, and
+// triggers an SSE broadcast when the pinned list changes. Passing nil for
+// pinned toggles the topic's current pinned state.
+func (sp *Super) PinTopic(topic string, pinned *bool) (bool, []string, error) {
+	topic = strings.TrimSpace(topic)
+	if topic == "" {
+		return false, nil, errors.New("topic is required")
+	}
+	if sp == nil {
+		return false, nil, errors.New("super unavailable")
+	}
+	sp.mu.Lock()
+	if sp.st == nil {
+		sp.mu.Unlock()
+		return false, nil, errors.New("state unavailable")
+	}
+	sp.st.PinnedTopics = normalizePinnedTopics(sp.st.PinnedTopics)
+	idx := slices.Index(sp.st.PinnedTopics, topic)
+	want := idx < 0
+	if pinned != nil {
+		want = *pinned
+	}
+	changed := false
+	if want {
+		if idx < 0 {
+			sp.st.PinnedTopics = append(sp.st.PinnedTopics, topic)
+			if n := len(sp.st.PinnedTopics); n > maxPinnedTopics {
+				sp.st.PinnedTopics = append([]string(nil), sp.st.PinnedTopics[n-maxPinnedTopics:]...)
+			}
+			changed = true
+		}
+	} else if idx >= 0 {
+		sp.st.PinnedTopics = slices.Delete(sp.st.PinnedTopics, idx, idx+1)
+		changed = true
+	}
+	out := sp.pinnedTopicsLocked()
+	if changed {
+		sp.changedLocked()
+	}
+	hasDB := sp.db != nil
+	sp.mu.Unlock()
+	if changed && hasDB {
+		sp.flush()
+	}
+	return want, out, nil
+}
+
+func (sp *Super) pinnedTopicsLocked() []string {
+	if sp == nil || sp.st == nil || len(sp.st.PinnedTopics) == 0 {
+		return []string{}
+	}
+	return normalizePinnedTopics(sp.st.PinnedTopics)
+}
+
 func (sp *Super) pinnedLocked() []PinnedItem {
 	return sp.pinnedWithIndexLocked(nil)
 }

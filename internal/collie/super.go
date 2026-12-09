@@ -732,6 +732,7 @@ func cloneStateForFlush(st *State) *State {
 		Seq:             st.Seq,
 		ChatRevision:    st.ChatRevision,
 		Pinned:          slices.Clone(st.Pinned),
+		PinnedTopics:    slices.Clone(st.PinnedTopics),
 		PendingIDs:      slices.Clone(st.PendingIDs),
 		LastReadEntryID: st.LastReadEntryID,
 		Settings:        cloneSettingsForFlush(st.Settings),
@@ -837,6 +838,7 @@ func stateSilentlyChangedSinceSnapshot(snap, cur *State) bool {
 		len(cur.Entries) != len(snap.Entries) ||
 		len(cur.Timers) != len(snap.Timers) ||
 		len(cur.Pinned) != len(snap.Pinned) ||
+		!slices.Equal(cur.PinnedTopics, snap.PinnedTopics) ||
 		len(cur.PendingIDs) != len(snap.PendingIDs) ||
 		len(cur.Dismissed) != len(snap.Dismissed) {
 		return true
@@ -2339,9 +2341,9 @@ func (sp *Super) workerStateSnapshot(pollNow time.Time) workerStateSnap {
 	return snap
 }
 
-func (sp *Super) notebookSnapshot(now time.Time) (entries []*Entry, pending []PendingItem, workers []*Worker, timers []*Timer, memDir string) {
+func (sp *Super) notebookSnapshot(now time.Time) (entries []*Entry, pending []PendingItem, workers []*Worker, timers []*Timer, pinnedTopics []string, memDir string) {
 	if sp == nil {
-		return nil, nil, nil, nil, ""
+		return nil, nil, nil, nil, []string{}, ""
 	}
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
@@ -2354,7 +2356,10 @@ func (sp *Super) notebookSnapshot(now time.Time) (entries []*Entry, pending []Pe
 			workers = append(workers, &cp)
 		}
 		timers = sortedTimers(sp.st.Timers)
+		pinnedTopics = sp.pinnedTopicsLocked()
+	} else {
+		pinnedTopics = []string{}
 	}
 	memDir = sp.memDir()
-	return entries, pending, workers, timers, memDir
+	return entries, pending, workers, timers, pinnedTopics, memDir
 }

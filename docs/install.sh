@@ -67,6 +67,67 @@ checkout() {
   printf '%s\n' "$d"
 }
 
+# preserve_darwin_codesign <staged> <target>: on macOS, if an existing binary
+# at <target> carries a non-adhoc code signature (Authority=), re-sign <staged>
+# with the first Authority= (leaf certificate) and original Identifier= before
+# replacing it so TCC permissions remain intact across upgrades.
+preserve_darwin_codesign() {
+  [ "${os}" = darwin ] || return 0
+  cs_staged=${1:-}
+  cs_target=${2:-}
+  [ -f "${cs_target}" ] || return 0
+  command -v codesign >/dev/null 2>&1 || return 0
+
+  cs_info=$(codesign -dvv "${cs_target}" 2>&1 || true)
+  [ -n "${cs_info}" ] || return 0
+
+  cs_adhoc=0
+  cs_authority=""
+  cs_identifier=""
+  cs_info_clean=$(printf '%s\n' "${cs_info}" | tr -d '\r')
+  while IFS= read -r cs_line; do
+    case "${cs_line}" in
+      Signature=*)
+        cs_sig=$(printf '%s' "${cs_line#Signature=}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+        if [ "${cs_sig}" = adhoc ]; then
+          cs_adhoc=1
+        fi
+        ;;
+      Authority=*)
+        if [ -z "${cs_authority}" ]; then
+          cs_val=${cs_line#Authority=}
+          if [ -n "${cs_val}" ]; then
+            cs_authority=${cs_val}
+          fi
+        fi
+        ;;
+      Identifier=*)
+        if [ -z "${cs_identifier}" ]; then
+          cs_val=${cs_line#Identifier=}
+          if [ -n "${cs_val}" ]; then
+            cs_identifier=${cs_val}
+          fi
+        fi
+        ;;
+    esac
+  done <<COLLIE_CODESIGN_EOF
+${cs_info_clean}
+COLLIE_CODESIGN_EOF
+
+  if [ "${cs_adhoc}" -eq 1 ] || [ -z "${cs_authority}" ]; then
+    return 0
+  fi
+
+  step "保留原有 macOS 代码签名（${cs_authority}）"
+  if [ -n "${cs_identifier}" ]; then
+    cs_err=$(codesign --force --sign "${cs_authority}" --identifier "${cs_identifier}" "${cs_staged}" 2>&1) || \
+      die "重签新版本失败（证书：${cs_authority}）：${cs_err:-codesign failed}；已中止覆盖以保留原程序签名（若钥匙串已锁定请先解锁后重试）"
+  else
+    cs_err=$(codesign --force --sign "${cs_authority}" "${cs_staged}" 2>&1) || \
+      die "重签新版本失败（证书：${cs_authority}）：${cs_err:-codesign failed}；已中止覆盖以保留原程序签名（若钥匙串已锁定请先解锁后重试）"
+  fi
+}
+
 install_binary() {
   asset=collie-$os-$arch
   if [ "$VERSION" = latest ]; then
@@ -93,10 +154,11 @@ install_binary() {
     fi
   fi
 
-  mkdir -p "$BIN_DIR"
-  chmod 755 "$tmp/$asset"
+  mkdir -p "${BIN_DIR}"
+  chmod 755 "${tmp}/${asset}"
+  preserve_darwin_codesign "${tmp}/${asset}" "${BIN}"
   # Replace atomically: a running node or hub keeps its old file until restart.
-  mv -f "$tmp/$asset" "$BIN.new" && mv -f "$BIN.new" "$BIN"
+  mv -f "${tmp}/${asset}" "${BIN}.new" && mv -f "${BIN}.new" "${BIN}"
   step "已安装 $("$BIN" version 2>/dev/null || echo collie) → $BIN"
   case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
@@ -208,13 +270,14 @@ stop_pidfile() {
 service() {
   name=$1; shift
   path="$BIN_DIR:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-  if [ "$os" = darwin ]; then
-    label=com.collie.$name
-    plist=$HOME/Library/LaunchAgents/$label.plist
-    log=$HOME/Library/Logs/collie-$name.log
-    args="    <string>$(xml "$BIN")</string>"
-    for a in "$@"; do args="$args
-    <string>$(xml "$a")</string>"; done
+  if [ "${os}" = darwin ]; then
+    label=com.collie.${name}
+    plist=${HOME}/Library/LaunchAgents/${label}.plist
+    log=${HOME}/Library/Logs/collie-${name}.log
+    workdir=${HOME}/.collie
+    args="    <string>$(xml "${BIN}")</string>"
+    for a in "$@"; do args="${args}
+    <string>$(xml "${a}")</string>"; done
     # Inherit the installing terminal's proxy variables into launchd's
     # EnvironmentVariables; PATH stays first and loopback is protected.
     env_dict="<key>PATH</key><string>$(xml "$path")</string>"
@@ -238,7 +301,7 @@ $args
   </array>
   <key>EnvironmentVariables</key>
   <dict>${env_dict}</dict>
-  <key>WorkingDirectory</key><string>$(xml "$HOME")</string>
+  <key>WorkingDirectory</key><string>$(xml "${workdir}")</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>AbandonProcessGroup</key><true/>
@@ -249,7 +312,7 @@ $args
 </dict>
 </plist>"
     if [ -n "${COLLIE_DRY_SERVICE:-}" ]; then say "${unit}"; return; fi
-    mkdir -p "$(dirname "${plist}")" "$(dirname "${log}")"
+    mkdir -p "$(dirname "${plist}")" "$(dirname "${log}")" "${workdir}"
     printf '%s\n' "${unit}" > "${plist}"
     uid=$(id -u)
     launchctl bootout "gui/${uid}/${label}" 2>/dev/null || true

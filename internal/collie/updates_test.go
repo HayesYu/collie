@@ -62,6 +62,9 @@ func saveUpdateHooks(t *testing.T) {
 	origCheckTimeout := latestCheckTimeout
 	origProxy := updateProxyFunc
 	origDial := updateDialContext
+	origGOOS := updateGOOS
+	origCodeSignRun := codesignRunCmd
+	origCodeSignTimeout := darwinCodeSignTimeout
 
 	latestRel.Lock()
 	origLatestTag, origLatestChecked, origLatestErr, origLatestBusy, origLatestDone := latestRel.tag, latestRel.checked, latestRel.lastErr, latestRel.busy, latestRel.done
@@ -108,6 +111,9 @@ func saveUpdateHooks(t *testing.T) {
 		latestCheckTimeout = origCheckTimeout
 		updateProxyFunc = origProxy
 		updateDialContext = origDial
+		updateGOOS = origGOOS
+		codesignRunCmd = origCodeSignRun
+		darwinCodeSignTimeout = origCodeSignTimeout
 		latestRel.Lock()
 		latestRel.tag, latestRel.checked, latestRel.lastErr, latestRel.busy, latestRel.done = origLatestTag, origLatestChecked, origLatestErr, origLatestBusy, origLatestDone
 		latestRel.Unlock()

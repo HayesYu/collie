@@ -57,7 +57,8 @@ type Server struct {
 	liveHerdrSess      map[string]livePaneSession  // local pane → explicit herdr agent_session snapshot
 	customCommandPanes map[string]bool             // pane → started via shell custom command / TUI plugin override
 
-	agyResuming sync.Map // CLI history IDs currently starting in herdr
+	agyResuming    sync.Map // CLI history IDs currently starting in herdr
+	cursorResuming sync.Map // Cursor CLI history IDs currently starting in herdr
 
 	quotaOnce sync.Once
 	quota     *quotaManager

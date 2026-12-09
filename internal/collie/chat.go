@@ -58,8 +58,9 @@ type Message struct {
 // transcript incrementally parses an agent's JSONL session log.
 type transcript struct {
 	path               string
-	format             string // claude | codex | agy | acp
+	format             string // claude | codex | agy | acp | cursor-store | cursor-transcript
 	offset             int64
+	storeMod           int64 // cursor-store: stat fingerprint of last SQLite read
 	msgs               []*Message
 	tools              map[string]*Message
 	pending            []*Message // agy: tool calls waiting for their output, in order
@@ -140,6 +141,9 @@ func clipThought(s string, n int) (string, bool) {
 // update reads any complete lines appended since the last call. It reports
 // whether the conversation changed.
 func (t *transcript) update() bool {
+	if t.format == "cursor-store" {
+		return t.loadCursorStore(false)
+	}
 	// If an Antigravity session was opened while only compact transcript.jsonl
 	// existed and sibling transcript_full.jsonl appeared afterwards, upgrade to
 	// the full log once it has caught up so truncated_fields never persist in
@@ -213,6 +217,10 @@ func (t *transcript) update() bool {
 // bounded lookback cap. A 40 MB Claude session otherwise takes most of a second
 // to open.
 func (t *transcript) openTail() {
+	if t.format == "cursor-store" {
+		t.loadCursorStore(true)
+		return
+	}
 	fi, err := os.Stat(t.path)
 	if err != nil {
 		return
@@ -1026,6 +1034,9 @@ func (t *transcript) earlierCursor() int64 {
 // last `want` of them, and the cursor for the ones before those (0: none).
 // It reads a little past `before` too, so a tool call there gets its output.
 func earlierMessages(path, format string, before int64, want int) ([]*Message, int64) {
+	if format == "cursor-store" {
+		return earlierCursorStoreMessages(path, before, want)
+	}
 	path = resolveTranscriptPath(path, format)
 	fi, err := os.Stat(path)
 	if err != nil || before <= 0 {
@@ -1067,6 +1078,8 @@ func (t *transcript) line(line []byte) bool {
 		return t.codexLine(line)
 	case "agy":
 		return t.agyLine(line)
+	case "cursor-transcript":
+		return t.cursorTranscriptLine(line)
 	case "doubao", "cursor", "pi", "omp", "acp":
 		return t.acpLine(line)
 	}

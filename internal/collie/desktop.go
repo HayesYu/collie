@@ -87,6 +87,7 @@ func (s *Server) desktopRows() ([]desktopRow, bool) {
 		}
 	}
 	rows = append(rows, agyRows...)
+	rows = append(rows, s.cursorDesktopRows()...)
 	desktopCache.at, desktopCache.rows, desktopCache.app = time.Now(), rows, s.codexAppUp()
 	return rows, desktopCache.app
 }
@@ -181,6 +182,20 @@ func (s *Server) desktopSessions(regs map[int]*claudeReg, listed map[string]bool
 			if !e.Live && e.Session != "" && e.Cwd != "" {
 				e.CanTakeOver = true
 			}
+		case "cursor":
+			if d.app == appCursorCLI {
+				switch {
+				case !filepath.IsAbs(d.cwd) || shouldSkipMacOSBackgroundPath(s.home, d.cwd) || !tccPermGuard.isDir(d.cwd):
+					e.ReadOnly = "原工作目录不可用，可以在这里查看历史记录"
+				case !s.cursorCLIResumeData(d.session, d.cwd, d.path):
+					e.ReadOnly = "只找到了聊天记录，缺少恢复会话所需的数据"
+				default:
+					e.CanTakeOver = true
+					e.ReadOnly = "这个 CLI 会话已退出"
+				}
+				break
+			}
+			e.ReadOnly = "Cursor 桌面版会话目前只支持在 Collie 里查看，请回到 Cursor 继续对话"
 		}
 		out = append(out, e)
 	}
@@ -223,6 +238,9 @@ var firstUserCache = struct {
 }{m: map[string]string{}}
 
 func firstUserLine(path, format string) string {
+	if format == "cursor-store" {
+		return firstCursorStoreUserLine(path)
+	}
 	firstUserCache.Lock()
 	t, ok := firstUserCache.m[path]
 	firstUserCache.Unlock()

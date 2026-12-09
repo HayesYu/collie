@@ -200,9 +200,12 @@ func TestStaticGzipNegotiationAndBudget(t *testing.T) {
 	// cross-engine effort preview & busy switch queue, chat message/turn delete
 	// (#25), quota pacing (#20), waiting-timer active topics (#27), cross-topic
 	// header restore (#24), and reply-provenance batches landed together
-	// (~901.7 KB gzipped across the five assets); it still rejects any
+	// (~901.7 KB gzipped across the five assets), and to 940 KB after the
+	// v0.4.7 grounding hints, notebook v3.1 2-tab fusion & topic pinning,
+	// 12-item full-site UX polish, and pure-WAAPI notebook morph batches landed
+	// together (~921.0 KB gzipped across the five assets); it still rejects any
 	// accidental vendor/eager asset regression.
-	const maxBudgetBytes = 920 * 1024
+	const maxBudgetBytes = 940 * 1024
 	if totalGzBytes > maxBudgetBytes {
 		t.Fatalf("first-screen gzipped transfer = %d bytes (%.1f KB), exceeds %d KB budget", totalGzBytes, float64(totalGzBytes)/1024, maxBudgetBytes/1024)
 	}

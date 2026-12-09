@@ -57,8 +57,8 @@ for (const [label, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoC
     label + ": drawer CSS must not hide .np-fold-more items in primary or reference sections",
   );
   assert.ok(
-    css.includes(".notepane.is-expanded .np-sec-primary .np-fold") && !css.includes(".notepane.is-np-morph"),
-    label + ": desktop floating card uses zero-reflow fold slots without legacy .is-np-morph overrides",
+    css.includes(".notepane.is-expanded .np-sec-primary .np-fold") && css.includes(".notepane.is-np-morph {") && css.includes(".np-morph-cap {"),
+    label + ": desktop floating card expand & WAAPI morph rules stay intact",
   );
 }
 
@@ -104,6 +104,15 @@ function runSuite(label, src) {
         setProperty(k, v) { props.set(k, String(v)); },
         getPropertyValue(k) { return props.get(k) || ""; },
         removeProperty(k) { props.delete(k); },
+      },
+      animate(keyframes, timing = {}) {
+        const anim = {
+          el, keyframes, timing, cancelled: false, onfinish: null, oncancel: null,
+          effect: { getComputedTiming: () => ({ progress: 0.5 }) },
+          cancel() { anim.cancelled = true; },
+          finish() { if (!anim.cancelled && typeof anim.onfinish === "function") anim.onfinish(); },
+        };
+        return anim;
       },
       addEventListener(t, fn) { if (!listeners.has(t)) listeners.set(t, []); listeners.get(t).push(fn); },
       removeEventListener() {},
@@ -179,9 +188,10 @@ function runSuite(label, src) {
   npSecTimers._qsa[".np-fold-more"] = [foldTimersMore];
   notesPane.classList.add("is-hidden");
 
-  const isExpandedLayout = () => notesPane.classList.contains("is-expanded");
+  const isExpandedLayout = () => notesPane.classList.contains("is-expanded") || notesPane.classList.contains("is-np-folding");
   notesPane._rectFn = () => {
     if (ctx.innerWidth < 1280 || coarseTouch) return { top: 0, left: 0, width: Math.min(460, ctx.innerWidth), height: 800 };
+    if (notesPane.style.height) return { top: 66, left: 1160, width: 256, height: parseFloat(notesPane.style.height) };
     return { top: 66, left: 1160, width: 256, height: isExpandedLayout() ? 480 : 400 };
   };
   npRef._rectFn = () => ({ top: isExpandedLayout() ? 330 : 250, left: 1181, width: 222, height: 140 });
@@ -275,6 +285,17 @@ function runSuite(label, src) {
   }
   function drainRAF(steps = 25, dt = 20) {
     for (let i = 0; i < steps; i++) stepRAF(dt);
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const t of [...timers]) {
+        if (!t.cancelled && t.at <= nowMs) {
+          t.cancelled = true;
+          progressed = true;
+          t.fn();
+        }
+      }
+    }
   }
   function fireResize(nextW) {
     ctx.innerWidth = nextW;
@@ -377,11 +398,12 @@ function runSuite(label, src) {
   assert.equal(foldTimersMore.inert, true);
   assert.equal((getEl("#np-pins-list").innerHTML.match(/class="np-pin-row/g) || []).length, 3, label + ": desktop compact bookmarks caps at 3 rows");
 
-  // ─── 2a-2. Wide desktop (1440px) expand: opens ALL upper tabs & lower reference sections in one shot, hides all +N pills, keeps manual fold & pure-opacity reveal ───
+  // ─── 2a-2. Wide desktop (1440px) expand: opens ALL upper tabs & lower reference sections in one shot, hides all +N pills, keeps manual fold & WAAPI morph ───
   T.setNotesExpanded(true);
-  assert.equal(notesPane.classList.contains("is-np-morph"), false, label + ": desktop expand never activates legacy .is-np-morph");
-  assert.equal(notesPane.style.clipPath, "", label + ": desktop expand never writes inline clipPath");
+  assert.equal(notesPane.classList.contains("is-np-morph"), true, label + ": desktop expand runs WAAPI card morph");
+  assert.equal(notesPane.style.clipPath, "", label + ": WAAPI morph drives clipPath without inline style writes");
   drainRAF();
+  assert.equal(notesPane.classList.contains("is-np-morph"), false, label + ": desktop expand clears .is-np-morph cleanly after morph settles");
   assert.equal(notesPane.classList.contains("is-expanded"), true, label + ": desktop expanded sets .is-expanded");
   assert.equal(npExpBtn.hidden, false, label + ": desktop expanded keeps header shrink button");
   assert.equal(npExpBtn.getAttribute("aria-pressed"), "true");
@@ -412,11 +434,13 @@ function runSuite(label, src) {
   assert.equal(npSecFiles.classList.contains("is-ref-open"), true);
   assert.equal(foldFilesMore.inert, false);
   assert.equal(getEl("#np-files-more").hidden, true);
-  // Collapsing back restores desktop compact truncation & +N pills cleanly in one shot
+  // Collapsing back restores desktop compact truncation & +N pills cleanly after WAAPI collapse hold settles
   T.setNotesExpanded(false);
-  assert.equal(notesPane.classList.contains("is-np-morph"), false, label + ": desktop collapse never activates legacy .is-np-morph");
-  assert.equal(notesPane.classList.contains("is-np-folding"), false, label + ": desktop collapse never holds legacy .is-np-folding");
+  assert.equal(notesPane.classList.contains("is-np-morph"), true, label + ": desktop collapse runs WAAPI card morph");
+  assert.equal(notesPane.classList.contains("is-np-folding"), true, label + ": desktop collapse holds .is-np-folding during 240ms WAAPI shrink");
   drainRAF();
+  assert.equal(notesPane.classList.contains("is-np-morph"), false, label + ": desktop collapse clears .is-np-morph cleanly after settle");
+  assert.equal(notesPane.classList.contains("is-np-folding"), false, label + ": desktop collapse clears .is-np-folding cleanly after settle");
   assert.equal(notesPane.classList.contains("is-expanded"), false, label + ": desktop collapses cleanly back to compact");
   assert.equal(getEl("#np-plans-list").hidden, false);
   assert.equal(getEl("#np-plans-tree").hidden, true);
@@ -518,16 +542,17 @@ function runSuite(label, src) {
   assert.equal(notesPane.hasAttribute("role"), false);
   assert.equal(notesPane.hasAttribute("aria-modal"), false);
 
-  // Focus #np-exp-btn and expand desktop card, then shrink to narrow desktop (1100px)
+  // Focus #np-exp-btn and expand desktop card, then shrink to narrow desktop (1100px) mid-morph
   npExpBtn.focus();
   const blursBefore = npExpBtn._blurCount;
   T.setNotesExpanded(true);
   stepRAF(60);
   assert.equal(notesPane.classList.contains("is-expanded"), true, label + ": desktop expanded before resize");
-  assert.equal(notesPane.classList.contains("is-np-morph"), false, label + ": no legacy morph class before resize");
+  assert.equal(notesPane.classList.contains("is-np-morph"), true, label + ": WAAPI morph active before mid-morph resize");
   fireResize(1100);
-  assert.equal(T.getMorph(), null, label + ": resize to narrow keeps morph state null");
+  assert.equal(T.getMorph(), null, label + ": resize to narrow aborts WAAPI morph cleanly");
   assert.equal(notesPane.classList.contains("is-np-morph"), false);
+  assert.equal(notesPane.classList.contains("is-np-folding"), false);
   assert.equal(notesPane.style.clipPath, "");
   assert.equal(notesPane.style.height, "");
   assert.equal(npExpBtn.hidden, true, label + ": shrinking to 1100px hides #np-exp-btn");

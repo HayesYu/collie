@@ -448,7 +448,9 @@
       syncNotebookExpanded();
       if (typeof renderNotebookPins === "function") renderNotebookPins();
     }, {
+      isCollapse: !want,
       resetScrollTop: true,
+      collapseHold: !want ? notesPane : null,
       revealNewPins: want && sidePaneActiveMode === "pins",
       revealEl: plansSwap ? (want ? npPlansTreeEl : npPlansListEl) : null,
       revealCls: want ? "is-np-reveal" : "is-gm-swap",
@@ -456,24 +458,37 @@
   }
   function toggleNotebookRefFold(key) {
     if (!NOTES_REF_KEYS.includes(key)) return;
+    const sec = key === "plans" ? npSecPlansEl : $(`#np-sec-${key}`);
+    const bodyEl = $(`#np-body-${key}`);
     const willFold = !notesFolded.has(key);
+    const wasRefOpen = !!(sec && sec.classList?.contains("is-ref-open"));
+    const holdBody = willFold && sec && (key !== "plans" || !wasRefOpen);
     runNotebookMorph(() => {
       willFold ? notesFolded.add(key) : notesFolded.delete(key);
       store.set("notesFold", [...notesFolded]);
       syncNotebookRefSections();
     }, {
-      revealEl: !willFold ? $(`#np-body-${key}`) : null,
+      isCollapse: willFold,
+      skipRowFlip: true,
+      collapseHold: holdBody ? sec : null,
+      collapseHoldOpen: holdBody && wasRefOpen,
+      fadeOutEl: holdBody ? bodyEl : null,
+      revealEl: !willFold ? bodyEl : null,
       revealCls: "is-np-reveal",
     });
   }
   function toggleNotebookRefExpand(key) {
     if (!NOTES_REF_KEYS.includes(key) || isNotebookExpanded()) return;
+    const sec = key === "plans" ? npSecPlansEl : $(`#np-sec-${key}`);
     const willOpen = !notesRefExpanded.has(key);
     runNotebookMorph(() => {
       notesFolded.delete(key);
       willOpen ? notesRefExpanded.add(key) : notesRefExpanded.delete(key);
       syncNotebookRefSections();
     }, {
+      isCollapse: !willOpen,
+      skipRowFlip: true,
+      collapseHold: !willOpen && key !== "plans" ? sec : null,
       revealEl: key === "plans" ? (willOpen ? npPlansTreeEl : npPlansListEl) : null,
       revealCls: key === "plans" ? (willOpen ? "is-np-reveal" : "is-gm-swap") : "is-np-reveal",
     });
@@ -544,6 +559,9 @@
     };
     if (isLiveCard) {
       runNotebookMorph(mutate, {
+        isCollapse: !willOpen,
+        collapseHold: !willOpen ? card : null,
+        flipParent: card.parentElement && card.parentElement !== thPopList ? card.parentElement : null,
         revealEl: willOpen ? card.querySelector?.(".np-task-exp-inner") : null,
         revealCls: "is-np-reveal",
       });
@@ -824,7 +842,7 @@
       }
       syncNotebookVisibility({ animateModeSwap: true, skipSwapFlip: shouldMorph });
     };
-    if (shouldMorph) runNotebookMorph(run, { resetScrollTop: true });
+    if (shouldMorph) runNotebookMorph(run, { skipRowFlip: true, resetScrollTop: true });
     else { run(); if (npBodyEl) npBodyEl.scrollTop = 0; }
   }
   let _notesDeferredRenderTimer = 0, _notesIdlePreRenderTimer = 0;

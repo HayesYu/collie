@@ -47,6 +47,18 @@
   max-height: min(calc(100% - var(--collie-top-h, var(--head-h, 60px)) - 16px), 760px);
   border-color: var(--line-2);
 }
+.np-morph-cap {
+  display: none;
+  box-sizing: border-box;
+  position: absolute;
+  left: -1px; right: -1px; top: -1px;
+  height: 16px;
+  border-radius: 0 0 14px 14px;
+  border: 1px solid var(--np-border);
+  border-top: 0;
+  pointer-events: none;
+  z-index: var(--z-menu);
+}
 .np-body {
   flex: 1; min-height: 0;
   overflow-y: auto; overflow-x: hidden;
@@ -62,9 +74,9 @@
 }
 .notepane.is-hidden .np-body { opacity: 0; }
 @media (prefers-reduced-motion: no-preference) {
-  /* Pure GPU compositor transitions (transform / opacity only, 0 per-frame layout reflow) */
+  /* Pure GPU compositor transitions (transform / opacity / WAAPI clip-path only, 0 per-frame layout reflow) */
   .np-sec-panel.is-mode-entering { animation: np-mode-enter 180ms var(--np-ease); }
-  .is-np-reveal { animation: np-reveal 180ms var(--np-ease) var(--stagger, 0ms) backwards; }
+  .is-np-reveal { animation: np-reveal 210ms var(--np-ease) var(--stagger, 0ms) backwards; }
   .notepane {
     will-change: transform, opacity;
     transition:
@@ -210,17 +222,24 @@
   grid-template-rows: 1fr;
   pointer-events: auto;
 }
+.notepane.is-np-folding .np-sec-primary .np-fold,
+.notepane.is-np-folding .np-ref-sec:not(.is-folded) .np-fold,
+.np-ref-sec:not(.is-folded).is-np-folding .np-fold,
+.np-ref-sec.is-np-folding-open .np-fold {
+  grid-template-rows: 1fr;
+  pointer-events: none;
+}
 .notepane.is-expanded .np-sec-primary .np-fold > .np-fold-inner,
 .np-ref-sec.is-ref-open .np-fold > .np-fold-inner {
   opacity: 1;
 }
 @media (prefers-reduced-motion: no-preference) {
   .np-fold > .np-fold-inner {
-    transition: opacity 150ms var(--np-ease-close);
+    transition: opacity 160ms var(--np-ease-close);
   }
   .notepane.is-expanded .np-sec-primary .np-fold > .np-fold-inner,
   .np-ref-sec.is-ref-open .np-fold > .np-fold-inner {
-    transition: opacity 180ms var(--np-ease) var(--stagger, 15ms);
+    transition: opacity 210ms var(--np-ease) var(--stagger, 20ms);
   }
   @starting-style {
     .np-more-pill:not([hidden]) {
@@ -258,6 +277,8 @@
 .np-ref-sec.is-folded .np-sec-chev { transform: rotate(-90deg); }
 .np-ref-sec.is-folded .np-sec-body { display: none; }
 .np-ref-sec.is-folded .np-sec-head { margin-bottom: 0; }
+.np-ref-sec.is-folded.is-np-folding .np-sec-body { display: block; pointer-events: none; }
+.np-ref-sec.is-folded.is-np-folding .np-sec-head { margin-bottom: 3px; }
 .np-sec-body { min-width: 0; }
 .np-sec-count { font-size: 10px; font-weight: 400; line-height: 1.3; font-variant-numeric: tabular-nums; color: var(--fg-3); opacity: .78; white-space: nowrap; }
 .np-sec-count:empty { display: none; }
@@ -342,6 +363,11 @@
   grid-template-rows: 1fr;
   pointer-events: auto;
 }
+.np-task-card.is-np-folding > .np-task-exp,
+.np-adhoc-row.is-np-folding > .np-adhoc-body {
+  grid-template-rows: 1fr;
+  pointer-events: none;
+}
 .np-task-card.is-open > .np-task-exp > .np-task-exp-inner,
 .np-adhoc-row.is-open > .np-adhoc-body > .np-adhoc-body-inner {
   opacity: 1;
@@ -349,11 +375,11 @@
 @media (prefers-reduced-motion: no-preference) {
   .np-task-exp > .np-task-exp-inner,
   .np-adhoc-body > .np-adhoc-body-inner {
-    transition: opacity 150ms var(--np-ease-close);
+    transition: opacity 160ms var(--np-ease-close);
   }
   .np-task-card.is-open > .np-task-exp > .np-task-exp-inner,
   .np-adhoc-row.is-open > .np-adhoc-body > .np-adhoc-body-inner {
-    transition: opacity 180ms var(--np-ease);
+    transition: opacity 200ms var(--np-ease);
   }
 }
 .np-task-detail {
@@ -760,7 +786,29 @@
   #v-collie.has-notes:not(.is-collie-gliding) .composer {
     transform: translateX(var(--notes-shift));
   }
+  /* Native WAAPI card-height clip + synced 1px rounded bottom cap during wide-card expand/collapse */
+  .notepane.is-np-morph {
+    contain: layout style;
+    overflow: visible;
+    will-change: clip-path, transform, opacity;
+  }
+  .notepane.is-np-morph > .np-morph-cap:not([hidden]) {
+    display: block;
+    will-change: transform;
+  }
 }
+/* Opaque section/row curtains during WAAPI FLIP so sliding rows never overlap text */
+.notepane.is-np-flip :is(.np-sec-primary, .np-th-list > .th-card, .np-th-list > .np-fold-more, .np-th-sublist > .th-card) { position: relative; z-index: 1; }
+.notepane.is-np-flip :is(.np-th-list > .th-card, .np-th-list > .np-fold-more, .np-th-sublist > .th-card, .np-ref, .np-ref-sec) { background: var(--np-bg); }
+.notepane.is-np-flip.is-np-folding .np-fold, .notepane.is-np-flip .th-card.is-np-folding { z-index: 0; }
+.notepane.is-np-flip .np-ref { position: relative; z-index: 2; }
+.notepane.is-np-flip .np-ref::after { content: ""; position: absolute; left: -6px; right: -6px; top: 100%; height: 48px; background: var(--np-bg); pointer-events: none; }
+.notepane.is-np-flip .np-ref-sec { position: relative; }
+.notepane.is-np-flip #np-sec-plans { z-index: 1; }
+.notepane.is-np-flip #np-sec-files { z-index: 2; }
+.notepane.is-np-flip #np-sec-timers { z-index: 3; }
+.notepane.is-np-flip :is(.th-row-wrap, .th-pop-item, .np-item, .np-adhoc-toggle, .np-pin-row, .np-timer-btn) { position: relative; z-index: 2; }
+.notepane.is-np-flip :is(.th-row-wrap:not(.is-active):not(:hover), .th-pop-item:not(.active):not(:hover), .np-item:not(:hover), .np-adhoc-toggle:not(:hover), .np-pin-row:not(.is-cur):not(:hover), .np-timer-btn:not(:hover)) { background: var(--np-bg); }
 @media (min-width: 1280px) and (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
   #v-collie.is-notes-shifting:not(.no-notes-anim) .thread,
   #v-collie.is-notes-shifting:not(.no-notes-anim) .working-row,
@@ -773,6 +821,9 @@
 #v-collie.no-notes-anim .notepane,
 #v-collie.no-notes-anim .notepane .np-body,
 #v-collie.no-notes-anim .notepane .np-sec-panel,
+#v-collie.no-notes-anim .notepane .np-fold > .np-fold-inner,
+#v-collie.no-notes-anim .notepane .np-task-exp > .np-task-exp-inner,
+#v-collie.no-notes-anim .notepane .np-adhoc-body > .np-adhoc-body-inner,
 #v-collie.no-notes-anim .thread,
 #v-collie.no-notes-anim .working-row,
 #v-collie.no-notes-anim .composer {
@@ -1029,6 +1080,7 @@
   .notepane .np-adhoc-link { min-block-size: 32px; }
 }
 @media (prefers-reduced-motion: reduce) {
+  .np-morph-cap { display: none !important; }
   .notepane, .notepane:not(.is-hidden), .notepane.is-hidden, .notepane .np-body,
   .np-handle-pill, .np-sec-panel.is-mode-entering, .is-np-reveal, .np-slash-tab,
   #v-collie .thread, #v-collie .working-row, #v-collie .composer,

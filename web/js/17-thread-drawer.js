@@ -1269,7 +1269,13 @@
         }
       };
       if (typeof runNotebookMorph === "function") {
-        runNotebookMorph(mutate, { revealEl: willOpen ? sec?.querySelector?.(".np-th-inactive-body-inner") : null, revealCls: "is-np-reveal" });
+        runNotebookMorph(mutate, {
+          isCollapse: !willOpen,
+          skipRowFlip: true,
+          collapseHold: !willOpen ? sec : null,
+          revealEl: willOpen ? sec?.querySelector?.(".np-th-inactive-body-inner") : null,
+          revealCls: "is-np-reveal",
+        });
       } else mutate();
       return;
     }

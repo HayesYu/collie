@@ -4,6 +4,50 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.4.6 (2026-12-09)
+
+### Highlights
+
+- **Cross-Engine Reasoning Effort Preview & Queued Busy Engine Switch (`internal/collie/{engine_switch.go,models.go,handover.go,super.go,super_loop.go,superapi.go,superapi_settings.go,engine_switch_test.go,engine_switch_contract_test.go,topbar_effort_picker_test.go}`, `web/{i18n.js,css/07-header-onboarding-sidebar.css,js/03-collie-header.js}`, `docs/demo/`)**:
+  - Surfaced and applied reasoning effort chips directly in the top-bar cross-engine switch preview, supporting explicit `"default"` resets (`effort_explicit`) and automatic step-down alignment (`alignEffortToChoices`) when the target engine or standalone plugin supports a narrower effort set.
+  - Changed busy-router cross-engine switching (`force: false`) from failing with `409 router_busy` to queuing a last-write-wins pending switch (`202 Accepted`, `router.pending_switch`) that automatically hands over (or restarts) on the first safe idle/down window, with cancellation via `POST /api/super/router/engine/cancel` (or switching back to the running engine) while preserving `force: true` immediate escape and strict `handover_in_progress` / `hub_updating` guards.
+- **Delete Main-Chat Message or Confirmed Linked Turn (`#25 by @yingxu95827`) (`internal/collie/{chat_delete.go,chat_delete_test.go,db.go,search_index.go,store.go,super.go,super_quotes.go,superapi.go}`, `web/{cache.js,i18n.js,css/01-conversation-composer.css,js/{01-auth-state-notify.js,04d-collie-chat-paging.js,14-files-lightbox.js,17-thread-drawer.js,20-input-menus-boot.js}}`, `docs/demo/`)**:
+  - Added single-message deletion and preview-then-commit linked-turn deletion for `chat:main` (`POST /api/chat/delete`) following explicit reply and worker-origin edges without conflating interleaved work, with transactional SQLite + FTS5 cleanup, `chat_revision` / `deleted_entries` reconciliation across restored hubs and clients, `Entry.turn_origin` tracking for unquoted replies, and mobile-fitted action controls.
+- **Quota Usage Pace Indicator Against Reset Window (`#20 by @Darcy413`) (`internal/collie/{quota.go,quota_pacing_test.go}`, `web/{quota.js,quota.css,i18n.js,quota_pacing_test.go}`, `scripts/demo/demo.js`, `docs/demo/`)**:
+  - Populated `QuotaWindow.duration_mins` across Codex, Claude, and Agy quota snapshots (`parseAgyUsageOutput` / `parseAgyUsageTSV`) and rendered a quiet expected-remaining pacing tick mark on active, non-exhausted progress bars, placing exact pace delta (±2% on-pace band), expected remaining percentage, and daily allowance estimates in tooltips and `aria-valuetext`.
+- **Share Card Studio Parity: 3-Level Pairing, Rich Tables, Details, Static SVG & Crisp QR Footer (`web/{share-card.js,share-card.css,i18n.js,share_card_test.go}`, `docs/demo/`)**:
+  - Upgraded pure-Canvas share card rendering with 3-level question pairing, nested inline Markdown, CJK word/kinsoku line-wrap alignment, rich table pills, collapsible `<details>` layout, static SVG rendering, and crisp DOM/PNG QR footer parity across coat and light/dark themes.
+- **Parallel-Worker Reply Provenance & Topic Header Restoration (`#24 by @LuckyCM`) (`internal/collie/{cli.go,super.go,super_quotes.go,superapi_chat.go,reply_provenance_test.go,router_topic_test.go,source_badge_test.go}`, `web/js/06-super-render.js`, `docs/demo/`)**:
+  - Abolished synthetic previous-message quote fabrication (`prevInTh`) to prevent cross-talk quotes among parallel same-topic workers, attributing replies strictly by priority: explicit `--re` > explicit `--worker` or unambiguous single-worker active turn (`Worker.OriginEntry` first, then worker-label `Quote`) > pure topic.
+  - Restored topic headers across cross-topic hidden worker reports and single-message named topic switches (`#24`).
+- **Active One-Shot Waiting Timer Topic Retention (`#27 by @LuckyCM`) (`internal/collie/{cli.go,store.go,super.go,super_loop.go,super_topics.go,superapi.go,superapi_timers.go,timer_waiting_topic_test.go}`, `web/{cache.js,i18n.js,css/03-responsive-views-pickers.css,js/17-thread-drawer.js,waiting_timer_thread_drawer_test.go}`, `README.md`, `README.zh-CN.md`, `docs/demo/`)**:
+  - Added optional `topic` on timers (`collie timer add --topic`, auto-inheriting unambiguous active Router turn topics and propagating them onto fired triggers and replies) and kept main-chat topics with active one-shot (`in` / `at`) waiting timers in the active topics list with a quiet waiting indicator.
+- **Session Scan Pruning, Lock-Free Claimed I/O, Decoupled Delivery Timeouts & macOS 16 GiB Memory Guard (`internal/collie/{codex_guess.go,claude_guess.go,agy.go,chat_approval.go,external.go,quota.go,session_guard.go,super.go,super_delivery.go,super_loop.go,super_router.go,super_worker_runtime.go,worker_content_block.go,worker_liveness.go,mem_guard.go,session_scan_perf_test.go,mem_guard_test.go,chat_render_perf_test.go}`)**:
+  - Replaced full-directory walks with reverse-date Codex rollout scanning (`walkCodexRolloutsRecent`, `YYYY/MM/DD` pruning `< modFloor - 24h`) + O(1)-verified session ID caches (`findCodexRolloutByID`, `findClaudeSessionByID`), mtime-sorted Claude scanning with a 150ms fallback budget, Agy `modFloor` pruning, and early-stopping quota scans.
+  - Moved all disk I/O and symlink normalization out of `claimed.Lock()` via short-lock snapshots and atomic candidate commits, and decoupled pre-delivery transcript baseline capture (750ms bounded timeout with in-flight deduplication) from `herdr.Prompt` (independent 10s budget).
+  - Eliminated macOS 16 GiB false memory warnings by counting `vm_stat` `Pages purgeable` (clamped to physical RAM), tuning `<=16 GiB` desktop Warning floors (10% / 1.5 GiB enter, ~13% exit, 1 GiB Critical), suppressing Warning chat/Router spam when emergency hibernation selects 0 workers, and gating sustained Warnings with a 2h cooldown while keeping Critical alerts and spawn circuit-breaking intact.
+
+### Client / API Changes
+
+- **Main Chat Message & Turn Deletion (`POST /api/chat/delete`, `GET /api/super`, SSE `super`) — additive, backward compatible**:
+  - Added `POST /api/chat/delete` accepting `{id, scope: "preview" | "message" | "turn", ids?: string[]}` and returning `200 {items?: [{id, role, text}], ids: string[], revision: int}` (`400` invalid id/scope, `404` message not found in `chat:main`, `409` turn changed since preview).
+  - `superView` adds optional `chat_revision` (`int`, `omitempty`) and ephemeral `deleted_entries` (`[]string`, `omitempty`, 1m TTL); `Entry` adds optional `turn_origin` (`string`, `omitempty`).
+- **Cross-Engine Reasoning Effort & Queued Busy Switch (`POST /api/super/router/engine`, `POST /api/super/router/engine/cancel`, `GET /api/super`, SSE `super`) — additive, backward compatible**:
+  - `POST /api/super/router/engine` adds optional `effort_explicit` (`bool`, allows explicitly resetting effort to `"default"`/empty instead of inheriting previous effort) and `cancel` (`bool`, cancels a queued switch).
+  - When the Router is busy and `force` is omitted/false, `POST /api/super/router/engine` queues a last-write-wins switch and returns `202 Accepted {ok: true, queued: true, switched: false, mode: "queued", kind, current, pending_switch, settings}` (targeting the already-running engine cancels any queue and returns `200 {ok: true, switched: false, queued: false, canceled, mode: "canceled", ...}`). `force: true` still forces an immediate restart; `handover_in_progress` and `hub_updating` remain enforced.
+  - Added `POST /api/super/router/engine/cancel` returning `200 {ok: true, canceled, queued: false, current, settings}`.
+  - `routerView` adds optional `pending_switch` (`*PendingEngineSwitchView`: `{kind, label?, model?, effort?, effort_explicit?, queued_at?}`).
+- **Reply Worker Provenance (`POST /api/super/reply`, `collie reply`) — additive, backward compatible**:
+  - `POST /api/super/reply` adds optional `worker` (`string`, used when `re` is omitted); `collie reply` adds optional `--worker <name>`.
+- **Timer Topic & Waiting-Timer Topic Fields (`POST /api/super/timers`, `GET /api/super`, SSE `super`, `collie timer add`) — additive, backward compatible**:
+  - `POST /api/super/timers` and `Timer` add optional `topic` (`string`, `omitempty`, normalized via topic validation rules and auto-inherited from an unambiguous active Router turn when omitted by Router); `collie timer add` adds optional `--topic "<title>"`.
+  - `superView` adds optional `waiting_timers` (`[]WaitingTimerView`: `{topic, next_run}`); `SuperTopicView` adds optional `has_waiting_timer` (`bool`, `omitempty`) and `waiting_timer_next_run` (`time.Time`, `omitempty`).
+- **Quota Window Duration (`GET /api/quota`, `POST /api/quota/refresh`, SSE `quota`) — additive, backward compatible**:
+  - `QuotaWindow` adds optional `duration_mins` (`int`, `omitempty`) populated across Codex, Claude, and Agy snapshots for reset-window pace rendering.
+- **Breaking changes**: None.
+
+---
+
 ## v0.4.5 (2026-12-08)
 
 ### Highlights

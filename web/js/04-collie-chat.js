@@ -1093,83 +1093,63 @@
     };
     return reaches(startId, targetId) || reaches(targetId, startId);
   }
+  var groundingVerifyState = new Map();
   function resolveEntryGrounding(e) {
     if (!e || e.role !== "collie" || !e.grounding || typeof e.grounding !== "object") return null;
     if (e.tone === "quota-switch" || e.tone === "peer-note" || isPeerEventRef(e.ref)) return null;
     const mode = String(e.grounding.mode || "").trim();
-    if (mode !== "checked" && mode !== "from_task" && mode !== "memory" && mode !== "no_check") return null;
-    const isLive = mode === "checked" || mode === "from_task";
-    const isUnchecked = mode === "memory" || mode === "no_check";
-    const text = mode === "checked" ? tx("grounding.checked", "已查工具")
-      : mode === "from_task" ? tx("grounding.fromTask", "来自任务")
-      : mode === "memory" ? tx("grounding.memory", "仅读记忆")
-      : tx("grounding.noCheck", "未查工具");
-    const desc = mode === "checked" ? tx("grounding.checkedDesc", "本轮回复前已通过工具实时查证，以下为脱敏摘要：")
-      : mode === "from_task" ? tx("grounding.fromTaskDesc", "本条结论汇总自后台任务回报：")
-      : mode === "memory" ? tx("grounding.memoryDesc", "本轮仅读取了记忆或历史记录，未执行实时工具查证。")
-      : tx("grounding.noCheckDesc", "本轮直接基于上下文回复，未执行实时工具查证。");
-    const rawEv = Array.isArray(e.grounding.evidence) ? e.grounding.evidence : [];
-    const evidence = [];
-    for (let i = 0; i < rawEv.length && evidence.length < 5; i++) {
-      const it = rawEv[i];
-      if (!it || typeof it !== "object") continue;
-      const summary = String(it.summary || "").trim();
-      if (!summary) continue;
-      evidence.push({
-        kind: String(it.kind || "tool").trim() || "tool",
-        summary,
-        worker: String(it.worker || "").trim(),
-      });
-    }
+    // Keep normal live-checked and worker-reported replies completely silent.
+    if (mode !== "memory" && mode !== "no_check") return null;
+    const isMemory = mode === "memory";
     return {
       mode,
-      isLive,
-      isUnchecked,
-      text,
-      desc,
-      label: String(e.grounding.label || "").trim(),
-      worker: String(e.grounding.worker || "").trim(),
-      evidence,
+      text: isMemory ? tx("grounding.memory", "仅凭记忆") : tx("grounding.noCheck", "未查实况"),
+      title: isMemory
+        ? tx("grounding.memoryTitle", "本条仅凭记忆回复，点击让 Collie 现场核查")
+        : tx("grounding.noCheckTitle", "本条未查实时数据，点击让 Collie 现场核查"),
+      aria: isMemory
+        ? tx("grounding.memoryAria", "仅凭记忆，点击让 Collie 现场核查")
+        : tx("grounding.noCheckAria", "未查实况，点击让 Collie 现场核查"),
     };
+  }
+  function entryGroundingVerifyState(e) {
+    const id = e?.id ? String(e.id) : "";
+    return id ? (groundingVerifyState.get(id) || "") : "";
   }
   function entryGroundingSig(e) {
     const g = resolveEntryGrounding(e);
     if (!g) return "";
-    const evSig = g.evidence.map((x) => `${x.kind}:${x.worker}:${x.summary}`).join("\x1e");
-    return `${curLang()}|${g.mode}|${g.worker}|${g.label}|${evSig}`;
+    return `${curLang()}|${g.mode}|${entryGroundingVerifyState(e)}`;
   }
-  function groundingIconSvg(mode) {
-    if (mode === "checked") {
-      return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 8.4l3 3.1 6.6-6.8"/></svg>`;
-    }
-    if (mode === "from_task") {
-      return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 3.5v5a2.5 2.5 0 0 0 2.5 2.5h5.2"/><path d="M9.8 8.5L12.3 11 9.8 13.5"/></svg>`;
+  function groundingIconSvg(mode, vState = "") {
+    if (vState === "sent") {
+      return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.4 8.4l2.9 3 6.3-6.5"/></svg>`;
     }
     if (mode === "memory") {
       return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.8 3.2h6.4a.8.8 0 0 1 .8.8v8.8L8 10.3l-4 2.5V4a.8.8 0 0 1 .8-.8z"/></svg>`;
     }
     return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 5.2v3.3"/><circle cx="8" cy="10.9" r=".6" fill="currentColor" stroke="none"/></svg>`;
   }
-  function groundingKindLabel(kind) {
-    const k = String(kind || "tool").trim().toLowerCase();
-    const map = {
-      read: ["grounding.kind.read", "读取"],
-      search: ["grounding.kind.search", "检索"],
-      command: ["grounding.kind.command", "命令"],
-      web: ["grounding.kind.web", "联网"],
-      edit: ["grounding.kind.edit", "修改"],
-      worker: ["grounding.kind.worker", "任务"],
-      screen: ["grounding.kind.screen", "看屏"],
-      subagent: ["grounding.kind.subagent", "子代理"],
-      tool: ["grounding.kind.tool", "工具"],
-    };
-    const pair = map[k] || map.tool;
-    return tx(pair[0], pair[1]);
-  }
   function renderGroundingHintBtnHtml(e, variant = "main") {
     const g = resolveEntryGrounding(e);
     if (!g || !e.id) return "";
     const sig = entryGroundingSig(e);
-    const cls = `${variant === "drawer" ? "td-grounding-btn " : ""}grounding-btn is-${esc(g.mode)}${g.isUnchecked ? " is-warn" : " is-live"}`;
-    return `<button type="button" class="${cls}" data-grounding="${esc(e.id)}" data-grounding-sig="${esc(sig)}" aria-expanded="false" aria-controls="grounding-popover"><span class="gr-ico" aria-hidden="true">${groundingIconSvg(g.mode)}</span><span class="gr-lbl">${esc(g.text)}</span></button>`;
+    const vState = entryGroundingVerifyState(e);
+    const prefixCls = variant === "drawer" ? "td-grounding-btn " : (variant === "meta" ? "meta-grounding-btn " : "");
+    if (vState === "sending") {
+      const lbl = tx("grounding.verifying", "核查中…");
+      const ttl = tx("grounding.verifyingTitle", "正在发送实时核查请求");
+      return `<button type="button" class="${prefixCls}grounding-btn is-${esc(g.mode)} is-verifying" data-grounding-verify="${esc(e.id)}" data-grounding-sig="${esc(sig)}" disabled aria-busy="true" title="${esc(ttl)}"><span class="gr-ico" aria-hidden="true">${groundingIconSvg(g.mode, "sending")}</span><span class="gr-lbl">${esc(lbl)}</span></button>`;
+    }
+    if (vState === "sent") {
+      const lbl = tx("grounding.requested", "已请求核查");
+      const ttl = tx("grounding.requestedTitle", "已向 Collie 发出实时核查请求");
+      return `<button type="button" class="${prefixCls}grounding-btn is-${esc(g.mode)} is-verified-req" data-grounding-verify="${esc(e.id)}" data-grounding-sig="${esc(sig)}" disabled title="${esc(ttl)}"><span class="gr-ico" aria-hidden="true">${groundingIconSvg(g.mode, "sent")}</span><span class="gr-lbl">${esc(lbl)}</span></button>`;
+    }
+    return `<button type="button" class="${prefixCls}grounding-btn is-${esc(g.mode)} is-warn" data-grounding-verify="${esc(e.id)}" data-grounding-sig="${esc(sig)}" title="${esc(g.title)}" aria-label="${esc(g.aria)}"><span class="gr-ico" aria-hidden="true">${groundingIconSvg(g.mode, "")}</span><span class="gr-lbl">${esc(g.text)}</span></button>`;
+  }
+  function renderGroundingMetaHtml(e) {
+    const btn = renderGroundingHintBtnHtml(e, "meta");
+    if (!btn) return "";
+    return `<div class="grounding-meta" data-grounding-sig="${esc(entryGroundingSig(e))}">${btn}</div>`;
   }

@@ -3719,7 +3719,7 @@ a.url.entity-pill .ep-ref { font-weight: 550; color: var(--fg); font-variant-num
     .code-block, .md-code, .md-table, .md-table-card, .md-math-block,
     .rv-card, .md-metrics, .md-steps, .thumbs, .md-img-btn, .snap-card, .artifact-chips,
     .file-gallery-wrap, .file-gallery, .md-gallery, .att-video-wrap, .att-video-card, .msg-files,
-    .msg-workers, .decision-wrap, .reply-opts, .reply-receipt, .reply-receipt-wrap, .re, .pin-ind, .src-badge,
+    .msg-workers, .grounding-meta, .decision-wrap, .reply-opts, .reply-receipt, .reply-receipt-wrap, .re, .pin-ind, .src-badge,
     .md-callout, details.md-fold, .mem-ins-card
   ) {
     -webkit-mask-image: none;

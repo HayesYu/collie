@@ -638,6 +638,63 @@ func TestGroundingWorkerProvenanceAndDualSource(t *testing.T) {
 			t.Fatalf("unexpected evidence order: %+v", e.Grounding.Evidence)
 		}
 	})
+
+	t.Run("multi-worker batch with different topics matches matching worker instead of vetoing batch", func(t *testing.T) {
+		sp.mu.Lock()
+		sp.routerTurnTriggers = []string{tWkA.ID, tWkB.ID}
+		sp.mu.Unlock()
+		// Router only ran collie search / memory edit to look up topic names, then reported wk-alpha under its topic.
+		scan := &routerTurnScan{HasTranscript: true, HasMemory: true}
+		e, _ := sp.replyWithTopicWorkerGrounding(mainThread, "登录态重构已完成，共修复 3 处边界条件并通过单测。", "", "", nil, false, nil, SourceMeta{}, false, "登录", false, scan)
+		if e.Grounding == nil || e.Grounding.Mode != GroundingModeFromTask || e.Grounding.Worker != "wk-alpha" {
+			t.Fatalf("multi-worker matching topic grounding = %+v, want from_task/wk-alpha", e.Grounding)
+		}
+		if len(e.Grounding.Evidence) != 1 || e.Grounding.Evidence[0].Worker != "wk-alpha" {
+			t.Fatalf("want only matching worker wk-alpha in evidence, got %+v", e.Grounding.Evidence)
+		}
+	})
+
+	t.Run("pure worker batch with rewritten normalized topic stays from_task not memory", func(t *testing.T) {
+		sp.mu.Lock()
+		sp.routerTurnTriggers = []string{tWkA.ID, tWkB.ID}
+		sp.mu.Unlock()
+		// Router ran collie search + memory edit and normalized --topic to a canonical name different from both workers' original topics.
+		scan := &routerTurnScan{HasTranscript: true, HasMemory: true}
+		e, _ := sp.replyWithTopicWorkerGrounding(mainThread, "全量回归质检完成，当前线上 99.8% 指标正常。", "", "", nil, false, nil, SourceMeta{}, false, "全量回归质检", false, scan)
+		if e.Grounding == nil || e.Grounding.Mode != GroundingModeFromTask {
+			t.Fatalf("pure worker turn with rewritten topic grounding = %+v, want from_task (never memory)", e.Grounding)
+		}
+		if len(e.Grounding.Evidence) != 2 || e.Grounding.Evidence[0].Worker != "wk-alpha" || e.Grounding.Evidence[1].Worker != "wk-beta" {
+			t.Fatalf("expected fallback to turn workers, got %+v", e.Grounding.Evidence)
+		}
+	})
+
+	t.Run("mixed human+worker turn isolates human --re and only attributes unquoted exact worker topic", func(t *testing.T) {
+		sp.mu.Lock()
+		uBill := sp.addEntryLocked("user", mainThread, "顺便问下账单服务超时是多少", "", "")
+		uBill.Topic = "账单"
+		tUserBill := sp.ingestLocked("chat", mainThread, "you", uBill.Text, "", "", uBill.ID)
+		tUserBill.Topic = "账单"
+		sp.routerTurnTriggers = []string{tUserBill.ID, tWkA.ID}
+		sp.mu.Unlock()
+
+		scan := &routerTurnScan{HasTranscript: true, HasMemory: true}
+		// 1) Explicit --re to human trigger must NEVER steal wk-alpha even if --topic matches wk-alpha.
+		eHumanRe, _ := sp.replyWithTopicWorkerGrounding(mainThread, "按之前记忆，超时默认 30 秒。", tUserBill.ID, "", nil, false, nil, SourceMeta{}, false, "登录", false, scan)
+		if eHumanRe.Grounding == nil || eHumanRe.Grounding.Mode != GroundingModeMemory {
+			t.Fatalf("explicit --re human in mixed turn = %+v, want memory (must not steal wk-alpha)", eHumanRe.Grounding)
+		}
+		// 2) Unquoted reply under human's topic must NOT steal wk-alpha.
+		eHumanTopic, _ := sp.replyWithTopicWorkerGrounding(mainThread, "账单服务默认超时是 30 秒。", "", "", nil, false, nil, SourceMeta{}, false, "账单", false, scan)
+		if eHumanTopic.Grounding == nil || eHumanTopic.Grounding.Mode != GroundingModeMemory {
+			t.Fatalf("unquoted human topic in mixed turn = %+v, want memory", eHumanTopic.Grounding)
+		}
+		// 3) Unquoted reply matching ONLY wk-alpha's topic attributes cleanly to wk-alpha.
+		eWorkerTopic, _ := sp.replyWithTopicWorkerGrounding(mainThread, "登录态重构已收口，3 项测试全绿。", "", "", nil, false, nil, SourceMeta{}, false, "登录", false, scan)
+		if eWorkerTopic.Grounding == nil || eWorkerTopic.Grounding.Mode != GroundingModeFromTask || eWorkerTopic.Grounding.Worker != "wk-alpha" {
+			t.Fatalf("unquoted worker topic in mixed turn = %+v, want from_task/wk-alpha", eWorkerTopic.Grounding)
+		}
+	})
 }
 
 func TestGroundingSilentExemptions(t *testing.T) {
@@ -653,7 +710,7 @@ func TestGroundingSilentExemptions(t *testing.T) {
 		{ID: "e4", Role: "event", Tone: "done", Text: "worker done"},
 	} {
 		sp.mu.Lock()
-		got := sp.finalizeScanGroundingLocked(sysEntry, routerTurnScan{HasTranscript: true, HasLiveCheck: true}, time.Time{})
+		got := sp.finalizeScanGroundingLocked(sysEntry, routerTurnScan{HasTranscript: true, HasLiveCheck: true}, time.Time{}, nil, "", "")
 		sp.mu.Unlock()
 		if got != nil {
 			t.Fatalf("system/non-collie entry %s must be exempt, got %+v", sysEntry.ID, got)
@@ -662,16 +719,16 @@ func TestGroundingSilentExemptions(t *testing.T) {
 
 	// 2. Pure dispatch receipt & management op confirmation are exempt.
 	sp.mu.Lock()
-	if g := sp.finalizeScanGroundingLocked(&Entry{ID: "e5", Role: "collie", Text: "已派给 worker-a 处理，完成后汇报。"}, routerTurnScan{HasTranscript: true, HasDispatch: true}, time.Time{}); g != nil {
+	if g := sp.finalizeScanGroundingLocked(&Entry{ID: "e5", Role: "collie", Text: "已派给 worker-a 处理，完成后汇报。"}, routerTurnScan{HasTranscript: true, HasDispatch: true}, time.Time{}, nil, "", ""); g != nil {
 		t.Fatalf("pure dispatch receipt must be exempt, got %+v", g)
 	}
-	if g := sp.finalizeScanGroundingLocked(&Entry{ID: "e6", Role: "collie", Text: "已停止 worker-a 并取消该定时器。"}, routerTurnScan{HasTranscript: true, HasAdmin: true}, time.Time{}); g != nil {
+	if g := sp.finalizeScanGroundingLocked(&Entry{ID: "e6", Role: "collie", Text: "已停止 worker-a 并取消该定时器。"}, routerTurnScan{HasTranscript: true, HasAdmin: true}, time.Time{}, nil, "", ""); g != nil {
 		t.Fatalf("management op confirmation must be exempt, got %+v", g)
 	}
 	sp.mu.Unlock()
 
-	// 3. Short chitchat boundary matrix for memory / no_check.
-	chitchatCases := []struct {
+	// 3. Factual/state claims vs chitchat/opinion/discussion boundary matrix.
+	claimCases := []struct {
 		name       string
 		text       string
 		options    []string
@@ -679,19 +736,24 @@ func TestGroundingSilentExemptions(t *testing.T) {
 		wantExempt bool
 	}{
 		{name: "short greeting", text: "收到，马上处理。", wantExempt: true},
-		{name: "exact 36 runes plain prose", text: strings.Repeat("好", 36), wantExempt: true},
-		{name: "37 runes exceeds threshold", text: strings.Repeat("好", 37), wantExempt: false},
+		{name: "plain confirmation prose", text: strings.Repeat("好", 40), wantExempt: true},
+		{name: "long design opinion discussion", text: "同意这个方向，纯文字轻提示确实更克制，不会打断聊天流。点击直接核查也比弹白卡更符合直觉，按这个方案收口就好。", wantExempt: true},
+		{name: "ordered list pure opinion", text: "交互建议两点：\n1. 正常查证完全静默\n2. 异常态轻提示支持一键核查", wantExempt: true},
+		{name: "pure preference decision card", text: "文案你更倾向哪种风格？", options: []string{"极简风", "详细说明"}, wantExempt: true},
+		{name: "english design opinion", text: "Dropping the popover keeps the chat calm and clean. Let's keep normal checks silent.", wantExempt: true},
+		{name: "short zh live status claim", text: "线上服务正常", wantExempt: false},
 		{name: "contains digit", text: "端口是 7788", wantExempt: false},
 		{name: "contains path", text: "改在 web/app.js 里", wantExempt: false},
-		{name: "contains file extension", text: "查一下 store.go", wantExempt: false},
-		{name: "contains backtick code", text: "跑 `go test` 就行", wantExempt: false},
-		{name: "contains bullet list", text: "好的：\n- 第一项\n- 第二项", wantExempt: false},
+		{name: "contains file extension", text: "store.go 里已经加上该字段了", wantExempt: false},
+		{name: "contains backtick code", text: "跑 `go test` 已经通过了", wantExempt: false},
+		{name: "zh state assertion without digits", text: "目前线上没有报错，最新提交已经合并到主分支。", wantExempt: false},
+		{name: "en state assertion without digits", text: "The service is currently online and all tests passed with zero errors.", wantExempt: false},
 		{name: "contains markdown table", text: "| A | B |\n|---|---|\n| 甲 | 乙 |", wantExempt: false},
-		{name: "has decision options", text: "选一个", options: []string{"继续", "取消"}, wantExempt: false},
+		{name: "decision card with factual claim", text: "目前 7788 线上还是旧版，有 2 个任务挂起，要现在热替吗？", options: []string{"立即热替", "暂不操作"}, wantExempt: false},
 		{name: "has deliverable files", text: "报告在这里", files: []string{"/tmp/report.md"}, wantExempt: false},
 	}
 
-	for _, tc := range chitchatCases {
+	for _, tc := range claimCases {
 		for _, mode := range []struct {
 			name string
 			scan routerTurnScan
@@ -707,7 +769,7 @@ func TestGroundingSilentExemptions(t *testing.T) {
 				Text:    tc.text,
 				Options: tc.options,
 				Files:   tc.files,
-			}, mode.scan, time.Time{})
+			}, mode.scan, time.Time{}, nil, "", "")
 			sp.mu.Unlock()
 			if tc.wantExempt && got != nil {
 				t.Fatalf("%s (%s): want exempt nil, got %+v", tc.name, mode.name, got)
@@ -718,16 +780,173 @@ func TestGroundingSilentExemptions(t *testing.T) {
 		}
 	}
 
-	// 4. Short text with live check is NOT exempt.
+	// 4. Short text with live check is NOT exempt (backend retains checked; frontend stays silent).
 	sp.mu.Lock()
 	gotShortChecked := sp.finalizeScanGroundingLocked(&Entry{ID: "e-ok", Role: "collie", Text: "搞定了。"}, routerTurnScan{
 		HasTranscript: true,
 		HasLiveCheck:  true,
 		Evidence:      []GroundingEvidence{{Kind: "command", Summary: "go test ./..."}},
-	}, time.Time{})
+	}, time.Time{}, nil, "", "")
 	sp.mu.Unlock()
 	if gotShortChecked == nil || gotShortChecked.Mode != GroundingModeChecked {
-		t.Fatalf("short live-checked reply must not be exempt, got %+v", gotShortChecked)
+		t.Fatalf("short live-checked reply must retain checked mode, got %+v", gotShortChecked)
+	}
+}
+
+func TestGroundingAttachmentAndImageExemptions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("web screenshot upload review with numbers and CSS names is exempt", func(t *testing.T) {
+		sp, _ := newGroundingTestSuper(t)
+		sp.mu.Lock()
+		uShot := sp.addEntryLocked("user", mainThread, "帮我点评下这个按钮设计\n\n附件：\n/home/alex/.collie/uploads/20261209/design-shot.png", "", "")
+		tShot := sp.ingestLocked("chat", mainThread, "you", uShot.Text, "", "", uShot.ID)
+		sp.routerTurnTriggers = []string{tShot.ID}
+		sp.mu.Unlock()
+
+		// Router views image directly without running any tool and replies with concrete px/CSS observations.
+		scan := &routerTurnScan{HasTranscript: true}
+		e, _ := sp.replyWithTopicWorkerGrounding(
+			mainThread,
+			"截图里按钮高度大概 28px，建议压到 20px、字号 11px，放到 `.msg-acts` 左端对齐会克制很多。",
+			tShot.ID, "", nil, false, nil, SourceMeta{}, false, "", false, scan,
+		)
+		if e.Grounding != nil {
+			t.Fatalf("screenshot design review must be exempt (nil), got %+v", e.Grounding)
+		}
+	})
+
+	t.Run("feishu inline image token and quoted parent screenshot are exempt", func(t *testing.T) {
+		sp, _ := newGroundingTestSuper(t)
+		sp.mu.Lock()
+		uImg := sp.addEntryLocked("user", mainThread, "[image:~/.collie/images/ui-card.png]\n看看这个卡片间距", "", "")
+		tImg := sp.ingestLocked("chat", mainThread, "feishu", uImg.Text, "", "", uImg.ID)
+		sp.routerTurnTriggers = []string{tImg.ID}
+		sp.mu.Unlock()
+
+		scan := &routerTurnScan{HasTranscript: true}
+		e1, _ := sp.replyWithTopicWorkerGrounding(mainThread, "卡片上边距大约 16px，改成 6px 更紧凑。", "", "", nil, false, nil, SourceMeta{}, false, "", false, scan)
+		if e1.Grounding != nil {
+			t.Fatalf("inline [image:...] reply must be exempt, got %+v", e1.Grounding)
+		}
+
+		// Follow-up message quoting the earlier image message.
+		sp.mu.Lock()
+		uFollow := sp.addEntryReLocked("user", mainThread, "左下角那行小字颜色是不是太深了？", "", "", &Quote{Entry: uImg.ID, Who: "你", Text: uImg.Text})
+		tFollow := sp.ingestLocked("chat", mainThread, "you", uFollow.Text, "", "", uFollow.ID)
+		sp.routerTurnTriggers = []string{tFollow.ID}
+		sp.mu.Unlock()
+
+		e2, _ := sp.replyWithTopicWorkerGrounding(mainThread, "是的，建议把透明度降到 0.88，字号保持 11px。", tFollow.ID, "", nil, false, nil, SourceMeta{}, false, "", false, scan)
+		if e2.Grounding != nil {
+			t.Fatalf("follow-up quoting image message must be exempt, got %+v", e2.Grounding)
+		}
+	})
+
+	t.Run("multimodal transcript [image] block exempts direct visual reply", func(t *testing.T) {
+		lines := []string{
+			`{"type":"user","timestamp":"2026-12-09T01:00:00Z","message":{"content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}},{"type":"text","text":"#t99 点评下布局"}]}}`,
+			`{"type":"assistant","timestamp":"2026-12-09T01:00:01Z","message":{"id":"m1","content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"collie reply \"间距 12px 偏大\""}}]}}`,
+		}
+		msgs, uc := parseTranscriptFixture(t, "claude", lines)
+		scan := analyzeRouterTurnMessages(msgs, uc, 0, []string{"t99"})
+		if !scan.HasUserAttachment {
+			t.Fatalf("expected HasUserAttachment=true for multimodal [image] user turn, got %+v", scan)
+		}
+		sp, _ := newGroundingTestSuper(t)
+		sp.mu.Lock()
+		got := sp.finalizeScanGroundingLocked(&Entry{ID: "e-img", Role: "collie", Text: "间距 12px 偏大，建议收紧到 6px。"}, scan, time.Time{}, nil, "", "")
+		sp.mu.Unlock()
+		if got != nil {
+			t.Fatalf("multimodal [image] turn must be exempt, got %+v", got)
+		}
+	})
+
+	t.Run("mixed batch screenshot + plain factual question does not cross-exempt", func(t *testing.T) {
+		sp, _ := newGroundingTestSuper(t)
+		sp.mu.Lock()
+		uShot := sp.addEntryLocked("user", mainThread, "看看这张图\n\n附件：\n/tmp/shot.png", "", "")
+		tShot := sp.ingestLocked("chat", mainThread, "you", uShot.Text, "", "", uShot.ID)
+		uFact := sp.addEntryLocked("user", mainThread, "顺便查下 7788 当前是什么版本", "", "")
+		tFact := sp.ingestLocked("chat", mainThread, "you", uFact.Text, "", "", uFact.ID)
+		sp.routerTurnTriggers = []string{tShot.ID, tFact.ID}
+		sp.mu.Unlock()
+
+		scan := &routerTurnScan{HasTranscript: true, HasUserAttachment: true}
+		eShot, _ := sp.replyWithTopicWorkerGrounding(mainThread, "截图里字号大约 14px，建议调小到 11px。", tShot.ID, "", nil, false, nil, SourceMeta{}, false, "", false, scan)
+		if eShot.Grounding != nil {
+			t.Fatalf("reply to screenshot trigger must be exempt, got %+v", eShot.Grounding)
+		}
+		eFact, _ := sp.replyWithTopicWorkerGrounding(mainThread, "7788 线上目前跑的是 v0.3.5。", tFact.ID, "", nil, false, nil, SourceMeta{}, false, "", false, scan)
+		if eFact.Grounding == nil || eFact.Grounding.Mode != GroundingModeNoCheck {
+			t.Fatalf("reply to non-attachment factual trigger in mixed batch must still flag no_check, got %+v", eFact.Grounding)
+		}
+	})
+
+	t.Run("screenshot trigger with live tool still records checked internally", func(t *testing.T) {
+		sp, _ := newGroundingTestSuper(t)
+		sp.mu.Lock()
+		uShot := sp.addEntryLocked("user", mainThread, "对比下截图和代码\n\n附件：\n/tmp/shot.png", "", "")
+		tShot := sp.ingestLocked("chat", mainThread, "you", uShot.Text, "", "", uShot.ID)
+		sp.routerTurnTriggers = []string{tShot.ID}
+		sp.mu.Unlock()
+
+		scan := &routerTurnScan{
+			HasTranscript:     true,
+			HasUserAttachment: true,
+			HasLiveCheck:      true,
+			Evidence:          []GroundingEvidence{{Kind: "read", Summary: "web/css/01-conversation-composer.css"}},
+		}
+		e, _ := sp.replyWithTopicWorkerGrounding(mainThread, "核对过 CSS 了，目前高度是 20px。", tShot.ID, "", nil, false, nil, SourceMeta{}, false, "", false, scan)
+		if e.Grounding == nil || e.Grounding.Mode != GroundingModeChecked {
+			t.Fatalf("live-checked screenshot turn should retain checked mode, got %+v", e.Grounding)
+		}
+	})
+}
+
+func TestGroundingVerifySayPreservesReplyToAndTopic(t *testing.T) {
+	t.Parallel()
+
+	sp, srv := newGroundingTestSuper(t)
+	orig, _ := sp.replyWithTopicWorkerGrounding(
+		mainThread,
+		"线上 7788 当前版本是 v0.3.1，最近没有报错。",
+		"", "", nil, false, nil, SourceMeta{}, false, "灰度核查", false,
+		&routerTurnScan{HasTranscript: true, HasMemory: true},
+	)
+	if orig.Grounding == nil || orig.Grounding.Mode != GroundingModeMemory {
+		t.Fatalf("orig grounding = %+v, want memory", orig.Grounding)
+	}
+
+	body, _ := json.Marshal(map[string]any{
+		"text":     "请实时核查上面这条回复里的关键信息，有出入直接纠正",
+		"reply_to": orig.ID,
+		"topic":    "灰度核查",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/super/say", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.superSay(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("superSay status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode resp: %v", err)
+	}
+	eid, _ := resp["entry"].(string)
+	tid, _ := resp["trigger"].(string)
+	sp.mu.Lock()
+	ent := sp.findEntryLocked(eid)
+	trig := sp.findTriggerLocked(tid)
+	sp.mu.Unlock()
+	if ent == nil || ent.Re == nil || ent.Re.Entry != orig.ID {
+		t.Fatalf("verify say entry = %+v, want Re.Entry=%s", ent, orig.ID)
+	}
+	if ent.Topic != "灰度核查" {
+		t.Fatalf("verify say entry topic = %q, want 灰度核查", ent.Topic)
+	}
+	if trig == nil || trig.Topic != "灰度核查" {
+		t.Fatalf("verify say trigger = %+v, want Topic=灰度核查", trig)
 	}
 }
 
@@ -909,4 +1128,54 @@ func TestGroundingUnknownTUITimeoutNoSelfReportAndSettledBackfill(t *testing.T) 
 			t.Fatalf("reloaded SQLite entry grounding = %+v, want checked with 1 evidence", found)
 		}
 	})
+}
+
+func TestGroundingMinimalFrontendContracts(t *testing.T) {
+	t.Parallel()
+	requireNode(t)
+
+	root := filepath.Join("..", "..")
+	script := `
+const fs = require("fs");
+const assert = require("assert/strict");
+
+const appJS = require("./scripts/web-bundle.cjs").readWebAppJS();
+const appCSS = require("./scripts/web-bundle.cjs").readWebAppCSS();
+const demoJS = fs.readFileSync("docs/demo/app.js", "utf8");
+const demoCSS = fs.readFileSync("docs/demo/app.css", "utf8");
+const i18nJS = fs.readFileSync("web/i18n.js", "utf8");
+const demoI18nJS = fs.readFileSync("docs/demo/i18n.js", "utf8");
+
+// 1. Popover DOM/CSS/JS and live-mode labels must be completely absent.
+for (const [name, src] of [["web/app.js", appJS], ["docs/demo/app.js", demoJS]]) {
+  for (const forbidden of ["grounding-popover", "grounding-pop", "toggleGroundingPopover", "groundingKindLabel", "grounding.checked", "grounding.fromTask"]) {
+    assert.ok(!src.includes(forbidden), name + " must not contain " + forbidden);
+  }
+  assert.ok(src.includes('if (mode !== "memory" && mode !== "no_check") return null;'), name + " must silence checked/from_task/unknown");
+  assert.ok(src.includes("data-grounding-verify"), name + " must wire direct click-to-verify");
+  assert.ok(src.includes("reply_to: String(opts.replyTo)"), name + " must send reply_to on verify");
+  assert.ok(src.includes("renderGroundingMetaHtml(e)"), name + " must place grounding meta above decision buttons");
+}
+for (const [name, src] of [["web/app.css", appCSS], ["docs/demo/app.css", demoCSS]]) {
+  assert.ok(!src.includes(".grounding-pop"), name + " must not contain .grounding-pop styles");
+  assert.ok(!src.includes(".grounding-btn.is-live"), name + " must not contain .is-live grounding styles");
+  assert.ok(src.includes(".grounding-meta"), name + " must style .grounding-meta above decision buttons");
+  assert.ok(src.includes("transition: opacity 150ms ease;"), name + " must restrict grounding transition to opacity only");
+}
+for (const [name, src] of [["web/i18n.js", i18nJS], ["docs/demo/i18n.js", demoI18nJS]]) {
+  for (const forbidden of ['"grounding.checked"', '"grounding.fromTask"', '"grounding.popAria"', '"grounding.openRouter"']) {
+    assert.ok(!src.includes(forbidden), name + " must not contain " + forbidden);
+  }
+  for (const required of ['"grounding.memory": "仅凭记忆"', '"grounding.memory": "Memory only"', '"grounding.verifying": "核查中…"', '"grounding.requested": "已请求核查"', '"grounding.verifyPrompt"']) {
+    assert.ok(src.includes(required), name + " missing " + required);
+  }
+}
+
+// 2. Order invariant in Collie message template: groundingMetaHtml sits strictly before optsHtml.
+const renderIdx = appJS.indexOf("${attachedWorkersHtml}${groundingMetaHtml}${optsHtml}${inPlaceHtml}${renderFoot()}");
+assert.ok(renderIdx > 0, "Collie message template must render groundingMetaHtml immediately before optsHtml");
+`
+	if out, err := runNodeTest(t, root, script); err != nil {
+		t.Fatalf("TestGroundingMinimalFrontendContracts failed: %v\n%s", err, string(out))
+	}
 }

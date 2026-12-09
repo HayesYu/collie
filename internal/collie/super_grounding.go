@@ -13,11 +13,10 @@ import (
 )
 
 const (
-	defaultGroundingScanTimeout   = 150 * time.Millisecond
-	defaultAgyBackfillRetryDelay  = 250 * time.Millisecond
-	maxGroundingEvidence          = 5
-	maxGroundingSummaryRunes      = 60
-	groundingShortChitchatMaxRune = 36
+	defaultGroundingScanTimeout  = 150 * time.Millisecond
+	defaultAgyBackfillRetryDelay = 250 * time.Millisecond
+	maxGroundingEvidence         = 5
+	maxGroundingSummaryRunes     = 60
 )
 
 func cloneEntryGrounding(g *EntryGrounding) *EntryGrounding {
@@ -64,14 +63,15 @@ type groundingTurnSnap struct {
 }
 
 type routerTurnScan struct {
-	HasTranscript  bool
-	TurnNotFlushed bool
-	TimedOut       bool
-	HasLiveCheck   bool
-	HasMemory      bool
-	HasDispatch    bool
-	HasAdmin       bool
-	Evidence       []GroundingEvidence
+	HasTranscript     bool
+	TurnNotFlushed    bool
+	TimedOut          bool
+	HasLiveCheck      bool
+	HasMemory         bool
+	HasDispatch       bool
+	HasAdmin          bool
+	HasUserAttachment bool
+	Evidence          []GroundingEvidence
 }
 
 type groundingBackfillJob struct {
@@ -178,9 +178,13 @@ func analyzeRouterTurnMessages(msgs []*Message, userCount, preUserCnt int, turnT
 		if m == nil {
 			continue
 		}
-		if m.Kind != "user" {
-			sawNonUser = true
+		if m.Kind == "user" {
+			if textHasAttachmentOrImage(m.Text) {
+				scan.HasUserAttachment = true
+			}
+			continue
 		}
+		sawNonUser = true
 		if m.Kind != "tool" {
 			continue
 		}
@@ -306,10 +310,10 @@ func (sp *Super) resolveReplyGroundingLocked(e *Entry, thread, effReID, explicit
 	if scan == nil {
 		return nil
 	}
-	return sp.finalizeScanGroundingLocked(e, *scan, sp.routerAskedAt)
+	return sp.finalizeScanGroundingLocked(e, *scan, sp.routerAskedAt, sp.routerTurnTriggers, effReID, topic)
 }
 
-func (sp *Super) finalizeScanGroundingLocked(e *Entry, scan routerTurnScan, turnAskedAt time.Time) *EntryGrounding {
+func (sp *Super) finalizeScanGroundingLocked(e *Entry, scan routerTurnScan, turnAskedAt time.Time, turnTriggers []string, effReID, replyTopic string) *EntryGrounding {
 	if e == nil || isSystemGroundingExempt(e) {
 		return nil
 	}
@@ -319,11 +323,17 @@ func (sp *Super) finalizeScanGroundingLocked(e *Entry, scan routerTurnScan, turn
 			Evidence: slices.Clone(scan.Evidence),
 		}
 	}
+	// Exempt replies triggered by user attachments/images (e.g. screenshot reviews
+	// or reading uploaded files directly via multimodal vision without calling tools).
+	if sp.turnHasAttachmentTriggerLocked(e, e.Thread, effReID, firstNonEmpty(replyTopic, e.Topic), turnTriggers, &scan) {
+		return nil
+	}
 	hasRecentSpawn := sp.hasRecentSpawnSinceLocked(turnAskedAt)
 	if !scan.HasTranscript || scan.TimedOut || scan.TurnNotFlushed {
-		// Even before transcript flush, a pure Hub-observed spawn receipt with no
-		// decision buttons or deliverables does not need a backfill warning.
-		if hasRecentSpawn && len(e.Options) == 0 && len(e.Files) == 0 && utf8.RuneCountInString(strings.TrimSpace(e.Text)) <= 120 {
+		// Before transcript flush (or on unknown engines), non-factual replies and
+		// pure Hub-observed spawn receipts never need a backfill or warning.
+		if (hasRecentSpawn && len(e.Options) == 0 && len(e.Files) == 0 && utf8.RuneCountInString(strings.TrimSpace(e.Text)) <= 120) ||
+			!replyHasFactualOrStateClaim(e.Text, e.Files) {
 			return nil
 		}
 		return &EntryGrounding{Mode: GroundingModeUnknown}
@@ -340,12 +350,15 @@ func (sp *Super) finalizeScanGroundingLocked(e *Entry, scan routerTurnScan, turn
 			return nil
 		}
 	}
+	// Only flag abnormal unverified states when the reply asserts concrete state,
+	// data, or factual conclusions (keep short acks, greetings, and pure opinion
+	// discussions completely silent).
+	if !replyHasFactualOrStateClaim(e.Text, e.Files) {
+		return nil
+	}
 	mode := GroundingModeNoCheck
 	if scan.HasMemory {
 		mode = GroundingModeMemory
-	}
-	if isShortChitchatReply(e.Text, e.Options, e.Files) {
-		return nil
 	}
 	return &EntryGrounding{Mode: mode}
 }
@@ -371,25 +384,40 @@ func (sp *Super) resolveWorkerGroundingSourcesLocked(e *Entry, thread, effReID, 
 	if e != nil && e.Re != nil && strings.TrimSpace(e.Re.Worker) != "" {
 		addWorker(e.Re.Worker)
 	}
+	explicitNonWorkerTarget := false
 	if tid := strings.TrimPrefix(strings.TrimSpace(effReID), "#"); tid != "" {
 		if trig := sp.findTriggerLocked(tid); trig != nil {
 			if trig.Source == "worker" {
 				addWorker(firstNonEmpty(trig.Ref, trig.From))
 			} else if trig.Source == "system" && trig.From == "watchdog" {
 				addWorker(trig.Ref)
+			} else {
+				explicitNonWorkerTarget = true
 			}
-		} else if ref := sp.findEntryLocked(tid); ref != nil && ref.Role == "event" && isWorkerEntryRef(ref.Ref) && ref.Tone != "spawn" {
-			addWorker(ref.Ref)
+		} else if ref := sp.findEntryLocked(tid); ref != nil {
+			if ref.Role == "event" && isWorkerEntryRef(ref.Ref) && ref.Tone != "spawn" {
+				addWorker(ref.Ref)
+			} else if ref.Role == "user" || ref.Role == "collie" {
+				explicitNonWorkerTarget = true
+			}
 		}
 	}
 	if len(out) > 0 {
 		return out
 	}
+	if explicitNonWorkerTarget {
+		return nil
+	}
+	if e != nil && e.Re != nil && strings.TrimSpace(e.Re.Entry) != "" {
+		if ref := sp.findEntryLocked(strings.TrimSpace(e.Re.Entry)); ref != nil && (ref.Role == "user" || ref.Role == "collie") {
+			return nil
+		}
+	}
 	if wn := sp.singleTurnWorkerLocked(thread, topic); wn != "" {
 		addWorker(wn)
 		return out
 	}
-	// Pure multi-worker turn (no human chat/timer/webhook triggers on thread).
+	// Resolve batch worker triggers (pure worker turn or exact-topic match in mixed turn).
 	for _, wn := range sp.pureTurnWorkersLocked(thread, topic) {
 		addWorker(wn)
 	}
@@ -402,7 +430,15 @@ func (sp *Super) pureTurnWorkersLocked(thread, replyTopic string) []string {
 	}
 	wantThread := normalizeThreadID(thread)
 	tp := cleanTopic(replyTopic)
-	var workers []string
+	var allWorkers, exactTopicWorkers, compatibleWorkers []string
+	hasNonWorker := false
+	nonWorkerMatchesTopic := false
+	appendUnique := func(dst []string, name string) []string {
+		if name == "" || slices.Contains(dst, name) {
+			return dst
+		}
+		return append(dst, name)
+	}
 	for _, tid := range sp.routerTurnTriggers {
 		t := sp.findTriggerLocked(tid)
 		if t == nil || t.Status == "ignored" || t.Source == "router" {
@@ -415,7 +451,8 @@ func (sp *Super) pureTurnWorkersLocked(thread, replyTopic string) []string {
 			continue
 		}
 		if normalizeThreadID(t.Thread) != wantThread {
-			return nil
+			hasNonWorker = true
+			continue
 		}
 		var wName string
 		if t.Source == "worker" {
@@ -423,25 +460,63 @@ func (sp *Super) pureTurnWorkersLocked(thread, replyTopic string) []string {
 		} else if t.Source == "system" && t.From == "watchdog" {
 			wName = strings.TrimSpace(t.Ref)
 		} else {
-			return nil
+			hasNonWorker = true
+			if tp != "" {
+				nt := cleanTopic(t.Topic)
+				if nt == "" {
+					if eid := chatTriggerEntryID(t); eid != "" {
+						nt = sp.effectiveEntryTopicDisplayLocked(sp.findEntryLocked(eid))
+					}
+				}
+				if nt != "" && !topicsConflict(nt, tp) {
+					nonWorkerMatchesTopic = true
+				}
+			}
+			continue
 		}
 		if wName == "" {
-			return nil
+			hasNonWorker = true
+			continue
 		}
-		if tp != "" {
-			wTopic := cleanTopic(t.Topic)
-			if wTopic == "" {
-				wTopic = sp.workerEventTopicLocked(t.Source, t.From, t.Ref)
-			}
-			if topicsConflict(wTopic, tp) {
-				return nil
-			}
+		allWorkers = appendUnique(allWorkers, wName)
+		if tp == "" {
+			compatibleWorkers = appendUnique(compatibleWorkers, wName)
+			continue
 		}
-		if !slices.Contains(workers, wName) {
-			workers = append(workers, wName)
+		wTopic := cleanTopic(t.Topic)
+		if wTopic == "" {
+			wTopic = sp.workerEventTopicLocked(t.Source, t.From, t.Ref)
+		}
+		if wTopic != "" && !topicsConflict(wTopic, tp) {
+			exactTopicWorkers = appendUnique(exactTopicWorkers, wName)
+			compatibleWorkers = appendUnique(compatibleWorkers, wName)
+		} else if wTopic == "" {
+			compatibleWorkers = appendUnique(compatibleWorkers, wName)
 		}
 	}
-	return workers
+	if len(allWorkers) == 0 {
+		return nil
+	}
+	if !hasNonWorker {
+		// Pure worker/watchdog turn: prefer topic-matching workers (skipping
+		// unrelated sibling topics rather than vetoing the whole batch). If the
+		// Router normalized/rewrote --topic so no literal topic matched, still
+		// attribute to this turn's workers rather than misclassifying as memory.
+		if len(exactTopicWorkers) > 0 {
+			return exactTopicWorkers
+		}
+		if len(compatibleWorkers) > 0 {
+			return compatibleWorkers
+		}
+		return allWorkers
+	}
+	// Mixed turn (contains human chat / timer / webhook triggers): stay strict
+	// and only attribute to exact topic-matching workers when no non-worker
+	// trigger in the turn shares that topic.
+	if tp != "" && len(exactTopicWorkers) > 0 && !nonWorkerMatchesTopic {
+		return exactTopicWorkers
+	}
+	return nil
 }
 
 func (sp *Super) hasRecentSpawnSinceLocked(since time.Time) bool {
@@ -485,42 +560,153 @@ func isSystemGroundingExempt(e *Entry) bool {
 
 var (
 	chitchatURLOrPathRe = regexp.MustCompile(`(?i)(?:https?://|[a-z]:\\|(?:^|[\s(「『【'"` + "`" + `])(?:~|\.{1,2})?/[^\s]+|[a-z0-9_.-]+/[a-z0-9_.-]+|\b[a-z0-9_-]+\.(?:go|js|jsx|ts|tsx|py|rb|rs|java|c|cc|cpp|h|hpp|sh|bash|zsh|md|json|ya?ml|toml|sql|css|scss|html?|xml|txt|log|csv|pdf|png|jpe?g|svg|zip|tar|gz|env|conf|ini)\b)`)
-	chitchatListLineRe  = regexp.MustCompile(`(?m)^\s*(?:[-*+•·]\s+\S|\d+[.)、]\s*\S)`)
 	chitchatTableRe     = regexp.MustCompile(`(?m)^\s*\|.*\|`)
+	orderedListMarkerRe = regexp.MustCompile(`(?m)^\s*\d+[.)、]\s+`)
+	attachBlockInlineRe = regexp.MustCompile(`(?i)(?:^|\n)(?:附件[：:]|attachments?[：:])[ \t]*(?:\n|(?:~|\.{1,2})?/|/|[a-z]:\\)`)
+	attachImageTokenRe  = regexp.MustCompile(`(?i)\[image(?::[^\]]*)?\]|!\[[^\]\n]*\]\([^)\n]+\)`)
+	attachColliePathRe  = regexp.MustCompile(`(?i)(?:/\.collie/(?:uploads|images)/|/api/uploads/)`)
+	factualClaimZHRe    = regexp.MustCompile(`(?:线上|现网|进程|端口|集群|节点|主机|数据库|报错|日志|监控|告警|延迟|吞吐|负载|内存|磁盘|配额|余额|额度|分支|提交|单测|热替|发版|上线|部署|合入|合并|定时任务|默认值|配置(?:为|是|里)|目前(?:已|正在|还是|处于|没有|正常|异常|在线|离线)|当前(?:已|正在|还是|处于|没有|正常|异常|在线|离线|配置|默认|状态)|已经(?:上线|发布|部署|合入|合并|修复|完成|解决|关闭|恢复|跑完|通过|开启|停掉|更新|同步|结束)|还没(?:上线|发布|部署|合入|合并|修复|完成|同步)|最新(?:版本|状态|数据|结果|进展|记录|日志|提交)|实测|查到|显示为|统计|总数|条数|行数|按(?:之前|上次|记忆|记录)|根据(?:记忆|之前|上次|记录)|记忆(?:里|中)|印象(?:里|中)|记得(?:是|之前|上次)|上次(?:跑|发版|检查|看|改|提)|服务.{0,8}(?:正常|异常|在线|离线|挂了|恢复|运行|启动|停止|重启)|测试.{0,8}(?:通过|失败|挂了))`)
+	factualClaimENRe    = regexp.MustCompile(`(?i)\b(?:currently|already|latest)\s+(?:running|deployed|merged|fixed|online|offline|healthy|active|passing|failing|live|enabled|disabled|synced|updated|completed|closed|up|down)\b|\b(?:is|are|was|were)\s+(?:online|offline|running|healthy|deployed|merged|failing|passing|enabled|disabled|down|up)\b|\b(?:tests?\s+(?:pass|passed|fail|failed)|no\s+errors?|zero\s+errors?|default(?:s|\s+is|\s+to)|configured\s+(?:to|as)|from\s+memory|as\s+i\s+recall|if\s+i\s+remember|last\s+run|status\s+is|currently\s+on\s+branch|commit\s+[0-9a-f]{6,}|port\s+\d+|version\s+v?\d)\b`)
 )
 
-// isShortChitchatReply reports whether a memory/no_check reply is a brief
-// conversational acknowledgment/greeting (<=36 runes, no numbers/paths/code/
-// lists/tables/options/files) that should stay silently unannotated.
-func isShortChitchatReply(text string, options, files []string) bool {
-	if len(options) > 0 || len(files) > 0 {
+func textHasAttachmentOrImage(s string) bool {
+	if s == "" {
 		return false
+	}
+	if strings.Contains(s, "附件：\n") || strings.Contains(s, "附件:\n") || strings.Contains(s, "[引用前文附件：") {
+		return true
+	}
+	if attachImageTokenRe.MatchString(s) || attachColliePathRe.MatchString(s) || attachBlockInlineRe.MatchString(s) {
+		return true
+	}
+	return false
+}
+
+func (sp *Super) entryOrQuotedHasAttachmentLocked(e *Entry) bool {
+	if e == nil {
+		return false
+	}
+	if len(e.Files) > 0 || textHasAttachmentOrImage(e.Text) {
+		return true
+	}
+	if e.Re != nil {
+		if textHasAttachmentOrImage(e.Re.Text) {
+			return true
+		}
+		if pid := strings.TrimSpace(e.Re.Entry); pid != "" && sp != nil && sp.st != nil {
+			if parent := sp.findEntryLocked(pid); parent != nil {
+				if len(parent.Files) > 0 || textHasAttachmentOrImage(parent.Text) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (sp *Super) turnHasAttachmentTriggerLocked(e *Entry, thread, effReID, replyTopic string, turnTriggers []string, scan *routerTurnScan) bool {
+	if sp == nil || sp.st == nil {
+		return scan != nil && scan.HasUserAttachment
+	}
+	explicitRe := strings.TrimPrefix(strings.TrimSpace(effReID), "#")
+	if explicitRe != "" {
+		if trig := sp.findTriggerLocked(explicitRe); trig != nil {
+			if textHasAttachmentOrImage(trig.Text) {
+				return true
+			}
+			if eid := chatTriggerEntryID(trig); eid != "" {
+				if sp.entryOrQuotedHasAttachmentLocked(sp.findEntryLocked(eid)) {
+					return true
+				}
+			}
+			return scan != nil && scan.HasUserAttachment && len(turnTriggers) <= 1
+		}
+		if ref := sp.findEntryLocked(explicitRe); ref != nil {
+			if sp.entryOrQuotedHasAttachmentLocked(ref) {
+				return true
+			}
+			return scan != nil && scan.HasUserAttachment && len(turnTriggers) <= 1
+		}
+	}
+	if e != nil && e.Re != nil {
+		if textHasAttachmentOrImage(e.Re.Text) {
+			return true
+		}
+		if reID := strings.TrimSpace(e.Re.Entry); reID != "" {
+			if ref := sp.findEntryLocked(reID); ref != nil {
+				if sp.entryOrQuotedHasAttachmentLocked(ref) {
+					return true
+				}
+				// Explicit quote onto a specific non-attachment entry in a multi-trigger
+				// batch should not inherit another trigger's attachment.
+				if len(turnTriggers) > 1 {
+					return false
+				}
+			}
+		}
+	}
+	if e != nil && strings.TrimSpace(e.TurnOrigin) != "" {
+		if sp.entryOrQuotedHasAttachmentLocked(sp.findEntryLocked(strings.TrimSpace(e.TurnOrigin))) {
+			return true
+		}
+	}
+	wantThread := normalizeThreadID(thread)
+	tp := cleanTopic(replyTopic)
+	for _, tid := range turnTriggers {
+		t := sp.findTriggerLocked(tid)
+		if t == nil || t.Status == "ignored" || t.Source == "router" || t.Source == "worker" {
+			continue
+		}
+		if normalizeThreadID(t.Thread) != wantThread {
+			continue
+		}
+		if tp != "" && topicsConflict(t.Topic, tp) {
+			continue
+		}
+		if textHasAttachmentOrImage(t.Text) {
+			return true
+		}
+		if eid := chatTriggerEntryID(t); eid != "" {
+			u := sp.findEntryLocked(eid)
+			if u != nil && (tp == "" || !topicsConflict(sp.effectiveEntryTopicDisplayLocked(u), tp)) {
+				if sp.entryOrQuotedHasAttachmentLocked(u) {
+					return true
+				}
+			}
+		}
+	}
+	return scan != nil && scan.HasUserAttachment
+}
+
+// replyHasFactualOrStateClaim reports whether a Collie reply asserts concrete
+// live state, data, code/file references, or factual conclusions (as opposed to
+// brief confirmations, greetings, or pure opinion/design discussions).
+func replyHasFactualOrStateClaim(text string, files []string) bool {
+	if len(files) > 0 {
+		return true
 	}
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
-		return true
-	}
-	if utf8.RuneCountInString(trimmed) > groundingShortChitchatMaxRune {
 		return false
-	}
-	for _, r := range trimmed {
-		if unicode.IsDigit(r) {
-			return false
-		}
 	}
 	if strings.Contains(trimmed, "`") || strings.Contains(trimmed, "~~~") {
-		return false
+		return true
 	}
-	if chitchatURLOrPathRe.MatchString(trimmed) {
-		return false
+	if chitchatURLOrPathRe.MatchString(trimmed) || chitchatTableRe.MatchString(trimmed) {
+		return true
 	}
-	if chitchatListLineRe.MatchString(trimmed) {
-		return false
+	// Strip leading ordered-list markers ("1. ", "2) ", "1、") so pure opinion
+	// lists do not count as numeric data while real metrics/ports/versions do.
+	bodyNoListNums := orderedListMarkerRe.ReplaceAllString(trimmed, "")
+	for _, r := range bodyNoListNums {
+		if unicode.IsDigit(r) {
+			return true
+		}
 	}
-	if chitchatTableRe.MatchString(trimmed) {
-		return false
+	if factualClaimZHRe.MatchString(trimmed) || factualClaimENRe.MatchString(trimmed) {
+		return true
 	}
-	return true
+	return false
 }
 
 // prepareGroundingBackfillLocked collects unknown-grounding replies from the
@@ -605,7 +791,7 @@ func (sp *Super) runGroundingBackfill(ctx context.Context, job *groundingBackfil
 		if e == nil || e.Grounding == nil || e.Grounding.Mode != GroundingModeUnknown {
 			continue
 		}
-		resolved := sp.finalizeScanGroundingLocked(e, scan, job.snap.askedAt)
+		resolved := sp.finalizeScanGroundingLocked(e, scan, job.snap.askedAt, job.snap.turnTriggers, "", e.Topic)
 		if resolved != nil && resolved.Mode == GroundingModeUnknown {
 			continue
 		}

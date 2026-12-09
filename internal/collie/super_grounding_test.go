@@ -697,6 +697,107 @@ func TestGroundingWorkerProvenanceAndDualSource(t *testing.T) {
 	})
 }
 
+// TestGroundingWorkerTurnHistoricalRe covers replies to a worker-driven turn
+// whose --re points at an earlier human/collie message or trigger (topic
+// backbinding) rather than at a competing new question delivered this turn.
+// Such replies must still ground to the turn's own workers, not be mislabelled
+// as memory-only.
+func TestGroundingWorkerTurnHistoricalRe(t *testing.T) {
+	t.Parallel()
+
+	t.Run("single worker turn with --re to historical human entry stays from_task", func(t *testing.T) {
+		sp, _ := newGroundingTestSuper(t)
+		sp.mu.Lock()
+		sp.st.Workers["wk-alpha"] = &Worker{Name: "wk-alpha", Label: "重构登录态", Thread: mainThread, Topic: "登录"}
+		u1 := sp.addEntryLocked("user", mainThread, "帮我看看登录", "", "")
+		// The human question was delivered and answered in an earlier turn.
+		_ = sp.ingestLocked("chat", mainThread, "you", "帮我看看登录", "", "", u1.ID)
+		tWkA := sp.ingestLocked("worker", mainThread, "wk-alpha", "登录态已修复并通过测试", "", "", "wk-alpha")
+		// The current turn is driven purely by the worker report.
+		sp.routerTurnTriggers = []string{tWkA.ID}
+		sp.mu.Unlock()
+
+		scan := &routerTurnScan{HasTranscript: true, HasMemory: true}
+		e, _ := sp.replyWithTopicWorkerGrounding(mainThread, "登录态已经修好了。", u1.ID, "", nil, false, nil, SourceMeta{}, false, "登录", false, scan)
+		if e.Grounding == nil || e.Grounding.Mode != GroundingModeFromTask || e.Grounding.Worker != "wk-alpha" {
+			t.Fatalf("single worker turn + historical --re = %+v, want from_task/wk-alpha (never memory)", e.Grounding)
+		}
+	})
+
+	t.Run("single worker turn with --re to historical chat trigger stays from_task", func(t *testing.T) {
+		sp, _ := newGroundingTestSuper(t)
+		sp.mu.Lock()
+		sp.st.Workers["wk-alpha"] = &Worker{Name: "wk-alpha", Label: "重构登录态", Thread: mainThread, Topic: "登录"}
+		u1 := sp.addEntryLocked("user", mainThread, "帮我看看登录", "", "")
+		tUser := sp.ingestLocked("chat", mainThread, "you", "帮我看看登录", "", "", u1.ID)
+		tWkA := sp.ingestLocked("worker", mainThread, "wk-alpha", "登录态已修复并通过测试", "", "", "wk-alpha")
+		sp.routerTurnTriggers = []string{tWkA.ID}
+		sp.mu.Unlock()
+
+		scan := &routerTurnScan{HasTranscript: true, HasMemory: true}
+		e, _ := sp.replyWithTopicWorkerGrounding(mainThread, "登录态已经修好了。", "#"+tUser.ID, "", nil, false, nil, SourceMeta{}, false, "登录", false, scan)
+		if e.Grounding == nil || e.Grounding.Mode != GroundingModeFromTask || e.Grounding.Worker != "wk-alpha" {
+			t.Fatalf("worker turn + historical trigger --re = %+v, want from_task/wk-alpha (never memory)", e.Grounding)
+		}
+	})
+
+	t.Run("multi-worker batch turn with --re to historical human entry stays from_task", func(t *testing.T) {
+		sp, _ := newGroundingTestSuper(t)
+		sp.mu.Lock()
+		sp.st.Workers["wk-alpha"] = &Worker{Name: "wk-alpha", Label: "重构登录态", Thread: mainThread, Topic: "登录"}
+		sp.st.Workers["wk-beta"] = &Worker{Name: "wk-beta", Label: "核对账单", Thread: mainThread, Topic: "账单"}
+		u1 := sp.addEntryLocked("user", mainThread, "帮我看看登录和账单", "", "")
+		_ = sp.ingestLocked("chat", mainThread, "you", "帮我看看登录和账单", "", "", u1.ID)
+		tWkA := sp.ingestLocked("worker", mainThread, "wk-alpha", "登录态已修复并通过测试", "", "", "wk-alpha")
+		tWkB := sp.ingestLocked("worker", mainThread, "wk-beta", "账单差异已核对", "", "", "wk-beta")
+		sp.routerTurnTriggers = []string{tWkA.ID, tWkB.ID}
+		sp.mu.Unlock()
+
+		scan := &routerTurnScan{HasTranscript: true, HasMemory: true}
+		e, _ := sp.replyWithTopicWorkerGrounding(mainThread, "两个后台任务都已经收口。", u1.ID, "", nil, false, nil, SourceMeta{}, false, "", false, scan)
+		if e.Grounding == nil || e.Grounding.Mode != GroundingModeFromTask {
+			t.Fatalf("multi-worker turn + historical --re = %+v, want from_task (never memory)", e.Grounding)
+		}
+		if len(e.Grounding.Evidence) != 2 || e.Grounding.Evidence[0].Worker != "wk-alpha" || e.Grounding.Evidence[1].Worker != "wk-beta" {
+			t.Fatalf("want both turn workers in evidence, got %+v", e.Grounding.Evidence)
+		}
+	})
+
+	t.Run("mixed turn with --re to current-turn unrelated human trigger still intercepted", func(t *testing.T) {
+		sp, _ := newGroundingTestSuper(t)
+		sp.mu.Lock()
+		sp.st.Workers["wk-alpha"] = &Worker{Name: "wk-alpha", Label: "重构登录态", Thread: mainThread, Topic: "登录"}
+		uBill := sp.addEntryLocked("user", mainThread, "顺便问下账单服务超时是多少", "", "")
+		uBill.Topic = "账单"
+		tUserBill := sp.ingestLocked("chat", mainThread, "you", uBill.Text, "", "", uBill.ID)
+		tUserBill.Topic = "账单"
+		tWkA := sp.ingestLocked("worker", mainThread, "wk-alpha", "登录态已修复并通过测试", "", "", "wk-alpha")
+		sp.routerTurnTriggers = []string{tUserBill.ID, tWkA.ID}
+		sp.mu.Unlock()
+
+		scan := &routerTurnScan{HasTranscript: true, HasMemory: true}
+		e, _ := sp.replyWithTopicWorkerGrounding(mainThread, "这个接口的默认超时时间是 30 秒左右，按之前的印象是不需要额外调整的。", tUserBill.ID, "", nil, false, nil, SourceMeta{}, false, "登录", false, scan)
+		if e.Grounding == nil || e.Grounding.Mode != GroundingModeMemory {
+			t.Fatalf("mixed turn --re to current-turn human = %+v, want memory (must not steal wk-alpha)", e.Grounding)
+		}
+	})
+
+	t.Run("pure human turn keeps original memory behavior", func(t *testing.T) {
+		sp, _ := newGroundingTestSuper(t)
+		sp.mu.Lock()
+		u1 := sp.addEntryLocked("user", mainThread, "这个接口的默认超时时间是多少", "", "")
+		tUser := sp.ingestLocked("chat", mainThread, "you", u1.Text, "", "", u1.ID)
+		sp.routerTurnTriggers = []string{tUser.ID}
+		sp.mu.Unlock()
+
+		scan := &routerTurnScan{HasTranscript: true, HasMemory: true}
+		e, _ := sp.replyWithTopicWorkerGrounding(mainThread, "这个接口的默认超时时间是 30 秒左右，按之前的印象是不需要额外调整的。", tUser.ID, "", nil, false, nil, SourceMeta{}, false, "", false, scan)
+		if e.Grounding == nil || e.Grounding.Mode != GroundingModeMemory {
+			t.Fatalf("pure human turn = %+v, want memory", e.Grounding)
+		}
+	})
+}
+
 func TestGroundingSilentExemptions(t *testing.T) {
 	t.Parallel()
 

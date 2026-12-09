@@ -384,33 +384,43 @@ func (sp *Super) resolveWorkerGroundingSourcesLocked(e *Entry, thread, effReID, 
 	if e != nil && e.Re != nil && strings.TrimSpace(e.Re.Worker) != "" {
 		addWorker(e.Re.Worker)
 	}
-	explicitNonWorkerTarget := false
+	// A --re naming a non-worker trigger delivered in this Router turn (chat,
+	// timer, routine, webhook or peer) or the human/collie entry a current-turn
+	// chat trigger points at means the reply is answering that turn's own
+	// question, so it must never be covered by an unrelated worker. A --re to an
+	// earlier human/collie message is only topic context and still resolves to
+	// the turn's own workers below.
+	explicitTurnNonWorker := false
 	if tid := strings.TrimPrefix(strings.TrimSpace(effReID), "#"); tid != "" {
 		if trig := sp.findTriggerLocked(tid); trig != nil {
 			if trig.Source == "worker" {
 				addWorker(firstNonEmpty(trig.Ref, trig.From))
 			} else if trig.Source == "system" && trig.From == "watchdog" {
 				addWorker(trig.Ref)
-			} else {
-				explicitNonWorkerTarget = true
+			} else if slices.Contains(sp.routerTurnTriggers, trig.ID) {
+				explicitTurnNonWorker = true
 			}
 		} else if ref := sp.findEntryLocked(tid); ref != nil {
 			if ref.Role == "event" && isWorkerEntryRef(ref.Ref) && ref.Tone != "spawn" {
 				addWorker(ref.Ref)
 			} else if ref.Role == "user" || ref.Role == "collie" {
-				explicitNonWorkerTarget = true
+				if sp.isCurrentTurnChatEntryLocked(ref.ID) {
+					explicitTurnNonWorker = true
+				}
 			}
 		}
 	}
 	if len(out) > 0 {
 		return out
 	}
-	if explicitNonWorkerTarget {
+	if explicitTurnNonWorker {
 		return nil
 	}
 	if e != nil && e.Re != nil && strings.TrimSpace(e.Re.Entry) != "" {
 		if ref := sp.findEntryLocked(strings.TrimSpace(e.Re.Entry)); ref != nil && (ref.Role == "user" || ref.Role == "collie") {
-			return nil
+			if sp.isCurrentTurnChatEntryLocked(ref.ID) {
+				return nil
+			}
 		}
 	}
 	if wn := sp.singleTurnWorkerLocked(thread, topic); wn != "" {
@@ -422,6 +432,28 @@ func (sp *Super) resolveWorkerGroundingSourcesLocked(e *Entry, thread, effReID, 
 		addWorker(wn)
 	}
 	return out
+}
+
+// isCurrentTurnChatEntryLocked reports whether entryID names the human/collie
+// message a chat trigger in the Router's active turn references (via Ref or
+// Entry). A reply quoting such an entry is answering that turn's own question,
+// whereas an entry not referenced by any current-turn chat trigger is earlier
+// history used only for topic backbinding.
+func (sp *Super) isCurrentTurnChatEntryLocked(entryID string) bool {
+	entryID = strings.TrimSpace(entryID)
+	if entryID == "" {
+		return false
+	}
+	for _, tid := range sp.routerTurnTriggers {
+		t := sp.findTriggerLocked(tid)
+		if t == nil || t.Source != "chat" {
+			continue
+		}
+		if strings.TrimSpace(t.Ref) == entryID || strings.TrimSpace(t.Entry) == entryID {
+			return true
+		}
+	}
+	return false
 }
 
 func (sp *Super) pureTurnWorkersLocked(thread, replyTopic string) []string {

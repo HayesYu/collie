@@ -214,7 +214,7 @@
         sessionUnreadMarkerId = resolveInitialUnreadMarker(unreadNow.firstUnreadId, liveChatEntries());
       } else if (unreadNow.firstUnreadId && markN > 0 && entryIdNum(unreadNow.firstUnreadId) < markN) {
         sessionUnreadMarkerId = unreadNow.firstUnreadId;
-      } else if (markerStale && (!atBottom || isMainOverlayBlocked() || isWindowUnfocused() || updateReloadPassiveReadPaused || !!skippedUnreadReturn) && unreadNow.firstUnreadId) {
+      } else if (markerStale && (!atBottom || isMainOverlayBlocked() || isWindowUnfocused() || updateReloadPassiveReadPaused || !isUserRecentlyActive() || !!skippedUnreadReturn) && unreadNow.firstUnreadId) {
         sessionUnreadMarkerId = unreadNow.firstUnreadId;
       }
       curThreadInfo = computeReplyThreads(allEntries);

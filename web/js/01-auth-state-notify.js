@@ -2013,6 +2013,7 @@
   const CHAT_READ_KEY = "chatReadEntryId";
   const UNREAD_TOP_PAD = 14;
   const CHAT_READ_DEBOUNCE_MS = 450;
+  const USER_ACTIVE_WINDOW_MS = 45000;
   let readCursorId = "";
   let serverReadCursorId = "";
   let sessionUnreadMarkerId = "";
@@ -2023,8 +2024,20 @@
   let pendingReadSyncId = "";
   let pendingReadDeferCursor = false;
   let scrollReadTimer = 0;
+  let lastUserActiveAt = 0;
   function isWindowUnfocused() {
     return typeof document.hasFocus === "function" && !document.hasFocus();
+  }
+  function noteUserActive(now = Date.now()) {
+    if (document.hidden || isWindowUnfocused()) return;
+    lastUserActiveAt = now;
+  }
+  function clearUserActive() {
+    lastUserActiveAt = 0;
+  }
+  function isUserRecentlyActive(now = Date.now()) {
+    if (document.hidden || isWindowUnfocused()) return false;
+    return lastUserActiveAt > 0 && (now - lastUserActiveAt) <= USER_ACTIVE_WINDOW_MS;
   }
   function clearUpdateReloadPassiveReadPause() {
     updateReloadPassiveReadPaused = false;
@@ -2082,6 +2095,9 @@
     return preserved;
   }
   consumeUpdateReloadState();
+  if (!document.hidden && !isWindowUnfocused() && !updateReloadPassiveReadPaused) {
+    lastUserActiveAt = Date.now();
+  }
   const latestEntryNum = (list) => {
     let max = 0;
     for (const e of list || []) {
@@ -2220,7 +2236,7 @@
       if (!sendId) return;
       if (shouldApply) {
         const sc = $("#super-thread")?.parentElement;
-        if (isMainChatObscuredForRead(true) || updateReloadPassiveReadPaused || skippedUnreadReturn
+        if (isMainChatObscuredForRead(true) || updateReloadPassiveReadPaused || !isUserRecentlyActive() || skippedUnreadReturn
           || (sc && sc.clientHeight > 0 && (sc.scrollHeight - sc.scrollTop - sc.clientHeight) > AT_BOTTOM_PX)) {
           return;
         }
@@ -2415,9 +2431,7 @@
   }
   function isTopicVisuallyUnread(th) {
     if (!isTopicCursorUnread(th)) return false;
-    if (activeThreadRoot && th.rootId === activeThreadRoot && !tdDrawer?.hidden && !document.hidden && !isWindowUnfocused() && !updateReloadPassiveReadPaused) return false;
-    const cand = topicLatestUnreadCandidate(th);
-    if (cand && _topicInViewEntryIds.has(cand.id)) return false;
+    if (activeThreadRoot && th.rootId === activeThreadRoot && !tdDrawer?.hidden && !document.hidden && !isWindowUnfocused() && !updateReloadPassiveReadPaused && isUserRecentlyActive()) return false;
     return true;
   }
   function markTopicRead(th, entry = null, opts = {}) {
@@ -2622,7 +2636,7 @@
       if (changed && !opts.skipRender && thPopList) renderCollieThreadsMenu(info, entries);
       return changed;
     }
-    const allowPassiveArm = !!opts.allowDwellArm && !updateReloadPassiveReadPaused && !isMainChatObscuredForRead(false);
+    const allowPassiveArm = !!opts.allowDwellArm && !updateReloadPassiveReadPaused && !isMainChatObscuredForRead(false) && isUserRecentlyActive();
     const box = $("#super-thread");
     const sc = box?.parentElement;
     if (!box || !sc || sc.clientHeight <= 0 || typeof sc.getBoundingClientRect !== "function") {
@@ -2638,7 +2652,7 @@
     const checkItems = [];
     for (let i = 0; i < unreadItems.length; i++) {
       const item = unreadItems[i];
-      if (activeThreadRoot && item.th.rootId === activeThreadRoot && !tdDrawer?.hidden && !document.hidden && !updateReloadPassiveReadPaused) {
+      if (activeThreadRoot && item.th.rootId === activeThreadRoot && !tdDrawer?.hidden && !document.hidden && !isWindowUnfocused() && !updateReloadPassiveReadPaused && isUserRecentlyActive()) {
         if (markTopicRead(item.th, item.cand, { entries, threadInfo: info, skipRender: true })) changed = true;
         continue;
       }
@@ -2695,10 +2709,6 @@
         }
         remainingUnread++;
         if (allowPassiveArm) {
-          if (!_topicInViewEntryIds.has(cand.id)) {
-            _topicInViewEntryIds.add(cand.id);
-            changed = true;
-          }
           if (!_topicDwellTimers.has(cand.id)) {
             const targetId = cand.id;
             const tid = setTimeout(() => {
@@ -2707,15 +2717,12 @@
               const curInfo = computeReplyThreads(curEntries);
               const curBox = $("#super-thread");
               const curSc = curBox?.parentElement;
-              const stillVis = !updateReloadPassiveReadPaused && !isMainChatObscuredForRead(true)
+              const stillVis = !updateReloadPassiveReadPaused && !isMainChatObscuredForRead(false) && isUserRecentlyActive()
                 && !!curBox && !!curSc && curSc.clientHeight > 0
                 && typeof curSc.getBoundingClientRect === "function"
                 && isEntryVisibleInMainViewport(targetId, curBox, curSc.getBoundingClientRect());
               if (stillVis) {
                 markTopicReadByEntryId(targetId, curEntries, { threadInfo: curInfo, skipMainSync: true });
-              } else if (_topicInViewEntryIds.delete(targetId)) {
-                _topicReadGen++;
-                if (thPopList) renderCollieThreadsMenu(curInfo, curEntries);
               }
             }, TOPIC_READ_DWELL_MS);
             _topicDwellTimers.set(targetId, tid);

@@ -829,15 +829,25 @@ function makeEntry(id, role, text, extra = {}) {
     env.ctx.innerWidth = 1280;
     env.ctx.matchMedia = (q) => ({ matches: q === "(prefers-reduced-motion: reduce)" || q.includes("min-width: 1281px") || q.includes("min-width: 1024px"), addEventListener() {} });
 
-    // Return to collie view, lose focus, then focus and quickly blur before 450ms -> must cancel!
+    // Return to collie view, lose focus, then focus WITHOUT user interaction -> must NOT arm read yet!
     env.T.setView("collie");
     env.setFocused(false);
     env.dispatchWin("blur");
     env.setFocused(true);
     env.dispatchWin("focus");
     st = env.T.getState();
-    assert.equal(st.pendingReadDeferCursor, true, "focus on visible collie view should arm deferred main read");
-    assert.equal(st.topicDwellCount, 1, "focus on visible collie view should arm topic dwell timer");
+    assert.equal(st.pendingReadDeferCursor, false, "focus alone without interaction must not arm deferred main read");
+    assert.equal(st.topicDwellCount, 0, "focus alone without interaction must not arm topic dwell timer");
+    await env.advanceTimers(2000);
+    assert.equal(env.T.getState().readCursorId, "e100", "focus alone without interaction must not advance main readCursorId");
+    assert.equal(env.chatReadCalls().length, 0, "focus alone without interaction must not POST /api/chat/read");
+    assert.equal(env.T.isTopicUnread("e100").cursor, true, "focus alone without interaction must keep topic unread");
+
+    // First real interaction after focus arms deferred main read & topic dwell; blur before 450ms cancels both!
+    env.dispatchDoc("pointerdown");
+    st = env.T.getState();
+    assert.equal(st.pendingReadDeferCursor, true, "first interaction after focus should arm deferred main read");
+    assert.equal(st.topicDwellCount, 1, "first interaction after focus should arm topic dwell timer");
     await env.advanceTimers(150);
     env.setFocused(false);
     env.dispatchWin("blur");
@@ -846,16 +856,18 @@ function makeEntry(id, role, text, extra = {}) {
     assert.equal(env.chatReadCalls().length, 0, "blur before 450ms must prevent /api/chat/read");
     assert.equal(env.T.isTopicUnread("e100").cursor, true, "blur before 1.4s must cancel topic dwell");
 
-    // Refocus and stay focused -> 450ms advances main read, 1400ms clears topic unread.
+    // Refocus + real interaction and stay focused -> 450ms advances main read, 1400ms clears topic unread.
     env.setFocused(true);
     env.dispatchWin("focus");
+    assert.equal(env.T.getState().pendingReadDeferCursor, false, "refocus alone still waits for real interaction");
+    env.dispatchDoc("pointerdown");
     await env.advanceTimers(500);
-    assert.equal(env.T.getState().readCursorId, "e101", "main readCursorId should advance 450ms after focus");
-    assert.equal(env.chatReadCalls().length, 1, "POST /api/chat/read should fire 450ms after focus");
+    assert.equal(env.T.getState().readCursorId, "e101", "main readCursorId should advance 450ms after interaction");
+    assert.equal(env.chatReadCalls().length, 1, "POST /api/chat/read should fire 450ms after interaction");
     assert.equal(env.T.isTopicUnread("e100").cursor, true, "topic cursor should still wait for 1.4s dwell");
 
     await env.advanceTimers(1000);
-    assert.equal(env.T.isTopicUnread("e100").cursor, false, "topic cursor should clear after 1.4s dwell on focus");
+    assert.equal(env.T.isTopicUnread("e100").cursor, false, "topic cursor should clear after 1.4s dwell");
   }
 
   // ── 3a) #update-bar click & waitForHubRestartAndReload write sessionStorage markers and cancel deferCursor

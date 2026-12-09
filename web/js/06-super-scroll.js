@@ -412,8 +412,9 @@
         }
         updateSuperJump();
         if (sawUser && performance.now() >= programmaticScrollUntil) {
+          noteUserActive();
           if (_hasAnyTopicCursorUnread) syncTopicReadFromMainViewport({ fromUserScroll: true });
-          maybeScheduleReadAtBottom();
+          maybeScheduleReadAtBottom({ fromUserAction: true });
           scheduleScrollReadCheck(260);
           maybePrefetchOlder({ fromUserScroll: true });
           maybePrefetchNewer();
@@ -532,7 +533,7 @@
       }
     };
     bindHorizontalStrip($("#td-workers"));
-    const resumePassiveReadOnVisibleFocus = () => {
+    const resumePassiveReadOnUserInteract = () => {
       if (document.hidden || cachePreAuth || isLoginVisible() || isMainChatObscuredForRead(true)) return;
       if (flushPendingUnreadAnchor()) return;
       if (!pendingResumeAnchor) maybeScheduleReadAtBottom({ deferCursor: true });
@@ -540,45 +541,43 @@
         syncTopicReadFromMainViewport({ allowDwellArm: true });
       }
     };
-    const UPDATE_RELOAD_INTERACT_EVENTS = ["pointerdown", "wheel", "keydown", "touchstart"];
-    const onFirstUpdateReloadInteraction = (e) => {
+    const USER_ACTIVE_INTERACT_EVENTS = ["pointerdown", "keydown", "wheel", "touchstart"];
+    const onUserActivity = (e) => {
+      const wasActive = isUserRecentlyActive();
       const wasPaused = updateReloadPassiveReadPaused;
-      clearUpdateReloadPassiveReadPause();
-      if (!wasPaused) return;
-      if (e?.type === "wheel" && Number(e.deltaY) < 0) return;
-      resumePassiveReadOnVisibleFocus();
-    };
-    if (updateReloadPassiveReadPaused) {
-      for (const evName of UPDATE_RELOAD_INTERACT_EVENTS) {
-        document.addEventListener?.(evName, onFirstUpdateReloadInteraction, { capture: true, passive: true });
+      noteUserActive();
+      if (wasPaused) clearUpdateReloadPassiveReadPause();
+      if (wasPaused || !wasActive) {
+        if (e?.type === "wheel" && Number(e.deltaY) < 0) return;
+        resumePassiveReadOnUserInteract();
       }
-      _unbindUpdateReloadInteract = () => {
-        for (const evName of UPDATE_RELOAD_INTERACT_EVENTS) {
-          document.removeEventListener?.(evName, onFirstUpdateReloadInteraction, true);
-        }
-      };
+    };
+    for (const evName of USER_ACTIVE_INTERACT_EVENTS) {
+      document.addEventListener?.(evName, onUserActivity, { capture: true, passive: true });
     }
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
+        clearUserActive();
         if (clearAllTopicDwellTimers(true) && thPopList) renderCollieThreadsMenu();
         if (pendingReadDeferCursor) cancelPendingChatRead();
         else flushPendingChatRead(true);
         flushAllPendingClaps(true);
         flushAllPendingDownvotes(true);
-      } else if (flushPendingUnreadAnchor()) {
       } else {
-        if (!pendingResumeAnchor) maybeScheduleReadAtBottom();
-        if (view === "collie" && _hasAnyTopicCursorUnread) {
-          syncTopicReadFromMainViewport({ allowDwellArm: true });
-        }
+        flushPendingUnreadAnchor();
       }
     });
-    addEventListener("focus", resumePassiveReadOnVisibleFocus);
+    addEventListener("focus", () => {
+      if (document.hidden || cachePreAuth || isLoginVisible() || isMainChatObscuredForRead(true)) return;
+      flushPendingUnreadAnchor();
+    });
     addEventListener("blur", () => {
+      clearUserActive();
       if (clearAllTopicDwellTimers(true) && thPopList) renderCollieThreadsMenu();
       if (pendingReadDeferCursor) cancelPendingChatRead();
     });
     addEventListener("pagehide", () => {
+      clearUserActive();
       flushSnapCacheWrite();
       if (clearAllTopicDwellTimers(true) && thPopList) renderCollieThreadsMenu();
       if (pendingReadDeferCursor) cancelPendingChatRead();

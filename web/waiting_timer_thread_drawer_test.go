@@ -204,9 +204,9 @@ hook.setSup({
     { id: "e11", role: "collie", thread: "chat:main", topic: "Active Build", text: "building", at: "2026-12-08T09:51:00Z", re: { entry: "e10" } },
     { id: "e12", role: "user", thread: "chat:main", topic: "Deploy Check", text: "kick off deploy", at: "2026-12-08T09:52:00Z" },
     { id: "e13", role: "collie", thread: "chat:main", topic: "Deploy Check", text: "queued; checking back in 45m", at: "2026-12-08T09:53:00Z", re: { entry: "e12" } },
-    { id: "e14", role: "user", thread: "chat:main", topic: "Done Topic", text: "a", at: "2026-12-08T09:40:00Z" },
-    { id: "e15", role: "collie", thread: "chat:main", topic: "Done Topic", text: "b", at: "2026-12-08T09:41:00Z", re: { entry: "e14" } },
-    { id: "e16", role: "user", thread: "chat:main", topic: "Done Topic", text: "thanks", at: "2026-12-08T09:42:00Z", re: { entry: "e15" } },
+    { id: "e14", role: "user", thread: "chat:main", topic: "Done Topic", text: "a", at: "2026-12-08T09:10:00Z" },
+    { id: "e15", role: "collie", thread: "chat:main", topic: "Done Topic", text: "b", at: "2026-12-08T09:11:00Z", re: { entry: "e14" } },
+    { id: "e16", role: "user", thread: "chat:main", topic: "Done Topic", text: "thanks", at: "2026-12-08T09:12:00Z", re: { entry: "e15" } },
   ],
   // Off-window topic (>24h old) kept via HasWaitingTimer on SuperTopicView.
   topics: [
@@ -285,13 +285,13 @@ hook.setSup({
   workers: [],
   msg_states: {},
   entries: [
-    { id: "e14", role: "user", thread: "chat:main", topic: "Done In-Window", text: "a", at: "2026-12-08T09:40:00Z" },
-    { id: "e15", role: "collie", thread: "chat:main", topic: "Done In-Window", text: "b", at: "2026-12-08T09:41:00Z", re: { entry: "e14" } },
-    { id: "e16", role: "user", thread: "chat:main", topic: "Done In-Window", text: "thanks", at: "2026-12-08T09:42:00Z", re: { entry: "e15" } },
+    { id: "e14", role: "user", thread: "chat:main", topic: "Done In-Window", text: "a", at: "2026-12-08T09:10:00Z" },
+    { id: "e15", role: "collie", thread: "chat:main", topic: "Done In-Window", text: "b", at: "2026-12-08T09:11:00Z", re: { entry: "e14" } },
+    { id: "e16", role: "user", thread: "chat:main", topic: "Done In-Window", text: "thanks", at: "2026-12-08T09:12:00Z", re: { entry: "e15" } },
   ],
   topics: [
     {
-      root_id: "e14", latest_id: "e16", latest_role: "user", latest_at: "2026-12-08T09:42:00Z",
+      root_id: "e14", latest_id: "e16", latest_role: "user", latest_at: "2026-12-08T09:12:00Z",
       topic: "Done In-Window", title: "Done In-Window", preview: "thanks",
       total_count: 3, reply_count: 2,
       waiting_timer_next_run: "0001-01-01T00:00:00Z",

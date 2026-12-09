@@ -74,6 +74,7 @@
   }
   let _thMenuRowsCache = { key: "", allRows: [], activeRows: [] };
   let _thPopInputSig = "";
+  let _nextTopicRecentExpireAt = 0;
   function validWaitingTimerTime(raw) {
     if (typeof raw !== "string") return "";
     const s = raw.trim();
@@ -174,11 +175,17 @@
   }
   function renderCollieThreadsMenu(threadInfo, allEntries) {
     if (!thPopList) return;
+    const TOPIC_RECENT_ACTIVE_MS = 30 * 60 * 1000;
     const entries = allEntries || allKnownEntries();
     ensureTopicReadSeeded(entries);
+    const now = Date.now();
+    if (_nextTopicRecentExpireAt > 0 && now > _nextTopicRecentExpireAt) {
+      _thPopInputSig = "";
+      _thMenuRowsCache = { key: "", allRows: [], activeRows: [] };
+    }
     const pendList = activePending();
     const pendKey = `${sup.hasPending ? 1 : 0}:${pendList.map((p) => `${p.id}:${pendingKindOf(p)}`).join(",")}:${dismissedLocal.size ? [...dismissedLocal].join(",") : ""}`;
-    const decayBucket = _hasAnyTopicCursorUnread ? Math.floor(Date.now() / 60000) : 0;
+    const decayBucket = _hasAnyTopicCursorUnread ? Math.floor(now / 60000) : 0;
     const srvTopics = Array.isArray(sup.topics) ? sup.topics : [];
     const srvWaitingTimers = Array.isArray(sup.waiting_timers) ? sup.waiting_timers : [];
     const rowsKey = `${entriesFingerprint(entries)}|${workerStateFingerprint()}|${pendKey}|ms:${msgStatesFingerprint(sup.msg_states)}|tp:${supTopicsFingerprint(srvTopics)}|wt:${waitingTimersFingerprint(srvWaitingTimers)}|tr:${_topicReadGen}|rc:${readCursorId || ""}|db:${decayBucket}`;
@@ -217,13 +224,14 @@
         if (!tk || !nr) continue;
         waitingByTopicKey.set(tk, pickEarlierTime(waitingByTopicKey.get(tk), nr));
       }
-      const rowTierOf = (hasBlockedWorker, pending, unread, isStub, hasActiveWorker, hasCollieBusy, hasWaitingTimer) => (
+      const rowTierOf = (hasBlockedWorker, pending, unread, isStub, hasActiveWorker, hasCollieBusy, hasWaitingTimer, isRecentlyActive) => (
         hasBlockedWorker ? 0
           : pending ? 1
             : (unread && !isStub) ? 2
               : (hasActiveWorker || hasCollieBusy) ? 3
                 : hasWaitingTimer ? 4
-                  : !isStub ? 5 : 6
+                  : isRecentlyActive ? 5
+                    : !isStub ? 6 : 7
       );
       allRows = [];
       let anyCursorUnread = false;
@@ -246,7 +254,9 @@
         const unread = cursorUnread && isTopicVisuallyUnread(th);
         const isStub = th.totalCount < 3 && !inProgress;
         if (th.totalCount < 3 && !inProgress && !unread && !th.topic) continue;
-        const tier = rowTierOf(hasBlockedWorker, pending, unread, isStub, hasActiveWorker, hasCollieBusy, hasWaitingTimer);
+        const latestAt = +new Date(th.latest?.at || 0) || 0;
+        const isRecentlyActive = !isStub && latestAt > 0 && (now - latestAt) <= TOPIC_RECENT_ACTIVE_MS;
+        const tier = rowTierOf(hasBlockedWorker, pending, unread, isStub, hasActiveWorker, hasCollieBusy, hasWaitingTimer, isRecentlyActive);
         const urgentTargetId = hasBlockedWorker
           ? (findWorkerMsgInThread(th, stuckWorkers.map((w) => w.name), wCtx.workerByName) || pendInfo.id || entryKey(th.latest) || th.rootId)
           : (pendInfo.id || entryKey(th.latest) || th.rootId);
@@ -266,6 +276,8 @@
           hasCollieBusy,
           hasWaitingTimer,
           waitingTimerNextRun,
+          latestAt,
+          isRecentlyActive,
           inProgress,
         });
       }
@@ -350,7 +362,10 @@
             const effTotal = Math.max(existing.th.totalCount || 0, Number(st.total_count) || 0);
             existing.hasTopic = existing.hasTopic || !!topicStr || effTotal >= 2;
             existing.isStub = effTotal < 3 && !existing.inProgress;
-            existing.tier = rowTierOf(existing.hasBlockedWorker, existing.pending, existing.unread, existing.isStub, existing.hasActiveWorker, existing.hasCollieBusy, existing.hasWaitingTimer);
+            const stLatestAt = +new Date(st.latest_at || 0) || 0;
+            if (stLatestAt > (existing.latestAt || 0)) existing.latestAt = stLatestAt;
+            existing.isRecentlyActive = !existing.isStub && existing.latestAt > 0 && (now - existing.latestAt) <= TOPIC_RECENT_ACTIVE_MS;
+            existing.tier = rowTierOf(existing.hasBlockedWorker, existing.pending, existing.unread, existing.isStub, existing.hasActiveWorker, existing.hasCollieBusy, existing.hasWaitingTimer, existing.isRecentlyActive);
             if (existing.hasBlockedWorker) {
               const stNames = existing.activeWorkers.filter(isWorkerStuckStatus).map((w) => w.name);
               existing.urgentTargetId = findWorkerMsgInThread(existing.th, stNames, wCtx.workerByName) || existing.pendingTargetId || entryKey(existing.th.latest) || existing.th.rootId;
@@ -395,7 +410,9 @@
           const unread = cursorUnread && isTopicVisuallyUnread(th);
           const isStub = totalCount < 3 && !inProgress;
           if (totalCount < 3 && !inProgress && !unread && !topicStr) continue;
-          const tier = rowTierOf(hasBlockedWorker, pending, unread, isStub, hasActiveWorker, hasCollieBusy, hasWaitingTimer);
+          const latestAt = +new Date(latestEnt.at || 0) || 0;
+          const isRecentlyActive = !isStub && latestAt > 0 && (now - latestAt) <= TOPIC_RECENT_ACTIVE_MS;
+          const tier = rowTierOf(hasBlockedWorker, pending, unread, isStub, hasActiveWorker, hasCollieBusy, hasWaitingTimer, isRecentlyActive);
           const row = {
             th,
             tier,
@@ -412,6 +429,8 @@
             hasCollieBusy,
             hasWaitingTimer,
             waitingTimerNextRun,
+            latestAt,
+            isRecentlyActive,
             inProgress,
           };
           allRows.push(row);
@@ -420,20 +439,28 @@
         }
       }
       _hasAnyTopicCursorUnread = anyCursorUnread;
+      let nextRecentExpireAt = 0;
+      for (let i = 0; i < allRows.length; i++) {
+        const r = allRows[i];
+        if (!r.isRecentlyActive || !(r.latestAt > 0)) continue;
+        const exp = r.latestAt + TOPIC_RECENT_ACTIVE_MS;
+        if (nextRecentExpireAt === 0 || exp < nextRecentExpireAt) nextRecentExpireAt = exp;
+      }
+      _nextTopicRecentExpireAt = nextRecentExpireAt;
       allRows.sort((a, b) => {
         if (a.tier !== b.tier) return a.tier - b.tier;
         if (a.isStub && b.isStub && a.unread !== b.unread) return a.unread ? -1 : 1;
-        const ta = +new Date(a.th.latest?.at || 0) || 0;
-        const tb = +new Date(b.th.latest?.at || 0) || 0;
+        const ta = a.latestAt || (+new Date(a.th.latest?.at || 0) || 0);
+        const tb = b.latestAt || (+new Date(b.th.latest?.at || 0) || 0);
         if (tb !== ta) return tb - ta;
         return String(b.th.latest?.id || "").localeCompare(String(a.th.latest?.id || ""));
       });
-      activeRows = allRows.filter((r) => r.inProgress || (r.unread && !r.isStub));
+      activeRows = allRows.filter((r) => r.inProgress || (r.unread && !r.isStub) || r.isRecentlyActive);
       _thMenuRowsCache = { key: rowsKey, allRows, activeRows };
     }
     const thCntEl = $("#np-threads-cnt");
     if (thCntEl) thCntEl.textContent = activeRows.length > 0 ? String(activeRows.length) : "";
-    const inactiveRows = allRows.filter((r) => !r.inProgress && (!r.unread || r.isStub));
+    const inactiveRows = allRows.filter((r) => !r.inProgress && (!r.unread || r.isStub) && !r.isRecentlyActive);
     const stuckRowsCount = allRows.filter((r) => r.hasBlockedWorker).length;
     const pendingRowsCount = allRows.filter((r) => r.pending).length;
     const unreadRowsCount = allRows.filter((r) => r.unread).length;
@@ -444,7 +471,7 @@
     syncNotebookPendingIndicators();
     const shownActive = activeRows.slice(0, 20);
     const shownInactive = inactiveRows.slice(0, Math.max(0, 30 - shownActive.length));
-    const rowSigOf = ({ th, tier, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, activeWorkers, hasBlockedWorker, hasCollieBusy, hasWaitingTimer, waitingTimerNextRun, inProgress }) => [
+    const rowSigOf = ({ th, tier, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, activeWorkers, hasBlockedWorker, hasCollieBusy, hasWaitingTimer, waitingTimerNextRun, isRecentlyActive, inProgress }) => [
       th.rootId,
       tier,
       isStub ? 1 : 0,
@@ -464,6 +491,7 @@
       hasCollieBusy ? 1 : 0,
       hasWaitingTimer ? 1 : 0,
       waitingTimerNextRun || "",
+      isRecentlyActive ? 1 : 0,
       inProgress ? 1 : 0,
     ];
     // Stable DOM signature: intentionally excludes notesExpanded so CSS 0fr -> 1fr runs without DOM rebuild.
@@ -1813,7 +1841,7 @@
     updateThreadTargetBanner(th, info.byId);
     syncThreadComposerHint();
     syncThreadSendBtn();
-    if (activeThreadRoot === th.rootId && !tdDrawer?.hidden && !document.hidden && isTopicCursorUnread(th)) {
+    if (activeThreadRoot === th.rootId && !tdDrawer?.hidden && !document.hidden && !isWindowUnfocused() && !updateReloadPassiveReadPaused && isUserRecentlyActive() && isTopicCursorUnread(th)) {
       const tdAtBottom = scrollBottom || !tdBodyEl || tdBodyEl.clientHeight <= 0 || (tdBodyEl.scrollHeight - tdBodyEl.scrollTop - tdBodyEl.clientHeight <= AT_BOTTOM_PX + 24);
       if (tdAtBottom) markTopicRead(th, null, { entries: allEntries, threadInfo: info });
     }

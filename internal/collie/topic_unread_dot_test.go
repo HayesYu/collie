@@ -496,8 +496,8 @@ async function runSuite(label, appSrc) {
   // Pending bar stays strictly hidden (ordinary reports never pollute todo bar above input!)
   assert.equal(getEl("#pending-wrap").hidden, true, label + ": plain completion reports must NOT enter pending todo bar");
 
-  // e7 (Topic A) and e8 (Topic B) were pushed off top -> unread dot + calm neutral 未读 cue, floated above settled history!
-  // e9 (Topic C) is visible right at bottom -> suppressed from flickering unread!
+  // e7 (Topic A), e8 (Topic B) pushed off top, and e9 (Topic C) visible at bottom all start visually unread (no 0ms suppression):
+  // e9 clears only after TOPIC_READ_DWELL_MS (1400ms) while staying in the 30m recent-active zone!
   assert.ok(
     rowOf("e1").includes('data-th-unread="1"') &&
     rowOf("e1").includes('class="th-pop-dot is-unread"') &&
@@ -513,13 +513,15 @@ async function runSuite(label, appSrc) {
     label + ": pushed-off middle Topic B lights subtle unread dot + calm neutral 未读 cue: " + rowOf("e3")
   );
   assert.ok(
-    !rowOf("e5").includes('data-th-unread="1"') && !rowOf("e5").includes("th-pop-cue") && rowOf("e5").includes("is-inactive"),
-    label + ": bottom-visible Topic C does not flash unread or cue: " + rowOf("e5")
+    rowOf("e5").includes('data-th-unread="1"') &&
+    rowOf("e5").includes('class="th-pop-dot is-unread"') &&
+    rowOf("e5").includes('<span class="th-pop-cue is-unread" aria-hidden="true">未读</span>'),
+    label + ": bottom-visible Topic C stays visually unread until 1.4s dwell completes (no 0ms suppression): " + rowOf("e5")
   );
   assert.deepEqual(
     rowOrder(),
-    ["e3", "e1", "e5"],
-    label + ": unread topics float above settled history (newest unread first)"
+    ["e5", "e3", "e1"],
+    label + ": before 1.4s dwell all 3 newly replied topics sort newest unread first"
   );
 
   // Collapsed notebook expand button passes through tiny dot (zero numbers/text noise)
@@ -541,6 +543,15 @@ async function runSuite(label, appSrc) {
   assert.equal(afterDwell?.topics?.["t:话题c"]?.id, "e9", label + ": bottom-visible Topic C persists read cursor after dwell");
   assert.equal(afterDwell?.topics?.["t:话题a"], undefined, label + ": off-screen Topic A remains unread in storage");
   assert.equal(afterDwell?.topics?.["t:话题b"], undefined, label + ": off-screen Topic B remains unread in storage");
+  assert.ok(
+    !rowOf("e5").includes('data-th-unread="1"') && !rowOf("e5").includes("th-pop-cue") && rowOf("e5").includes('class="th-pop-dot is-idle"'),
+    label + ": bottom-visible Topic C clears unread dot and cue after 1.4s dwell: " + rowOf("e5")
+  );
+  assert.deepEqual(
+    rowOrder(),
+    ["e3", "e1", "e5"],
+    label + ": unread topics float above settled recent-active Topic C (newest unread first)"
+  );
 
   // ── 4) 4-tier sort: Tier 0 pending > Tier 1 unread > Tier 2 running worker > Tier 3 history ──
   const tierEntries = [
@@ -678,20 +689,21 @@ async function runSuite(label, appSrc) {
   assert.equal(H2.getEl("#open-notes-btn").classList.contains("has-unread"), false);
   assert.equal(H2.getEl("#open-notes-btn").getAttribute("aria-label"), "小本本");
 
-  // ── 8) Rapid staggered burst (< dwell): Topic D pushed off-screen within 400ms lights unread ──
+  // ── 8) Rapid staggered burst (< dwell): Topic D pushed off-screen within 400ms stays unread while bottom Topic F clears after 1.4s dwell ──
   const dEntry = { id: "e14", role: "collie", text: "话题D 刚完工汇报。", at: atSec(200), topic: "话题D" };
   H2.T.setSup({ router: { status: "idle", alive: true }, entries: [...burstEntries, dEntry], workers: [], pending: [] });
   H2.T.renderSuper({ force: true, scrollBottom: true });
-  assert.ok(!H2.rowOf("e14").includes('data-th-unread="1"'), label + ": single reply visible at bottom does not flicker unread");
+  assert.ok(H2.rowOf("e14").includes('data-th-unread="1"'), label + ": newly arrived bottom reply stays unread before 1.4s dwell (no 0ms suppression)");
 
   H2.advanceTime(400); // < 1400ms dwell!
   const e15 = { id: "e15", role: "collie", text: "话题E 紧随其后汇报。", at: atSec(201), topic: "话题E" };
   const e16 = { id: "e16", role: "collie", text: "话题F 把前两条顶走。", at: atSec(202), topic: "话题F" };
   H2.T.setSup({ router: { status: "idle", alive: true }, entries: [...burstEntries, dEntry, e15, e16], workers: [], pending: [] });
   H2.T.renderSuper({ force: true, scrollBottom: true });
-  assert.ok(H2.rowOf("e14").includes('data-th-unread="1"'), label + ": Topic D pushed off within 400ms (< dwell) lights up unread dot");
-  assert.ok(H2.rowOf("e15").includes('data-th-unread="1"'), label + ": Topic E pushed off lights up unread dot");
-  assert.ok(!H2.rowOf("e16").includes('data-th-unread="1"'), label + ": Topic F visible at bottom stays calm");
+  H2.advanceTime(1500);
+  assert.ok(H2.rowOf("e14").includes('data-th-unread="1"'), label + ": Topic D pushed off within 400ms (< dwell) stays unread after dwell window");
+  assert.ok(H2.rowOf("e15").includes('data-th-unread="1"'), label + ": Topic E pushed off stays unread after dwell window");
+  assert.ok(!H2.rowOf("e16").includes('data-th-unread="1"'), label + ": Topic F visible at bottom clears unread after 1.4s dwell");
 
   // ── 9) User replying in an unread topic clears its unread state naturally ──
   const userFollowE14 = { id: "e17", role: "user", text: "收到，话题D 辛苦！", at: atSec(210), re: { entry: "e14" }, topic: "话题D" };

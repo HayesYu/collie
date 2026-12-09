@@ -320,6 +320,7 @@
   }
   function maybeScheduleReadAtBottom(opts = {}) {
     if (anchorWin || isMainChatObscuredForRead(true) || updateReloadPassiveReadPaused || skippedUnreadReturn) return;
+    if (!opts?.fromUserAction && !isUserRecentlyActive()) return;
     if ((!unreadAnchorApplied && computeUnreadInfo().count > 0) || collieInitialAnchor?.mode === "unread") return;
     const latestId = latestPersistedEntryId();
     if (!latestId) return;
@@ -348,7 +349,7 @@
     if (curN <= 0) return;
     const dist = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
     if (dist <= AT_BOTTOM_PX) {
-      maybeScheduleReadAtBottom();
+      maybeScheduleReadAtBottom({ fromUserAction: true });
       return;
     }
     if (collieScrollDir < 0) return;

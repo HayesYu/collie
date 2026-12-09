@@ -989,6 +989,7 @@
       };
       pendingSays.push(mine);
     }
+    noteUserActive();
     const localSendTok = beginSuperLocalSend({ isPick });
     if (scrollBottom) {
       if (anchorWin) exitAnchorWindowToTail();
@@ -1035,7 +1036,7 @@
         if (visTop >= 0) {
           skippedUnreadReturn = null;
           updateSuperJump();
-          maybeScheduleReadAtBottom();
+          maybeScheduleReadAtBottom({ fromUserAction: true });
         }
       }
     }

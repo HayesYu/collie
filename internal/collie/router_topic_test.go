@@ -897,7 +897,7 @@ function runSuite(label, appSrc) {
   ctx.globalThis = ctx;
   vm.createContext(ctx);
 
-  const hook = "\n  globalThis.__topicTest = { setSup: (s) => { sup = normSup(s); }, setState: (st) => { localState = st; state = mergedState(); }, setView: (v) => { view = v; }, resetChat: () => { older = []; pendingSays.length = 0; dismissedLocal.clear(); stickyRenderedQuotes.clear(); superBodyKey = ''; superSig = ''; }, computeReplyThreads, extractThreadWorkers, computeWorkerThreadMap, renderCollieThreadsMenu, renderSuper, openThreadDrawer, syncThreadDrawer, closeThreadDrawer, getActiveThreadRoot: () => activeThreadRoot };\n})();";
+  const hook = "\n  globalThis.__topicTest = { setSup: (s) => { sup = normSup(s); }, setState: (st) => { localState = st; state = mergedState(); }, setView: (v) => { view = v; }, resetChat: () => { older = []; pendingSays.length = 0; dismissedLocal.clear(); stickyRenderedQuotes.clear(); superBodyKey = ''; superSig = ''; _topicReadState = null; _topicReadLoaded = false; localStorage.removeItem('collie.topicRead'); }, computeReplyThreads, extractThreadWorkers, computeWorkerThreadMap, renderCollieThreadsMenu, renderSuper, openThreadDrawer, syncThreadDrawer, closeThreadDrawer, getActiveThreadRoot: () => activeThreadRoot };\n})();";
   const lastIife = appSrc.lastIndexOf("})();");
   assert.ok(lastIife > 0, label + " should end with IIFE");
   const patched = appSrc.slice(0, lastIife) + hook;

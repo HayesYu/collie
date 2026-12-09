@@ -189,9 +189,15 @@ func claimedTranscriptForPane(pane string) string {
 		return ""
 	}
 	claimed.Lock()
-	defer claimed.Unlock()
+	var paths []string
 	for p, owner := range claimed.m {
-		if owner == pane && isFile(p) {
+		if owner == pane {
+			paths = append(paths, p)
+		}
+	}
+	claimed.Unlock()
+	for _, p := range paths {
+		if isFile(p) {
 			return p
 		}
 	}

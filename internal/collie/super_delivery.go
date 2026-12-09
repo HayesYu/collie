@@ -691,6 +691,192 @@ func formatWorkerDeliverPrompt(target, bin string, list []*Trigger) string {
 	return b.String()
 }
 
+const (
+	defaultDeliveryBaselineTimeout      = 750 * time.Millisecond
+	defaultDeliveryPromptTimeout        = 10 * time.Second
+	defaultDeliveryBaselineWarnInterval = 30 * time.Second
+)
+
+func (sp *Super) deliveryBaselineBudget() time.Duration {
+	if sp != nil && sp.deliveryBaselineTimeout > 0 {
+		return sp.deliveryBaselineTimeout
+	}
+	return defaultDeliveryBaselineTimeout
+}
+
+func (sp *Super) deliveryPromptBudget() time.Duration {
+	if sp != nil && sp.deliveryPromptTimeout > 0 {
+		return sp.deliveryPromptTimeout
+	}
+	return defaultDeliveryPromptTimeout
+}
+
+func (sp *Super) deliveryBaselineWarnWindow() time.Duration {
+	if sp != nil && sp.deliveryBaselineWarnInterval > 0 {
+		return sp.deliveryBaselineWarnInterval
+	}
+	return defaultDeliveryBaselineWarnInterval
+}
+
+func (sp *Super) tryStartBaselineRead(key string) bool {
+	if sp == nil {
+		return false
+	}
+	sp.baselineMu.Lock()
+	if sp.baselineInFlight == nil {
+		sp.baselineInFlight = map[string]bool{}
+	}
+	if sp.baselineInFlight[key] {
+		sp.baselineMu.Unlock()
+		return false
+	}
+	sp.baselineInFlight[key] = true
+	sp.baselineMu.Unlock()
+	return true
+}
+
+func (sp *Super) finishBaselineRead(key string) {
+	if sp == nil {
+		return
+	}
+	sp.baselineMu.Lock()
+	delete(sp.baselineInFlight, key)
+	sp.baselineMu.Unlock()
+}
+
+func (sp *Super) warnDeliveryBaselineTimeout(key, target string, budget time.Duration, reason string) bool {
+	if sp == nil {
+		return false
+	}
+	now := sp.now()
+	win := sp.deliveryBaselineWarnWindow()
+	sp.baselineMu.Lock()
+	if sp.baselineWarnAt == nil {
+		sp.baselineWarnAt = map[string]time.Time{}
+	}
+	last := sp.baselineWarnAt[key]
+	emit := last.IsZero() || now.Sub(last) >= win
+	if emit {
+		sp.baselineWarnAt[key] = now
+	}
+	sp.baselineMu.Unlock()
+	if emit {
+		log.Printf("deliver to %s: pre-delivery baseline skipped (%s, budget=%v); degrading to empty baseline", target, reason, budget)
+	}
+	return emit
+}
+
+func (sp *Super) readRouterTranscriptSnapBounded(ctx context.Context, srv *Server, kind, sess, pane, routerDir string) routerTranscriptSnap {
+	if sp == nil || srv == nil {
+		return routerTranscriptSnap{}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return routerTranscriptSnap{}
+	}
+	budget := sp.deliveryBaselineBudget()
+	key := "router:" + firstNonEmpty(pane, sess, routerName)
+	if !sp.tryStartBaselineRead(key) {
+		sp.warnDeliveryBaselineTimeout(key, routerName, budget, "previous baseline read still in flight")
+		return routerTranscriptSnap{}
+	}
+	bctx, bcancel := context.WithTimeout(ctx, budget)
+	defer bcancel()
+	resCh := make(chan routerTranscriptSnap, 1)
+	go func() {
+		finished := false
+		defer func() {
+			if !finished {
+				sp.finishBaselineRead(key)
+			}
+		}()
+		snap := sp.readRouterTranscriptSnap(srv, kind, sess, pane, routerDir)
+		finished = true
+		sp.finishBaselineRead(key)
+		resCh <- snap
+	}()
+	select {
+	case snap := <-resCh:
+		return snap
+	case <-bctx.Done():
+		sp.warnDeliveryBaselineTimeout(key, routerName, budget, bctx.Err().Error())
+		return routerTranscriptSnap{}
+	}
+}
+
+func (sp *Super) captureLocalWorkerBaselineBounded(ctx context.Context, w *Worker) workerTurnBaseline {
+	if sp == nil || w == nil {
+		return workerTurnBaseline{}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return workerTurnBaseline{}
+	}
+	budget := sp.deliveryBaselineBudget()
+	key := "worker:" + firstNonEmpty(w.Name, w.PaneID)
+	if !sp.tryStartBaselineRead(key) {
+		sp.warnDeliveryBaselineTimeout(key, w.Name, budget, "previous baseline read still in flight")
+		return workerTurnBaseline{}
+	}
+	bctx, bcancel := context.WithTimeout(ctx, budget)
+	defer bcancel()
+	resCh := make(chan workerTurnBaseline, 1)
+	go func() {
+		finished := false
+		defer func() {
+			if !finished {
+				sp.finishBaselineRead(key)
+			}
+		}()
+		base := sp.captureLocalWorkerBaseline(bctx, w)
+		finished = true
+		sp.finishBaselineRead(key)
+		resCh <- base
+	}()
+	select {
+	case base := <-resCh:
+		return base
+	case <-bctx.Done():
+		sp.warnDeliveryBaselineTimeout(key, w.Name, budget, bctx.Err().Error())
+		return workerTurnBaseline{}
+	}
+}
+
+// deliveryPromptContext returns a context for herdr.Prompt with an independent
+// guaranteed budget (at least defaultDeliveryPromptTimeout) so slow earlier
+// tick stages or baseline reads never starve prompt delivery. Explicit
+// context.Canceled (such as Hub shutdown) still cancels promptly.
+func (sp *Super) deliveryPromptContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	budget := sp.deliveryPromptBudget()
+	if ctx == nil {
+		return context.WithTimeout(context.Background(), budget)
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return context.WithTimeout(ctx, budget)
+	}
+	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) >= budget {
+		return context.WithTimeout(ctx, budget)
+	}
+	base := context.WithoutCancel(ctx)
+	if ctx.Err() != nil {
+		return context.WithTimeout(base, budget)
+	}
+	pctx, pcancel := context.WithTimeout(base, budget)
+	stop := context.AfterFunc(ctx, func() {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			pcancel()
+		}
+	})
+	return pctx, func() {
+		stop()
+		pcancel()
+	}
+}
+
 // deliver submits pending triggers for one session as a single prompt.
 func (sp *Super) deliver(ctx context.Context, target string, list []*Trigger) {
 	sp.deliverWithLive(ctx, target, list, nil, false)
@@ -814,11 +1000,11 @@ func (sp *Super) deliverWithLive(ctx context.Context, target string, list []*Tri
 
 	preRouterUserCnt := 0
 	if target == routerName {
-		preRouterUserCnt = sp.readRouterTranscriptSnap(sp.s, routerKind, routerSession, routerPane, routerDir).userCount
+		preRouterUserCnt = sp.readRouterTranscriptSnapBounded(ctx, sp.s, routerKind, routerSession, routerPane, routerDir).userCount
 	}
 	var preBase workerTurnBaseline
 	if targetWorker != nil {
-		preBase = sp.captureLocalWorkerBaseline(ctx, targetWorker)
+		preBase = sp.captureLocalWorkerBaselineBounded(ctx, targetWorker)
 		if preBase.lastTurnID == "" && prevBase.lastTurnID != "" {
 			preBase.lastTurnID = prevBase.lastTurnID
 		}
@@ -843,11 +1029,14 @@ func (sp *Super) deliverWithLive(ctx context.Context, target string, list []*Tri
 	bin := sp.binForTarget(target)
 	prompt := formatDeliverPrompt(target, fresh, preamble, words, bin, promptList)
 
-	err := sp.s.herdr.Prompt(ctx, target, prompt)
+	pctx, pcancel := sp.deliveryPromptContext(ctx)
+	defer pcancel()
+
+	err := sp.s.herdr.Prompt(pctx, target, prompt)
 	var he *HerdrError
 	if err != nil && target == routerName && errors.As(err, &he) && isAgentBlockedWorkingErr(he) {
 		if pane, stale := sp.routerStalePane(); stale && pane != "" {
-			if err2 := sp.s.herdr.PromptPaneDirect(ctx, pane, prompt); err2 == nil {
+			if err2 := sp.s.herdr.PromptPaneDirect(pctx, pane, prompt); err2 == nil {
 				log.Printf("deliver to %s: recovered from stale working status on %s via direct dispatch", target, pane)
 				routerPane = pane
 				wasMidTurn = false
@@ -859,7 +1048,7 @@ func (sp *Super) deliverWithLive(ctx context.Context, target string, list []*Tri
 		}
 	} else if err != nil && target != routerName && errors.As(err, &he) && (isAgentBlockedWorkingErr(he) || he.Code == "agent_not_ready") {
 		if pane, stale := sp.workerStalePane(target); stale && pane != "" {
-			if err2 := sp.s.herdr.PromptPaneDirect(ctx, pane, prompt); err2 == nil {
+			if err2 := sp.s.herdr.PromptPaneDirect(pctx, pane, prompt); err2 == nil {
 				log.Printf("deliver to %s: recovered from stale working status on %s via direct dispatch", target, pane)
 				err = nil
 			} else {

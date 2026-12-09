@@ -405,8 +405,8 @@ func (s *Server) locateExternal(e *External, p *proc) {
 		}
 		if b, err := tccPermGuard.readFile(filepath.Join(root, "sessions", strconv.Itoa(p.pid)+".json")); err == nil && json.Unmarshal(b, &reg) == nil && reg.SessionID != "" {
 			e.Session = reg.SessionID
-			if m, _ := tccPermGuard.glob(filepath.Join(root, "projects", "*", reg.SessionID+".jsonl")); len(m) > 0 {
-				e.path, e.format = m[0], "claude"
+			if f := findClaudeSessionByID(root, reg.SessionID, e.Cwd); f != "" {
+				e.path, e.format = f, "claude"
 				return
 			}
 		}
@@ -474,17 +474,17 @@ func (s *Server) locateExternalCodex(sessions []*External) {
 		updated  time.Time
 	}
 	latest := map[string]rollout{}
-	files, _ := tccPermGuard.glob(filepath.Join(s.codexHome(), "sessions", "*", "*", "*", "rollout-*.jsonl"))
-	for _, f := range files {
+	walkCodexRolloutsRecent(s.codexHome(), cutoff, func(f string, _ os.DirEntry) bool {
 		fi, err := tccPermGuard.stat(f)
 		if err != nil || fi.ModTime().Before(cutoff) {
-			continue
+			return true
 		}
 		id, cwd := codexMeta(f)
-		if !fi.ModTime().Before(latest[cwd].updated) {
+		if fi.ModTime().After(latest[cwd].updated) {
 			latest[cwd] = rollout{f, id, fi.ModTime()}
 		}
-	}
+		return true
+	})
 	for _, e := range sessions {
 		if r, ok := latest[e.Cwd]; ok && !r.updated.Before(e.Started.Add(-slack)) {
 			e.path, e.format, e.Session = r.path, "codex", r.id

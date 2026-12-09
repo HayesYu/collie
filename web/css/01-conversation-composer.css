@@ -524,7 +524,7 @@
 .msg-acts button.pin-btn .pin-body { fill: transparent; transition: fill .16s ease; }
 .msg-acts button.pin-btn.on { color: var(--pin); background: var(--st-tint); }
 .msg-acts button.pin-btn.on:hover { color: var(--fg); background: var(--st-tint-strong); }
-.msg-acts button.pin-btn.on .pin-body { fill: currentColor; }
+.msg-acts button.pin-btn.on .pin-body { fill: currentColor; fill-opacity: .18; }
 .msg-acts button.focus-btn.active { color: var(--fg); background: var(--st-tint-strong); }
 .msg-acts svg { width: 15.5px; height: 15.5px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 .msg-acts .t { margin-left: 10px; font-size: 12px; font-variant-numeric: tabular-nums; opacity: .82; }
@@ -1110,7 +1110,7 @@
   font-size: 11.5px; font-weight: 500; line-height: 16px; color: var(--pin); user-select: none;
 }
 .pin-ind svg { width: 13px; height: 13px; stroke-width: 1.6; }
-.pin-ind .pin-body { fill: currentColor; }
+.pin-ind .pin-body { fill: currentColor; fill-opacity: .18; }
 #v-collie .mine > .pin-ind,
 #v-collie .mine > .pin-eyebrow .pin-ind { align-self: flex-end; margin: 0 2px 4px; }
 .src-badge {

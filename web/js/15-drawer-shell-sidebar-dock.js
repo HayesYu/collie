@@ -30,8 +30,8 @@
   let _lastDrawerW = 460;
 
   const SIDE_RAIL_W = 54;
-  const NOTES_WIDE_MIN = 1360;
-  const NOTES_WIDE_MQ = "(min-width: 1360px) and (hover: hover) and (pointer: fine)";
+  const NOTES_WIDE_MIN = 1280;
+  const NOTES_WIDE_MQ = "(min-width: 1280px) and (hover: hover) and (pointer: fine)";
   const expandedSideW = () => Math.max(268, Math.min(300, 108 + innerWidth * 0.16));
   const isOverlaySidebarViewport = () => {
     if (typeof matchMedia === "function" && matchMedia("(min-width: 1px)").matches) {

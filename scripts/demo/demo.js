@@ -93,6 +93,7 @@
     entry("event", "ux-polish 回报：胶囊三短语已改为极淡描边居中样式，明暗与 390/1440 截图全绿。", { tone: "done", ref: "ux-polish", at: ago(0.15) }),
   );
   const pinnedIds = [entries[1].id, entries[4].id, entries[9].id, entries[10].id, entries[11].id, entries[14].id];
+  const pinnedTopics = [];
   const pendingSummary = (t) => String(t || "").replace(/```[\s\S]*?```/g, " ").replace(/\[image:[^\]]+\]/g, " ")
     .replace(/\[([^\]\n]+)\]\([^)\n]+\)/g, "$1").split("\n")
     .map((l) => l.replace(/^\s*(?:[#>*•\-]+|\d+[.)])\s+/, "").replace(/\*\*|__|`/g, "").trim())
@@ -150,7 +151,7 @@
   };
   const sup = () => ({
     router: { alive: true, status: routerStatus, pane_id: "w1:p1", kind: routerRun.kind, context: 23, rotate_at: 70, model: routerRun.model, effort: routerRun.effort, pending: routerPending(), handover: routerHandover },
-    entries, pending: computePending(), pinned: computePinned(), ...(lastReadEntryId ? { last_read_entry_id: lastReadEntryId } : {}), workers, queued: 0, queued_router: 0, paused: !!settings.settings.paused, earlier: true,
+    entries, pending: computePending(), pinned: computePinned(), pinned_topics: [...pinnedTopics], ...(lastReadEntryId ? { last_read_entry_id: lastReadEntryId } : {}), workers, queued: 0, queued_router: 0, paused: !!settings.settings.paused, earlier: true,
     follow: { next: new Date(new Date().setHours(33, 0, 0, 0)).toISOString(), next_text: "复查首页暗色模式的回归测试" }, // a check-again tomorrow 09:00
     timers_count: timers.filter((t) => t.enabled).length,
     integrations_summary: {
@@ -1211,6 +1212,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     ];
     return {
       date: today,
+      pinned_topics: [...pinnedTopics],
       tasks: [
         {
           id: "v1.4-release",
@@ -1586,6 +1588,22 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       else if (!on && idx >= 0) pinnedIds.splice(idx, 1);
       pushAll();
       return json({ ok: true, pinned: on, on });
+    }
+    if (p === "/api/super/topics/pin") {
+      const on = typeof body.pinned === "boolean" ? body.pinned : !!body.on;
+      const topic = String(body.topic || "").trim();
+      if (!topic) return json({ error: "topic is required" }, 400);
+      const norm = topic.toLowerCase();
+      if (on) {
+        const idx = pinnedTopics.findIndex((t) => String(t || "").trim().toLowerCase() === norm);
+        if (idx < 0) pinnedTopics.push(topic);
+      } else {
+        for (let i = pinnedTopics.length - 1; i >= 0; i--) {
+          if (String(pinnedTopics[i] || "").trim().toLowerCase() === norm) pinnedTopics.splice(i, 1);
+        }
+      }
+      pushAll();
+      return json({ ok: true, topic, pinned: on, pinned_topics: [...pinnedTopics] });
     }
     if (p === "/api/super/earlier") { // earlier history pages, anchor window, after pagination, + legacy `until`
       const idN = (id) => parseInt(String(id || "").replace(/^[a-z]+/i, ""), 10) || 0;

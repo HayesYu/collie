@@ -50,12 +50,13 @@ for (const [label, html] of [["web/index.html", htmlSrc], ["docs/demo/index.html
   assert.ok(!html.includes('id="super-pins-btn"'), label + ": top bar removes deprecated #super-pins-btn");
   assert.ok(!html.includes('id="super-pins-pop"'), label + ": removes deprecated #super-pins-pop");
   assert.ok(
-    html.indexOf('id="np-tab-threads"') < html.indexOf('id="np-tab-notes"') &&
-      html.indexOf('id="np-tab-notes"') < html.indexOf('id="np-tab-pins"'),
-    label + ": upper tabs ordered 话题 / 进行中 / 钉住",
+    html.indexOf('id="np-tab-threads"') > 0 &&
+      html.indexOf('id="np-tab-threads"') < html.indexOf('id="np-tab-pins"') &&
+      !html.includes('id="np-tab-notes"'),
+    label + ": upper tabs consolidated to 2 tabs: 话题 / 书签",
   );
   const pinsTab = html.match(/<button[^>]*id="np-tab-pins"[\s\S]*?<\/button>/)?.[0] || "";
-  assert.ok(pinsTab.includes('id="np-pins-cnt"') && !pinsTab.includes("np-tab-dot"), label + ": 钉住 tab shows grey count only, never an attention dot");
+  assert.ok(pinsTab.includes('id="np-pins-cnt"') && !pinsTab.includes("np-tab-dot") && pinsTab.includes("书签"), label + ": 书签 tab shows grey count only, never an attention dot");
   assert.ok(html.includes('id="np-panel-pins"') && html.includes('id="np-pins-list"'), label + ": pins panel and list exist");
   assert.ok(!html.includes('id="np-pins-manage"') && !html.includes('id="np-pin-filter"') && !html.includes('id="np-pin-q"'), label + ": retired manage button and pin search box removed");
   assert.ok(html.includes('id="np-exp-btn"') && html.includes('id="np-ref"') && !html.includes('id="np-summary-strip"'), label + ": expand toggle & lower reference zone exist without bottom summary strip");
@@ -278,14 +279,14 @@ async function runSuite(label, appSrc) {
   });
   T.syncNotebookVisibility({ immediate: true });
 
-  // C) Compact Pins shows 5 strict single-line rows (title + faint time + unpin button, zero sender/2-line meta) + "+1" pill
-  assert.equal(getEl("#np-pins-cnt").textContent, "6", label + ": pins tab count reads 6");
-  assert.equal(getEl("#np-pins-more").hidden, false, label + ": +1 pill visible when 6 pins > compact 5");
-  assert.equal(getEl("#np-pins-more").textContent, "+1");
+  // C) Compact Bookmarks shows 3 strict single-line rows (bookmark icon + title + faint time + remove button, zero sender/2-line meta) + "+3" pill
+  assert.equal(getEl("#np-pins-cnt").textContent, "6", label + ": bookmarks tab count reads 6");
+  assert.equal(getEl("#np-pins-more").hidden, false, label + ": +3 pill visible when 6 bookmarks > compact 3");
+  assert.equal(getEl("#np-pins-more").textContent, "+3");
   const compactPinsHtml = getEl("#np-pins-list").innerHTML;
   const compactPinRows = compactPinsHtml.match(/class="np-pin-row/g) || [];
-  assert.equal(compactPinRows.length, 5, label + ": compact pins renders top 5 rows");
-  assert.ok(compactPinsHtml.includes('class="np-pin-txt"') && compactPinsHtml.includes('class="np-pin-time"') && compactPinsHtml.includes('class="np-pin-unpin"'), label + ": compact pin rows have title, faint time, and unpin button");
+  assert.equal(compactPinRows.length, 3, label + ": compact bookmarks renders top 3 rows");
+  assert.ok(compactPinsHtml.includes('class="np-bm-ico"') && compactPinsHtml.includes('class="np-pin-txt"') && compactPinsHtml.includes('class="np-pin-time"') && compactPinsHtml.includes('class="np-pin-unpin"'), label + ": compact bookmark rows have bookmark icon, title, faint time, and remove button");
   assert.ok(!compactPinsHtml.includes("np-pin-meta") && !compactPinsHtml.includes(">Collie<") && !compactPinsHtml.includes("↳"), label + ": compact pin rows have zero 2nd-line meta or redundant sender prefix");
   assert.ok(compactPinsHtml.includes(">09:45<") && compactPinsHtml.includes(">昨天<"), label + ": compact pin rows show crisp single-line time");
 

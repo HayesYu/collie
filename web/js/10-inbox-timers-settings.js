@@ -783,7 +783,7 @@
       t.owner ? (t.owner === "you" ? tx("timer.ownerYou", "你设的") : tx("timer.ownerOther", "{owner} 设的", { owner: t.owner })) : "",
     ].filter(Boolean);
     const runsHTML = renderTimerRunsHTML(t.runs, "timer:" + t.id);
-    return `<li class="tm-row${t.enabled ? "" : " is-ended"}">
+    return `<li class="tm-row${t.enabled ? "" : " is-ended"}" data-timer-id="${esc(t.id)}">
       <div class="tm-row-head">
         <span class="sdot ${t.enabled ? "connected" : "disabled"}" aria-hidden="true"></span>
         <b class="tm-spec" title="${esc(t.spec)}">${esc(describeSpec(t.spec))}</b>

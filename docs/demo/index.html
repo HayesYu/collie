@@ -306,7 +306,7 @@
           <button type="button" class="np-handle" id="np-handle" data-i18n-aria="notes.handleAria" data-i18n-title="notes.handleTitle" aria-label="下滑或轻点收起小本本" title="收起小本本">
             <span class="np-handle-pill" aria-hidden="true"></span>
           </button>
-          <header class="np-head" id="np-head" data-i18n-title="notes.headTitle" title="点击空白处切换紧凑或展开">
+          <header class="np-head" id="np-head">
             <div class="np-title-row">
               <h2 class="np-title" data-i18n="notes.title" id="np-title">小本本</h2>
               <span class="np-sub" id="np-date"></span>
@@ -323,24 +323,18 @@
           <div class="np-body" id="np-body">
             <section class="np-sec np-sec-primary" id="np-sec-tasks" aria-labelledby="np-tab-threads">
               <div class="np-sec-head">
-                <div class="np-slash-tabs" id="np-tabs" role="tablist" data-i18n-aria="notes.tabsAria" aria-label="话题、进行中与钉住">
+                <div class="np-slash-tabs" id="np-tabs" role="tablist" data-i18n-aria="notes.tabsAria" aria-label="话题与书签">
                   <button type="button" class="np-slash-tab on" id="np-tab-threads" role="tab" aria-selected="true" tabindex="0" data-np-tab="threads"><span data-i18n="notes.tabThreads">话题</span><span class="np-tab-dot" id="collie-threads-dot" aria-hidden="true" hidden></span><span class="np-tab-cnt" id="np-threads-cnt" aria-hidden="true"></span></button>
                   <span class="np-slash-sep" aria-hidden="true">/</span>
-                  <button type="button" class="np-slash-tab" id="np-tab-notes" role="tab" aria-selected="false" tabindex="-1" data-np-tab="notes"><span data-i18n="notes.tabActive">进行中</span><span class="np-tab-cnt" id="np-tasks-cnt" aria-hidden="true"></span></button>
-                  <span class="np-slash-sep" aria-hidden="true">/</span>
-                  <button type="button" class="np-slash-tab" id="np-tab-pins" role="tab" aria-selected="false" tabindex="-1" data-np-tab="pins"><span data-i18n="notes.tabPins">钉住</span><span class="np-tab-cnt" id="np-pins-cnt" aria-hidden="true"></span></button>
+                  <button type="button" class="np-slash-tab" id="np-tab-pins" role="tab" aria-selected="false" tabindex="-1" data-np-tab="pins"><svg class="np-tab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h9l3 3v13l-6-4-6 4V4z"/><path d="M15 4v3h3"/></svg><span data-i18n="notes.tabPins">书签</span><span class="np-tab-cnt" id="np-pins-cnt" aria-hidden="true"></span></button>
                 </div>
                 <div class="np-sec-acts">
-                  <button type="button" class="np-more-pill" id="np-tasks-more" data-np-expand hidden></button>
                   <button type="button" class="np-more-pill" id="np-threads-more" data-np-expand hidden></button>
                   <button type="button" class="np-more-pill" id="np-pins-more" data-np-expand hidden></button>
                 </div>
               </div>
               <div class="np-sec-panel" id="np-panel-threads" role="tabpanel" aria-labelledby="np-tab-threads">
                 <div class="np-th-list th-pop-list" id="collie-threads-list" role="list"></div>
-              </div>
-              <div class="np-sec-panel" id="np-panel-tasks" role="tabpanel" aria-labelledby="np-tab-notes" hidden>
-                <ul class="np-list" id="np-tasks-list" role="list"></ul>
               </div>
               <div class="np-sec-panel" id="np-panel-pins" role="tabpanel" aria-labelledby="np-tab-pins" hidden>
                 <div class="np-pins-list" id="np-pins-list" role="list"></div>

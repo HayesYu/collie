@@ -95,8 +95,8 @@ for (const [name, src] of [
   );
   assert.match(
     src,
-    /\.notepane\.is-expanded \.np-more-pill\s*\{\s*opacity:\s*0;\s*transform:\s*scale\(\.86\);\s*pointer-events:\s*none;\s*\}/,
-    name + " .np-more-pill must fade out via compositor-only opacity/transform without shifting row Y",
+    /\.notepane\.is-expanded \.np-more-pill\s*\{\s*opacity:\s*0;\s*pointer-events:\s*none;\s*\}/,
+    name + " .np-more-pill must fade out via pure opacity without shifting row Y",
   );
 }
 

@@ -239,8 +239,8 @@ assert.ok(cssSrc.includes(".day-sep::before") && cssSrc.includes(".day-sep > spa
 // Item 3: dual-state launch tabs & hidden uninstalled agent cards
 assert.ok(htmlSrc.includes('id="launch-mode-seg"') && htmlSrc.includes('id="launch-tab-agent"') && htmlSrc.includes('id="launch-tab-shell"'), "HTML includes Agent/Terminal 2-segment toggle");
 assert.ok(cssSrc.includes(".kind-card[hidden] { display: none !important; }"), "CSS hides uninstalled agent cards cleanly");
-// Item 4: default 话题 tab first & selected in HTML
-assert.ok(htmlSrc.indexOf('id="np-tab-threads"') < htmlSrc.indexOf('id="np-tab-notes"'), "话题 tab appears first in #np-tabs");
+// Item 4: default 话题 tab first & selected in HTML (2 slash tabs: 话题 / 书签)
+assert.ok(htmlSrc.indexOf('id="np-tab-threads"') < htmlSrc.indexOf('id="np-tab-pins"'), "话题 tab appears first in #np-tabs");
 assert.ok(htmlSrc.includes('id="np-tab-threads" role="tab" aria-selected="true"'), "话题 tab is aria-selected=true by default");
 
 // ─── Minimal DOM + Template Mock for Runtime Behavior Verification ───

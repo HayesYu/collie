@@ -136,8 +136,8 @@
   --col: clamp(780px, calc(480px + 20.8333vw), 880px); /* continuous conversation column width */
   --head-h: 60px;
   --strip-h: 38px;
-  --notes-w: 248px;
-  --notes-gap: 32px;
+  --notes-w: 256px;
+  --notes-gap: 24px;
   /* Overlay z-index ladder (local z<=8 stays inline; .wd-dock-wrap stays z=14) */
   --z-jump: 10;
   --z-ack-pop: 12;
@@ -1410,7 +1410,7 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
   .app > .main { height: 100%; }
   .app > .main, .side-drawer { padding-top: var(--kb-top, 0px); padding-bottom: var(--kb-inset, 0px); }
 }
-@media (min-width: 761px) and (max-width: 1359px), (min-width: 761px) and (hover: none), (min-width: 761px) and (pointer: coarse) {
+@media (min-width: 761px) and (max-width: 1279px), (min-width: 761px) and (hover: none), (min-width: 761px) and (pointer: coarse) {
   .notepane { padding-top: var(--kb-top, 0px); padding-bottom: var(--kb-inset, 0px); }
 }
 @media (max-width: 760px) {

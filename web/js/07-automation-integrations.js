@@ -13,6 +13,23 @@
     return ["memory", "timers", "inbox", "integrations", "settings"].includes(t) ? t : "memory";
   }
   let autoTab = normalizeAutoTab(store.get("autoTab", "memory"));
+  var pendingFocusTimerId = "";
+  function focusPendingTimerRow(body) {
+    const id = String(pendingFocusTimerId || "").trim();
+    if (!id || !body) return false;
+    const escId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(id) : id.replace(/["\\]/g, "\\$&");
+    const row = body.querySelector?.(`.tm-row[data-timer-id="${escId}"]`)
+      || body.querySelector?.(`[data-del-timer="${escId}"]`)?.closest?.(".tm-row");
+    if (!row) return false;
+    pendingFocusTimerId = "";
+    const reduced = typeof prefersReducedMotion === "function" && prefersReducedMotion();
+    row.scrollIntoView?.({ behavior: reduced ? "auto" : "smooth", block: "center" });
+    row.classList?.remove("is-timer-focus");
+    void row.offsetWidth;
+    row.classList?.add("is-timer-focus");
+    setTimeout(() => row.classList?.remove("is-timer-focus"), 1550);
+    return true;
+  }
   let inboxThread = "";
   let inboxRoutesOpen = false;
   const inboxExpanded = new Set();
@@ -434,6 +451,7 @@
       applyAutoBodyMode(body, autoTab);
       restoreAutoScroll(body, restore);
       if (autoTab === "inbox") setupInboxInfiniteScroll(body);
+      if (autoTab === "timers") focusPendingTimerRow(body);
       if (typeof requestAnimationFrame === "function") {
         autoOpenRAF = requestAnimationFrame(() => {
           autoOpenRAF = 0;
@@ -443,6 +461,7 @@
         loadAuto(null);
       }
     } else if (renderAutoTabFromCache(body, autoTab, restore)) {
+      if (autoTab === "timers") focusPendingTimerRow(body);
       if (typeof requestAnimationFrame === "function") {
         autoOpenRAF = requestAnimationFrame(() => {
           autoOpenRAF = 0;
@@ -1087,6 +1106,7 @@
         const sig = computeTimersSig(cacheObj);
         if (sig === body._timersSig && body._renderedTab === "timers" && body._tabRendered) {
           restoreAutoScroll(body, restore);
+          focusPendingTimerRow(body);
           return;
         }
         const sameTimers = body._renderedTab === "timers" && !!body._tabRendered;
@@ -1111,6 +1131,7 @@
           if (endedOpen) { const d = body.querySelector("details[data-ended-timers]"); if (d) d.open = true; }
         }, sameTimers, ".tm-row-meta");
         applyAfter(keepTop);
+        focusPendingTimerRow(body);
       } else if (targetTab === "integrations") {
         fetchAutoPlugins();
         const [r, pr] = intWarmPromise

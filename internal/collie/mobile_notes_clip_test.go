@@ -73,8 +73,8 @@ for (const [name, src] of [
     name + " .np-item and .np-file must cap max-width and allow min-width: 0",
   );
 
-  // 3) Tablet & mobile (<= 1359px) notes sheet: harmonious typography + graceful 2-line clamp + top-aligned dots
-  const sheetIdx = src.indexOf("/* Narrow desktop & tablet (< 1360px):");
+  // 3) Tablet & mobile (<= 1279px) notes sheet: harmonious typography + graceful 2-line clamp + top-aligned dots
+  const sheetIdx = src.indexOf("/* Narrow desktop & tablet (< 1280px):");
   assert.ok(sheetIdx > 0, name + " narrow/tablet notes media block must exist");
   const sheetCss = src.slice(sheetIdx, src.indexOf("/* Mobile (<= 760px): unified rounded bottom sheet", sheetIdx));
   assert.match(

@@ -410,7 +410,7 @@ assert.ok(cssSrc.includes("--head-h: 60px"), "CSS must unify --head-h to 60px fo
 assert.ok(!cssSrc.includes(".collie-top::after") && cssSrc.includes("container-type: inline-size"), "seamless top bar must omit bottom hairline/veil and use container query");
 assert.ok(cssSrc.includes("@container collie-top"), "CSS must adapt #crew capsules via @container collie-top");
 assert.ok(cssSrc.includes(".dispatch-pill.is-override"), "CSS must keep default dispatch pill borderless ghost and add capsule only on .is-override");
-assert.ok(cssSrc.includes(".notepane") && cssSrc.includes("@media (min-width: 1360px)"), "CSS must implement floating white-paper notebook with 1360px wide breakpoint");
+assert.ok(cssSrc.includes(".notepane") && cssSrc.includes("@media (min-width: 1280px)"), "CSS must implement floating white-paper notebook with 1280px wide breakpoint");
 assert.ok(cssSrc.includes(".reply-receipt") && cssSrc.includes("::details-content"), "CSS must style collapsible decision receipt with ::details-content");
 assert.ok(cssSrc.includes(".csv-table") && cssSrc.includes("border-collapse: separate"), "CSS must render sticky CSV table with border-collapse: separate");
 assert.ok(cssSrc.includes(".fv-html-sandbox"), "CSS must style HTML preview sandbox iframe");
@@ -603,15 +603,14 @@ T.setNotebookData({
 });
 ctx.innerWidth = 1440;
 T.syncNotebookVisibility();
-assert.equal(getEl("#notes-pane").classList.contains("is-hidden"), false, "notebook must default open at >= 1360px");
+assert.equal(getEl("#notes-pane").classList.contains("is-hidden"), false, "notebook must default open at >= 1280px");
 assert.equal(getEl("#notes-pane").classList.contains("is-expanded"), false, "notebook must start in compact mode on wide desktop");
 assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "threads", "notebook defaults to 话题 tab");
-getEl("#np-tab-notes").dispatch("click");
-assert.equal(getEl("#np-tasks-more").hidden, false);
-assert.equal(getEl("#np-tasks-more").textContent, "+1");
+assert.equal(getEl("#np-threads-more").hidden, false);
+assert.equal(getEl("#np-threads-more").textContent, "+1");
 assert.equal(getEl("#np-files-more").textContent, "+1");
 assert.equal(getEl("#np-timers-more").textContent, "+1");
-assert.ok(getEl("#np-tasks-list").innerHTML.includes("np-fold-more") && getEl("#np-tasks-list").innerHTML.includes("任务 4"), "overflow tasks live inside stable .np-fold-more wrapper");
+assert.ok(getEl("#collie-threads-list").innerHTML.includes("np-fold-more") && getEl("#collie-threads-list").innerHTML.includes("任务 4"), "overflow fused tasks live inside stable .np-fold-more wrapper");
 assert.ok(getEl("#np-files-list").innerHTML.includes("np-fold-more") && getEl("#np-files-list").innerHTML.includes("笔记 C"), "overflow artifacts live inside stable .np-fold-more wrapper");
 assert.ok(getEl("#np-timers-list").innerHTML.includes("np-fold-more") && getEl("#np-timers-list").innerHTML.includes("定时 2"), "overflow timers live inside stable .np-fold-more wrapper");
 T.setNotesExpanded(true);
@@ -619,10 +618,13 @@ assert.equal(getEl("#notes-pane").classList.contains("is-expanded"), true, "setN
 T.setNotesExpanded(false);
 assert.equal(getEl("#notes-pane").classList.contains("is-expanded"), false);
 
-// Auto-yield at 1280px (< 1360px)
+// Floating notebook stays open at 1280px and auto-yields at < 1280px
 ctx.innerWidth = 1280;
 T.syncNotebookVisibility();
-assert.equal(getEl("#notes-pane").classList.contains("is-hidden"), true, "notebook must auto-yield at < 1360px");
+assert.equal(getEl("#notes-pane").classList.contains("is-hidden"), false, "notebook stays open at 1280px");
+ctx.innerWidth = 1200;
+T.syncNotebookVisibility();
+assert.equal(getEl("#notes-pane").classList.contains("is-hidden"), true, "notebook must auto-yield at < 1280px");
 
 // Auto-yield when file drawer opens at 1440px, restore on close
 ctx.innerWidth = 1440;

@@ -104,10 +104,10 @@ assert.ok(htmlSrc.includes('id="np-title">小本本</h2>') && htmlSrc.includes('
 assert.ok(!htmlSrc.includes("展开详情"), "notebook card must never render a bottom 展开详情 text bar");
 
 // 3) Fixed width (no horizontal width jump), centered in right empty channel, 0px chat shift, isolated 0fr->1fr disclosure
-assert.ok(cssSrc.includes("--notes-w: 248px"), "notebook must use fixed 248px width");
+assert.ok(cssSrc.includes("--notes-w: 256px"), "notebook must use fixed 256px width");
 assert.ok(!cssSrc.includes("--notes-w-exp"), "notebook must not change width via --notes-w-exp");
 assert.ok(!cssSrc.includes("#v-collie.has-notes.notes-expanded"), "notebook must never alter main chat column padding/reserve via expand state");
-assert.ok(cssSrc.includes("max-height: min(62vh, 520px)"), "notebook must cap height cleanly to min(62vh, 520px)");
+assert.ok(cssSrc.includes("max-height: min(calc(100% - var(--collie-top-h, var(--head-h, 60px)) - 16px), 560px)"), "notebook must cap compact height cleanly for 1280x720 first screen");
 assert.ok(cssSrc.includes("(var(--np-ref-right-space) - var(--notes-w)) * 0.45") && cssSrc.includes("right: var(--notes-right"), "notebook must center optically in the right empty channel anchored to viewport right");
 assert.ok(cssSrc.includes(".np-fold") && cssSrc.includes("grid-template-rows: 0fr") && cssSrc.includes("grid-template-rows: 1fr"), "notebook expand/collapse must use isolated CSS Grid 0fr -> 1fr disclosure");
 assert.ok(!cssSrc.includes(".np-expand-btn"), "redundant .np-expand-btn CSS must be removed");
@@ -234,15 +234,20 @@ T.syncNotebookVisibility();
 assert.equal(getEl("#notes-pane").classList.contains("is-hidden"), false);
 assert.equal(T.getNotesExpanded(), false);
 
-// Clicking blank space toggles compact <-> expanded smoothly WITHOUT rebuilding DOM
-const beforeHtml = getEl("#np-tasks-list").innerHTML;
+// Clicking blank space NEVER accidentally toggles expand; explicit #np-exp-btn toggles smoothly WITHOUT rebuilding DOM
+const beforeHtml = getEl("#collie-threads-list").innerHTML;
 const blankTarget = makeEl("blank");
 getEl("#notes-pane").dispatch("click", { target: blankTarget });
-assert.equal(T.getNotesExpanded(), true, "clicking blank space must expand notebook");
+assert.equal(T.getNotesExpanded(), false, "clicking blank space must NOT expand notebook");
+assert.equal(getEl("#notes-pane").classList.contains("is-expanded"), false);
+getEl("#np-exp-btn").dispatch("click");
+assert.equal(T.getNotesExpanded(), true, "clicking #np-exp-btn must expand notebook");
 assert.equal(getEl("#notes-pane").classList.contains("is-expanded"), true);
-assert.equal(getEl("#np-tasks-list").innerHTML, beforeHtml, "toggling expand must NOT rebuild list DOM");
+assert.equal(getEl("#collie-threads-list").innerHTML, beforeHtml, "toggling expand must NOT rebuild list DOM");
 getEl("#notes-pane").dispatch("click", { target: blankTarget });
-assert.equal(T.getNotesExpanded(), false, "clicking blank space again must collapse notebook");
+assert.equal(T.getNotesExpanded(), true, "clicking blank space while expanded must NOT collapse notebook");
+getEl("#np-exp-btn").dispatch("click");
+assert.equal(T.getNotesExpanded(), false, "clicking #np-exp-btn again must collapse notebook");
 assert.equal(getEl("#notes-pane").classList.contains("is-expanded"), false);
 
 // Clicking +N pill expands explicitly; clicking artifact button does NOT toggle expand

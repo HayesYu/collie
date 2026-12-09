@@ -1,6 +1,6 @@
   // ───────────────────────────── Collie conversation search
   let searchTimer = 0, searchAbort = null, searchSeq = 0;
-  let superSearchOpen = false, collieMenuOpen = false, closeSuperSearchFn = null;
+  let superSearchOpen = false, collieMenuOpen = false, closeSuperSearchFn = null, openSuperSearchWithQueryFn = null;
   const hasTopRightOverlay = () => !!(superSearchOpen || collieMenuOpen);
   function closeCollieMenus() {
     collieMenuOpen = false;
@@ -317,6 +317,35 @@
       Promise.allSettled(anims.map((a) => a.finished)).then(finishClose);
     };
     closeSuperSearchFn = closeSuperSearch;
+    openSuperSearchWithQueryFn = (rawQ, preloaded = null) => {
+      const q = String(rawQ || "").trim();
+      if (!wrap || !input || !btn) return false;
+      input.value = q;
+      if (clearBtn) clearBtn.hidden = !q.length;
+      if (q && preloaded && Array.isArray(preloaded.results)) {
+        const wasHidden = !superSearchOpen || wrap.hidden || wrap.hasAttribute?.("data-closing");
+        cancelPendingSearchClose();
+        closeCollieThreadsPop({ sync: false });
+        closeCollieMenus();
+        clearDrawerReturnStack({ syncHistory: false });
+        superSearchOpen = true;
+        if (typeof flushParkedSuperRows === "function") flushParkedSuperRows();
+        wrap.hidden = false;
+        btn.classList.add("on");
+        btn.setAttribute("aria-expanded", "true");
+        syncNotebookVisibility();
+        input.focus({ preventScroll: true });
+        if (wasHidden) searchTasksExpanded = false;
+        clearTimeout(searchTimer);
+        searchAbort?.abort();
+        searchSeq++;
+        renderSearchResults(q, preloaded.results, preloaded.total || preloaded.results.length, !!preloaded.has_more);
+        ensureHistoryLoaded();
+        return true;
+      }
+      openSuperSearch(false);
+      return true;
+    };
     const selectSearchTask = (task) => {
       if (!task?.action) return;
       closeSuperSearch(false);

@@ -22,8 +22,9 @@ import (
 //     dog-eared bookmark SVG distinct from topic thumbtack + 3-row compact cap.
 //  5. Constant 256px width vertical-only expand, 1280px/1440px zero-overlap
 //     right safety padding, clickable timer rows routing to #/auto timers tab
-//     with row highlight, zero wide-desktop blank-area click toggle, pure-opacity
-//     micro-motions, and zero colored emoji in notebook UI sources.
+//     with row highlight, wide-desktop blank-area/header click toggle without
+//     intercepting interactive children, pure-opacity micro-motions, and zero
+//     colored emoji in notebook UI sources.
 func TestWebNotebookV31UIRefactorContracts(t *testing.T) {
 	t.Parallel()
 	requireNode(t)
@@ -63,7 +64,7 @@ for (const [label, html] of [["web/index.html", htmlSrc], ["docs/demo/index.html
   assert.ok(html.includes('id="np-panel-pins" role="tabpanel" aria-labelledby="np-tab-pins" hidden'), label + ": inactive bookmarks panel carries initial HTML hidden");
   assert.ok(html.includes('M6 4h9l3 3v13l-6-4-6 4V4z'), label + ": 书签 tab includes monochrome dog-eared bookmark SVG");
   const headM = html.match(/<header class="np-head"[^>]*>/);
-  assert.ok(headM && !headM[0].includes("notes.headTitle"), label + ": #np-head drops legacy blank-area toggle tooltip");
+  assert.ok(headM && headM[0].includes('data-i18n-title="notes.headTitle"'), label + ": #np-head exposes blank-area toggle tooltip");
 }
 
 for (const [label, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCssSrc]]) {
@@ -73,7 +74,8 @@ for (const [label, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoC
   assert.ok(css.includes("--notes-safe-right: calc(var(--notes-w) + var(--notes-right) + 20px);"), label + ": defines 1280px/1440px right safety reserve");
   assert.ok(css.includes("calc(var(--notes-safe-right) - var(--notes-shift-abs))"), label + ": reserves safe right padding on #super-thread/#super-working/#super-composer");
   const npRule = (css.match(/^\.notepane\s*\{[^}]*\}/m) || [""])[0];
-  assert.ok(npRule.includes("width: var(--notes-w);") && !npRule.includes("cursor: pointer"), label + ": desktop .notepane is fixed 256px without blank-area pointer cursor");
+  assert.ok(npRule.includes("width: var(--notes-w);"), label + ": desktop .notepane is fixed 256px");
+  assert.ok(css.includes("@media (min-width: 1280px) and (hover: hover) and (pointer: fine) {\n  .notepane { cursor: pointer; }"), label + ": wide desktop .notepane enables pointer cursor for blank-area toggle");
   const npExpRule = (css.match(/^\.notepane\.is-expanded\s*\{[^}]*\}/m) || [""])[0];
   assert.ok(npExpRule.includes("width: var(--notes-w);"), label + ": expanded .notepane keeps exact var(--notes-w) width (0px horizontal change)");
   assert.ok(css.includes(".np-timer-btn {") && css.includes(".tm-row.is-timer-focus"), label + ": clickable timer button and timer-focus pulse styled");
@@ -441,14 +443,12 @@ async function runSuite(label, src) {
   ctx.window.CollieI18n.setLang("zh");
   assert.equal(ctx.window.CollieI18n.t("notes.tabPins"), "书签", label + ": ZH tab label is 书签");
 
-  // F) Wide-desktop blank-area click NEVER expands or collapses #notes-pane
+  // F) Wide-desktop blank-area / header click toggles compact <-> expanded without intercepting interactive controls
   assert.equal(T.getNotesExpanded(), false);
   getEl("#notes-pane").dispatch("click", { target: makeEl("blank-area") });
-  assert.equal(T.getNotesExpanded(), false, label + ": blank-area click in compact mode must NOT expand");
-  T.setNotesExpanded(true);
-  getEl("#notes-pane").dispatch("click", { target: makeEl("blank-area") });
-  assert.equal(T.getNotesExpanded(), true, label + ": blank-area click in expanded mode must NOT collapse");
-  T.setNotesExpanded(false);
+  assert.equal(T.getNotesExpanded(), true, label + ": blank-area click in compact mode expands #notes-pane");
+  getEl("#notes-pane").dispatch("click", { target: getEl("#np-head") });
+  assert.equal(T.getNotesExpanded(), false, label + ": header blank-area click in expanded mode collapses #notes-pane");
 
   // G) Clickable timer row in lower reference zone navigates to #/auto timers tab and highlights row
   T.renderNotebook();

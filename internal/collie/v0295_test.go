@@ -512,11 +512,9 @@ assert.equal(getEl("#notes-pane").classList.contains("is-hidden"), false);
 assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "threads");
 assert.equal(T.getNotesExpanded(), false);
 
-// Blank click never expands; explicit #np-exp-btn expands, Escape collapses
+// Expand via blank click, collapse via Escape
 getEl("#notes-pane").dispatch("click", { target: makeEl("blank") });
-assert.equal(T.getNotesExpanded(), false, "blank click must not expand floating notebook");
-getEl("#np-exp-btn").dispatch("click");
-assert.equal(T.getNotesExpanded(), true);
+assert.equal(T.getNotesExpanded(), true, "blank click expands floating notebook");
 assert.equal(getEl("#notes-pane").classList.contains("is-expanded"), true);
 doc.dispatch("keydown", { key: "Escape" });
 assert.equal(T.getNotesExpanded(), false, "Escape collapses expanded floating notebook back to compact");

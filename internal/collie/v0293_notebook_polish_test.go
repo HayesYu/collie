@@ -234,18 +234,19 @@ T.syncNotebookVisibility();
 assert.equal(getEl("#notes-pane").classList.contains("is-hidden"), false);
 assert.equal(T.getNotesExpanded(), false);
 
-// Clicking blank space NEVER accidentally toggles expand; explicit #np-exp-btn toggles smoothly WITHOUT rebuilding DOM
+// Clicking blank space smoothly toggles compact <-> expanded WITHOUT rebuilding DOM; explicit #np-exp-btn also toggles cleanly
 const beforeHtml = getEl("#collie-threads-list").innerHTML;
 const blankTarget = makeEl("blank");
 getEl("#notes-pane").dispatch("click", { target: blankTarget });
-assert.equal(T.getNotesExpanded(), false, "clicking blank space must NOT expand notebook");
+assert.equal(T.getNotesExpanded(), true, "clicking blank space in compact mode must expand notebook");
+assert.equal(getEl("#notes-pane").classList.contains("is-expanded"), true);
+assert.equal(getEl("#collie-threads-list").innerHTML, beforeHtml, "toggling expand must NOT rebuild list DOM");
+getEl("#notes-pane").dispatch("click", { target: blankTarget });
+assert.equal(T.getNotesExpanded(), false, "clicking blank space while expanded must collapse notebook");
 assert.equal(getEl("#notes-pane").classList.contains("is-expanded"), false);
 getEl("#np-exp-btn").dispatch("click");
 assert.equal(T.getNotesExpanded(), true, "clicking #np-exp-btn must expand notebook");
 assert.equal(getEl("#notes-pane").classList.contains("is-expanded"), true);
-assert.equal(getEl("#collie-threads-list").innerHTML, beforeHtml, "toggling expand must NOT rebuild list DOM");
-getEl("#notes-pane").dispatch("click", { target: blankTarget });
-assert.equal(T.getNotesExpanded(), true, "clicking blank space while expanded must NOT collapse notebook");
 getEl("#np-exp-btn").dispatch("click");
 assert.equal(T.getNotesExpanded(), false, "clicking #np-exp-btn again must collapse notebook");
 assert.equal(getEl("#notes-pane").classList.contains("is-expanded"), false);

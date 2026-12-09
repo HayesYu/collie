@@ -16125,7 +16125,7 @@
 
   // ───────────────────────────── Collie conversation search
   let searchTimer = 0, searchAbort = null, searchSeq = 0;
-  let superSearchOpen = false, collieMenuOpen = false, closeSuperSearchFn = null;
+  let superSearchOpen = false, collieMenuOpen = false, closeSuperSearchFn = null, openSuperSearchWithQueryFn = null;
   const hasTopRightOverlay = () => !!(superSearchOpen || collieMenuOpen);
   function closeCollieMenus() {
     collieMenuOpen = false;
@@ -16442,6 +16442,35 @@
       Promise.allSettled(anims.map((a) => a.finished)).then(finishClose);
     };
     closeSuperSearchFn = closeSuperSearch;
+    openSuperSearchWithQueryFn = (rawQ, preloaded = null) => {
+      const q = String(rawQ || "").trim();
+      if (!wrap || !input || !btn) return false;
+      input.value = q;
+      if (clearBtn) clearBtn.hidden = !q.length;
+      if (q && preloaded && Array.isArray(preloaded.results)) {
+        const wasHidden = !superSearchOpen || wrap.hidden || wrap.hasAttribute?.("data-closing");
+        cancelPendingSearchClose();
+        closeCollieThreadsPop({ sync: false });
+        closeCollieMenus();
+        clearDrawerReturnStack({ syncHistory: false });
+        superSearchOpen = true;
+        if (typeof flushParkedSuperRows === "function") flushParkedSuperRows();
+        wrap.hidden = false;
+        btn.classList.add("on");
+        btn.setAttribute("aria-expanded", "true");
+        syncNotebookVisibility();
+        input.focus({ preventScroll: true });
+        if (wasHidden) searchTasksExpanded = false;
+        clearTimeout(searchTimer);
+        searchAbort?.abort();
+        searchSeq++;
+        renderSearchResults(q, preloaded.results, preloaded.total || preloaded.results.length, !!preloaded.has_more);
+        ensureHistoryLoaded();
+        return true;
+      }
+      openSuperSearch(false);
+      return true;
+    };
     const selectSearchTask = (task) => {
       if (!task?.action) return;
       closeSuperSearch(false);
@@ -57859,7 +57888,10 @@
     const drawer = isNotesDrawerMode(), exp = drawer || !!notesExpanded;
     notesPane.classList.toggle("is-expanded", exp);
     notesPane.setAttribute("data-expanded", exp ? "true" : "false");
-    if (npHeadEl) npHeadEl.removeAttribute?.("title");
+    if (npHeadEl) {
+      npHeadEl.title = drawer ? "" : tx("notes.headTitle", "点击空白处切换紧凑或展开");
+      if (drawer) npHeadEl.removeAttribute?.("title");
+    }
     if (npExpBtn) {
       if (drawer && document.activeElement === npExpBtn && typeof npExpBtn.blur === "function") npExpBtn.blur();
       npExpBtn.hidden = drawer;
@@ -58532,6 +58564,12 @@
     }
     if (ev.target.closest(".np-task-exp")) { ev.stopPropagation(); return; }
     if (ev.target.closest("[data-np-expand]")) { ev.preventDefault(); ev.stopPropagation(); setNotesExpanded(true); return; }
+    if (!isWideNotesViewport()) return;
+    if (ev.target.closest("button, a, input, textarea, select, [role='button'], [role='tab'], .th-row-wrap, .np-pin-row")) return;
+    const sel = window.getSelection?.();
+    if (sel && !sel.isCollapsed && typeof notesPane.contains === "function" && notesPane.contains(sel.anchorNode)) return;
+    ev.preventDefault();
+    setNotesExpanded(!notesExpanded);
   });
   document.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape" || ev.defaultPrevented || !notesOpen || superSearchOpen || document.querySelector("dialog[open]")) return;
@@ -59879,16 +59917,18 @@
       const rowMetaAttrs = `${th.rootId ? ` data-th-latest="${esc(entryKey(th.latest))}" data-th-focus="${esc(urgentTargetId || entryKey(th.latest))}"` : ""}${hasTopic ? ' data-th-has-topic="1"' : ""}${stuck ? ' data-th-stuck="1"' : ""}${pending ? ` data-th-pending="1" data-th-pending-kind="${pendingKind}"` : ""}${hasCollieBusy ? ' data-th-collie-busy="1"' : ""}${hasWaitingTimer ? ' data-th-waiting="1"' : ""}${waitingTimerNextRun ? ` data-th-waiting-next="${esc(waitingTimerNextRun)}"` : ""}${unread ? ' data-th-unread="1"' : ""}${inProgress ? ' data-th-active="1"' : ""}${isStub ? ' data-th-stub="1"' : ""}${isPinned ? ' data-th-pinned="1"' : ""}${pinnedFallback ? ' data-th-pinned-fallback="1"' : ""}${cleanRowTopic ? ` data-th-topic="${esc(cleanRowTopic)}"` : ""}`;
       const rowTitleTip = (hasTask && taskHasExp)
         ? (taskIsOpen ? tx("notes.taskToggleCollapse", "{title} · 点击收起任务步骤", { title: th.title }) : tx("notes.taskToggleExpand", "{title} · 点击展开任务步骤", { title: th.title }))
-        : (th.fullTitle || th.title);
+        : (pinnedFallback && !th.rootId)
+          ? tx("notes.pinnedFallbackTip", "{title} · 点击查找历史对话", { title: th.title })
+          : (th.fullTitle || th.title);
       const cardAttr = hasTask ? ` data-np-task-card="${esc(taskId)}" data-np-has-exp="${taskHasExp ? "1" : "0"}"` : "";
 
       return `<div class="th-card${hasTask ? " has-task" : ""}${taskIsOpen ? " is-open" : ""}${isPinned ? " is-pinned" : ""}${standaloneTask ? " is-standalone-task" : ""}${standaloneWorker ? " is-standalone-worker" : ""}" role="listitem"${cardAttr}>
         <div class="th-row-wrap${isAct ? " is-active" : ""}${isPinned ? " is-pinned" : ""}${!canPin ? " no-pin" : ""}">
-          ${pinBtnHtml}
           <button type="button" class="${cls}" ${rowAttrs}${rowMetaAttrs} title="${esc(rowTitleTip)}">
             <div class="th-pop-main${cueHtml ? " has-cue" : ""}">${leadHtml}<div class="th-title-box"><div class="th-pop-title">${esc(th.title)}</div>${pinMarkHtml}</div>${cueHtml}</div>
             ${previewHtml}
           </button>
+          ${pinBtnHtml}
         </div>
         ${workerSubHtml}
         ${taskExpHtml}
@@ -59897,16 +59937,18 @@
     const primaryActive = shownActive.slice(0, THREADS_COMPACT_ACTIVE);
     const extraActive = shownActive.slice(THREADS_COMPACT_ACTIVE);
     const hiddenTotal = extraActive.length + shownInactive.length;
-    const moreLabel = extraActive.length > 0 && shownInactive.length > 0
-      ? `+${hiddenTotal}`
-      : extraActive.length > 0
-        ? `+${extraActive.length}`
-        : shownInactive.length > 0
-          ? tx("notes.moreHistory", "+{n} 历史", { n: shownInactive.length })
-          : "";
-    const moreTitle = shownInactive.length > 0
-      ? tx("notes.moreThreadsAllTitle", "展开查看全部 {all} 条话题（含 {hist} 条历史）", { all: allRows.length, hist: inactiveRows.length })
-          : tx("notes.moreThreadsActiveTitle", "展开查看全部 {n} 条活跃话题", { n: activeRows.length });
+    const moreLabel = extraActive.length > 0
+      ? `+${extraActive.length}`
+      : shownInactive.length > 0
+        ? tx("notes.moreHistory", "+{n} 历史", { n: shownInactive.length })
+        : "";
+    const moreTitle = extraActive.length > 0
+      ? (inactiveRows.length > 0
+        ? tx("notes.moreThreadsActiveWithHistTitle", "展开查看全部 {active} 条活跃话题（另有 {hist} 条历史）", { active: activeRows.length, hist: inactiveRows.length })
+        : tx("notes.moreThreadsActiveTitle", "展开查看全部 {n} 条活跃话题", { n: activeRows.length }))
+      : shownInactive.length > 0
+        ? tx("notes.moreThreadsAllTitle", "展开查看全部 {all} 条话题（含 {hist} 条历史）", { all: allRows.length, hist: inactiveRows.length })
+        : "";
     _npHasExtraThreads = hiddenTotal > 0;
     if (npThreadsMoreEl && moreLabel) {
       npThreadsMoreEl.textContent = moreLabel;
@@ -59931,6 +59973,107 @@
     if (!sc) return;
     const keep = !isCollieNearBottom(sc) ? captureCollieAnchor(sc) : null;
     renderSuper(keep ? { restore: { ...keep, atBottom: false }, once: true, noEnterAnim: true } : { noEnterAnim: true });
+  }
+  let _pinnedFallbackOpenSeq = 0;
+  async function openPinnedFallbackTopic(rawTopic) {
+    const topic = cleanTopicText(rawTopic);
+    if (!topic) return;
+    const mySeq = ++_pinnedFallbackOpenSeq;
+    const targetKey = normalizeTopicKey(topic);
+    const ret = captureNotesReturnTo();
+    // 1) Check local loaded entries (including short stubs or cached windows)
+    const localEntries = allKnownEntries();
+    const localInfo = computeReplyThreads(localEntries);
+    let localRoot = "", localFocus = "";
+    for (const th of (localInfo?.allThreads || localInfo?.threads)?.values() || []) {
+      const tk = th.topicKey || normalizeTopicKey(th.topic) || normalizeTopicKey(th.title);
+      if (tk && tk === targetKey && th.rootId) {
+        localRoot = th.rootId;
+        localFocus = entryKey(th.latest) || th.rootId;
+        break;
+      }
+    }
+    if (!localRoot) {
+      for (let i = localEntries.length - 1; i >= 0; i--) {
+        const e = localEntries[i];
+        if (!e?.id) continue;
+        if (normalizeTopicKey(cleanTopicText(e.topic)) === targetKey) {
+          localFocus = e.id;
+          localRoot = localInfo?.allMsgToRoot?.get(e.id) || e.id;
+          break;
+        }
+      }
+    }
+    if (localRoot) {
+      DrawerShell.clearNotesOverlay();
+      openThreadDrawer(localRoot, localFocus || localRoot, localFocus || localRoot, { ...(ret ? { returnTo: ret } : {}), _fromFallback: true });
+      return;
+    }
+    // 2) Check matching notebook task file (e.g. standalone/finished task)
+    const nbTasks = Array.isArray(notebookData?.tasks) ? notebookData.tasks : [];
+    const matchedTask = nbTasks.find((tk) => tk && normalizeTopicKey(cleanTopicText(tk.title)) === targetKey);
+    if (matchedTask) {
+      const fp = matchedTask.file_path || (/^(?:~\/|\/)/.test(String(matchedTask.path || "")) ? matchedTask.path : "");
+      if (fp) {
+        openFromNotebook((r) => openFile(fp, r ? { returnTo: r } : undefined));
+        return;
+      }
+    }
+    // 3) Query backend search by topic to locate out-of-window historical entries/thread
+    let searchData = null;
+    try {
+      const res = await authFetch(`/api/super/search?q=${encodeURIComponent(topic)}&limit=20`, {
+        credentials: "same-origin",
+      });
+      if (mySeq !== _pinnedFallbackOpenSeq) return;
+      if (res?.headers?.get) noteBuild(res.headers.get("X-Collie-Web"));
+      if (res && res.status === 401) { showLogin(); return; }
+      if (res && res.ok) searchData = await res.json();
+    } catch {}
+    if (mySeq !== _pinnedFallbackOpenSeq) return;
+    const results = Array.isArray(searchData?.results) ? searchData.results : [];
+    const exactHit = results.find((h) => {
+      if (!h || !h.id) return false;
+      const hk = normalizeTopicKey(cleanTopicText(h.topic || h.title));
+      return !!hk && hk === targetKey;
+    });
+    if (exactHit) {
+      const hitId = String(exactHit.target_id || exactHit.id || "").trim();
+      if (hitId) {
+        await fetchThreadWindowIntoCache(hitId);
+        if (mySeq !== _pinnedFallbackOpenSeq) return;
+        const curEntries = allKnownEntries();
+        const curInfo = computeReplyThreads(curEntries);
+        let resolvedRoot = curInfo?.allMsgToRoot?.get(hitId) || "";
+        if (!resolvedRoot) {
+          for (const th of (curInfo?.allThreads || curInfo?.threads)?.values() || []) {
+            const tk = th.topicKey || normalizeTopicKey(th.topic) || normalizeTopicKey(th.title);
+            if (tk && tk === targetKey && th.rootId) { resolvedRoot = th.rootId; break; }
+          }
+        }
+        if (resolvedRoot && resolveThread(curInfo, resolvedRoot, hitId)) {
+          DrawerShell.clearNotesOverlay();
+          openThreadDrawer(resolvedRoot, hitId, hitId, { ...(ret ? { returnTo: ret } : {}), _loaded: true, _fromFallback: true });
+          return;
+        }
+        DrawerShell.clearNotesOverlay({ sync: true });
+        clearDrawerReturnStack({ syncHistory: false });
+        jumpToEntry(hitId, { sourceId: exactHit.id, targetId: exactHit.target_id || "" });
+        return;
+      }
+    }
+    // 4) No exact topic hit: open Collie search prefilled with topic when chat hits or archived tasks match
+    const localTaskHits = typeof searchTasksLocal === "function" ? searchTasksLocal(topic) : [];
+    if (results.length > 0 || localTaskHits.length > 0) {
+      DrawerShell.clearNotesOverlay({ sync: true });
+      if (typeof openSuperSearchWithQueryFn === "function" && openSuperSearchWithQueryFn(topic, searchData)) {
+        return;
+      }
+    }
+    // 5) Nothing found anywhere: give clear non-silent feedback
+    if (typeof toast === "function") {
+      toast(tx("notes.pinnedTopicNotFound", "未找到「{topic}」的历史对话，可点击图钉取消置顶", { topic }), "attn");
+    }
   }
   thPopList?.addEventListener("click", (e) => {
     const pinBtn = e.target.closest("[data-th-pin]");
@@ -59998,7 +60141,12 @@
     if (!item) return;
     e.stopPropagation();
     const rootId = item.dataset.thPick;
-    if (!rootId) return;
+    const rowTopic = cleanTopicText(item.dataset.thTopic || "");
+    if (!rootId) {
+      const fallbackTopic = rowTopic || cleanTopicText(item.querySelector?.(".th-pop-title")?.textContent || "");
+      if (fallbackTopic) openPinnedFallbackTopic(fallbackTopic);
+      return;
+    }
     const focusId = item.dataset.thFocus || item.dataset.thLatest || rootId || "";
     const urgentTone = item.dataset.thStuck === "1" ? "stuck" : (item.dataset.thPending === "1" ? "attn" : "");
     const hasTopic = item.dataset.thHasTopic === "1";
@@ -60010,7 +60158,7 @@
     }
     const ret = captureNotesReturnTo();
     DrawerShell.clearNotesOverlay();
-    openThreadDrawer(rootId, focusId, focusId, { ...(ret ? { returnTo: ret } : {}), ...(urgentTone ? { urgentTone } : {}) });
+    openThreadDrawer(rootId, focusId, focusId, { ...(ret ? { returnTo: ret } : {}), ...(urgentTone ? { urgentTone } : {}), ...(rowTopic ? { fallbackTopic: rowTopic } : {}) });
   });
 
   const tdDrawer = $("#thread-drawer");
@@ -61280,7 +61428,12 @@
               return;
             }
           }
+          if (myOpenSeq === tdOpenSeq && opts.fallbackTopic && !opts._fromFallback) {
+            openPinnedFallbackTopic(opts.fallbackTopic);
+          }
         })();
+      } else if (opts.fallbackTopic && !opts._fromFallback) {
+        openPinnedFallbackTopic(opts.fallbackTopic);
       }
       return;
     }

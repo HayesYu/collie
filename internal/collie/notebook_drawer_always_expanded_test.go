@@ -365,7 +365,7 @@ function runSuite(label, src) {
   assert.equal(notesPane.hasAttribute("aria-modal"), false);
   assert.equal(npExpBtn.hidden, false, label + ": desktop shows #np-exp-btn");
   assert.equal(npExpBtn.tabIndex, 0);
-  assert.equal(npHead.title, "", label + ": desktop header omits blank-space toggle tooltip");
+  assert.equal(npHead.title, "点击空白处切换紧凑或展开", label + ": desktop header exposes blank-space toggle tooltip");
   assert.equal(getEl("#np-threads-more").hidden, false, label + ": desktop compact threads shows +N pill");
   assert.equal(foldTasksMore.inert, true, label + ": desktop compact tasks fold stays inert");
   assert.equal(getEl("#np-plans-list").hidden, false, label + ": desktop compact goals shows 2-row list");

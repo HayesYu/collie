@@ -368,7 +368,10 @@
     const drawer = isNotesDrawerMode(), exp = drawer || !!notesExpanded;
     notesPane.classList.toggle("is-expanded", exp);
     notesPane.setAttribute("data-expanded", exp ? "true" : "false");
-    if (npHeadEl) npHeadEl.removeAttribute?.("title");
+    if (npHeadEl) {
+      npHeadEl.title = drawer ? "" : tx("notes.headTitle", "点击空白处切换紧凑或展开");
+      if (drawer) npHeadEl.removeAttribute?.("title");
+    }
     if (npExpBtn) {
       if (drawer && document.activeElement === npExpBtn && typeof npExpBtn.blur === "function") npExpBtn.blur();
       npExpBtn.hidden = drawer;
@@ -1041,6 +1044,12 @@
     }
     if (ev.target.closest(".np-task-exp")) { ev.stopPropagation(); return; }
     if (ev.target.closest("[data-np-expand]")) { ev.preventDefault(); ev.stopPropagation(); setNotesExpanded(true); return; }
+    if (!isWideNotesViewport()) return;
+    if (ev.target.closest("button, a, input, textarea, select, [role='button'], [role='tab'], .th-row-wrap, .np-pin-row")) return;
+    const sel = window.getSelection?.();
+    if (sel && !sel.isCollapsed && typeof notesPane.contains === "function" && notesPane.contains(sel.anchorNode)) return;
+    ev.preventDefault();
+    setNotesExpanded(!notesExpanded);
   });
   document.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape" || ev.defaultPrevented || !notesOpen || superSearchOpen || document.querySelector("dialog[open]")) return;

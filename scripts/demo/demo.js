@@ -1683,8 +1683,9 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       };
       const hits = [];
       for (const e of all) {
-        const sn = snipOf(cleanOne(e, false)) ?? snipOf(cleanOne(e, true));
-        if (sn !== null) hits.push({ id: e.id, role: e.role, at: e.at, snippet: sn });
+        const topicStr = String(e.topic || "").trim();
+        const sn = snipOf(cleanOne(e, false)) ?? snipOf(cleanOne(e, true)) ?? (topicStr && snipOf(topicStr) !== null ? (cleanOne(e, false) || topicStr) : null);
+        if (sn !== null) hits.push({ id: e.id, role: e.role, at: e.at, snippet: sn, ...(topicStr ? { topic: topicStr } : {}) });
       }
       hits.sort((a, b) => new Date(b.at) - new Date(a.at));
       return json({ query: rawQ, results: hits.slice(0, lim), total: hits.length, has_more: hits.length > lim });

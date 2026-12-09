@@ -969,18 +969,18 @@ func (sp *Super) activeWaitingTimersViewLocked() []WaitingTimerView {
 // Notebook "Topics" tab and pending/unread dots stay complete even when the
 // first-screen entry window is tightened to 60 entries or older DOM is trimmed.
 type SuperTopicView struct {
-	RootID      string    `json:"root_id"`
-	LatestID    string    `json:"latest_id"`
-	LatestAt    time.Time `json:"latest_at,omitempty"`
-	LatestRole  string    `json:"latest_role,omitempty"`
-	Topic       string    `json:"topic,omitempty"`
-	Title       string    `json:"title,omitempty"`
-	Preview     string    `json:"preview,omitempty"`
-	TotalCount  int       `json:"total_count"`
-	ReplyCount  int       `json:"reply_count,omitempty"`
-	PendingIDs  []string  `json:"pending_ids,omitempty"`
-	PendingKind string    `json:"pending_kind,omitempty"` // "opt" | "check" | "later"
-	Workers     []string  `json:"workers,omitempty"`
+	RootID              string    `json:"root_id"`
+	LatestID            string    `json:"latest_id"`
+	LatestAt            time.Time `json:"latest_at,omitempty"`
+	LatestRole          string    `json:"latest_role,omitempty"`
+	Topic               string    `json:"topic,omitempty"`
+	Title               string    `json:"title,omitempty"`
+	Preview             string    `json:"preview,omitempty"`
+	TotalCount          int       `json:"total_count"`
+	ReplyCount          int       `json:"reply_count,omitempty"`
+	PendingIDs          []string  `json:"pending_ids,omitempty"`
+	PendingKind         string    `json:"pending_kind,omitempty"` // "opt" | "check" | "later"
+	Workers             []string  `json:"workers,omitempty"`
 	HasInPlace          bool      `json:"has_in_place,omitempty"`
 	RouterBusy          bool      `json:"router_busy,omitempty"`
 	HasWaitingTimer     bool      `json:"has_waiting_timer,omitempty"`
@@ -1028,16 +1028,16 @@ var superTopicsHashSeed = maphash.MakeSeed()
 // read by superTopicsLocked so the cached snapshot never needs scattered
 // invalidation hooks across mutation sites.
 type superTopicsCacheKey struct {
-	cutStart        int
-	entriesLen      int
-	firstEntryID    string
-	lastEntryID     string
-	entriesDigest   uint64
-	workersLen      int
-	workersSum      uint64
-	workersXor      uint64
-	pendingLen      int
-	pendingDigest   uint64
+	cutStart           int
+	entriesLen         int
+	firstEntryID       string
+	lastEntryID        string
+	entriesDigest      uint64
+	workersLen         int
+	workersSum         uint64
+	workersXor         uint64
+	pendingLen         int
+	pendingDigest      uint64
 	processingCount    int
 	processingSum      uint64
 	processingXor      uint64

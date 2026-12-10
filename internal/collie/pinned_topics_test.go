@@ -934,3 +934,93 @@ func TestPinnedTopicsSurviveHistoryPruningAndCap(t *testing.T) {
 		t.Fatalf("expected unpinned Legacy Migration to be pruned again")
 	}
 }
+
+func TestPinnedTopicsLegacyPrefixAutoHealingAndDedup(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "herd.db")
+	db, err := openDB(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Seed SQLite with polluted legacy prefixes written before upgrade.
+	polluted := []string{
+		"t:血缘v2技术方案",
+		"T:Alpha",
+		"topic:alpha",
+		"Alpha",
+		"r:e123",
+		"R:e456",
+		"root:e789",
+		"task:tk1",
+		"worker:wk1",
+		"t:   ",
+		"  topic:Beta  ",
+	}
+	raw, _ := json.Marshal(polluted)
+	if _, err := db.Exec(`INSERT INTO kv(k,v) VALUES('pinned_topics',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(raw)); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := loadState(db, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantHealed := []string{"血缘v2技术方案", "Alpha", "Beta"}
+	if !slices.Equal(st.PinnedTopics, wantHealed) {
+		t.Fatalf("loadState healed pinned_topics = %v, want %v", st.PinnedTopics, wantHealed)
+	}
+
+	// Verify SQLite kv['pinned_topics'] was self-healed on disk too.
+	var storedRaw string
+	if err := db.QueryRow(`SELECT v FROM kv WHERE k='pinned_topics'`).Scan(&storedRaw); err != nil {
+		t.Fatal(err)
+	}
+	var stored []string
+	if err := json.Unmarshal([]byte(storedRaw), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(stored, wantHealed) {
+		t.Fatalf("persisted self-healed kv pinned_topics = %v, want %v", stored, wantHealed)
+	}
+
+	srv := &Server{token: "test-tok", home: dir, web: fstest.MapFS{}}
+	sp := &Super{s: srv, db: db, dir: dir, st: st, subs: map[chan struct{}]bool{}}
+	srv.sup = sp
+	mux := http.NewServeMux()
+	srv.superRoutes(mux)
+	env := &topicPinTestEnv{dir: dir, db: db, srv: srv, sp: sp, mux: mux}
+
+	assertJSONArrayField(t, env.call(http.MethodGet, "/api/super", nil).Body.Bytes(), "pinned_topics", wantHealed)
+	assertJSONArrayField(t, env.call(http.MethodGet, "/api/super/notebook", nil).Body.Bytes(), "pinned_topics", wantHealed)
+
+	// Invalid legacy key-only prefixes are rejected with 400.
+	for _, bad := range []string{"r:e123", "R:e456", "root:e789", "task:tk1", "worker:wk1", "t:  ", "topic:"} {
+		rec := env.call(http.MethodPost, "/api/super/topics/pin", map[string]any{"topic": bad, "pinned": true})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("pin %q status = %d, want 400 (body=%s)", bad, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Pinning with legacy t: prefix strips prefix cleanly before persisting.
+	rec := env.call(http.MethodPost, "/api/super/topics/pin", map[string]any{"topic": "t:Gamma", "pinned": true})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pin t:Gamma status = %d: %s", rec.Code, rec.Body.String())
+	}
+	ok, pinned, topic, list := decodeTopicPinResp(t, rec)
+	if !ok || !pinned || topic != "Gamma" || !slices.Equal(list, []string{"血缘v2技术方案", "Alpha", "Beta", "Gamma"}) {
+		t.Fatalf("pin t:Gamma = ok:%v pinned:%v topic:%q list:%v", ok, pinned, topic, list)
+	}
+
+	// Unpinning with legacy T: prefix matches and removes the clean topic.
+	rec = env.call(http.MethodPost, "/api/super/topics/pin", map[string]any{"topic": "T:血缘v2技术方案", "pinned": false})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unpin T:血缘v2技术方案 status = %d: %s", rec.Code, rec.Body.String())
+	}
+	_, pinned, topic, list = decodeTopicPinResp(t, rec)
+	if pinned || topic != "血缘v2技术方案" || !slices.Equal(list, []string{"Alpha", "Beta", "Gamma"}) {
+		t.Fatalf("unpin T:血缘v2技术方案 = pinned:%v topic:%q list:%v", pinned, topic, list)
+	}
+}

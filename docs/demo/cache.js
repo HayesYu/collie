@@ -489,7 +489,15 @@
       const pt = [];
       for (const item of rawSup.pinned_topics.slice(0, 64)) {
         const raw = typeof item === "string" ? item : (item && typeof item === "object" ? (item.topic || item.root_id || item.rootId || item.key || item.id || "") : "");
-        const key = clipChars(String(raw || "").trim(), 80);
+        let cleaned = String(raw || "").trim();
+        while (cleaned) {
+          const low = cleaned.toLowerCase();
+          if (low.startsWith("topic:")) { cleaned = cleaned.slice(6).trim(); continue; }
+          if (low.startsWith("t:")) { cleaned = cleaned.slice(2).trim(); continue; }
+          if (low.startsWith("r:") || low.startsWith("root:") || low.startsWith("task:") || low.startsWith("worker:")) { cleaned = ""; break; }
+          break;
+        }
+        const key = clipChars(cleaned, 80);
         const norm = key.toLowerCase();
         if (!key || seenTopicPins.has(norm)) continue;
         seenTopicPins.add(norm);

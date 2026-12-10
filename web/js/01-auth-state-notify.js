@@ -1366,48 +1366,57 @@
     if (typeof raw !== "string") return "";
     return raw.replace(/[\r\n\t]+/g, " ").replace(/[\u0000-\u001F\u007F-\u009F]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
   }
-  function extractPinnedTopicDisplay(entry) {
-    if (typeof entry === "string") {
-      const s = entry.trim();
-      if (!s) return "";
+  function stripPinnedTopicDisplayString(raw) {
+    let s = typeof raw === "string" ? raw.trim() : "";
+    while (s) {
       const low = s.toLowerCase();
-      if (low.startsWith("topic:")) return s.slice(6).trim();
-      if (low.startsWith("root:") || low.startsWith("task:") || low.startsWith("worker:")) return "";
+      if (low.startsWith("topic:")) { s = s.slice(6).trim(); continue; }
+      if (low.startsWith("t:")) { s = s.slice(2).trim(); continue; }
+      if (low.startsWith("r:") || low.startsWith("root:") || low.startsWith("task:") || low.startsWith("worker:")) return "";
       return s;
     }
+    return "";
+  }
+  function extractPinnedTopicDisplay(entry) {
+    if (typeof entry === "string") return stripPinnedTopicDisplayString(entry);
     if (entry && typeof entry === "object") {
-      const t = String(entry.topic || "").trim();
+      const t = stripPinnedTopicDisplayString(String(entry.topic || ""));
       if (t) return t;
       const k = String(entry.key || entry.id || "").trim();
       const rid = String(entry.root_id || entry.rootId || "").trim();
       if (k) {
-        const low = k.toLowerCase();
-        if (low.startsWith("topic:")) return k.slice(6).trim();
-        if (low.startsWith("root:") || low.startsWith("task:") || low.startsWith("worker:")) return "";
-        if (!rid || low !== rid.toLowerCase()) return k;
+        const disp = stripPinnedTopicDisplayString(k);
+        if (disp && (!rid || disp.toLowerCase() !== rid.toLowerCase())) return disp;
       }
     }
     return "";
   }
   function extractPinnedTopicKeys(entry) {
     const keys = [];
+    const pushKey = (k) => { if (k && !keys.includes(k)) keys.push(k); };
     const add = (val) => {
       if (typeof val !== "string") return;
       const s = val.trim();
       if (!s) return;
       const low = s.toLowerCase();
-      if (low && !keys.includes(low)) keys.push(low);
-      const tok = normalizePinnedTopicToken(s);
-      if (tok && !keys.includes(tok)) keys.push(tok);
-      if (low.startsWith("topic:")) {
-        const subLow = low.slice(6).trim();
-        if (subLow && !keys.includes(subLow)) keys.push(subLow);
-        const subTok = normalizePinnedTopicToken(s.slice(6));
-        if (subTok && !keys.includes(subTok)) keys.push(subTok);
-      } else if (low.startsWith("root:")) {
-        const subLow = low.slice(5).trim();
-        if (subLow && !keys.includes(subLow)) keys.push(subLow);
+      if (low.startsWith("topic:") || low.startsWith("t:")) {
+        const sub = stripPinnedTopicDisplayString(s);
+        if (!sub) return;
+        pushKey(sub.toLowerCase());
+        pushKey(normalizePinnedTopicToken(sub));
+        pushKey(low);
+        pushKey(normalizePinnedTopicToken(s));
+        return;
       }
+      if (low.startsWith("root:") || low.startsWith("r:")) {
+        const sub = (low.startsWith("root:") ? low.slice(5) : low.slice(2)).trim();
+        if (!sub) return;
+        pushKey(low);
+        pushKey(sub);
+        return;
+      }
+      pushKey(low);
+      pushKey(normalizePinnedTopicToken(s));
     };
     if (typeof entry === "string") {
       add(entry);
@@ -1419,8 +1428,8 @@
   function normalizePinnedFallbackRecord(item) {
     const ks = extractPinnedTopicKeys(item);
     if (!ks.length) return null;
-    const primary = ks[0];
     const dispTopic = extractPinnedTopicDisplay(item);
+    const primary = normalizePinnedTopicKey(dispTopic) || ks[0];
     const rootId = (item && typeof item === "object") ? String(item.root_id || item.rootId || "").trim() : "";
     return { key: primary, root_id: rootId, topic: dispTopic };
   }
@@ -1649,10 +1658,10 @@
     const rawTopic = typeof th?.topic === "string" ? th.topic : "";
     const lowTopic = normalizePinnedTopicKey(rawTopic);
     const tokTopic = th?.topicKey || normalizePinnedTopicToken(rawTopic);
-    if (lowTopic) { push(lowTopic); push("topic:" + lowTopic); }
-    if (tokTopic) { push(tokTopic); push("topic:" + tokTopic); }
+    if (lowTopic) { push(lowTopic); push("topic:" + lowTopic); push("t:" + lowTopic); }
+    if (tokTopic) { push(tokTopic); push("topic:" + tokTopic); push("t:" + tokTopic); }
     const rid = typeof th?.rootId === "string" ? th.rootId.trim() : "";
-    if (rid) { push(rid); push("root:" + rid); }
+    if (rid) { push(rid); push("root:" + rid); push("r:" + rid); }
     const pk = typeof th?._pinKey === "string" ? th._pinKey.trim() : "";
     if (pk) push(pk);
     return keys;

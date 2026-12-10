@@ -544,7 +544,7 @@ var errTopicRequired = errors.New("topic is required")
 // over trimmed topic names; on persistence error the in-memory state is kept
 // unchanged and no SSE broadcast is emitted.
 func (sp *Super) PinTopic(topic string, pinned *bool) (bool, []string, error) {
-	topic = strings.TrimSpace(topic)
+	topic = cleanPinnedTopicName(topic)
 	if topic == "" {
 		return false, nil, errTopicRequired
 	}

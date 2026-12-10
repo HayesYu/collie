@@ -2752,6 +2752,8 @@
     const v = window.visualViewport;
     const vvH = (v && typeof v.height === "number" && v.height > 0) ? Math.round(v.height) : 0;
     const vvTop = v ? Math.max(0, Math.round(v.offsetTop || 0)) : 0;
+    const zoomed = !!(v && typeof v.scale === "number" && v.scale > 1.02);
+    if (zoomed) return false;
     const curScrollY = window.scrollY || 0;
     const curScrollX = window.scrollX || 0;
     const scheduleJumpSync = () => {
@@ -2766,11 +2768,20 @@
       const winH = (typeof innerHeight === "number" && innerHeight > 0) ? Math.round(innerHeight) : 0;
       const fhNow = winH || lastVHNum;
       const appHeightNum = appEl?.style?.height ? parseFloat(appEl.style.height) : 0;
-      const vvStuck = vvH > 0 && fhNow > 0 && vvH < fhNow - 40;
-      const appStuck = fhNow > 0 && ((lastVHNum > 0 && lastVHNum < fhNow - 40) || (appHeightNum > 0 && appHeightNum < fhNow - 40));
+      const vvGap = (vvH > 0 && fhNow > 0) ? (fhNow - vvH) : 0;
+      // Narrow iOS form accessory bar / bottom toolbar (24px < gap <= 100px):
+      // respect real visualViewport.height instead of pulling #app back to fh.
+      const narrowAccessoryBar = vvGap > 24 && vvGap <= 100;
+      const targetH = narrowAccessoryBar ? vvH : fhNow;
+      const targetKbBottom = narrowAccessoryBar ? (vvGap + "px") : "0px";
+      const vvStuck = vvGap > 100;
+      const appStuck = targetH > 0 && (
+        (lastVHNum > 0 && (narrowAccessoryBar ? Math.abs(lastVHNum - targetH) > 2 : lastVHNum < targetH - 24))
+        || (appHeightNum > 0 && (narrowAccessoryBar ? Math.abs(appHeightNum - targetH) > 2 : appHeightNum < targetH - 24))
+      );
       const vtopStuck = !!(lastVTop && lastVTop !== "0px");
       const wideInsetStuck = (lastKI > 0) || (lastKT > 0);
-      const kbBottomStuck = !!(lastKbBottom && lastKbBottom !== "0px");
+      const kbBottomStuck = !!(lastKbBottom && lastKbBottom !== targetKbBottom);
       const needsReset = !!(vvStuck || appStuck || vtopStuck || wideInsetStuck || kbBottomStuck || lastIsKbOpen || vvTop > 2);
       if (!needsReset) return false;
       if (isKbFlipActive()) clearKbFlip();
@@ -2780,19 +2791,19 @@
         lastKT = 0;
         applyWideKeyboardInsets("0px", "0px");
       }
-      if (fhNow > 0) {
+      if (targetH > 0) {
         if (appEl?.style) {
-          appEl.style.height = fhNow + "px";
+          appEl.style.height = targetH + "px";
           appEl.style.setProperty("--vtop", "0px");
         }
-        lastVH = fhNow + "px";
-        lastVHNum = fhNow;
+        lastVH = targetH + "px";
+        lastVHNum = targetH;
         lastFH = fhNow;
         narrowBaseH = fhNow;
         lastVTop = "0px";
-        lastKbBottom = "0px";
+        lastKbBottom = targetKbBottom;
         rootVHStale = false;
-        syncMobileOverlayInsets("0px", "0px");
+        syncMobileOverlayInsets("0px", targetKbBottom);
         setRootVH(lastVH);
       }
       if (lastIsKbOpen) {
@@ -3021,10 +3032,15 @@
     const editable = !isN && anyEditable;
     let effVHNum = nextVHNum;
     let effVTopNum = nextVTopNum;
+    const narrowVVGap = (isN && !zoomed && fh > 0 && nextVHNum > 0) ? (fh - nextVHNum) : 0;
+    const narrowAccessoryBar = narrowVVGap > 24 && narrowVVGap <= 100;
     if (staleVVUntilNextFocus) {
-      const recovered = anyEditable || widthChanged || modeChg || ((isN ? (nextVHNum >= fh - 20) : (nextVHNum >= appH - 20)) && nextVTopNum <= 2);
+      const recovered = anyEditable || widthChanged || modeChg || ((isN ? (nextVHNum >= fh - 24) : (nextVHNum >= appH - 20)) && nextVTopNum <= 2);
       if (recovered) {
         staleVVUntilNextFocus = false;
+      } else if (narrowAccessoryBar) {
+        effVHNum = nextVHNum;
+        effVTopNum = nextVTopNum <= 2 ? nextVTopNum : 0;
       } else {
         effVHNum = isN ? fh : appH;
         effVTopNum = 0;
@@ -3085,7 +3101,7 @@
     // screen for a frame or two. The inset may recover downward during the guard
     // window, but must never grow back up until the guard ends or focus returns.
     if (wideDismissGuard && lastKI >= 0 && ki > lastKI) ki = lastKI;
-    if (isN && !zoomed && !anyEditable && !widthChanged && !modeChg && lastBlurAt > 0 && fh - nextVHNum > 40 && lastVHNum > 0 && visH < lastVHNum) {
+    if (isN && !zoomed && !anyEditable && !widthChanged && !modeChg && lastBlurAt > 0 && fh - nextVHNum > 100 && lastVHNum > 0 && visH < lastVHNum) {
       visH = Math.min(fh, lastVHNum);
     }
     const kbBottomNum = (isN && !zoomed) ? Math.max(0, fh - visH - effVTopNum) : 0;
@@ -3115,7 +3131,7 @@
     let screenPinned = false, wdScreenPinned = false, kbFlipPlan = null, activeInline = null;
     const pinTargets = [], pinInfo = new Map();
     const curScrollY = (!isN && !isInitial && !kt && (!ki || wideDismissGuard)) ? (window.scrollY || 0) : 0;
-    const curNarrowScrollY = (isN && !isInitial && !anyEditable && visH >= fh - 40) ? (window.scrollY || 0) : 0;
+    const curNarrowScrollY = (isN && !isInitial && !anyEditable && !nextIsKbOpen && visH >= fh - 100) ? (window.scrollY || 0) : 0;
     const curAppScrollTop = (!isN && appEl) ? (appEl.scrollTop || 0) : 0;
     if (curNarrowScrollY > 0) nextVTop = "0px";
     const colSc = view === "collie" ? viewScroller("collie") : null;
@@ -3184,7 +3200,7 @@
           if (!consumersOnly) rootVHStale = false;
           setRootVH(nextVH, { consumersOnly });
         } else {
-          if ((kbOpenChg && !nextIsKbOpen) || (!nextIsKbOpen && Math.abs(deltaH) > 60)) {
+          if ((kbOpenChg && !nextIsKbOpen) || (!nextIsKbOpen && Math.abs(deltaH) > 24)) {
             rootVHStale = true;
           }
           rootVHSyncPending = true;
@@ -3368,7 +3384,10 @@
     if (narrow()) {
       const fhNow = (typeof innerHeight === "number" && innerHeight > 0) ? Math.round(innerHeight) : 0;
       const vvH = (v && typeof v.height === "number" && v.height > 0) ? Math.round(v.height) : 0;
-      if (fhNow > 0 && lastVHNum > 0 && fhNow - lastVHNum > 100 && (!vvH || vvH >= fhNow - 20)) {
+      if (fhNow > 0 && lastVHNum > 0 && (
+        (fhNow - lastVHNum > 24 && (!vvH || vvH >= fhNow - 24))
+        || (fhNow - lastVHNum > 100 && vvH >= fhNow - 100)
+      )) {
         forceResetStuckViewport();
         scheduleSetVH();
       }

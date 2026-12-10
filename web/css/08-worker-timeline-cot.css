@@ -2003,8 +2003,8 @@ dialog::backdrop {
   .app.is-kb-open:has(#super-composer .cbox :focus) #peer-req-banner { display: none; }
 }
 
-/* Ultra-short touch landscape (e.g. folded 594x368): maximize reading & typing budget */
-@media (max-height: 440px) and (pointer: coarse) {
+/* Ultra-short touch landscape (e.g. folded 594x368): maximize reading & typing budget without catching portrait keyboards */
+@media (orientation: landscape) and (min-width: 480px) and (max-height: 440px) and (pointer: coarse) {
   :root { --head-h: 44px; }
   .d-head { min-height: 44px; padding-top: 4px; padding-bottom: 4px; }
   #v-collie .d-head { height: 44px; min-height: 44px; }
@@ -2056,6 +2056,9 @@ dialog::backdrop {
   .app.is-kb-open #super-composer .cbox > .files {
     flex: 1 0 100%;
     order: 0;
+    margin: 2px 0 0;
+    min-width: 0;
+    box-sizing: border-box;
   }
   .app.is-kb-open #super-composer .cbox > .cbar { display: contents; }
   .app.is-kb-open #super-composer .cbox > .cbar > .attach {

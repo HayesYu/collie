@@ -2201,6 +2201,37 @@ dialog::backdrop {
       transition-duration: 240ms !important;
       transition-timing-function: cubic-bezier(.32, .72, 0, 1) !important;
     }
+    .side-drawer.is-drag-dismissing {
+      pointer-events: none;
+      backface-visibility: hidden;
+      will-change: transform;
+      transition-property: transform !important;
+      transition-duration: var(--sheet-dismiss-dur, 195ms) !important;
+      transition-timing-function: var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1)) !important;
+    }
+    .notepane.is-drag-dismissing {
+      pointer-events: none;
+      backface-visibility: hidden;
+      will-change: transform;
+      transition: transform var(--sheet-dismiss-dur, 195ms) var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1)), visibility 0ms linear var(--sheet-dismiss-dur, 195ms) !important;
+    }
+    .drawer-scrim.is-drag-dismissing,
+    .notes-scrim.is-drag-dismissing {
+      pointer-events: none;
+      will-change: opacity;
+      transition-property: opacity !important;
+      transition-duration: var(--sheet-dismiss-dur, 195ms) !important;
+      transition-timing-function: var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1)) !important;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .side-drawer.is-drag-dismissing,
+    .notepane.is-drag-dismissing,
+    .drawer-scrim.is-drag-dismissing,
+    .notes-scrim.is-drag-dismissing {
+      transition: none !important;
+      animation: none !important;
+    }
   }
 }
 

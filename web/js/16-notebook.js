@@ -853,10 +853,27 @@
     }
   }
 
-  let _noNotesAnimRAF = 0, _notesClosingTimer = 0;
+  let _noNotesAnimRAF = 0, _notesClosingTimer = 0, _notesCloseOnEnd = null;
   function clearNotesPendingTimers() {
     clearTimeout(_notesReturnAnimTimer); _notesReturnAnimTimer = 0;
     clearTimeout(_notesDeferredRenderTimer); _notesDeferredRenderTimer = 0;
+  }
+  function clearNotesDismissMotion(col = $("#v-collie")) {
+    if (_notesClosingTimer) { clearTimeout(_notesClosingTimer); _notesClosingTimer = 0; }
+    if (_notesCloseOnEnd && notesPane) {
+      notesPane.removeEventListener?.("transitionend", _notesCloseOnEnd);
+      notesPane.removeEventListener?.("transitioncancel", _notesCloseOnEnd);
+      _notesCloseOnEnd = null;
+    }
+    col?.classList?.remove("is-notes-closing");
+    if (notesPane) {
+      notesPane.classList?.remove("is-drag-dismissing");
+      clearSheetDismissMotion(notesPane);
+    }
+    if (notesScrim) {
+      notesScrim.classList?.remove("is-drag-dismissing");
+      clearSheetDismissMotion(notesScrim);
+    }
   }
   function syncNotebookVisibility(opts = {}) {
     const col = $("#v-collie");
@@ -899,6 +916,8 @@
     }
     if (drawerChanged) {
       clearNotesPendingTimers();
+      clearNotesDismissMotion(col);
+      notesPane._pendingDismissMotion = null;
       notesPane.classList.remove("is-handoff-in", "is-return-in", "is-dragging", "is-sheet-spring");
       if (notesPane.style) notesPane.style.transform = "";
       if (notesScrim?.style) notesScrim.style.opacity = "";
@@ -911,15 +930,32 @@
       : (view === "collie" && !blockedByDrawer && keepSlot && wideNotes
           ? (immediate ? (appEl?.classList?.contains("side-collapsed") ? SIDE_RAIL_W : expandedSideW()) : currentSideW())
           : -1);
+    const dragMotion = notesPane._pendingDismissMotion || null;
+    notesPane._pendingDismissMotion = null;
+    const reducedMotion = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     notesOpen = wantOpen;
     if (hadNotes !== keepSlot) col.classList.toggle("has-notes", keepSlot);
-    if (keepSlot || wideNotes || immediate) {
-      if (_notesClosingTimer) { clearTimeout(_notesClosingTimer); _notesClosingTimer = 0; }
-      col.classList.remove("is-notes-closing");
-    } else if (hadNotes && !keepSlot && !wideNotes) {
-      if (_notesClosingTimer) clearTimeout(_notesClosingTimer);
+    if (keepSlot || wideNotes || immediate || reducedMotion) {
+      clearNotesDismissMotion(col);
+    } else if ((hadNotes || !wasHidden) && !keepSlot && !wideNotes) {
+      clearNotesDismissMotion(col);
       col.classList.add("is-notes-closing");
-      _notesClosingTimer = setTimeout(() => { _notesClosingTimer = 0; col.classList.remove("is-notes-closing"); }, 270);
+      if (dragMotion) {
+        notesPane.classList.add("is-drag-dismissing");
+        if (notesScrim) notesScrim.classList.add("is-drag-dismissing");
+        applySheetDismissMotion(notesPane, notesScrim, dragMotion);
+      }
+      const closeMs = dragMotion ? dragMotion.durationMs : (innerWidth <= 760 ? 200 : 195);
+      const settleClose = (ev) => {
+        if (ev && ev.target !== notesPane) return;
+        if (ev && ev.propertyName && ev.propertyName !== "transform") return;
+        clearNotesDismissMotion(col);
+        clearSheetWillChange(notesPane);
+        if (notesScrim) clearSheetWillChange(notesScrim);
+      };
+      _notesCloseOnEnd = settleClose;
+      notesPane.addEventListener?.("transitionend", settleClose);
+      _notesClosingTimer = setTimeout(settleClose, closeMs + 60);
     }
     const wantBodyNotes = keepSlot && wideNotes;
     if (document.body?.classList?.contains("collie-has-notes") !== wantBodyNotes) {
@@ -934,9 +970,13 @@
     if (wasHidden !== !wantOpen) {
       const openSettleMs = opts.fromDrawerClose ? 330 : (wideNotes ? 280 : 290);
       notesPane._slideSettleAt = (!immediate && wantOpen) ? performance.now() + openSettleMs : 0;
-      if (innerWidth <= 760) {
-        if (immediate) { clearSheetWillChange(notesPane); if (notesScrim) clearSheetWillChange(notesScrim); }
-        else { promoteSheetWillChange(notesPane, "transform", 300); if (notesScrim) promoteSheetWillChange(notesScrim, "opacity", 300); }
+      if (innerWidth <= 760 || (!wantOpen && !wideNotes)) {
+        if (immediate || reducedMotion) { clearSheetWillChange(notesPane); if (notesScrim) clearSheetWillChange(notesScrim); }
+        else {
+          const wcMs = !wantOpen ? ((dragMotion ? dragMotion.durationMs : (innerWidth <= 760 ? 200 : 195)) + 60) : 300;
+          promoteSheetWillChange(notesPane, "transform", wcMs);
+          if (notesScrim) promoteSheetWillChange(notesScrim, "opacity", wcMs);
+        }
       }
       notesPane.classList.toggle("is-handoff-in", !!(wantOpen && opts.fromDrawerClose && !immediate));
       notesPane.classList.toggle("is-hidden", !wantOpen);

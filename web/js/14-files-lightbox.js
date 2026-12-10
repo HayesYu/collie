@@ -2307,7 +2307,7 @@
     const sb = ev.target.closest("[data-share]");
     if (sb) {
       ev.preventDefault();
-      window.__collieShareCard?.open?.(sb.dataset.share || "");
+      openShareCardForEntry(sb.dataset.share || "");
       return;
     }
     const b = ev.target.closest("[data-copy]");

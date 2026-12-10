@@ -3658,6 +3658,10 @@
       }
       loadHubs();
       checkUpdates();
+      const sideScrollEl = $(".side-scroll");
+      if (sideScrollEl && (!stateSettled || (!ext.length && !hist.length))) {
+        sideScrollEl.classList.add("is-side-hydrating");
+      }
       $("#login").hidden = true;
       $("#app").hidden = false;
       setMode(mode);
@@ -3670,9 +3674,30 @@
       booted = true;
     }
     scheduleAutoWarmup();
-    loadExternal();
+    const extBootP = loadExternal();
     clearInterval(extTimer);
-    loadHistory();
+    const histBootP = loadHistory();
+    if ($(".side-scroll")?.classList?.contains("is-side-hydrating")) {
+      let sideRevealTimer = 0;
+      const finishSideHydration = () => {
+        if (sideRevealTimer) { clearTimeout(sideRevealTimer); sideRevealTimer = 0; }
+        if (loginSeq !== seqBeforeFetch) return;
+        const sc = $(".side-scroll");
+        if (!sc || !sc.classList?.contains("is-side-hydrating")) return;
+        try { renderSide(); } catch {}
+        sc.classList.remove("is-side-hydrating");
+        if (gmLive()) {
+          sc.classList.add("is-side-reveal");
+          setTimeout(() => { sc.classList?.remove("is-side-reveal"); }, 220);
+        }
+      };
+      sideRevealTimer = setTimeout(finishSideHydration, 450);
+      Promise.allSettled([stateP, extBootP, histBootP]).then(() => {
+        if (loginSeq !== seqBeforeFetch) return;
+        if (typeof requestAnimationFrame === "function") requestAnimationFrame(finishSideHydration);
+        else finishSideHydration();
+      });
+    }
     // Load custom identity & peer avatars asynchronously.
     loadIdentity();
     loadPeerAvatarMap();
@@ -3685,6 +3710,103 @@
       pendingPeerInvite = "";
       openPeerModal("add", { sub: "scan", inviteRaw: rawInv, refresh: true });
     }
+  }
+
+  var shareCardLoadPromise = null;
+  var shareCardOpenSeq = 0;
+  function shareCardAssetUrl(fileName, refSel, refFile) {
+    try {
+      const el = document.querySelector?.(refSel);
+      const raw = el?.getAttribute?.(refSel.startsWith("link") ? "href" : "src") || "";
+      const idx = raw.indexOf(refFile);
+      if (idx >= 0) return raw.slice(0, idx) + fileName + raw.slice(idx + refFile.length);
+    } catch {}
+    return "/" + fileName;
+  }
+  function loadShareCardStyle(url) {
+    const existing = document.querySelector?.('link[rel="stylesheet"][data-share-card-css], link[rel="stylesheet"][href*="share-card.css"]');
+    if (existing) {
+      if (existing.dataset?.loaded === "1" || existing.sheet) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        existing.addEventListener("load", () => { if (existing.dataset) existing.dataset.loaded = "1"; resolve(); }, { once: true });
+        existing.addEventListener("error", () => reject(new Error("share-card.css failed")), { once: true });
+      });
+    }
+    return new Promise((resolve, reject) => {
+      const link = document.createElement("link");
+      link.rel = "stylesheet";
+      link.href = url;
+      if (link.dataset) link.dataset.shareCardCss = "1";
+      link.addEventListener("load", () => { if (link.dataset) link.dataset.loaded = "1"; resolve(); }, { once: true });
+      link.addEventListener("error", () => {
+        try { link.remove?.(); } catch {}
+        reject(new Error("share-card.css failed"));
+      }, { once: true });
+      const customLink = document.querySelector?.('link[rel="stylesheet"][href*="custom.css"]');
+      if (customLink?.parentNode) customLink.parentNode.insertBefore(link, customLink);
+      else (document.head || document.documentElement).appendChild(link);
+    });
+  }
+  function loadShareCardScript(url) {
+    if (window.__collieShareCard?.open) return Promise.resolve(window.__collieShareCard);
+    return new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = url;
+      script.async = true;
+      script.addEventListener("load", () => {
+        if (window.__collieShareCard?.open) resolve(window.__collieShareCard);
+        else {
+          try { script.remove?.(); } catch {}
+          reject(new Error("share-card.js unavailable"));
+        }
+      }, { once: true });
+      script.addEventListener("error", () => {
+        try { script.remove?.(); } catch {}
+        reject(new Error("share-card.js failed"));
+      }, { once: true });
+      (document.head || document.body || document.documentElement).appendChild(script);
+    });
+  }
+  function ensureShareCardLoaded() {
+    if (window.__collieShareCard?.open) {
+      window.__collieShareCard?.init?.({ getContext: resolveShareCardContext, toast });
+      return Promise.resolve(window.__collieShareCard);
+    }
+    if (shareCardLoadPromise) return shareCardLoadPromise;
+    const cssUrl = shareCardAssetUrl("share-card.css", 'link[rel="stylesheet"][href*="app.css"]', "app.css");
+    const jsUrl = shareCardAssetUrl("share-card.js", 'script[src*="app.js"]', "app.js");
+    const p = Promise.all([loadShareCardStyle(cssUrl), loadShareCardScript(jsUrl)])
+      .then(([, apiObj]) => {
+        const sc = apiObj || window.__collieShareCard;
+        if (!sc?.open) throw new Error("share-card unavailable");
+        sc.init?.({ getContext: resolveShareCardContext, toast });
+        return sc;
+      })
+      .catch((err) => {
+        if (shareCardLoadPromise === p) shareCardLoadPromise = null;
+        throw err;
+      });
+    shareCardLoadPromise = p;
+    return p;
+  }
+  function openShareCardForEntry(entryId) {
+    const id = String(entryId || "");
+    if (window.__collieShareCard?.open) {
+      window.__collieShareCard?.init?.({ getContext: resolveShareCardContext, toast });
+      window.__collieShareCard?.open?.(id);
+      return Promise.resolve(true);
+    }
+    const seq = ++shareCardOpenSeq;
+    return ensureShareCardLoaded().then(() => {
+      if (seq !== shareCardOpenSeq) return false;
+      window.__collieShareCard?.open?.(id);
+      return true;
+    }).catch(() => {
+      if (seq === shareCardOpenSeq) {
+        toast(tx("share.loadFailed", "分享卡组件加载失败，请重试"), "attn");
+      }
+      return false;
+    });
   }
 
   function resolveShareCardContext(entryId) {

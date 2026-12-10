@@ -1775,3 +1775,22 @@ img.av-bitmap { object-fit: cover; }
   .cbox, .td-cbox, .composer textarea, .td-ta { transition: none; }
 }
 
+/* Cold-start sidebar hydration: keep .side-scroll invisible until initial state settles, then reveal via pure opacity (0 CLS). */
+.side-scroll.is-side-hydrating,
+.notepane.is-np-cold-hydrating {
+  opacity: 0;
+  visibility: hidden;
+}
+.side-scroll.is-side-reveal {
+  animation: side-hydrate-in 180ms cubic-bezier(0.20, 0.88, 0.28, 1) both;
+}
+@keyframes side-hydrate-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .side-scroll.is-side-reveal { animation: none; }
+}
+.side-nav .nav-right { min-height: 20px; }
+
+

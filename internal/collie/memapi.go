@@ -400,7 +400,7 @@ func (s *Server) superMemory(w http.ResponseWriter, r *http.Request) {
 		if fi == nil {
 			continue
 		}
-		if (metaMode || (summaryMode && i > 0)) {
+		if metaMode || (summaryMode && i > 0) {
 			title, preview := sp.memMetaFor(p, fi)
 			dreams = append(dreams, &memFile{
 				Name:        filepath.Base(p),

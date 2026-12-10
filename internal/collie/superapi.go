@@ -238,7 +238,7 @@ type superView struct {
 	// for unclosed active human chat:main messages. Replied messages are omitted.
 	MsgStates map[string]MsgStateView `json:"msg_states,omitempty"`
 	// LastReadEntryID: persisted main-chat read watermark shared across devices.
-	LastReadEntryID string    `json:"last_read_entry_id,omitempty"`
+	LastReadEntryID     string    `json:"last_read_entry_id,omitempty"`
 	Workers             []*Worker `json:"workers"`
 	EndedWorkersTotal   int       `json:"ended_workers_total,omitempty"`
 	EndedWorkersOmitted int       `json:"ended_workers_omitted,omitempty"`

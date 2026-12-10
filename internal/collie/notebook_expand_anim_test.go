@@ -18,7 +18,7 @@ import (
 //   - Whole-card collapse uses clean unified pure-opacity 0->1 swap (230ms) with ZERO row FLIP
 //   - Single-section fold / single-task accordion uses rigid downstream opaque-curtain
 //     WAAPI FLIP strictly below the target (.is-np-target z-index:0 + opaque seam covers
-//     + calm 160ms fade-out), freely interruptible mid-flight with 0 JS rAFs
+//   - calm 160ms fade-out), freely interruptible mid-flight with 0 JS rAFs
 //   - Softened open/close transitions across desktop floating card (320ms), tablet side
 //     drawer (330ms), and mobile bottom sheet (340ms) with pure-opacity body reveal
 //   - Per-section content fingerprints skip no-op DOM rebuilds on identical loadNotebook()

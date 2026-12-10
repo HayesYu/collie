@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -662,7 +663,18 @@ func TestRouterDeliveryAck_NormalConsumptionAndMidTurnConsecutiveSends(t *testin
 		mock.setStatusScreen("idle", "❯ \n")
 		sp.Ingest("chat", mainThread, "you", "no-transcript reply check", "", "", "")
 		sp.tick(ctx)
-		sp.IngestPeerNote("peer:p1", mainThread, "pal", "note", "", "peer:p1", "fyi note", "fyi")
+		pal := &Peer{ID: "p1", HubID: "pal-hub", Name: "pal", Mode: "notify", Status: "active"}
+		pm := newPeerManager(sp, sp.db, nil)
+		if err := pm.savePeer(pal); err != nil {
+			t.Fatal(err)
+		}
+		resp, code := pm.HandleInbound(pal, PeerInboxPayload{
+			MsgID: "pmsg_note", TopicID: "note", Kind: "fyi", Body: "fyi note",
+			SentAt: time.Now().Format(time.RFC3339Nano),
+		})
+		if code != http.StatusAccepted {
+			t.Fatalf("peer note receipt: HTTP %d %v", code, resp)
+		}
 		sp.tick(ctx)
 		sp.mu.Lock()
 		afterPeerNote := len(sp.routerPendingAck)

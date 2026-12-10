@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -1799,15 +1798,18 @@ func (pm *PeerManager) insertPeerMessage(m PeerMessage) error {
 	if pm == nil || pm.db == nil {
 		return nil
 	}
-	ts := m.CreatedAt.Unix()
-	if m.CreatedAt.IsZero() {
-		ts = pm.now().Unix()
-	}
-	_, err := pm.db.Exec(`
-		INSERT OR IGNORE INTO peer_messages(msg_id, peer_id, topic_id, thread, direction, kind, subject, body, in_reply_to, trigger_id, entry_id, status, hop, created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		m.MsgID, m.PeerID, m.TopicID, m.Thread, m.Direction, m.Kind, m.Subject, m.Body, m.InReplyTo, m.TriggerID, m.EntryID, m.Status, m.Hop, ts)
+	_, err := pm.writePeerMessage(pm.db, m)
 	return err
+}
+
+func (pm *PeerManager) writePeerMessage(db sqlExecer, m PeerMessage) (sql.Result, error) {
+	if m.CreatedAt.IsZero() {
+		m.CreatedAt = pm.now()
+	}
+	return db.Exec(`INSERT INTO peer_messages(msg_id, peer_id, topic_id, thread, direction, kind, subject, body, in_reply_to, trigger_id, entry_id, status, hop, created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(msg_id) DO NOTHING`,
+		m.MsgID, m.PeerID, m.TopicID, m.Thread, m.Direction, m.Kind, m.Subject,
+		m.Body, m.InReplyTo, m.TriggerID, m.EntryID, m.Status, m.Hop, m.CreatedAt.Unix())
 }
 
 func (pm *PeerManager) hasPeerMessage(msgID string) bool {
@@ -3827,22 +3829,6 @@ func (pm *PeerManager) peerBucketLocked(peerID string) *tokenBucket {
 	return b
 }
 
-func (pm *PeerManager) queuedCountForPeer(peerID string) int {
-	if pm == nil || pm.sp == nil {
-		return 0
-	}
-	src := "peer:" + peerID
-	pm.sp.mu.Lock()
-	defer pm.sp.mu.Unlock()
-	n := 0
-	for _, t := range pm.sp.st.Triggers {
-		if t.Status == "queued" && t.Source == src {
-			n++
-		}
-	}
-	return n
-}
-
 func buildPeerGuardText(p *Peer, msg PeerInboxPayload, thread string) string {
 	return buildPeerGuardTextWithBin("collie", p, msg, thread)
 }
@@ -3957,137 +3943,7 @@ func (pm *PeerManager) handleInboundWithOpts(p *Peer, msg PeerInboxPayload, opts
 		return map[string]any{"error": "sent_at clock skew exceeds 10 minutes"}, http.StatusBadRequest
 	}
 
-	thread := "peer:" + p.ID + ":" + msg.TopicID
-	source := "peer:" + p.ID
-
-	// Fast duplicate check before touching rate-limit buckets.
-	if pm.hasPeerMessage(msg.MsgID) {
-		return map[string]any{"ok": true, "msg_id": msg.MsgID, "thread": thread, "duplicate": true}, http.StatusOK
-	}
-
-	// Queue backpressure + dual-layer token bucket rate limiting.
-	if pm.queuedCountForPeer(p.ID) >= peerMaxQueuedPerPeer {
-		return map[string]any{"error": "peer inbox queue full", "retry_after": 15}, http.StatusTooManyRequests
-	}
-
-	pm.mu.Lock()
-	pb := pm.peerBucketLocked(p.ID)
-	gb := pm.globalBucket
-	fw := pm.foldWindow
-	pm.mu.Unlock()
-
-	if !pb.allow(now) {
-		if dropped := pb.takeFolded(now, fw); dropped > 0 && pm.sp != nil {
-			sum := fmt.Sprintf("好狗友 %s 触发频率限制，过去 1 分钟已折叠 %d 条来信", p.Name, dropped)
-			pm.sp.IngestNotify(source, thread, p.Name, sum, fmt.Sprintf("peer-rl:%s:%d", p.ID, now.Unix()/60), thread, sum, "info")
-		}
-		return map[string]any{"error": "peer rate limited", "retry_after": 15}, http.StatusTooManyRequests
-	}
-	if !gb.allow(now) {
-		return map[string]any{"error": "global peer inbox rate limited", "retry_after": 15}, http.StatusTooManyRequests
-	}
-
-	// Durable idempotent dedup via existing `integration_dedup` table.
-	isNew, err := dedupInsert(pm.db, source, msg.MsgID, now)
-	if err != nil {
-		log.Printf("peer dedup error: %v", err)
-		return map[string]any{"error": "dedup check failed"}, http.StatusInternalServerError
-	}
-	if !isNew {
-		return map[string]any{"ok": true, "msg_id": msg.MsgID, "thread": thread, "duplicate": true}, http.StatusOK
-	}
-
-	// Update peer activity timestamps and the sender's avatar snapshot carried
-	// by every message. The avatar is strictly sanitized (whitelist + cap +
-	// magic sniff); an invalid/absent value collapses to "" (default mark) and
-	// never rejects the message itself.
-	nowUnix := now.Unix()
-	msgAvatar := SanitizePeerAvatar(msg.Avatar)
-	p.Avatar = msgAvatar
-	_, _ = pm.db.Exec(`UPDATE peers SET last_ok_at=?, last_active_at=?, updated_at=?, avatar=? WHERE id=?`,
-		nowUnix, nowUnix, nowUnix, msgAvatar, p.ID)
-	pm.invalidateSummaryCache()
-
-	subject := msg.Subject
-	if subject == "" {
-		subject = clip(oneLine(msg.Body), 80)
-	}
-	guardedText := buildPeerGuardTextWithBin(pm.sp.cliBin(), p, msg, thread)
-	dedupKey := "peer:" + p.ID + ":" + msg.MsgID
-	summary := formatPeerInboundSummary(p.Name, msg.Kind, subject)
-
-	var (
-		trigID   string
-		entryID  string
-		delivery string
-	)
-
-	if pm.sp != nil {
-		switch {
-		case msg.Kind == "ack":
-			delivery = "ack"
-			ackSummary := formatPeerAckSummary(p.Name, subject)
-			t := pm.sp.IngestSilentNotify(source, thread, p.Name, guardedText, dedupKey, thread, ackSummary, "info")
-			if t != nil {
-				trigID = t.ID
-				entryID = t.Entry
-			}
-		case p.Mode == "notify":
-			delivery = "notify"
-			noteMD, noteSummary := buildPeerNotifyNote(p, msg.Kind, msg.TopicID, msg.Subject, msg.Body)
-			t := pm.sp.IngestPeerNote(source, thread, p.Name, guardedText, dedupKey, thread, noteMD, noteSummary)
-			if t != nil {
-				trigID = t.ID
-				entryID = t.Entry
-			}
-		default:
-			// L1 advise (default) or L3 propose:
-			// Enqueue with source = "peer:<id>" (NEVER "chat") so fromHuman() never
-			// interrupts the owner's active conversation turn.
-			delivery = p.Mode
-			t := pm.sp.IngestIntegration(source, thread, p.Name, guardedText, dedupKey, routerName, thread, "respond")
-			if t != nil {
-				trigID = t.ID
-				pm.sp.mu.Lock()
-				th := pm.sp.threadLocked(thread)
-				if th.Title == "" && subject != "" {
-					th.Title = subject
-				}
-				e := pm.sp.addEntryLocked("event", mainThread, summary, thread, "info")
-				t.Entry = e.ID
-				entryID = e.ID
-				pm.sp.mu.Unlock()
-			}
-		}
-	} else {
-		delivery = p.Mode
-	}
-
-	_ = pm.insertPeerMessage(PeerMessage{
-		MsgID:     msg.MsgID,
-		PeerID:    p.ID,
-		TopicID:   msg.TopicID,
-		Thread:    thread,
-		Direction: "in",
-		Kind:      msg.Kind,
-		Subject:   subject,
-		Body:      msg.Body,
-		InReplyTo: msg.InReplyTo,
-		TriggerID: trigID,
-		EntryID:   entryID,
-		Status:    "received",
-		Hop:       msg.Hop,
-		CreatedAt: now,
-	})
-	pm.notifyChanged()
-
-	return map[string]any{
-		"ok":         true,
-		"msg_id":     msg.MsgID,
-		"thread":     thread,
-		"delivery":   delivery,
-		"trigger_id": trigID,
-	}, http.StatusAccepted
+	return pm.commitInbound(p, msg, now)
 }
 
 // ---------------------------------------------------------------- outbound double-latch & secret leak guard

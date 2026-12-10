@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // ---------------------------------------------------------------- Action (start / stop / restart / check)
@@ -339,6 +340,24 @@ func (m *LocalPluginManager) GetConfig(id string) (LocalPluginConfigResponse, er
 	}, nil
 }
 
+func normalizeStringListItem(f LocalPluginField, raw string) (string, error) {
+	if f.PreserveTrailingSpace {
+		if strings.ContainsAny(raw, "\x00\r\n") {
+			return "", fmt.Errorf("field %q contains forbidden control character", f.Key)
+		}
+		s := strings.TrimLeftFunc(raw, unicode.IsSpace)
+		s = strings.TrimRightFunc(s, func(r rune) bool {
+			return unicode.IsSpace(r) && r != ' '
+		})
+		return s, nil
+	}
+	s := strings.TrimSpace(raw)
+	if strings.ContainsAny(s, "\x00\r\n") {
+		return "", fmt.Errorf("field %q contains forbidden control character", f.Key)
+	}
+	return s, nil
+}
+
 func coerceSchemaValue(f LocalPluginField, raw any) (any, error) {
 	switch f.Type {
 	case "boolean":
@@ -394,6 +413,16 @@ func coerceSchemaValue(f LocalPluginField, raw any) (any, error) {
 		return nil, fmt.Errorf("field %q has invalid option %q", f.Key, s)
 	case "string_list":
 		var out []string
+		addItem := func(rawItem string) error {
+			s, err := normalizeStringListItem(f, rawItem)
+			if err != nil {
+				return err
+			}
+			if s != "" && !slices.Contains(out, s) {
+				out = append(out, s)
+			}
+			return nil
+		}
 		switch x := raw.(type) {
 		case []any:
 			for _, elem := range x {
@@ -401,19 +430,29 @@ func coerceSchemaValue(f LocalPluginField, raw any) (any, error) {
 				if !ok {
 					return nil, fmt.Errorf("field %q items must be strings", f.Key)
 				}
-				s = strings.TrimSpace(s)
-				if strings.ContainsAny(s, "\x00\r\n") {
-					return nil, fmt.Errorf("field %q contains forbidden control character", f.Key)
-				}
-				if s != "" && !slices.Contains(out, s) {
-					out = append(out, s)
+				if err := addItem(s); err != nil {
+					return nil, err
 				}
 			}
 		case []string:
 			for _, s := range x {
-				s = strings.TrimSpace(s)
-				if s != "" && !slices.Contains(out, s) {
-					out = append(out, s)
+				if err := addItem(s); err != nil {
+					return nil, err
+				}
+			}
+		case string:
+			if strings.ContainsRune(x, '\x00') {
+				return nil, fmt.Errorf("field %q contains forbidden control character", f.Key)
+			}
+			normalized := strings.ReplaceAll(x, "\r\n", "\n")
+			if strings.ContainsRune(normalized, '\r') {
+				return nil, fmt.Errorf("field %q contains forbidden control character", f.Key)
+			}
+			for _, part := range strings.FieldsFunc(normalized, func(r rune) bool {
+				return r == '\n' || r == ','
+			}) {
+				if err := addItem(part); err != nil {
+					return nil, err
 				}
 			}
 		case nil:

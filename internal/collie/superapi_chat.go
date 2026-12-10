@@ -20,6 +20,7 @@ type superSayRequest struct {
 	Effort          string             `json:"effort"`
 	Re              string             `json:"re"`                // a message of Collie's this answers
 	ReplyTo         string             `json:"reply_to"`          // optional alias for re
+	QuoteText       string             `json:"quote_text"`        // optional user-selected excerpt from the quoted entry
 	Topic           string             `json:"topic"`             // optional explicit topic to preserve on the new user entry/trigger
 	Pick            bool               `json:"pick"`              // true when tapping a --opt button: collapse card in-place without a user bubble
 	InPlace         bool               `json:"in_place"`          // true when replying to an earlier message while scrolled up: settle under target & thread without a main-bottom bubble
@@ -172,6 +173,7 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	if reRef == "" {
 		reRef = strings.TrimSpace(body.ReplyTo)
 	}
+	quoteExcerpt := cleanQuoteExcerpt(body.QuoteText)
 	cid := strings.TrimSpace(body.ClientMsgID)
 	if len(cid) > 128 {
 		cid = cid[:128]
@@ -201,6 +203,10 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	}
 	beforePending := sp.pendingLocked(now)
 	re := sp.sayQuoteLocked(reRef)
+	if re != nil && quoteExcerpt != "" {
+		re.Text = quoteExcerpt
+		re.Excerpt = true
+	}
 	var reTarget, pickTarget *Entry
 	if re != nil && re.Entry != "" {
 		reTarget = sp.findEntryLocked(re.Entry)
@@ -247,6 +253,9 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	}
 	isInPlace := !isSilentPick && body.InPlace && re != nil && re.Entry != ""
 	sayTopic := cleanTopic(body.Topic)
+	if sayTopic == "" && reTarget != nil {
+		sayTopic = sp.effectiveEntryTopicDisplayLocked(reTarget)
+	}
 	var entryID, recededID, pickedLabel string
 	resolvedPickTarget := false
 	text := body.Text
@@ -299,11 +308,7 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 			sp.resolvePendingChainForUserReplyLocked(e, mainThread)
 		}
 		if re != nil { // which message they mean: Collie need not guess
-			if re.Who == "你" {
-				text = "[In reply to what the human said earlier: \"" + clipQuoteRunes(re.Text, replyToQuoteClipRunes) + "\"]\n" + text
-			} else {
-				text = "[In reply to what you said earlier: \"" + clipQuoteRunes(re.Text, replyToQuoteClipRunes) + "\"]\n" + text
-			}
+			text = formatReplyQuoteContext(re) + "\n" + text
 		}
 	}
 	// #t17087: answering one card of an exact-duplicate cluster closes the

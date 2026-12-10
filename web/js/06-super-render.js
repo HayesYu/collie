@@ -376,10 +376,12 @@
     const totalCount = openRoot ? trTh.totalCount : 0;
     const hasExplicitTopic = !!(hasNamedTopic && topicTitle);
     const workerLabel = isWorkerQuote ? quoteWorkerLabel(q, workerByNameMap) : "";
+    const isExcerpt = !!q.excerpt;
     return {
       q,
       targetId: effectiveTargetId,
       isWorkerQuote,
+      isExcerpt,
       synthesizedTopic,
       openRoot,
       topicTitle,
@@ -387,7 +389,7 @@
       hasExplicitTopic,
       workerLabel,
       fullTitle: openRoot ? (trTh.fullTitle || "") : "",
-      sig: `${effectiveTargetId}|${openRoot}|${topicTitle}|${totalCount}|${hasExplicitTopic ? 1 : 0}|${workerLabel}|${q.who || ""}|${q.worker || ""}|${q.text || ""}`,
+      sig: `${effectiveTargetId}|${openRoot}|${topicTitle}|${totalCount}|${hasExplicitTopic ? 1 : 0}|${isExcerpt ? 1 : 0}|${workerLabel}|${q.who || ""}|${q.worker || ""}|${q.text || ""}`,
     };
   }
 
@@ -404,7 +406,7 @@
     const useKnown = !!(knownTh && knownTh.totalCount > (trTh?.totalCount || 0));
     const effectiveTr = useKnown ? knownTr : tr;
     const effectiveTh = useKnown ? knownTh : trTh;
-    const quoteEntrySig = `${e.role || ""}|${e.at || ""}|${e.re?.entry || ""}|${e.re?.worker || ""}|${e.re?.who || ""}|${e.re?.text || ""}|${e.topic || ""}`;
+    const quoteEntrySig = `${e.role || ""}|${e.at || ""}|${e.re?.entry || ""}|${e.re?.worker || ""}|${e.re?.who || ""}|${e.re?.excerpt ? 1 : 0}|${e.re?.text || ""}|${e.topic || ""}`;
     const retainSticky = () => {
       const sticky = k ? stickyRenderedQuotes.get(k) : null;
       if (!sticky || sticky.entrySig !== quoteEntrySig || !sticky.qi) return null;
@@ -462,13 +464,15 @@
       } else {
         const targetVisible = !!(q.entry && renderedVisibleKeys.has(q.entry));
         const workerTargetVisible = !!(!q.entry && q.worker && q.worker === lastEvent && lastEventId && renderedVisibleKeys.has(lastEventId));
-        if (targetVisible && e.role === "user" && q.entry && ((q.entry === lastCollie && !sinceCollie) || (q.entry === lastUser && !sinceUser))) return retainSticky();
-        if (!afterTimeSep) {
-          if (targetVisible && q.entry && q.entry === lastUser && !sinceUser) return retainSticky();
-          if (targetVisible && e.role === "collie" && q.entry && q.entry === lastUser && prev === "collie" && prevCollieInfo?.re?.entry === q.entry) return retainSticky();
-          if (targetVisible && q.entry && q.entry === lastCollie && !sinceCollie) return retainSticky();
-          if (targetVisible && q.entry && q.entry === lastEventId) return retainSticky();
-          if (workerTargetVisible) return retainSticky();
+        if (!q.excerpt) {
+          if (targetVisible && e.role === "user" && q.entry && ((q.entry === lastCollie && !sinceCollie) || (q.entry === lastUser && !sinceUser))) return retainSticky();
+          if (!afterTimeSep) {
+            if (targetVisible && q.entry && q.entry === lastUser && !sinceUser) return retainSticky();
+            if (targetVisible && e.role === "collie" && q.entry && q.entry === lastUser && prev === "collie" && prevCollieInfo?.re?.entry === q.entry) return retainSticky();
+            if (targetVisible && q.entry && q.entry === lastCollie && !sinceCollie) return retainSticky();
+            if (targetVisible && q.entry && q.entry === lastEventId) return retainSticky();
+            if (workerTargetVisible) return retainSticky();
+          }
         }
       }
     }
@@ -522,20 +526,37 @@
 
   function renderSuperQuoteHtml(qi, e, entryById, threadInfo, knownThreadInfo) {
     if (!qi) return "";
-    const { q, targetId, isWorkerQuote, openRoot, topicTitle, totalCount, hasExplicitTopic, workerLabel, fullTitle } = qi;
+    const { q, targetId, isWorkerQuote, isExcerpt, openRoot, topicTitle, totalCount, hasExplicitTopic, workerLabel, fullTitle } = qi;
     const eKey = entryKey(e);
     const targetEnt = targetId
       ? (entryById.get(targetId) || threadInfo.byId.get(targetId) || knownThreadInfo.byId.get(targetId) || null)
       : null;
-    const fmtSnip = formatQuoteSnippet(q.text || "", targetEnt);
-    const rawSnip = fmtSnip.plain;
-    const rawSnipHtml = fmtSnip.html;
+    const fmtSnip = isExcerpt
+      ? { plain: cleanSelectionQuoteText(q.text || ""), html: esc(cleanSelectionQuoteText(q.text || "")) }
+      : formatQuoteSnippet(q.text || "", targetEnt);
+    const rawSnip = isExcerpt && fmtSnip.plain ? formatExcerptQuotes(fmtSnip.plain) : fmtSnip.plain;
+    const rawSnipHtml = isExcerpt && fmtSnip.plain ? esc(formatExcerptQuotes(fmtSnip.plain)) : fmtSnip.html;
     const snip = rawSnip || (isWorkerQuote ? (workerLabel || "") : "");
     const snipHtml = rawSnipHtml || (isWorkerQuote ? esc(workerLabel || "") : "");
+    const reCls = isExcerpt ? "re is-excerpt" : "re";
+    if (isExcerpt && targetId) {
+      const who = isWorkerQuote ? (workerLabel || (q.who || "").trim()) : (q.who || "").trim();
+      const hasTopicBar = !!(hasExplicitTopic && topicTitle);
+      if (!hasTopicBar && !who && !rawSnip) return "";
+      const body = hasTopicBar && rawSnip
+        ? `<span class="re-topic">${esc(topicTitle)}</span><span class="re-snip">${rawSnipHtml}</span>`
+        : (who && rawSnip
+          ? `<span class="re-who">${esc(who)}</span><span class="re-snip">${rawSnipHtml}</span>`
+          : (rawSnip
+            ? `<span class="re-snip">${rawSnipHtml}</span>`
+            : `<span class="re-who">${esc(who || topicTitle)}</span>`));
+      const tip = hasTopicBar && rawSnip ? `${topicTitle} · ${rawSnip}` : (rawSnip || who || topicTitle);
+      return `<a class="${reCls}" href="#" data-goto="${esc(targetId)}" title="${esc(tip)}">${body}</a>`;
+    }
     if (openRoot) {
       const title = topicTitle || (q.who || "").trim();
       if (!title && !snip) return "";
-      const redundant = !!(title && snip && (
+      const redundant = !isExcerpt && !!(title && snip && (
         isThreadPreviewRedundant(snip, title, fullTitle) ||
         (!hasExplicitTopic && normalizeThreadCompareText(snip).startsWith(normalizeThreadCompareText(title)))
       ));
@@ -546,12 +567,12 @@
       const tail = totalCount >= 2 ? `<span class="re-tail" aria-hidden="true">${totalCount}${ICON_RE_CHEV}</span>` : "";
       const tip = showBoth ? `${title} · ${snip}` : (snip || title);
       const gotoAttr = targetId ? ` data-goto="${esc(targetId)}"` : "";
-      return `<button type="button" class="re" data-open-thread="${esc(openRoot)}" data-focus-msg="${esc(eKey)}"${gotoAttr} aria-expanded="false" title="${esc(tip)}">${body}${tail}</button>`;
+      return `<button type="button" class="${reCls}" data-open-thread="${esc(openRoot)}" data-focus-msg="${esc(eKey)}"${gotoAttr} aria-expanded="false" title="${esc(tip)}">${body}${tail}</button>`;
     }
     const who = isWorkerQuote ? (workerLabel || (q.who || "").trim()) : (q.who || "").trim();
     const hasTopicBar = !!(hasExplicitTopic && topicTitle);
     if (!hasTopicBar && !who && !rawSnip) return "";
-    const topicRedundant = !!(hasTopicBar && snip && isThreadPreviewRedundant(snip, topicTitle, fullTitle));
+    const topicRedundant = !isExcerpt && !!(hasTopicBar && snip && isThreadPreviewRedundant(snip, topicTitle, fullTitle));
     const showTopicBoth = !!(hasTopicBar && snip && !topicRedundant);
     const body = showTopicBoth
       ? `<span class="re-topic">${esc(topicTitle)}</span><span class="re-snip">${snipHtml}</span>`
@@ -567,15 +588,15 @@
       if (targetEnt && isHiddenSuperEntry(targetEnt)) {
         const wName = q.worker || (targetEnt.ref && targetEnt.ref !== ROUTER && !isPeerEventRef(targetEnt.ref) ? targetEnt.ref : "");
         if (wName) {
-          return `<a class="re" href="#/w/${encodeURIComponent(wName)}" data-open-worker="${esc(wName)}" title="${esc(tip)}">${body}</a>`;
+          return `<a class="${reCls}" href="#/w/${encodeURIComponent(wName)}" data-open-worker="${esc(wName)}" title="${esc(tip)}">${body}</a>`;
         }
       }
-      return `<a class="re" href="#" data-goto="${esc(targetId)}" title="${esc(tip)}">${body}</a>`;
+      return `<a class="${reCls}" href="#" data-goto="${esc(targetId)}" title="${esc(tip)}">${body}</a>`;
     }
     if (q.worker) {
-      return `<a class="re" href="#/w/${encodeURIComponent(q.worker)}" data-open-worker="${esc(q.worker)}" data-goto-worker="${esc(q.worker)}" data-before="${esc(e.id || "")}" title="${esc(tip)}">${body}</a>`;
+      return `<a class="${reCls}" href="#/w/${encodeURIComponent(q.worker)}" data-open-worker="${esc(q.worker)}" data-goto-worker="${esc(q.worker)}" data-before="${esc(e.id || "")}" title="${esc(tip)}">${body}</a>`;
     }
-    return `<div class="re" title="${esc(tip)}">${body}</div>`;
+    return `<div class="${reCls}" title="${esc(tip)}">${body}</div>`;
   }
 
   function buildSuperUserItem(e, eKey, at, eRoot, qi, st) {

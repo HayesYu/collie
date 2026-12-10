@@ -418,6 +418,9 @@
 .re-att-ico.is-trailing { margin-inline-start: 4px; margin-inline-end: 0; }
 .re-att-lbl { vertical-align: baseline; }
 #v-collie :is(.re-topic, .re-who) + .re-snip::before { content: "·"; margin: 0 6px; color: var(--fg-3); }
+#v-collie .re.is-excerpt { border-left-color: color-mix(in srgb, var(--fg-3) 72%, var(--line-2)); }
+#v-collie .re.is-excerpt .re-snip { color: var(--fg-2); }
+#v-collie .mine > .re.is-excerpt { border-left-color: transparent; border-right-color: color-mix(in srgb, var(--fg-3) 72%, var(--line-2)); }
 #v-collie .re-tail {
   flex: none; display: inline-flex; align-items: center; gap: 1px; margin-left: 6px;
   color: var(--fg-3); font-variant-numeric: tabular-nums; opacity: 0; pointer-events: none;
@@ -1585,12 +1588,215 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
 .re-draft { display: flex; align-items: center; gap: 6px; margin: 10px 12px 0; padding-left: 8px; border-left: 2px solid var(--line-2); font-size: 12px; line-height: 18px; color: var(--fg-3); min-width: 0; }
 .re-draft[hidden] { display: none; }
 .re-draft .re-who { flex: none; color: var(--fg-2); font-weight: 500; }
+.re-draft .re-topic { flex: none; max-width: 11em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 6px; border-radius: 5px; background: var(--bg-2); color: var(--fg-2); font-size: 11px; line-height: 18px; }
+.re-draft .re-topic[hidden] { display: none; }
 .re-draft .re-t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.re-draft.is-excerpt { border-left-color: color-mix(in srgb, var(--fg-3) 72%, var(--line-2)); }
+.re-draft.is-excerpt .re-t { color: var(--fg-2); }
 .re-draft button { position: relative; flex: none; border: 0; background: none; color: var(--fg-3); font-size: 15px; line-height: 1; min-block-size: 24px; min-inline-size: 24px; display: inline-grid; place-items: center; padding: 0 2px; border-radius: 6px; cursor: pointer; }
 .re-draft button:hover { color: var(--fg); background: var(--bg-2); }
 .re-draft button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 @media (pointer: coarse) {
   .re-draft button::after { content: ""; position: absolute; inset: -8px; }
+}
+
+/* Selection quote reply: desktop floating ink capsule + touch composer-top light bar */
+.sel-quote-pop {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: var(--z-sel-quote);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 130ms ease, visibility 0ms linear 130ms;
+}
+.sel-quote-pop.is-open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition: opacity 130ms ease, visibility 0ms linear 0ms;
+}
+.sel-quote-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-block-size: 32px;
+  padding: 0 11px 0 9px;
+  border: 1px solid color-mix(in oklab, var(--accent) 88%, transparent);
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: 500 12.5px/1 var(--sans);
+  letter-spacing: -.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .16), 0 1px 3px rgba(0, 0, 0, .10);
+  transition: opacity 120ms ease, background-color 120ms ease;
+}
+.sel-quote-btn:hover { opacity: .92; }
+.sel-quote-btn:active { opacity: .82; }
+.sel-quote-btn:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+}
+.sel-quote-btn svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+:root[data-theme="dark"] .sel-quote-btn {
+  background: var(--fg);
+  border-color: color-mix(in oklab, var(--fg) 88%, transparent);
+  color: var(--bg);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .48), 0 1px 4px rgba(0, 0, 0, .34);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .sel-quote-btn {
+    background: var(--fg);
+    border-color: color-mix(in oklab, var(--fg) 88%, transparent);
+    color: var(--bg);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, .48), 0 1px 4px rgba(0, 0, 0, .34);
+  }
+}
+@media (pointer: coarse), (hover: none) and (pointer: fine) {
+  .sel-quote-pop { display: none; }
+}
+
+.sel-quote-bar {
+  position: absolute;
+  left: max(12px, calc((100% - var(--col) - 24px) / 2));
+  right: max(12px, calc((100% - var(--col) - 24px) / 2));
+  bottom: calc(100% + 6px);
+  z-index: var(--z-sel-quote);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-block-size: 42px;
+  padding: 5px 6px 5px 11px;
+  border: 1px solid var(--line-2);
+  border-radius: 13px;
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: var(--shadow);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 150ms ease, visibility 0ms linear 150ms;
+}
+.sel-quote-bar.is-open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition: opacity 150ms ease, visibility 0ms linear 0ms;
+}
+.sel-quote-bar .sqb-preview {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  font-size: 12.5px;
+  line-height: 18px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.sel-quote-bar .sqb-lbl {
+  flex: none;
+  color: var(--fg-3);
+}
+.sel-quote-bar .sqb-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-2);
+}
+.sel-quote-bar .sqb-act {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-block-size: 32px;
+  padding: 0 11px 0 9px;
+  border: 0;
+  border-radius: 9px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: 500 12.5px/1 var(--sans);
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: opacity 120ms ease;
+}
+.sel-quote-bar .sqb-act:active { opacity: .82; }
+.sel-quote-bar .sqb-act:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
+.sel-quote-bar .sqb-act svg {
+  width: 12.5px;
+  height: 12.5px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+:root[data-theme="dark"] .sel-quote-bar {
+  background: var(--bg-2);
+  border-color: var(--line-2);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, .44), 0 1px 3px rgba(0, 0, 0, .32);
+}
+:root[data-theme="dark"] .sel-quote-bar .sqb-act {
+  background: var(--fg);
+  color: var(--bg);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .sel-quote-bar {
+    background: var(--bg-2);
+    border-color: var(--line-2);
+    box-shadow: 0 4px 18px rgba(0, 0, 0, .44), 0 1px 3px rgba(0, 0, 0, .32);
+  }
+  :root:not([data-theme="light"]) .sel-quote-bar .sqb-act {
+    background: var(--fg);
+    color: var(--bg);
+  }
+}
+@media (hover: hover) and (pointer: fine) {
+  .sel-quote-bar { display: none; }
+}
+@media (pointer: coarse) {
+  .sel-quote-bar { min-block-size: 44px; }
+  .sel-quote-bar .sqb-act::after { content: ""; position: absolute; inset: -6px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sel-quote-pop, .sel-quote-btn, .sel-quote-bar, .sel-quote-bar .sqb-act { transition: none; }
+}
+@media (forced-colors: active) {
+  .sel-quote-btn, .sel-quote-bar .sqb-act {
+    border: 1px solid ButtonBorder;
+    background: ButtonFace;
+    color: ButtonText;
+    box-shadow: none;
+  }
+  .sel-quote-bar {
+    border: 1px solid CanvasText;
+    background: Canvas;
+    color: CanvasText;
+    box-shadow: none;
+  }
+  .sel-quote-btn:focus-visible, .sel-quote-bar .sqb-act:focus-visible { outline-color: Highlight; }
 }
 #v-collie .msg[tabindex="-1"]:focus:not(:focus-visible), #v-collie .event:focus:not(:focus-visible) { outline: none; }
 #v-collie .msg[tabindex="-1"]:focus-visible, #v-collie .event:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -2958,6 +3164,7 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   outline-offset: 2px;
 }
 #super-composer:has(.pending-wrap.open) .super-jump { display: none; transition: none; }
+#super-composer:has(.sel-quote-bar.is-open) .super-jump { opacity: 0; pointer-events: none; }
 #v-collie > .viewer:has(~ #super-composer > .super-jump:not([hidden]):not([data-closing])) > #super-thread:has(> :last-child :is(.decision-wrap, .reply-opts:not(.is-done):not(.reply-picked))) {
   padding-bottom: calc(var(--thread-pb, 24px) + 48px);
 }

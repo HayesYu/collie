@@ -1881,15 +1881,30 @@
   function updateThreadTargetBanner(th, byId) {
     if (!tdTargetText || !tdTargetReset) return;
     const latest = th.latest;
+    const excerptTarget = drawerReplyExcerpt
+      ? ((drawerReplyTarget && byId.get(drawerReplyTarget)) || latest)
+      : null;
+    if (excerptTarget && drawerReplyExcerpt) {
+      const snip = formatExcerptQuotes(threadSnippet(drawerReplyExcerpt, 24));
+      tdTargetText.innerHTML = tx("drawer.threadExcerptQuote", "引用 <b>{who}</b> · {snip}", {
+        who: esc(threadWhoLabel(excerptTarget)),
+        snip: esc(snip),
+      });
+      tdTargetReset.textContent = tx("drawer.threadExcerptReset", "取消引用");
+      tdTargetReset.hidden = false;
+      return;
+    }
     const explicit = drawerReplyTarget && drawerReplyTarget !== entryKey(latest) && byId.has(drawerReplyTarget)
       ? byId.get(drawerReplyTarget)
       : null;
+    tdTargetReset.textContent = tx("drawer.threadTargetReset", "回到最新");
     if (explicit) {
       const at = +new Date(explicit.at) || 0;
       tdTargetText.innerHTML = tx("drawer.threadFork", "分叉回复 <b>{at}{who}</b> · {snip}", { at: esc(at ? sepTime(at) + " " : ""), who: esc(threadWhoLabel(explicit)), snip: esc(threadSnippet(threadCleanText(explicit), 18)) });
       tdTargetReset.hidden = false;
     } else {
       drawerReplyTarget = null;
+      drawerReplyExcerpt = "";
       const at = +new Date(latest.at) || 0;
       const prefix = th.totalCount <= 1 ? tx("drawer.threadAutoQuote", "自动引用此消息") : tx("drawer.threadAutoFollow", "自动接续最新");
       tdTargetText.innerHTML = `${prefix} · <b>${esc(at ? sepTime(at) + " " : "")}${esc(threadWhoLabel(latest))}</b>`;
@@ -2352,7 +2367,7 @@
         const tdMsSig = msgStateSlotSig(resolveEntryMicroState(m, tdMsgCtx));
         const tdWkSig = m.role === "collie" ? (tdWorkersSigByMsgKey.get(k) || "") : "";
         const tdGrSig = m.role === "collie" ? entryGroundingSig(m) : "";
-        return [k, m.id || "", m.role, m.text, m.source_label || "", m.source_url || "", m.source_handoff ? 1 : 0, m.no_copy_open ? 1 : 0, m.approval_action || "", coTarget ? `${coTarget.url}:${coTarget.handoff ? 1 : 0}:${coUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}` : "", m.re?.entry || "", m.at || "", hasPendingOpts ? 1 : 0, picked ? `${picked.sending ? 1 : 0}:${picked.state || "picked"}:${picked.text}` : "", srvPick, m.id && m.id === openInlineDecisionId ? 1 : 0, filesSig, m.role === "collie" && m.id ? effectiveClaps(m.id, m) : 0, tdMsSig, tdWkSig, tdGrSig];
+        return [k, m.id || "", m.role, m.text, m.source_label || "", m.source_url || "", m.source_handoff ? 1 : 0, m.no_copy_open ? 1 : 0, m.approval_action || "", coTarget ? `${coTarget.url}:${coTarget.handoff ? 1 : 0}:${coUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}` : "", m.re?.entry || "", m.re?.excerpt ? `1:${m.re?.text || ""}` : "", m.at || "", hasPendingOpts ? 1 : 0, picked ? `${picked.sending ? 1 : 0}:${picked.state || "picked"}:${picked.text}` : "", srvPick, m.id && m.id === openInlineDecisionId ? 1 : 0, filesSig, m.role === "collie" && m.id ? effectiveClaps(m.id, m) : 0, tdMsSig, tdWkSig, tdGrSig];
       }),
     ]);
     if (sig !== tdLastSig || opts.force) {
@@ -2394,7 +2409,8 @@
         const at = +new Date(m.at) || 0;
         const who = threadWhoLabel(m);
         const isWorkerReport = !!info.workerReportOf?.has(k);
-        const hasRootQuote = !!(isRoot || isWorkerReport) && !!(m.re && m.re.text);
+        const hasExcerptQuote = !!(m.re && m.re.excerpt && m.re.text);
+        const hasRootQuote = !!(isRoot || isWorkerReport || hasExcerptQuote) && !!(m.re && m.re.text);
         const entryIdx = idxByKey.get(k) ?? -1;
         const hasOpts = Array.isArray(m.options) && m.options.some((o) => typeof o === "string" && o.trim());
         const hasPendingOpts = m.role === "collie" && !!m.id && (hasOpts || !!m.check) && entryIdx >= 0 && entryPendingNow(allEntries, entryIdx, m.id, pendIds, hasOpts);
@@ -2403,7 +2419,7 @@
         const srvPickSig = m.pick ? `${m.pick.state || ""}:${m.pick.text || ""}` : "";
         const filesSig = Array.isArray(m.files) && m.files.length ? m.files.join(",") : "";
         const branchSig = isBranch && parent ? `${entryKey(parent)}|${parent.at || ""}|${threadWhoLabel(parent)}|${parent.text || ""}` : "";
-        const rootQuoteSig = hasRootQuote ? `${m.re.who || ""}|${m.re.text}` : "";
+        const rootQuoteSig = hasRootQuote ? `${m.re.excerpt ? 1 : 0}|${m.re.entry || ""}|${m.re.who || ""}|${m.re.text}` : "";
         const copyOpenTarget = m.role === "collie" ? resolveCopyOpenTarget(m, info.byId) : null;
         const copyOpenUsed = !!(copyOpenTarget && isCopyOpenUsed(m.id));
         const hasCoCheck = !!(copyOpenTarget && isPureCheckEntry(m));
@@ -2469,11 +2485,20 @@
           `<span>${esc(tx("drawer.threadBranchRef", "↳ 回复 {at}{who}「{snip}」", { at: +new Date(parent.at) ? sepTime(+new Date(parent.at)) + " " : "", who: threadWhoLabel(parent), snip: threadSnippet(threadCleanText(parent), 24) }))}</span></button>`
               : "";
             const rootQuoteFmt = hasRootQuote
-              ? formatQuoteSnippet(m.re.text || "", m.re.entry ? (info.byId.get(m.re.entry) || null) : null)
+              ? (hasExcerptQuote
+                ? { plain: formatExcerptQuotes(cleanSelectionQuoteText(m.re.text || "")), html: esc(formatExcerptQuotes(cleanSelectionQuoteText(m.re.text || ""))) }
+                : formatQuoteSnippet(m.re.text || "", m.re.entry ? (info.byId.get(m.re.entry) || null) : null))
               : null;
-            const rootQuoteHtml = hasRootQuote
-              ? `<div class="re" title="${esc(rootQuoteFmt.plain || m.re.text || "")}"><span class="re-who">${esc(m.re.who || "")}</span><span class="re-snip">${rootQuoteFmt.html}</span></div>`
+            const rootQuoteInner = hasRootQuote
+              ? `<span class="re-who">${esc(m.re.who || "")}</span><span class="re-snip">${rootQuoteFmt.html}</span>`
               : "";
+            const rootQuoteHtml = !hasRootQuote
+              ? ""
+              : (hasExcerptQuote && m.re.entry
+                ? (info.byId.has(m.re.entry)
+                  ? `<button type="button" class="re is-excerpt" data-jump-drawer="${esc(m.re.entry)}" title="${esc(rootQuoteFmt.plain || m.re.text || "")}">${rootQuoteInner}</button>`
+                  : `<a class="re is-excerpt" href="#" data-goto="${esc(m.re.entry)}" title="${esc(rootQuoteFmt.plain || m.re.text || "")}">${rootQuoteInner}</a>`)
+                : `<div class="re${hasExcerptQuote ? " is-excerpt" : ""}" title="${esc(rootQuoteFmt.plain || m.re.text || "")}">${rootQuoteInner}</div>`);
             const artifactsHtml = renderEntryArtifacts(m);
             const srcBadgeHtml = renderSourceBadgeHtml(m, "td-src-badge");
             const attachedWorkersHtml = m.role === "collie" ? renderAttachedWorkersHtml(attachedWorkers) : "";
@@ -2667,6 +2692,7 @@
     activeThreadAnchor = anchorId || focusMsgId || realRoot;
     if (switched) {
       drawerReplyTarget = null;
+      drawerReplyExcerpt = "";
       tdLastSig = "";
       tdWorkersSig = "";
       tdLastCount = 0;
@@ -2974,6 +3000,7 @@
     activeThreadRoot = null;
     activeThreadAnchor = "";
     drawerReplyTarget = null;
+    drawerReplyExcerpt = "";
     tdLastSig = "";
     tdWorkersSig = "";
     tdLastCount = 0;
@@ -3152,6 +3179,7 @@
     });
     tdTargetReset?.addEventListener("click", () => {
       drawerReplyTarget = null;
+      drawerReplyExcerpt = "";
       const info = computeReplyThreads(allKnownEntries());
       const th = resolveThread(info, activeThreadRoot, activeThreadAnchor);
       if (th) updateThreadTargetBanner(th, info.byId);
@@ -3179,6 +3207,7 @@
         const th = resolveThread(info, activeThreadRoot, activeThreadAnchor);
         if (!th) return;
         drawerReplyTarget = replyBtn.dataset.tdReply;
+        drawerReplyExcerpt = "";
         updateThreadTargetBanner(th, info.byId);
         tdInput?.focus({ preventScroll: true });
         return;
@@ -3268,15 +3297,28 @@
             : fallbackLatest;
           if (!targetMsg?.id) return false;
           if (replyTo && (replyTo.entry === targetMsg.id || isSuperComposerEmpty())) setReply(null);
+          const excerpt = cleanSelectionQuoteText(drawerReplyExcerpt);
+          const tdTopic = cleanTopicText(th.topic || resolveQuoteEntryTopic(targetMsg));
           const ctx = {
-            targetRe: { entry: targetMsg.id, who: threadWhoLabel(targetMsg), text: targetMsg.text },
+            targetRe: {
+              entry: targetMsg.id,
+              who: threadWhoLabel(targetMsg),
+              text: excerpt || targetMsg.text,
+              ...(excerpt ? { excerpt: true } : {}),
+              ...(tdTopic ? { topic: tdTopic } : {}),
+            },
             prevBranch: drawerReplyTarget,
+            prevExcerpt: drawerReplyExcerpt,
           };
           drawerReplyTarget = null;
+          drawerReplyExcerpt = "";
           return ctx;
         },
         onError: (ctx) => {
-          if (ctx) drawerReplyTarget = ctx.prevBranch;
+          if (ctx) {
+            drawerReplyTarget = ctx.prevBranch;
+            drawerReplyExcerpt = ctx.prevExcerpt || "";
+          }
           if (activeThreadRoot) syncThreadDrawer();
         },
       });

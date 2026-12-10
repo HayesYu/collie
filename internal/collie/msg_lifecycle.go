@@ -839,11 +839,7 @@ func (sp *Super) rebuildChatTriggerTextLocked(e *Entry) string {
 	}
 	text := e.Text
 	if e.Re != nil {
-		if e.Re.Who == "你" {
-			text = "[In reply to what the human said earlier: \"" + clipQuoteRunes(e.Re.Text, replyToQuoteClipRunes) + "\"]\n" + text
-		} else {
-			text = "[In reply to what you said earlier: \"" + clipQuoteRunes(e.Re.Text, replyToQuoteClipRunes) + "\"]\n" + text
-		}
+		text = formatReplyQuoteContext(e.Re) + "\n" + text
 	}
 	return text
 }

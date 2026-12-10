@@ -581,13 +581,52 @@ type SearchResult struct {
 
 // A Quote is what a reply answers: a message of yours, a worker report/event, or a timer.
 type Quote struct {
-	Entry         string `json:"entry,omitempty"`  // main-chat entry (message or timeline event) to locate
-	Worker        string `json:"worker,omitempty"` // worker involved, if any
-	Who           string `json:"who"`              // 你 | Collie | the worker's name | 定时
-	Text          string `json:"text"`
+	Entry         string `json:"entry,omitempty"`          // main-chat entry (message or timeline event) to locate
+	Worker        string `json:"worker,omitempty"`         // worker involved, if any
+	Who           string `json:"who"`                      // 你 | Collie | the worker's name | 定时
+	Text          string `json:"text"`                     // quoted message text or user-selected excerpt
+	Excerpt       bool   `json:"excerpt,omitempty"`        // true when Text is a user-selected excerpt rather than the full message
 	SourceLabel   string `json:"source_label,omitempty"`   // copied from the quoted entry when it carries external origin metadata
 	SourceURL     string `json:"source_url,omitempty"`     // copied http(s):// or native app scheme:// origin link so replies keep jumpability even after parent trims
 	SourceHandoff bool   `json:"source_handoff,omitempty"` // copied app-handoff hint from the quoted entry
+}
+
+const quoteExcerptMaxRunes = 300
+
+// cleanQuoteExcerpt normalizes an optional user-selected quote excerpt: repairs
+// invalid UTF-8, replaces line breaks and tabs with spaces, strips remaining
+// control characters, collapses whitespace, trims outer spaces, and caps length
+// at quoteExcerptMaxRunes runes (appending "…" when truncated).
+func cleanQuoteExcerpt(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = strings.ToValidUTF8(s, "\ufffd")
+	s = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.Join(strings.Fields(s), " ")
+	if s == "" {
+		return ""
+	}
+	if len(s) <= quoteExcerptMaxRunes || utf8.RuneCountInString(s) <= quoteExcerptMaxRunes {
+		return s
+	}
+	limit := quoteExcerptMaxRunes - 1
+	n := 0
+	for i := range s {
+		if n == limit {
+			return strings.TrimRightFunc(s[:i], unicode.IsSpace) + "…"
+		}
+		n++
+	}
+	return s
 }
 
 const (

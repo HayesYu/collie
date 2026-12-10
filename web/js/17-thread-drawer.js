@@ -2713,7 +2713,8 @@
     if ("inert" in tdDrawer) tdDrawer.inert = false;
     if (tdScrim) {
       clearMobileSheetOpen(tdScrim);
-      tdScrim.classList.remove("is-dragging", "is-scrim-closing");
+      tdScrim.classList.remove("is-dragging", "is-scrim-closing", "is-drag-dismissing");
+      clearSheetDismissMotion(tdScrim);
       tdScrim.style.opacity = "";
       if (desktopMode) {
         tdScrim.hidden = true;
@@ -2983,6 +2984,8 @@
     const lockSnap = preM ? preM.lockSnap : (sc ? (collieLayoutLock?.snap || captureColliePos(sc)) : null);
     const startOffset = desktopMode && !switching && hadThread ? captureCollieVisualShift(true, closingW, preSideW, preGutter) : 0;
     if (switching) finishDrawerGlide(true);
+    const dragMotion = tdDrawer._pendingDismissMotion || null;
+    tdDrawer._pendingDismissMotion = null;
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     const desktopCloseAnim = !opts.immediate && !switching && !reduced && hadThread && desktopMode && !tdDrawer.hidden;
     const overlayCloseAnim = !opts.immediate && !switching && !reduced && !desktopMode && wasOpen && !tdDrawer.hidden;
@@ -3021,7 +3024,8 @@
     }
     if (tdScrim) {
       clearMobileSheetOpen(tdScrim);
-      tdScrim.classList.remove("is-dragging", "is-scrim-closing");
+      tdScrim.classList.remove("is-dragging", "is-scrim-closing", "is-drag-dismissing");
+      clearSheetDismissMotion(tdScrim);
       tdScrim.style.opacity = "";
       if (overlayCloseAnim) {
         tdScrim.classList.add("is-scrim-closing");
@@ -3050,7 +3054,8 @@
       tdDrawer.hidden = true;
       if ("inert" in tdDrawer) tdDrawer.inert = true;
       if (tdScrim) {
-        tdScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-closing", "is-scrim-hold");
+        tdScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-closing", "is-scrim-hold", "is-drag-dismissing");
+        clearSheetDismissMotion(tdScrim);
         clearSheetWillChange(tdScrim);
         tdScrim.style.opacity = "";
         tdScrim.hidden = true;
@@ -3082,7 +3087,7 @@
       });
       if (!glided) { tdHideTimer = setTimeout(hideNow, 170); if (tdDrawer) tdDrawer._sdHideTimer = tdHideTimer; }
     } else if (overlayCloseAnim) {
-      tdHideTimer = playOverlaySheetClose(tdDrawer, tdScrim, hideNow);
+      tdHideTimer = playOverlaySheetClose(tdDrawer, tdScrim, hideNow, dragMotion);
     } else {
       hideNow();
     }

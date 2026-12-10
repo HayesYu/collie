@@ -911,8 +911,19 @@ html.is-idle .np-skel-bar { animation: none; }
     contain: style;
     z-index: var(--z-drawer-scrim);
   }
-  .notes-scrim { display: block; }
-  #v-collie.has-notes .notes-scrim { opacity: 1; pointer-events: auto; }
+  .notes-scrim {
+    display: block;
+    transition: opacity var(--sheet-dismiss-dur, 190ms) var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1));
+  }
+  #v-collie.has-notes .notes-scrim {
+    opacity: 1; pointer-events: auto;
+    transition: opacity 260ms var(--np-ease);
+  }
+  .notes-scrim.is-drag-dismissing {
+    pointer-events: none;
+    transition: opacity var(--sheet-dismiss-dur, 190ms) var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1));
+    will-change: opacity;
+  }
   .notepane,
   .notepane:not(.is-hidden),
   .notepane.is-expanded {
@@ -944,7 +955,11 @@ html.is-idle .np-skel-bar { animation: none; }
     opacity: 1; visibility: hidden;
     transform: translate3d(100%, 0, 0);
     pointer-events: none;
-    transition: transform 230ms var(--np-ease-close), visibility 0ms linear 230ms;
+    transition: transform var(--sheet-dismiss-dur, 195ms) var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1)), visibility 0ms linear var(--sheet-dismiss-dur, 195ms);
+  }
+  .notepane.is-drag-dismissing {
+    pointer-events: none;
+    will-change: transform;
   }
   .notepane.is-hidden .np-body { opacity: 0; transform: none; }
   .notepane .np-body { opacity: 1; transition: opacity 150ms var(--np-ease-close); }
@@ -1076,6 +1091,9 @@ html.is-idle .np-skel-bar { animation: none; }
   :root { --head-h: 54px; --strip-h: 36px; }
   .notes-scrim {
     background: rgba(10, 10, 12, .38);
+    transition: opacity var(--sheet-dismiss-dur, 190ms) var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1));
+  }
+  #v-collie.has-notes .notes-scrim {
     transition: opacity 260ms var(--np-ease);
   }
   :root[data-theme="dark"] .notes-scrim { background: rgba(0, 0, 0, .62); }
@@ -1110,7 +1128,11 @@ html.is-idle .np-skel-bar { animation: none; }
     opacity: 1; visibility: hidden;
     transform: translate3d(0, 100%, 0);
     pointer-events: none;
-    transition: transform 240ms var(--np-ease-close), visibility 0ms linear 240ms;
+    transition: transform var(--sheet-dismiss-dur, 200ms) var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1)), visibility 0ms linear var(--sheet-dismiss-dur, 200ms);
+  }
+  .notepane.is-drag-dismissing {
+    pointer-events: none;
+    will-change: transform;
   }
   .notepane.is-hidden .np-body { opacity: 0; }
   .notepane .np-body { opacity: 1; transition: opacity 150ms var(--np-ease-close); }
@@ -1177,12 +1199,12 @@ html.is-idle .np-skel-bar { animation: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .np-morph-cap { display: none !important; }
-  .notepane, .notepane:not(.is-hidden), .notepane.is-hidden, .notepane .np-body, .notepane:not(.is-hidden) .np-body,
+  .notepane, .notepane:not(.is-hidden), .notepane.is-hidden, .notepane.is-drag-dismissing, .notepane .np-body, .notepane:not(.is-hidden) .np-body,
   .np-handle-pill, .np-sec-panel.is-mode-entering, .is-np-reveal, .np-skel-bar, .np-slash-tab,
   #v-collie .thread, #v-collie .working-row, #v-collie .composer,
   .np-fold, .np-fold > .np-fold-inner, .np-task-exp > .np-task-exp-inner,
   .np-adhoc-body > .np-adhoc-body-inner, .np-task-foot-btn, .np-task-foot-ico, .np-adhoc-link, .np-adhoc-toggle,
-  .np-more-pill, .np-sec-chev, .notes-scrim,
+  .np-more-pill, .np-sec-chev, .notes-scrim, .notes-scrim.is-drag-dismissing,
   .np-plan-row, .np-okr-obj-btn, .np-plan-src-link, .np-pin-row, .np-pin-time, .np-pin-unpin,
   .np-timer-btn, .tm-row.is-timer-focus, .np-bm-ico, .np-slash-tab .np-tab-ico {
     transition: none !important;

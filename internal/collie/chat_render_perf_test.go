@@ -204,9 +204,10 @@ func TestStaticGzipNegotiationAndBudget(t *testing.T) {
 	// v0.4.7 grounding hints, notebook v3.1 2-tab fusion & topic pinning,
 	// 12-item full-site UX polish, and pure-WAAPI notebook morph batches landed
 	// together (~921.0 KB gzipped across the five assets), and to 960 KB after
-	// selection-quote replies, foldable multi-form adaptation, 5s chat delete
-	// undo, and customizable decision-bar delegate label landed together
-	// (~944.3 KB gzipped across the five assets); it still rejects any
+	// selection-quote replies, foldable multi-form adaptation, perf regression
+	// fixes, 5s chat delete undo, customizable decision-bar delegate label, and
+	// velocity-matched mobile drawer dismiss physics landed together
+	// (~946.2 KB gzipped across the five assets); it still rejects any
 	// accidental vendor/eager asset regression.
 	const maxBudgetBytes = 960 * 1024
 	if totalGzBytes > maxBudgetBytes {

@@ -102,11 +102,22 @@
   @media (prefers-reduced-motion: no-preference) {
     dialog.sheet:not(.int-sheet):not(.tm-sheet):not(.mem-io-sheet) {
       transform: translate3d(0, 24px, 0);
-      transition-duration: .26s;
+      transition-duration: 195ms;
+      transition-timing-function: cubic-bezier(.36, 0, .66, 1);
+    }
+    dialog.sheet:not(.int-sheet):not(.tm-sheet):not(.mem-io-sheet)::backdrop {
+      transition-duration: 185ms;
+      transition-timing-function: cubic-bezier(.36, 0, .66, 1);
     }
     dialog.sheet:not(.int-sheet):not(.tm-sheet):not(.mem-io-sheet)[open] {
+      transition-duration: .26s;
+      transition-timing-function: cubic-bezier(.32, .72, 0, 1);
       transform: none;
       @starting-style { opacity: 0; transform: translate3d(0, 24px, 0); }
+      &::backdrop {
+        transition-duration: .24s;
+        transition-timing-function: cubic-bezier(.32, .72, 0, 1);
+      }
     }
   }
   .sheet-foot {
@@ -2205,12 +2216,22 @@ dialog.mem-io-sheet[open][data-closing] { display: flex; flex-direction: column;
   @media (prefers-reduced-motion: no-preference) {
     dialog.mem-io-sheet {
       transform: translate3d(0, 24px, 0);
-      transition-duration: .26s;
-      transition-timing-function: cubic-bezier(.32, .72, 0, 1);
+      transition-duration: 195ms;
+      transition-timing-function: cubic-bezier(.36, 0, .66, 1);
+    }
+    dialog.mem-io-sheet::backdrop {
+      transition-duration: 185ms;
+      transition-timing-function: cubic-bezier(.36, 0, .66, 1);
     }
     :is(dialog.mem-io-sheet[open]):where(:not([data-closing])) {
+      transition-duration: .26s;
+      transition-timing-function: cubic-bezier(.32, .72, 0, 1);
       transform: none;
       @starting-style { opacity: 0; transform: translate3d(0, 24px, 0); }
+      &::backdrop {
+        transition-duration: .24s;
+        transition-timing-function: cubic-bezier(.32, .72, 0, 1);
+      }
     }
   }
   .mem-io-head { padding: 15px max(14px, env(safe-area-inset-right, 0px)) 12px max(16px, env(safe-area-inset-left, 0px)); }
@@ -2415,12 +2436,22 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
   @media (prefers-reduced-motion: no-preference) {
     dialog.tm-sheet {
       transform: translate3d(0, 24px, 0);
-      transition-duration: .26s;
-      transition-timing-function: cubic-bezier(.32, .72, 0, 1);
+      transition-duration: 195ms;
+      transition-timing-function: cubic-bezier(.36, 0, .66, 1);
+    }
+    dialog.tm-sheet::backdrop {
+      transition-duration: 185ms;
+      transition-timing-function: cubic-bezier(.36, 0, .66, 1);
     }
     :is(dialog.tm-sheet[open]):where(:not([data-closing])) {
+      transition-duration: .26s;
+      transition-timing-function: cubic-bezier(.32, .72, 0, 1);
       transform: none;
       @starting-style { opacity: 0; transform: translate3d(0, 24px, 0); }
+      &::backdrop {
+        transition-duration: .24s;
+        transition-timing-function: cubic-bezier(.32, .72, 0, 1);
+      }
     }
   }
   .tm-sheet-head { padding: 15px max(14px, env(safe-area-inset-right, 0px)) 12px max(16px, env(safe-area-inset-left, 0px)); }

@@ -1460,6 +1460,56 @@
     });
   }
 
+  function computeSheetDismissPhysics(releaseVel, currentOffset, totalDist) {
+    const MIN_MS = 90;
+    const MAX_MS = 210;
+    const BASE_MS = 200;
+    const total = Math.max(120, Number(totalDist) || 600);
+    const offset = Math.max(0, Math.min(total, Number(currentOffset) || 0));
+    const remainingPx = Math.max(0, total - offset);
+    const velocity = Math.max(0, Number(releaseVel) || 0);
+    // Uniform-acceleration exit kinematics: s(t) = v*t + 0.5*a*t^2 with a = 2*total / BASE_MS^2.
+    // Preserves ~200ms from rest over full travel, shortens naturally with remainingPx^0.5 when
+    // dragged past halfway, and shortens further for fast flicks, clamped safely to [90, 210]ms.
+    const accel = (2 * total) / (BASE_MS * BASE_MS);
+    const rawMs = remainingPx <= 1
+      ? MIN_MS
+      : (-velocity + Math.sqrt(velocity * velocity + 2 * accel * remainingPx)) / accel;
+    const durationMs = Math.round(Math.max(MIN_MS, Math.min(MAX_MS, rawMs)));
+    // Match CSS cubic-bezier initial slope y'(0) = alpha = v * T / remainingPx via degree-elevated
+    // quadratic Bezier y(t) = alpha*t + (1 - alpha)*t^2 (strictly monotonic with 0 overshoot on [0, 2]).
+    const alpha = remainingPx > 1
+      ? Math.max(0, Math.min(2, (velocity * durationMs) / remainingPx))
+      : (velocity > 0.2 ? 1 : 0);
+    const y1 = Math.max(0, Math.min(0.667, alpha / 3));
+    const y2 = Math.max(0.333, Math.min(1, (1 + alpha) / 3));
+    const fmt = (n) => String(Number(n.toFixed(3)));
+    const timingFn = `cubic-bezier(.33, ${fmt(y1)}, .67, ${fmt(y2)})`;
+    return { durationMs, remainingPx, velocity, alpha, timingFn };
+  }
+  function applySheetDismissMotion(el, scrimEl, motion) {
+    if (!motion || typeof motion.durationMs !== "number") return;
+    const durStr = `${motion.durationMs}ms`;
+    const ease = motion.timingFn || "cubic-bezier(.36, 0, .66, 1)";
+    for (const node of [el, scrimEl]) {
+      if (!node?.style) continue;
+      // .notepane.is-hidden transitions (transform, visibility 0ms linear dur); keep visibility at 0ms.
+      const isNotePane = !!node.classList?.contains("notepane");
+      node.style.transitionDuration = isNotePane ? `${durStr}, 0ms` : durStr;
+      node.style.transitionTimingFunction = isNotePane ? `${ease}, linear` : ease;
+      node.style.setProperty?.("--sheet-dismiss-dur", durStr);
+      node.style.setProperty?.("--sheet-dismiss-ease", ease);
+    }
+  }
+  function clearSheetDismissMotion(el, scrimEl = null) {
+    for (const node of [el, scrimEl]) {
+      if (!node?.style) continue;
+      node.style.transitionDuration = "";
+      node.style.transitionTimingFunction = "";
+      node.style.removeProperty?.("--sheet-dismiss-dur");
+      node.style.removeProperty?.("--sheet-dismiss-ease");
+    }
+  }
   function clearOverlaySheetClose(drawerEl, scrimEl = null) {
     if (drawerEl) {
       if (drawerEl._sdHideTimer) {
@@ -1471,16 +1521,20 @@
         drawerEl.removeEventListener?.("transitioncancel", drawerEl._sdCloseOnEnd);
         drawerEl._sdCloseOnEnd = null;
       }
-      const wasClosing = !!drawerEl.classList?.contains("is-sheet-closing");
-      drawerEl.classList?.remove("is-sheet-closing");
+      const wasClosing = !!drawerEl.classList?.contains("is-sheet-closing") || !!drawerEl.classList?.contains("is-drag-dismissing");
+      drawerEl.classList?.remove("is-sheet-closing", "is-drag-dismissing");
+      clearSheetDismissMotion(drawerEl);
       if (wasClosing && !isAnyMobileSheetAnimating()) {
         flushDeferredSheetUpdates();
         if (!isLayoutGliding()) flushPostGlideRichSync();
       }
     }
-    if (scrimEl) scrimEl.classList?.remove("is-scrim-closing");
+    if (scrimEl) {
+      scrimEl.classList?.remove("is-scrim-closing", "is-drag-dismissing");
+      clearSheetDismissMotion(scrimEl);
+    }
   }
-  function playOverlaySheetClose(drawerEl, scrimEl, onHide) {
+  function playOverlaySheetClose(drawerEl, scrimEl, onHide, motion = null) {
     if (!drawerEl) {
       if (onHide) onHide();
       return 0;
@@ -1494,8 +1548,18 @@
       drawerEl.removeEventListener?.("transitioncancel", drawerEl._sdCloseOnEnd);
       drawerEl._sdCloseOnEnd = null;
     }
+    clearSheetDismissMotion(drawerEl, scrimEl);
     drawerEl.classList?.add("is-sheet-closing");
     if (scrimEl) scrimEl.classList?.add("is-scrim-closing");
+    const hasMotion = !!(motion && typeof motion.durationMs === "number");
+    if (hasMotion) {
+      drawerEl.classList?.add("is-drag-dismissing");
+      if (scrimEl) scrimEl.classList?.add("is-drag-dismissing");
+      applySheetDismissMotion(drawerEl, scrimEl, motion);
+    } else {
+      drawerEl.classList?.remove("is-drag-dismissing");
+      if (scrimEl) scrimEl.classList?.remove("is-drag-dismissing");
+    }
     let settled = false;
     const done = (ev) => {
       if (settled) return;
@@ -1507,7 +1571,7 @@
     };
     drawerEl._sdCloseOnEnd = done;
     drawerEl.addEventListener?.("transitionend", done);
-    const fallbackMs = innerWidth <= 760 ? 310 : 300;
+    const fallbackMs = hasMotion ? motion.durationMs + 70 : (innerWidth <= 760 ? 270 : 265);
     drawerEl._sdHideTimer = setTimeout(done, fallbackMs);
     return drawerEl._sdHideTimer;
   }
@@ -1686,11 +1750,13 @@
     if (!opts.fromDragReset && typeof el._cancelSheetDrag === "function") el._cancelSheetDrag();
     clearTimeout(el._sdAnimTimer);
     el._sdAnimTimer = 0;
+    el._pendingDismissMotion = null;
     clearMobileSheetOpen(el);
     clearOverlaySheetClose(el);
     clearMobileSheetSwap(el);
     el.classList.remove("is-closing", "is-closing-wide", "is-sheet-closing", "is-entering", "is-switching", "is-dragging", "is-sheet-spring", "is-drag-dismissing", "is-drag-closed");
     el.style?.removeProperty?.("--drawer-close-w");
+    clearSheetDismissMotion(el);
     el.style.transform = "";
     el.style.opacity = "";
     if (!opts.keepWillChange) clearSheetWillChange(el);
@@ -1775,7 +1841,8 @@
     pane.setAttribute("aria-hidden", "false");
     if (fileScrim) {
       clearMobileSheetOpen(fileScrim);
-      fileScrim.classList.remove("is-dragging", "is-scrim-closing");
+      fileScrim.classList.remove("is-dragging", "is-scrim-closing", "is-drag-dismissing");
+      clearSheetDismissMotion(fileScrim);
       fileScrim.style.opacity = "";
       if (desktopMode) {
         fileScrim.hidden = true;
@@ -1864,6 +1931,8 @@
     clearTimeout(paneTimer);
     paneTimer = 0;
     if (pane) pane._sdHideTimer = 0;
+    const dragMotion = pane?._pendingDismissMotion || null;
+    if (pane) pane._pendingDismissMotion = null;
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     const desktopCloseAnim = !opts.immediate && !switching && !reduced && hadFile && desktopMode && pane && !pane.hidden;
     const overlayCloseAnim = !opts.immediate && !switching && !reduced && !desktopMode && wasOpen && pane && !pane.hidden;
@@ -1884,7 +1953,8 @@
     }
     if (fileScrim) {
       clearMobileSheetOpen(fileScrim);
-      fileScrim.classList.remove("is-dragging", "is-scrim-closing");
+      fileScrim.classList.remove("is-dragging", "is-scrim-closing", "is-drag-dismissing");
+      clearSheetDismissMotion(fileScrim);
       fileScrim.style.opacity = "";
       if (overlayCloseAnim) {
         fileScrim.classList.add("is-scrim-closing");
@@ -1922,7 +1992,8 @@
         if (pane.style) pane.style.width = "";
       }
       if (fileScrim) {
-        fileScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-closing", "is-scrim-hold");
+        fileScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-closing", "is-scrim-hold", "is-drag-dismissing");
+        clearSheetDismissMotion(fileScrim);
         clearSheetWillChange(fileScrim);
         fileScrim.style.opacity = "";
         fileScrim.hidden = true;
@@ -1947,7 +2018,7 @@
       });
       if (!glided) { paneTimer = setTimeout(hideNow, 170); if (pane) pane._sdHideTimer = paneTimer; }
     } else if (overlayCloseAnim) {
-      paneTimer = playOverlaySheetClose(pane, fileScrim, hideNow);
+      paneTimer = playOverlaySheetClose(pane, fileScrim, hideNow, dragMotion);
     } else {
       hideNow();
     }
@@ -2113,80 +2184,85 @@
       springTimer = setTimeout(done, 340);
     };
     let dismissing = false, dismissTimer = 0, dismissOnEnd = null, dragClosedTimer = 0;
-    const clearDismissState = () => {
+    const clearDismissState = (keepDragClosed = false) => {
       if (dismissTimer) { clearTimeout(dismissTimer); dismissTimer = 0; }
-      if (dragClosedTimer) { clearTimeout(dragClosedTimer); dragClosedTimer = 0; }
+      if (!keepDragClosed && dragClosedTimer) { clearTimeout(dragClosedTimer); dragClosedTimer = 0; }
       if (dismissOnEnd) {
         drawerEl.removeEventListener?.("transitionend", dismissOnEnd);
         drawerEl.removeEventListener?.("transitioncancel", dismissOnEnd);
         dismissOnEnd = null;
       }
       dismissing = false;
-      drawerEl.classList.remove("is-drag-dismissing", "is-drag-closed");
+      drawerEl._pendingDismissMotion = null;
+      if (keepDragClosed && isDialog) drawerEl.classList.add("is-drag-closed");
+      else drawerEl.classList.remove("is-drag-closed");
+      drawerEl.classList.remove("is-dragging", "is-sheet-spring", "is-drag-dismissing");
+      clearSheetDismissMotion(drawerEl, scrimEl);
       drawerEl.style.transform = "";
       if (isDialog) drawerEl.style?.removeProperty?.("--sheet-backdrop-opacity");
+      clearSheetWillChange(drawerEl);
       if (scrimEl) {
-        scrimEl.classList.remove("is-drag-dismissing");
+        scrimEl.classList.remove("is-dragging", "is-sheet-spring", "is-drag-dismissing");
         scrimEl.style.opacity = "";
+        clearSheetWillChange(scrimEl);
       }
     };
-    const dismissWithSlideOut = () => {
+    const dismissWithSlideOut = (releaseVel = 0, currentOffset = 0, totalDist = 0) => {
       clearSpringBack();
+      if (isReducedMotion()) {
+        clearDismissState();
+        closeFn();
+        return;
+      }
       if (dismissTimer) { clearTimeout(dismissTimer); dismissTimer = 0; }
       if (dismissOnEnd) {
         drawerEl.removeEventListener?.("transitionend", dismissOnEnd);
         drawerEl.removeEventListener?.("transitioncancel", dismissOnEnd);
         dismissOnEnd = null;
       }
-      if (isReducedMotion()) {
-        drawerEl.classList.remove("is-dragging", "is-sheet-spring");
-        drawerEl.style.transform = "";
-        if (isDialog) drawerEl.style?.removeProperty?.("--sheet-backdrop-opacity");
-        clearSheetWillChange(drawerEl);
+      const motion = computeSheetDismissPhysics(releaseVel, currentOffset, totalDist);
+      const armDismissEnd = (onDone) => {
+        let settled = false;
+        const onEnd = (ev) => {
+          if (settled || (ev && ev.target !== drawerEl) || (ev?.propertyName && ev.propertyName !== "transform")) return;
+          settled = true;
+          onDone();
+        };
+        dismissOnEnd = onEnd;
+        drawerEl.addEventListener?.("transitionend", onEnd);
+        drawerEl.addEventListener?.("transitioncancel", onEnd);
+        dismissTimer = setTimeout(onEnd, motion.durationMs + 70);
+      };
+      const startMotion = () => {
+        dismissing = true;
+        drawerEl.classList.add("is-drag-dismissing");
+        promoteSheetWillChange(drawerEl, "transform", 0);
         if (scrimEl) {
-          scrimEl.classList.remove("is-dragging", "is-sheet-spring");
-          scrimEl.style.opacity = "";
-          clearSheetWillChange(scrimEl);
+          scrimEl.classList.add("is-drag-dismissing");
+          promoteSheetWillChange(scrimEl, "opacity", 0);
         }
-        closeFn();
-        return;
-      }
-      dismissing = true;
+        applySheetDismissMotion(drawerEl, scrimEl, motion);
+      };
       drawerEl.classList.remove("is-dragging", "is-sheet-spring");
-      drawerEl.classList.add("is-drag-dismissing");
-      promoteSheetWillChange(drawerEl, "transform", 0);
       drawerEl.style.transform = "";
       if (scrimEl) {
         scrimEl.classList.remove("is-dragging", "is-sheet-spring");
-        scrimEl.classList.add("is-drag-dismissing");
-        promoteSheetWillChange(scrimEl, "opacity", 0);
         scrimEl.style.opacity = "";
-      } else if (isDialog) {
-        drawerEl.style?.setProperty?.("--sheet-backdrop-opacity", "0");
       }
-      let settled = false;
-      const finish = (ev) => {
-        if (settled) return;
-        if (ev && ev.target !== drawerEl) return;
-        if (ev && ev.propertyName && ev.propertyName !== "transform") return;
-        settled = true;
-        if (dismissTimer) { clearTimeout(dismissTimer); dismissTimer = 0; }
-        if (dismissOnEnd) {
-          drawerEl.removeEventListener?.("transitionend", dismissOnEnd);
-          drawerEl.removeEventListener?.("transitioncancel", dismissOnEnd);
-          dismissOnEnd = null;
+      if (!slideOutOnDismiss) {
+        drawerEl._pendingDismissMotion = motion;
+        closeFn();
+        if (drawerEl._pendingDismissMotion === motion) {
+          drawerEl._pendingDismissMotion = null;
+          startMotion();
+          armDismissEnd(() => clearDismissState());
         }
-        dismissing = false;
-        if (isDialog) drawerEl.classList.add("is-drag-closed");
-        drawerEl.classList.remove("is-drag-dismissing");
-        drawerEl.style.transform = "";
-        if (isDialog) drawerEl.style?.removeProperty?.("--sheet-backdrop-opacity");
-        clearSheetWillChange(drawerEl);
-        if (scrimEl) {
-          scrimEl.classList.remove("is-drag-dismissing");
-          scrimEl.style.opacity = "";
-          clearSheetWillChange(scrimEl);
-        }
+        return;
+      }
+      if (!scrimEl && isDialog) drawerEl.style?.setProperty?.("--sheet-backdrop-opacity", "0");
+      startMotion();
+      armDismissEnd(() => {
+        clearDismissState(true);
         closeFn();
         if (isDialog) {
           const releaseClosed = () => {
@@ -2196,11 +2272,7 @@
           if (typeof requestAnimationFrame === "function") requestAnimationFrame(releaseClosed);
           dragClosedTimer = setTimeout(releaseClosed, 48);
         }
-      };
-      dismissOnEnd = finish;
-      drawerEl.addEventListener?.("transitionend", finish);
-      drawerEl.addEventListener?.("transitioncancel", finish);
-      dismissTimer = setTimeout(finish, 240);
+      });
     };
     const applyDragStyles = (firstFrame, offset, fadeDist) => {
       if (firstFrame) {
@@ -2376,18 +2448,17 @@
         const vy = wasDragging ? vel.release(dy, startT, now) : 0;
         const shouldClose = wasDragging && !cancelled && (dy >= cachedThreshold || (dy > 40 && vy > 0.45));
         if (wasDragging) skipClickUntil = now + 80;
-        if (shouldClose && slideOutOnDismiss) {
+        if (shouldClose) {
           unbindWin();
           cancelFrame();
           pid = null;
           lastMoveEv = null;
           dragging = false;
           appliedDrag = false;
-          dismissWithSlideOut();
+          dismissWithSlideOut(vy, dy, cachedH);
           return;
         }
         resetDrag(wasDragging, wasDragging && !shouldClose);
-        if (wasDragging && shouldClose) closeFn();
       };
       cancelers.push(() => {
         if (pid !== null || dragging || appliedDrag || drawerEl.classList?.contains("is-dragging")) {
@@ -2452,7 +2523,7 @@
       let state = "idle"; // "idle" | "armed" | "dragging" | "rejected"
       let startX = 0, startY = 0, startT = 0, dragOriginY = 0, lastY = 0;
       let appliedDrag = false, pendingDy = 0, rafId = 0;
-      let cachedFadeDist = 300, cachedThreshold = 96;
+      let cachedH = 600, cachedFadeDist = 300, cachedThreshold = 96;
       let trackedScrollers = [];
       let winBound = false;
       const vel = createVel();
@@ -2550,6 +2621,7 @@
         const scrollers = collectScrollAncestors(tgt);
         if (!scrollers) return;
         const m = computeMetrics();
+        cachedH = m.h;
         cachedFadeDist = m.fadeDist;
         cachedThreshold = m.threshold;
         const t = e.touches[0];
@@ -2624,18 +2696,17 @@
         const vy = wasDragging ? vel.release(moved, startT, now) : 0;
         const shouldClose = wasDragging && !cancelled && (moved >= cachedThreshold || (moved > 36 && vy > 0.45));
         if (wasDragging) skipClickUntil = now + 140;
-        if (shouldClose && slideOutOnDismiss) {
+        if (shouldClose) {
           unbindTouchWin();
           cancelFrame();
           state = "idle";
           trackedScrollers = [];
           appliedDrag = false;
           pendingDy = 0;
-          dismissWithSlideOut();
+          dismissWithSlideOut(vy, moved, cachedH);
           return;
         }
         resetTouchDrag(wasDragging, wasDragging && !shouldClose);
-        if (wasDragging && shouldClose) closeFn();
       };
       area.addEventListener("touchend", () => finishTouch(false), { passive: true });
       area.addEventListener("touchcancel", () => finishTouch(true), { passive: true });
@@ -2648,7 +2719,7 @@
       let rState = "idle"; // "idle" | "armed" | "dragging" | "rejected"
       let rStartX = 0, rStartY = 0, rStartT = 0, rOriginX = 0, rLastX = 0;
       let rApplied = false, rPendingDx = 0, rRafId = 0;
-      let rFadeDist = 280, rThreshold = 96;
+      let rTotalW = 460, rFadeDist = 280, rThreshold = 96;
       let rTrackedHScrollers = [];
       let rWinBound = false;
       const rVel = createVel();
@@ -2752,6 +2823,7 @@
         const hScrollers = collectHScrollAncestors(tgt);
         if (!hScrollers) return;
         const w = drawerEl.offsetWidth || 460;
+        rTotalW = w;
         rFadeDist = Math.max(200, w * 0.6);
         rThreshold = Math.min(110, Math.max(72, w * 0.24));
         const t = e.touches[0];
@@ -2824,8 +2896,17 @@
         const vx = wasDragging ? rVel.release(moved, rStartT, now) : 0;
         const shouldClose = wasDragging && !cancelled && (moved >= rThreshold || (moved > 36 && vx > 0.45));
         if (wasDragging) skipClickUntil = now + 140;
+        if (shouldClose) {
+          unbindRWin();
+          cancelRFrame();
+          rState = "idle";
+          rTrackedHScrollers = [];
+          rApplied = false;
+          rPendingDx = 0;
+          dismissWithSlideOut(vx, moved, rTotalW);
+          return;
+        }
         resetRightDrag(wasDragging, wasDragging && !shouldClose);
-        if (wasDragging && shouldClose) closeFn();
       };
       drawerEl.addEventListener("touchend", () => finishRightTouch(false), { passive: true });
       drawerEl.addEventListener("touchcancel", () => finishRightTouch(true), { passive: true });
@@ -2930,14 +3011,16 @@
       if (!sc) continue;
       if (desktopMode) {
         if (!sc.hidden) sc.hidden = true;
-        sc.classList?.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-closing", "is-scrim-hold");
+        sc.classList?.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-closing", "is-scrim-hold", "is-drag-dismissing");
+        clearSheetDismissMotion(sc);
         if (sc.style?.opacity) sc.style.opacity = "";
       } else if (open) {
         if (sc.hidden) sc.hidden = false;
       } else if (!dr || dr.hidden || forceHeal) {
         clearMobileSheetOpen(sc);
         clearSheetWillChange(sc);
-        sc.classList?.remove("is-dragging", "is-scrim-closing", "is-scrim-hold");
+        sc.classList?.remove("is-dragging", "is-scrim-closing", "is-scrim-hold", "is-drag-dismissing");
+        clearSheetDismissMotion(sc);
         if (sc.style?.opacity) sc.style.opacity = "";
         if (!sc.hidden) sc.hidden = true;
       }
@@ -2946,13 +3029,15 @@
     const npEl = $("#notes-pane");
     const nsEl = $("#notes-scrim");
     if (npEl && !colEl?.classList?.contains("has-notes") && npEl.classList?.contains("is-hidden")) {
-      if (npEl.classList?.contains("is-dragging") || npEl.style?.transform) {
+      if (npEl.classList?.contains("is-dragging") || npEl.classList?.contains("is-drag-dismissing") || npEl.style?.transform) {
         npEl._cancelSheetDrag?.();
-        npEl.classList.remove("is-dragging");
+        npEl.classList.remove("is-dragging", "is-drag-dismissing");
+        clearSheetDismissMotion(npEl);
         npEl.style.transform = "";
       }
-      if (nsEl && (nsEl.classList?.contains("is-dragging") || nsEl.style?.opacity)) {
-        nsEl.classList.remove("is-dragging");
+      if (nsEl && (nsEl.classList?.contains("is-dragging") || nsEl.classList?.contains("is-drag-dismissing") || nsEl.style?.opacity)) {
+        nsEl.classList.remove("is-dragging", "is-drag-dismissing");
+        clearSheetDismissMotion(nsEl);
         nsEl.style.opacity = "";
       }
     }

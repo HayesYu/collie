@@ -748,12 +748,22 @@ a.int-forge-title:hover { text-decoration: underline; text-underline-offset: 2px
   @media (prefers-reduced-motion: no-preference) {
     dialog.int-sheet {
       transform: translate3d(0, 24px, 0);
-      transition-duration: .26s;
-      transition-timing-function: cubic-bezier(.32, .72, 0, 1);
+      transition-duration: 195ms;
+      transition-timing-function: cubic-bezier(.36, 0, .66, 1);
+    }
+    dialog.int-sheet::backdrop {
+      transition-duration: 185ms;
+      transition-timing-function: cubic-bezier(.36, 0, .66, 1);
     }
     :is(dialog.int-sheet[open]):where(:not([data-closing])) {
+      transition-duration: .26s;
+      transition-timing-function: cubic-bezier(.32, .72, 0, 1);
       transform: none;
       @starting-style { opacity: 0; transform: translate3d(0, 24px, 0); }
+      &::backdrop {
+        transition-duration: .24s;
+        transition-timing-function: cubic-bezier(.32, .72, 0, 1);
+      }
     }
   }
   dialog.int-sheet input:where(:not([type=checkbox], [type=radio])),

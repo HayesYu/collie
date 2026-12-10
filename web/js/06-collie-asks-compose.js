@@ -655,6 +655,7 @@
       setReply(null);
       return;
     }
+    if (replyTo.mode !== "supplement") return;
     const baseNum = entryIdNum(replyToSetLatestId);
     for (let i = (allEntries?.length || 0) - 1; i >= 0; i--) {
       const e = allEntries[i];
@@ -1255,7 +1256,7 @@
     inlineDecisionDrafts.delete(id);
     if (openInlineDecisionId === id) openInlineDecisionId = null;
     if (lastInlineFocusMeta?.id === id) lastInlineFocusMeta = null;
-    if (replyTo && (replyTo.entry === id || isSuperComposerEmpty())) setReply(null);
+    if (replyTo?.mode === "supplement" && (replyTo.entry === id || isSuperComposerEmpty())) setReply(null);
     const e = findChatEntryById(id);
     const sc = viewScroller("collie");
     const nearBot = !anchorWin && isCollieNearBottom(sc);
@@ -1451,7 +1452,7 @@
     inlineDecisionDrafts.delete(id);
     if (openInlineDecisionId === id) openInlineDecisionId = null;
     if (lastInlineFocusMeta?.id === id) lastInlineFocusMeta = null;
-    if (replyTo && (replyTo.entry === id || isSuperComposerEmpty())) setReply(null);
+    if (replyTo?.mode === "supplement" && (replyTo.entry === id || isSuperComposerEmpty())) setReply(null);
     const canPlayOptSettle = !prefersReducedMotion() && !document.hidden
       && typeof grp.getAnimations === "function" && !!grp.classList && !!b.classList;
     if (canPlayOptSettle) {

@@ -1927,7 +1927,8 @@
       }
       invalidateEntryCaches();
     }
-    if (replyTo && (!contiguous || gone.has(replyTo.entry))) setReply(null);
+    const replySurvived = !!(replyTo && !gone.has(replyTo.entry) && Array.isArray(s.entries) && s.entries.some((e) => e && e.id === replyTo.entry));
+    if (replyTo && (gone.has(replyTo.entry) || (!contiguous && !replySurvived))) setReply(null);
     if (activeThreadRoot && (!contiguous || gone.has(activeThreadRoot))) closeThreadDrawer({ dismissAll: true });
     closeSuperSearchFn?.(false);
     hideSearchPanel();
@@ -2149,6 +2150,20 @@
     renderChatUndoBar();
     return item;
   }
+  function restoreReplySnapshot(prev) {
+    if (!prev?.entry || replyTo) return;
+    const hit = findChatEntryById(prev.entry) || {
+      id: prev.entry,
+      role: prev.who === tx("common.you", "你") ? "user" : "collie",
+      text: prev.text || "",
+    };
+    setReply(hit, {
+      focus: false,
+      mode: prev.mode,
+      ...(prev.excerpt ? { excerptText: prev.text } : {}),
+      ...(prev.topic ? { topic: prev.topic } : {}),
+    });
+  }
   function undoPendingChatDelete() {
     const item = pendingChatDelete;
     if (!item || item.committed) return false;
@@ -2159,9 +2174,7 @@
     if (item.held) {
       api("/api/chat/delete", { body: { id: item.id, scope: "release", ids: item.ids } }).catch(() => {});
     }
-    if (item.prevReplyTo && !replyTo) {
-      setReply(item.prevReplyTo);
-    }
+    restoreReplySnapshot(item.prevReplyTo);
     rerenderAfterPendingChatDelete(item.foldSnap);
     return true;
   }
@@ -2214,9 +2227,7 @@
       if (item.held) {
         api("/api/chat/delete", { body: { id: item.id, scope: "release", ids: item.ids } }).catch(() => {});
       }
-      if (item.prevReplyTo && !replyTo) {
-        setReply(item.prevReplyTo);
-      }
+      restoreReplySnapshot(item.prevReplyTo);
       rerenderAfterPendingChatDelete(item.foldSnap);
       toast(chatDeleteError(err), "attn");
     }

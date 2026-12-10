@@ -2607,7 +2607,7 @@
   function openThreadDrawer(rootId, focusMsgId = "", anchorId = "", opts = {}) {
     if (!tdDrawer || !rootId) return;
     const myOpenSeq = ++tdOpenSeq;
-    if (replyTo && isSuperComposerEmpty()) setReply(null);
+    if (replyTo?.mode === "supplement" && isSuperComposerEmpty()) setReply(null);
     cancelInitialAnchor();
     const allEntries = allKnownEntries();
     const info = computeReplyThreads(allEntries);
@@ -3301,7 +3301,7 @@
             ? info.byId.get(drawerReplyTarget)
             : fallbackLatest;
           if (!targetMsg?.id) return false;
-          if (replyTo && (replyTo.entry === targetMsg.id || isSuperComposerEmpty())) setReply(null);
+          if (replyTo?.mode === "supplement" && (replyTo.entry === targetMsg.id || isSuperComposerEmpty())) setReply(null);
           const excerpt = cleanSelectionQuoteText(drawerReplyExcerpt);
           const tdTopic = cleanTopicText(th.topic || resolveQuoteEntryTopic(targetMsg));
           const ctx = {

@@ -245,7 +245,9 @@ T.sup.hasPending = true;
 const recHtml = T.replyOptsMarkup(pickedEntry, 0, [pickedEntry], new Set());
 assert.ok(recHtml.includes('</summary><div class="rr-body">'), "reply-receipt must place .rr-body directly inside <details> for .reply-receipt[open] > .rr-body compositor animation");
 
-// 2f) Stale replyTo guard: cross-device reply, SSE pick, Escape key, and empty-composer view switch clear replyTo; non-empty draft preserves replyTo
+// 2f) Reply-target guard split:
+//   - User-attached quote / excerpt (mode !== "supplement") is preserved across SSE replies, SSE picks, and opening thread drawer (even with empty composer), and cleared on Escape / dismiss.
+//   - Decision supplement mode (mode === "supplement") retains stale guard for SSE reply, SSE pick, and empty-composer thread drawer; typed draft preserves supplement.
 T.sup.entries.push({ id: "e100", role: "collie", text: "patch-book-prompt-v2 已打包完毕", options: ["跑全量", "先不跑"] });
 T.setReply(T.sup.entries[0]);
 assert.equal(T.getReplyTo()?.entry, "e100");
@@ -253,31 +255,52 @@ assert.equal(T.getReplyTo()?.entry, "e100");
 getEl("#super-input").dispatch("keydown", { key: "Escape", isComposing: false, keyCode: 27 });
 assert.equal(T.getReplyTo(), null, "Escape in #super-input must clear replyTo");
 
-// Cross-device / Feishu user reply referencing e100 arriving via SSE clears stale replyTo
-T.setReply(T.sup.entries[0]);
+// Cross-device / Feishu user reply referencing e100 arriving via SSE: preserves user quote/excerpt, clears stale supplement
+T.setReply(T.sup.entries[0], { mode: "quote", excerptText: "已打包完毕" });
 T.sup.entries.push({ id: "e101", role: "user", text: "好，跑全量", re: { entry: "e100", who: "Collie", text: "patch-book-prompt-v2" } });
 T.reconcileStaleReplyTo(T.sup.entries);
-assert.equal(T.getReplyTo(), null, "newer user reply to quoted entry via SSE must clear stale replyTo");
+assert.equal(T.getReplyTo()?.entry, "e100", "newer user reply via SSE must preserve user excerpt quote");
+assert.equal(T.getReplyTo()?.excerpt, true);
 
-// SSE pick on quoted entry clears stale replyTo
-T.sup.entries.push({ id: "e102", role: "collie", text: "要发布吗？", options: ["发版", "暂缓"] });
-T.setReply(T.sup.entries[2]);
-T.sup.entries[2].pick = { state: "picked", text: "发版", at: "2026-11-27T16:05:00Z" };
+T.setReply(T.sup.entries[0], { mode: "supplement" });
+T.sup.entries.push({ id: "e101b", role: "user", text: "补充一句", re: { entry: "e100", who: "Collie", text: "patch-book-prompt-v2" } });
+// Use a monotonically higher numeric entry id for the newer user reply
+T.sup.entries[T.sup.entries.length - 1].id = "e102";
 T.reconcileStaleReplyTo(T.sup.entries);
-assert.equal(T.getReplyTo(), null, "SSE pick resolving quoted decision entry must clear stale replyTo");
+assert.equal(T.getReplyTo(), null, "newer user reply to supplemented entry via SSE must clear stale supplement replyTo");
 
-// Opening thread drawer with empty composer clears stale replyTo; with typed draft preserves replyTo
-T.sup.entries.push({ id: "e103", role: "collie", text: "另一条消息" });
-T.sup.entries.push({ id: "e104", role: "user", text: "跟进", re: { entry: "e103", who: "Collie", text: "另一条消息" } });
-T.setReply(T.sup.entries[3]);
+// SSE pick on decision entry: preserves user quote, clears stale supplement
+T.sup.entries.push({ id: "e103", role: "collie", text: "要发布吗？", options: ["发版", "暂缓"] });
+const e103 = T.sup.entries[T.sup.entries.length - 1];
+T.setReply(e103, { mode: "quote" });
+e103.pick = { state: "picked", text: "发版", at: "2026-11-27T16:05:00Z" };
+T.reconcileStaleReplyTo(T.sup.entries);
+assert.equal(T.getReplyTo()?.entry, "e103", "SSE pick resolving decision entry must preserve user quote");
+
+delete e103.pick;
+T.setReply(e103, { mode: "supplement" });
+e103.pick = { state: "picked", text: "发版", at: "2026-11-27T16:06:00Z" };
+T.reconcileStaleReplyTo(T.sup.entries);
+assert.equal(T.getReplyTo(), null, "SSE pick resolving decision entry must clear stale supplement replyTo");
+
+// Opening thread drawer: preserves user quote even with empty composer; clears empty supplement; preserves supplement with typed draft
+T.sup.entries.push({ id: "e104", role: "collie", text: "另一条消息" });
+const e104 = T.sup.entries[T.sup.entries.length - 1];
+T.sup.entries.push({ id: "e105", role: "user", text: "跟进", re: { entry: "e104", who: "Collie", text: "另一条消息" } });
+T.setReply(e104, { mode: "quote" });
 getEl("#super-input").value = "";
-T.openThreadDrawer("e103", "e104", "e104");
-assert.equal(T.getReplyTo(), null, "opening thread drawer with empty main composer must clear stale replyTo");
+T.openThreadDrawer("e104", "e105", "e105");
+assert.equal(T.getReplyTo()?.entry, "e104", "opening thread drawer with empty main composer must preserve user quote");
 
-T.setReply(T.sup.entries[3]);
+T.setReply(e104, { mode: "supplement" });
+getEl("#super-input").value = "";
+T.openThreadDrawer("e104", "e105", "e105");
+assert.equal(T.getReplyTo(), null, "opening thread drawer with empty main composer must clear stale supplement replyTo");
+
+T.setReply(e104, { mode: "supplement" });
 getEl("#super-input").value = "我正在打字";
-T.openThreadDrawer("e103", "e104", "e104");
-assert.equal(T.getReplyTo()?.entry, "e103", "opening thread drawer must preserve replyTo when main composer has typed draft");
+T.openThreadDrawer("e104", "e105", "e105");
+assert.equal(T.getReplyTo()?.entry, "e104", "opening thread drawer must preserve supplement replyTo when main composer has typed draft");
 
 console.log("OK: all v0.2.94 UI & replyTo guard checks passed");
 `

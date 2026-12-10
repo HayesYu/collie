@@ -1665,7 +1665,7 @@
     if (view === "auto" && next !== "auto") { clearInterval(autoTimer); clearMemoryHighlights(); disconnectInboxObserver(); }
     if (view === "devices" && next !== "devices") { clearInterval(devTimer); devTimer = 0; disconnectDevAgentsObserver(); }
     if (prevView === "collie" && next !== "collie") {
-      if (replyTo && isSuperComposerEmpty()) setReply(null);
+      if (replyTo?.mode === "supplement" && isSuperComposerEmpty()) setReply(null);
       if (activeThreadRoot) {
         threadByIdx.set(prevIdx, {
           rootId: activeThreadRoot,

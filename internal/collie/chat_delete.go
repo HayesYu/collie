@@ -12,7 +12,10 @@ import (
 	"time"
 )
 
-const chatDeleteTTL = time.Minute
+const (
+	chatDeleteTTL     = time.Minute
+	chatDeleteHoldTTL = 12 * time.Second
+)
 
 type chatDeleteRequest struct {
 	ID    string   `json:"id"`
@@ -27,9 +30,10 @@ type chatDeletePreview struct {
 }
 
 type chatDeleteResult struct {
-	Items    []chatDeletePreview `json:"items,omitempty"`
-	IDs      []string            `json:"ids"`
-	Revision int                 `json:"revision"`
+	Items     []chatDeletePreview `json:"items,omitempty"`
+	IDs       []string            `json:"ids"`
+	QueuedIDs []string            `json:"queued_ids,omitempty"`
+	Revision  int                 `json:"revision"`
 }
 
 var errTurnChanged = errors.New("the conversation changed, preview it again")
@@ -39,7 +43,7 @@ func (s *Server) superDeleteChat(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	if !isValidEntryID(req.ID) || (req.Scope != "preview" && req.Scope != "message" && req.Scope != "turn") {
+	if !isValidEntryID(req.ID) || (req.Scope != "preview" && req.Scope != "hold" && req.Scope != "release" && req.Scope != "message" && req.Scope != "turn") {
 		writeJSON(w, 400, map[string]string{"error": "invalid message or deletion scope"})
 		return
 	}
@@ -135,10 +139,196 @@ func (sp *Super) turnIDsLocked(id string, links map[string]chatLink) []string {
 	return ids
 }
 
+func (sp *Super) queuedChatEntryIDsLocked(ids []string) []string {
+	if sp == nil || sp.st == nil || len(ids) == 0 {
+		return nil
+	}
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	hit := make(map[string]bool)
+	for _, tr := range sp.st.Triggers {
+		if tr == nil || tr.Source != "chat" || tr.Status != "queued" ||
+			normalizeThreadID(tr.Thread) != mainThread ||
+			sp.routerDelivering[tr.ID] || sp.isRouterTriggerHandledLocked(tr.ID) {
+			continue
+		}
+		if want[tr.Ref] {
+			hit[tr.Ref] = true
+		}
+		if want[tr.Entry] {
+			hit[tr.Entry] = true
+		}
+	}
+	if len(hit) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(hit))
+	for _, id := range ids {
+		if hit[id] {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func (sp *Super) pruneChatDeleteHoldLocked(now time.Time) bool {
+	if sp == nil || len(sp.chatDeleteHold) == 0 {
+		return false
+	}
+	expired := false
+	for id, exp := range sp.chatDeleteHold {
+		if !now.Before(exp) {
+			delete(sp.chatDeleteHold, id)
+			expired = true
+		}
+	}
+	if len(sp.chatDeleteHold) == 0 {
+		sp.chatDeleteHold = nil
+	}
+	return expired
+}
+
+func (sp *Super) isChatDeleteHeldLocked(t *Trigger, now time.Time) bool {
+	if sp == nil || len(sp.chatDeleteHold) == 0 || t == nil || t.Source != "chat" || normalizeThreadID(t.Thread) != mainThread {
+		return false
+	}
+	check := func(id string) bool {
+		if id == "" {
+			return false
+		}
+		exp, ok := sp.chatDeleteHold[id]
+		if !ok {
+			return false
+		}
+		if now.Before(exp) {
+			return true
+		}
+		delete(sp.chatDeleteHold, id)
+		if len(sp.chatDeleteHold) == 0 {
+			sp.chatDeleteHold = nil
+		}
+		return false
+	}
+	return check(t.Ref) || check(t.Entry)
+}
+
+func (sp *Super) armChatDeleteHoldTimerLocked(now time.Time) {
+	if sp == nil {
+		return
+	}
+	if sp.chatDeleteHoldTimer != nil {
+		sp.chatDeleteHoldTimer.Stop()
+		sp.chatDeleteHoldTimer = nil
+	}
+	sp.pruneChatDeleteHoldLocked(now)
+	if len(sp.chatDeleteHold) == 0 {
+		return
+	}
+	var earliest time.Time
+	for _, exp := range sp.chatDeleteHold {
+		if earliest.IsZero() || exp.Before(earliest) {
+			earliest = exp
+		}
+	}
+	wait := earliest.Sub(now)
+	if wait < time.Millisecond {
+		wait = time.Millisecond
+	}
+	sp.chatDeleteHoldTimer = time.AfterFunc(wait, sp.onChatDeleteHoldTimer)
+}
+
+func (sp *Super) onChatDeleteHoldTimer() {
+	if sp == nil {
+		return
+	}
+	sp.mu.Lock()
+	now := sp.now()
+	expired := sp.pruneChatDeleteHoldLocked(now)
+	sp.armChatDeleteHoldTimerLocked(now)
+	sp.mu.Unlock()
+	if expired {
+		sp.wakeRouterLoop()
+	}
+}
+
+func (sp *Super) clearChatDeleteHoldLocked(ids []string) bool {
+	if sp == nil || len(sp.chatDeleteHold) == 0 || len(ids) == 0 {
+		return false
+	}
+	removed := false
+	for _, id := range ids {
+		if _, ok := sp.chatDeleteHold[id]; ok {
+			delete(sp.chatDeleteHold, id)
+			removed = true
+		}
+	}
+	if len(sp.chatDeleteHold) == 0 {
+		sp.chatDeleteHold = nil
+	}
+	if removed {
+		sp.armChatDeleteHoldTimerLocked(sp.now())
+	}
+	return removed
+}
+
+func normalizedDeleteTargetIDs(req chatDeleteRequest) []string {
+	out := make([]string, 0, max(1, len(req.IDs)))
+	seen := map[string]bool{}
+	add := func(id string) {
+		if !isValidEntryID(id) || seen[id] {
+			return
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	for _, id := range req.IDs {
+		add(id)
+	}
+	add(req.ID)
+	return out
+}
+
 func (sp *Super) deleteChat(ctx context.Context, req chatDeleteRequest) (chatDeleteResult, error) {
 	var result chatDeleteResult
 	if sp.db == nil {
 		return result, errors.New("chat storage unavailable")
+	}
+	if req.Scope == "hold" {
+		ids := normalizedDeleteTargetIDs(req)
+		sp.mu.Lock()
+		target := sp.findEntryLocked(req.ID)
+		if !entryInThread(target, mainThread) || (target.Role != "user" && target.Role != "collie") {
+			sp.mu.Unlock()
+			return result, errEntryNotFound
+		}
+		now := sp.now()
+		exp := now.Add(chatDeleteHoldTTL)
+		if sp.chatDeleteHold == nil {
+			sp.chatDeleteHold = map[string]time.Time{}
+		}
+		for _, id := range ids {
+			sp.chatDeleteHold[id] = exp
+		}
+		sp.armChatDeleteHoldTimerLocked(now)
+		result.IDs = ids
+		result.QueuedIDs = sp.queuedChatEntryIDsLocked(ids)
+		result.Revision = sp.st.ChatRevision
+		sp.mu.Unlock()
+		return result, nil
+	}
+	if req.Scope == "release" {
+		ids := normalizedDeleteTargetIDs(req)
+		sp.mu.Lock()
+		released := sp.clearChatDeleteHoldLocked(ids)
+		result.IDs = ids
+		result.Revision = sp.st.ChatRevision
+		sp.mu.Unlock()
+		if released {
+			sp.wakeRouterLoop()
+		}
+		return result, nil
 	}
 	// Preview reads a best-effort snapshot. The write rechecks the exact set
 	// under both writer locks before it commits.
@@ -190,6 +380,7 @@ func (sp *Super) deleteChat(ctx context.Context, req chatDeleteRequest) (chatDel
 				}
 				result.Items = append(result.Items, chatDeletePreview{id, e.Role, clip(cleanSearchText(e, false), 96)})
 			}
+			result.QueuedIDs = sp.queuedChatEntryIDsLocked(result.IDs)
 			result.Revision = sp.st.ChatRevision
 			return result, nil
 		}
@@ -305,6 +496,7 @@ func (sp *Super) removeChatEntriesLocked(ids []string) error {
 	if len(ids) > 256 {
 		sp.lastChatDelete = nil
 	}
+	sp.clearChatDeleteHoldLocked(ids)
 	for _, id := range ids {
 		delete(sp.entryCache, id)
 		if sp.saved != nil {

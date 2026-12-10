@@ -251,6 +251,8 @@
       inlineDraftDotsFingerprint(),
       clapLocalFingerprint(),
       downvoteLocalFingerprint(),
+      pendingChatDeleteSig(),
+      delegateDecisionPrefSig(),
       superThreadWorkerFingerprint(),
       superAsksGen,
       onbActiveNow ? onbBodyPart() : "onb-off",
@@ -1675,7 +1677,7 @@
       drawerSideBySide, wasWorking, wasSilentAck, prevBusy, ensureLiveAnchor, onBeforeWorkingShow,
     });
     const wkMountedNow = wasWkHidden && !wk.hidden;
-    const isEmptyChat = !allEntries.length && !sup.entries.length && !pendingSays.length;
+    const isEmptyChat = !allEntries.length && !pendingSays.length && !sup.entries.some((e) => e && !isPendingChatDelete(e.id));
     const knownEntries = allKnownEntries();
     const onbHistoryFreeNow = onbHistoryFree(allEntries);
     const onbActiveNow = view === "collie" && !cachePreAuth && onbActive(onbHistoryFreeNow);

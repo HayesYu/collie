@@ -165,8 +165,9 @@
     const disKey = dismissedLocal.size ? [...dismissedLocal].join(",") : "";
     const pickKey = pickedReplyOpts.size ? [...pickedReplyOpts.keys()].join(",") : "";
     const sayKey = pendingSays.length ? `${pendingSays.length}:${pendingSays[pendingSays.length - 1]?._localId || ""}:${sup.entries?.length || 0}` : "";
+    const delKey = pendingChatDeleteSig();
     const c = _activePendingCache;
-    if (c.ref === list && c.len === list.length && c.disKey === disKey && c.pickKey === pickKey && c.sayKey === sayKey) {
+    if (c.ref === list && c.len === list.length && c.disKey === disKey && c.pickKey === pickKey && c.sayKey === sayKey && c.delKey === delKey) {
       return c.val;
     }
     const entries = pendingSays.length ? chatEntries() : sup.entries;
@@ -174,6 +175,7 @@
     for (let i = 0; i < list.length; i++) {
       const p = list[i];
       if (!p?.id || p.kind === "later") continue;
+      if (delKey && isPendingChatDelete(p.id)) continue;
       if (optimisticallyResolved(p, entries)) continue;
       out.push(p);
     }
@@ -190,7 +192,7 @@
         return String(b.id || "").localeCompare(String(a.id || ""));
       });
     }
-    _activePendingCache = { ref: list, len: list.length, disKey, pickKey, sayKey, val: out };
+    _activePendingCache = { ref: list, len: list.length, disKey, pickKey, sayKey, delKey, val: out };
     return out;
   }
 
@@ -260,25 +262,26 @@
     const list = sup.pinned || [];
     if (!list.length && !pinnedLocal.size) return [];
     const locKey = pinnedLocal.size ? [...pinnedLocal.entries()].map(([id, v]) => `${id}:${v.pinned ? 1 : 0}`).join(",") : "";
+    const delKey = pendingChatDeleteSig();
     const c = _activePinnedCache;
-    if (c.ref === list && c.len === list.length && c.locKey === locKey) return c.val;
+    if (c.ref === list && c.len === list.length && c.locKey === locKey && c.delKey === delKey) return c.val;
     const base = [];
     const have = new Set();
     for (let i = 0; i < list.length; i++) {
       const p = list[i];
-      if (!p?.id || pinnedLocal.get(p.id)?.pinned === false || have.has(p.id)) continue;
+      if (!p?.id || (delKey && isPendingChatDelete(p.id)) || pinnedLocal.get(p.id)?.pinned === false || have.has(p.id)) continue;
       have.add(p.id);
       base.push(p);
     }
     const added = [];
     for (const [id, loc] of pinnedLocal) {
-      if (loc.pinned && !have.has(id) && loc.item) {
+      if (loc.pinned && (!delKey || !isPendingChatDelete(id)) && !have.has(id) && loc.item) {
         have.add(id);
         added.unshift(loc.item);
       }
     }
     const out = added.length ? [...added, ...base] : base;
-    _activePinnedCache = { ref: list, len: list.length, locKey, val: out };
+    _activePinnedCache = { ref: list, len: list.length, locKey, delKey, val: out };
     return out;
   }
   function renderPinsUI() {

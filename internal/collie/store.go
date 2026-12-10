@@ -829,12 +829,77 @@ type Settings struct {
 	// AutoUpdate enables silent background upgrades to newer stable minor/patch
 	// releases during idle windows. Nil defaults to true.
 	AutoUpdate *bool `json:"auto_update,omitempty"`
+	// DelegateDecisionEnabled controls whether the single decision-bar delegate
+	// button ("就决定交给你了" / "Your call") is displayed. Nil defaults to true.
+	DelegateDecisionEnabled *bool `json:"delegate_decision_enabled,omitempty"`
+	// DelegateDecisionLabel overrides the delegate button copy across devices
+	// (1–24 runes, sanitized single-line text). Nil or empty falls back to the
+	// locale default copy.
+	DelegateDecisionLabel *string `json:"delegate_decision_label,omitempty"`
 }
 
-func newBool(v bool) *bool { return &v }
+const MaxDelegateDecisionLabelRunes = 24
+
+func newBool(v bool) *bool       { return &v }
+func newString(v string) *string { return &v }
 
 func (s Settings) autoUpdateEnabled() bool {
 	return s.AutoUpdate == nil || *s.AutoUpdate
+}
+
+func (s Settings) delegateDecisionEnabled() bool {
+	return s.DelegateDecisionEnabled == nil || *s.DelegateDecisionEnabled
+}
+
+func cleanDelegateDecisionLabel(raw string) string {
+	valid := strings.ToValidUTF8(raw, "")
+	var b strings.Builder
+	b.Grow(len(valid))
+	for _, r := range valid {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t':
+			b.WriteByte(' ')
+		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r):
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+// NormalizeDelegateDecisionLabel sanitizes and validates a custom delegate
+// button label. Empty/whitespace-only input normalizes to "" (locale default).
+func NormalizeDelegateDecisionLabel(raw string) (string, error) {
+	clean := cleanDelegateDecisionLabel(raw)
+	if clean == "" {
+		return "", nil
+	}
+	if utf8.RuneCountInString(clean) > MaxDelegateDecisionLabelRunes {
+		return "", fmt.Errorf("delegate decision label must be at most %d characters", MaxDelegateDecisionLabelRunes)
+	}
+	return clean, nil
+}
+
+// SanitizeDelegateDecisionLabel cleans a persisted custom delegate label and
+// clips it to MaxDelegateDecisionLabelRunes without failing.
+func SanitizeDelegateDecisionLabel(raw string) string {
+	clean := cleanDelegateDecisionLabel(raw)
+	if clean == "" {
+		return ""
+	}
+	runes := []rune(clean)
+	if len(runes) <= MaxDelegateDecisionLabelRunes {
+		return clean
+	}
+	return strings.TrimSpace(string(runes[:MaxDelegateDecisionLabelRunes]))
+}
+
+func (s Settings) delegateDecisionLabel() string {
+	if s.DelegateDecisionLabel == nil {
+		return ""
+	}
+	return SanitizeDelegateDecisionLabel(*s.DelegateDecisionLabel)
 }
 
 type State struct {
@@ -864,11 +929,12 @@ func defaultSettings(home string) Settings {
 	return Settings{
 		RouterKind: "claude", WorkerKind: "claude", WorkerCwd: home,
 		NotifyLevel: "quiet", StallMinutes: 12, ReplyChars: 200,
-		MorningBrief:     defaultMorningBriefConfig(),
-		WeeklyReview:     defaultWeeklyReviewConfig(),
-		StaleFollow:      defaultStaleFollowConfig(),
-		ProactiveCheckin: defaultProactiveCheckinConfig(),
-		AutoUpdate:       newBool(true),
+		MorningBrief:            defaultMorningBriefConfig(),
+		WeeklyReview:            defaultWeeklyReviewConfig(),
+		StaleFollow:             defaultStaleFollowConfig(),
+		ProactiveCheckin:        defaultProactiveCheckinConfig(),
+		AutoUpdate:              newBool(true),
+		DelegateDecisionEnabled: newBool(true),
 	}
 }
 

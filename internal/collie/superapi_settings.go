@@ -31,13 +31,41 @@ func (s *Server) superLark(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Settings      *Settings `json:"settings"`
-		Policies      []Policy  `json:"policies"`
-		ClearFallback bool      `json:"clear_fallback,omitempty"`
-		AutoUpdate    *bool     `json:"auto_update,omitempty"`
+		Settings                *Settings `json:"settings"`
+		Policies                []Policy  `json:"policies"`
+		ClearFallback           bool      `json:"clear_fallback,omitempty"`
+		AutoUpdate              *bool     `json:"auto_update,omitempty"`
+		DelegateDecisionEnabled *bool     `json:"delegate_decision_enabled,omitempty"`
+		DelegateDecisionLabel   *string   `json:"delegate_decision_label,omitempty"`
 	}
 	if !decode(w, r, &body) {
 		return
+	}
+	var normalizedDelegateLabel *string
+	if body.DelegateDecisionLabel != nil {
+		lbl, err := NormalizeDelegateDecisionLabel(*body.DelegateDecisionLabel)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error":   "delegate_decision_label_invalid",
+				"code":    "delegate_decision_label_invalid",
+				"message": err.Error(),
+				"max":     MaxDelegateDecisionLabelRunes,
+			})
+			return
+		}
+		normalizedDelegateLabel = newString(lbl)
+	} else if body.Settings != nil && body.Settings.DelegateDecisionLabel != nil {
+		lbl, err := NormalizeDelegateDecisionLabel(*body.Settings.DelegateDecisionLabel)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error":   "delegate_decision_label_invalid",
+				"code":    "delegate_decision_label_invalid",
+				"message": err.Error(),
+				"max":     MaxDelegateDecisionLabelRunes,
+			})
+			return
+		}
+		normalizedDelegateLabel = newString(lbl)
 	}
 	sp := s.sup
 	if body.Settings != nil {
@@ -80,6 +108,18 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 			ns.AutoUpdate = newBool(prev.autoUpdateEnabled())
 		} else {
 			ns.AutoUpdate = newBool(*ns.AutoUpdate)
+		}
+		if body.DelegateDecisionEnabled != nil {
+			ns.DelegateDecisionEnabled = newBool(*body.DelegateDecisionEnabled)
+		} else if ns.DelegateDecisionEnabled == nil {
+			ns.DelegateDecisionEnabled = newBool(prev.delegateDecisionEnabled())
+		} else {
+			ns.DelegateDecisionEnabled = newBool(*ns.DelegateDecisionEnabled)
+		}
+		if normalizedDelegateLabel != nil {
+			ns.DelegateDecisionLabel = newString(*normalizedDelegateLabel)
+		} else {
+			ns.DelegateDecisionLabel = newString(prev.delegateDecisionLabel())
 		}
 		ov, ovErr := normalizeAndValidateEngineOverrides(ns.EngineOverrides)
 		if ovErr != nil {
@@ -198,8 +238,16 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 			wakeRouter = true
 		}
 		sp.st.Settings = ns
-	} else if body.AutoUpdate != nil {
-		sp.st.Settings.AutoUpdate = newBool(*body.AutoUpdate)
+	} else {
+		if body.AutoUpdate != nil {
+			sp.st.Settings.AutoUpdate = newBool(*body.AutoUpdate)
+		}
+		if body.DelegateDecisionEnabled != nil {
+			sp.st.Settings.DelegateDecisionEnabled = newBool(*body.DelegateDecisionEnabled)
+		}
+		if normalizedDelegateLabel != nil {
+			sp.st.Settings.DelegateDecisionLabel = newString(*normalizedDelegateLabel)
+		}
 	}
 	nextAutoUpdate := sp.st.Settings.autoUpdateEnabled()
 	if prevAutoUpdate && !nextAutoUpdate {

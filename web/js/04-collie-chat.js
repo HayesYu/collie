@@ -21,8 +21,23 @@
     e && e.role === "event" && e.tone === "info" && !isPeerEventRef(e.ref) &&
     INTERNAL_MAINT_EVENT.test(String(e.text || ""))
   );
+  var pendingChatDelete = null;
+  var committingChatDeleteIds = new Set();
+  function isPendingChatDelete(id) {
+    if (!id) return false;
+    if (pendingChatDelete?.idSet?.has(id)) return true;
+    if (committingChatDeleteIds && committingChatDeleteIds.has(id)) return true;
+    return false;
+  }
+  function pendingChatDeleteSig() {
+    const a = pendingChatDelete?.ids?.length ? pendingChatDelete.ids.join(",") : "";
+    const b = committingChatDeleteIds?.size ? [...committingChatDeleteIds].sort().join(",") : "";
+    if (!a && !b) return "";
+    return `${a}|${b}`;
+  }
   const isHiddenSuperEntry = (e) => {
     if (!e) return true;
+    if (e.id && isPendingChatDelete(e.id)) return true;
     if (e.role === "user" && e.in_place && e.re?.entry) return true;
     if (e.ref === ROUTER && e.tone === "info" && e.role !== "user" && e.role !== "collie") return true;
     if (e.role === "event" && (workerChatter(e) || workerReportEvent(e) || internalMaintEvent(e))) return true;

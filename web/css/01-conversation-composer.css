@@ -3177,7 +3177,8 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   outline-offset: 2px;
 }
 #super-composer:has(.pending-wrap.open) .super-jump { display: none; transition: none; }
-#super-composer:has(.sel-quote-bar.is-open) .super-jump { opacity: 0; pointer-events: none; }
+#super-composer:has(.sel-quote-bar.is-open) .super-jump,
+#super-composer:has(.chat-undo-bar.is-open) .super-jump { opacity: 0; pointer-events: none; }
 #v-collie > .viewer:has(~ #super-composer > .super-jump:not([hidden]):not([data-closing])) > #super-thread:has(> :last-child :is(.decision-wrap, .reply-opts:not(.is-done):not(.reply-picked))) {
   padding-bottom: calc(var(--thread-pb, 24px) + 48px);
 }
@@ -3744,6 +3745,122 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
 .chat-delete button { background: var(--bg-2); color: var(--fg); border: none; border-radius: 9px; padding: 10px 16px; cursor: pointer; }
 .chat-delete .confirm { background: var(--danger-solid-bg); color: var(--danger-solid-fg); }
 .chat-delete .confirm:disabled { opacity: .5; cursor: wait; }
+
+/* Single-line 5-second undo bar for main-chat message deletion (opacity-only,
+   monochrome light/dark tokens, 1px hairline border, zero desktop shadow). */
+.chat-undo-bar {
+  position: absolute;
+  left: max(12px, env(safe-area-inset-left, 0px), var(--comp-pl, 0px));
+  right: max(12px, env(safe-area-inset-right, 0px), var(--comp-pr, 0px));
+  bottom: calc(100% + 8px);
+  z-index: var(--z-sel-quote);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: fit-content;
+  max-width: min(var(--col), calc(100% - 24px));
+  margin-inline: auto;
+  box-sizing: border-box;
+  min-block-size: 38px;
+  padding: 5px 6px 5px 13px;
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: none;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 150ms ease, visibility 0ms linear 150ms;
+}
+.chat-undo-bar.is-open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition: opacity 150ms ease, visibility 0ms linear 0ms;
+}
+.chat-undo-bar .cub-msg {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--fg-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-undo-bar .cub-undo {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: 28px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: 500 12.5px/1 var(--sans);
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: opacity 120ms ease;
+}
+.chat-undo-bar .cub-undo:hover { opacity: .88; }
+.chat-undo-bar .cub-undo:active { opacity: .76; }
+.chat-undo-bar .cub-undo:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
+:root[data-theme="dark"] .chat-undo-bar {
+  background: var(--bg-2);
+  border-color: var(--line-2);
+  color: var(--fg);
+  box-shadow: none;
+}
+:root[data-theme="dark"] .chat-undo-bar .cub-undo {
+  background: var(--fg);
+  color: var(--bg);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .chat-undo-bar {
+    background: var(--bg-2);
+    border-color: var(--line-2);
+    color: var(--fg);
+    box-shadow: none;
+  }
+  :root:not([data-theme="light"]) .chat-undo-bar .cub-undo {
+    background: var(--fg);
+    color: var(--bg);
+  }
+}
+@media (max-width: 760px) {
+  .chat-undo-bar {
+    max-width: calc(100% - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+  }
+}
+@media (pointer: coarse) {
+  .chat-undo-bar { min-block-size: 42px; }
+  .chat-undo-bar .cub-undo { min-block-size: 32px; padding: 0 13px; }
+  .chat-undo-bar .cub-undo::after { content: ""; position: absolute; inset: -6px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-undo-bar, .chat-undo-bar .cub-undo { transition: none; }
+}
+@media (forced-colors: active) {
+  .chat-undo-bar {
+    border: 1px solid CanvasText;
+    background: Canvas;
+    color: CanvasText;
+  }
+  .chat-undo-bar .cub-undo {
+    border: 1px solid ButtonBorder;
+    background: ButtonFace;
+    color: ButtonText;
+  }
+  .chat-undo-bar .cub-undo:focus-visible { outline-color: Highlight; }
+}
 
 /* Grounding Hint: restrained text-only warning for unverified Collie replies
    (no popover, no pill fill, opacity-only state transitions). Sits at .msg-acts

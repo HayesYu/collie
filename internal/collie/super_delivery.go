@@ -374,6 +374,10 @@ func (sp *Super) stopRouterDebounceTimer() {
 		sp.routerDebounceTimer.Stop()
 		sp.routerDebounceTimer = nil
 	}
+	if sp.chatDeleteHoldTimer != nil {
+		sp.chatDeleteHoldTimer.Stop()
+		sp.chatDeleteHoldTimer = nil
+	}
 	sp.routerDebounceDueAt = time.Time{}
 	sp.mu.Unlock()
 }
@@ -382,8 +386,9 @@ func (sp *Super) hasQueuedWebHumanLocked() bool {
 	if sp == nil || sp.st == nil {
 		return false
 	}
+	now := sp.now()
 	for _, t := range sp.st.Triggers {
-		if t != nil && t.Status == "queued" && routerTriggerTrack(t) == routerTrackWebHuman {
+		if t != nil && t.Status == "queued" && routerTriggerTrack(t) == routerTrackWebHuman && !sp.isChatDeleteHeldLocked(t, now) {
 			return true
 		}
 	}
@@ -916,6 +921,9 @@ func (sp *Super) deliverWithLive(ctx context.Context, target string, list []*Tri
 			continue
 		}
 		if len(t.Targets) > 0 && !contains(t.Targets, target) {
+			continue
+		}
+		if target == routerName && sp.isChatDeleteHeldLocked(t, sp.now()) {
 			continue
 		}
 		if target == routerName && t.ID != "" {

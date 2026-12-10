@@ -455,6 +455,22 @@ func isDelegateDecisionOption(label string) bool {
 	return delegateDecisionExact[low]
 }
 
+func (sp *Super) isCustomDelegateDecisionOptionLocked(label string) bool {
+	if sp == nil || sp.st == nil {
+		return false
+	}
+	custom := sp.st.Settings.delegateDecisionLabel()
+	if custom == "" {
+		return false
+	}
+	norm := func(raw string) string {
+		s := strings.TrimSpace(stripMarkdownInline(raw))
+		return strings.ToLower(strings.TrimRight(s, ".。!！"))
+	}
+	nLabel := norm(label)
+	return nLabel != "" && nLabel == norm(custom)
+}
+
 func isDeclineApprovalOption(label string) bool {
 	s := strings.TrimSpace(stripMarkdownInline(label))
 	if s == "" {
@@ -517,7 +533,7 @@ func (sp *Super) activateApprovalOnPickLocked(entryID, pickedLabel, triggerID st
 		return "", false
 	}
 	approved := false
-	if !isDelegateDecisionOption(pickedLabel) {
+	if !isDelegateDecisionOption(pickedLabel) && !sp.isCustomDelegateDecisionOptionLocked(pickedLabel) {
 		if len(rec.ApproveOpts) > 0 {
 			approved = optionMatchesApprovalList(pickedLabel, rec.Options, rec.ApproveOpts)
 		} else {

@@ -3123,7 +3123,22 @@
     if (liveSuperSynced && revision < previous) return sup;
     if (!opts?.hydrating && (liveSuperSynced || hydratedFromCache) && revision !== previous) {
       reconcileChatDeletion(s);
+      if (typeof pendingChatDelete !== "undefined" && pendingChatDelete && !pendingChatDelete.committed && Array.isArray(s.deleted_entries) && s.deleted_entries.length) {
+        const srvGone = new Set(s.deleted_entries);
+        if (pendingChatDelete.ids.every((eid) => srvGone.has(eid))) {
+          clearTimeout(pendingChatDelete.timer);
+          clearInterval(pendingChatDelete.tickTimer);
+          pendingChatDelete = null;
+          if (typeof hideChatUndoBar === "function") hideChatUndoBar();
+        }
+      }
       opts = { ...opts, skipSpill: true };
+    }
+    if (s.delegate_decision && typeof s.delegate_decision === "object" && typeof applyDelegateDecisionPref === "function") {
+      const delChanged = applyDelegateDecisionPref(s.delegate_decision, { persist: !opts?.hydrating, rerender: false });
+      if (delChanged && !opts?.hydrating && typeof view !== "undefined" && view === "prefs" && typeof renderPrefs === "function" && document.activeElement?.id !== "prefs-delegate-label") {
+        renderPrefs();
+      }
     }
     s.hasPending = Array.isArray(s.pending);
     const hasOwnPinned = (raw) => !!(raw && typeof raw === "object" && Object.prototype.hasOwnProperty.call(raw, "pinned_topics") && Array.isArray(raw.pinned_topics));

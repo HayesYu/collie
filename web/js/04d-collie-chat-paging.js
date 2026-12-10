@@ -598,7 +598,8 @@
   }
   function liveChatEntries() {
     const supArr = sup.entries || [];
-    if (!older.length && !pendingSays.length) return supArr;
+    const delSig = pendingChatDeleteSig();
+    if (!older.length && !pendingSays.length && !delSig) return supArr;
     if (pendingSays.length) {
       const have = new Set();
       const byClientId = new Map();
@@ -652,7 +653,7 @@
           }
         }
       }
-      if (!older.length && !pendingSays.length) return supArr;
+      if (!older.length && !pendingSays.length && !delSig) return supArr;
     }
     const oldArr = older;
     const pLen = pendingSays.length;
@@ -660,27 +661,33 @@
     if (_chatEntriesCache &&
       _chatEntriesCache.supArr === supArr && _chatEntriesCache.supLen === supArr.length &&
       _chatEntriesCache.oldArr === oldArr && _chatEntriesCache.oldLen === oldArr.length &&
-      _chatEntriesCache.pKey === pKey) {
+      _chatEntriesCache.pKey === pKey && _chatEntriesCache.delSig === delSig) {
       return _chatEntriesCache.out;
     }
     const have = new Set(supArr.map((e) => e.id));
     const old = oldArr.length ? oldArr.filter((e) => !have.has(e.id)) : [];
-    const out = old.length || pLen ? [...old, ...supArr, ...pendingSays] : supArr;
-    _chatEntriesCache = { supArr, supLen: supArr.length, oldArr, oldLen: oldArr.length, pKey, out };
+    const merged = old.length || pLen ? [...old, ...supArr, ...pendingSays] : supArr;
+    const out = delSig ? merged.filter((e) => !e?.id || !isPendingChatDelete(e.id)) : merged;
+    _chatEntriesCache = { supArr, supLen: supArr.length, oldArr, oldLen: oldArr.length, pKey, delSig, out };
     return out;
   }
   function chatEntries() {
-    return anchorWin ? anchorWin.entries : liveChatEntries();
+    if (!anchorWin) return liveChatEntries();
+    const delSig = pendingChatDeleteSig();
+    if (!delSig) return anchorWin.entries;
+    return (anchorWin.entries || []).filter((e) => !e?.id || !isPendingChatDelete(e.id));
   }
   function allKnownEntries() {
     const live = liveChatEntries();
     if (!anchorWin && !tdEntries.length) return live;
     const winArr = anchorWin?.entries || null;
     const tdArr = tdEntries;
+    const delSig = pendingChatDeleteSig();
     if (_knownEntriesCache &&
       _knownEntriesCache.live === live && _knownEntriesCache.liveLen === live.length &&
       _knownEntriesCache.winArr === winArr && _knownEntriesCache.winLen === (winArr?.length || 0) &&
-      _knownEntriesCache.tdArr === tdArr && _knownEntriesCache.tdLen === tdArr.length) {
+      _knownEntriesCache.tdArr === tdArr && _knownEntriesCache.tdLen === tdArr.length &&
+      _knownEntriesCache.delSig === delSig) {
       return _knownEntriesCache.out;
     }
     const byId = new Map();
@@ -690,6 +697,7 @@
       for (let i = 0; i < arr.length; i++) {
         const e = arr[i];
         if (!e) continue;
+        if (e.id && delSig && isPendingChatDelete(e.id)) continue;
         if (e.id) byId.set(e.id, e);
         else unsynced.push(e);
       }
@@ -699,7 +707,7 @@
     addList(live);
     const out = [...byId.values()].sort((a, b) => entryIdNum(a.id) - entryIdNum(b.id));
     if (unsynced.length) out.push(...unsynced);
-    _knownEntriesCache = { live, liveLen: live.length, winArr, winLen: winArr?.length || 0, tdArr, tdLen: tdArr.length, out };
+    _knownEntriesCache = { live, liveLen: live.length, winArr, winLen: winArr?.length || 0, tdArr, tdLen: tdArr.length, delSig, out };
     return out;
   }
   const canLoadOlder = () => (anchorWin ? !!anchorWin.hasOlder : (olderMore ?? !!sup.earlier));

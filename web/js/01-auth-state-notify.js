@@ -1088,6 +1088,7 @@
       stopTlLiveTicker(wdTh);
       stopTlLiveTicker(mainTh);
       stopSuperWorkingRotate();
+      stopPhrasePreview();
       lastHiddenAt = Date.now();
       flushSnapCacheWrite();
       return;
@@ -1095,6 +1096,7 @@
     if (wdTh?._hasRunningStep && !$("#worker-drawer")?.hidden) syncTlLiveTicker(wdTh);
     if (mainTh?._hasRunningStep && view === "pane") syncTlLiveTicker(mainTh);
     if (superWorkingTurnActive && view === "collie") scheduleSuperWorkingRotate();
+    syncPhrasePreviewForVisibility();
     if (isLoginVisible()) {
       trySelfHealFromLogin();
       return;

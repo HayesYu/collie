@@ -1630,7 +1630,10 @@
     const colEl = $("#v-collie");
     const wasCollieParked = !!colEl?.classList?.contains("is-parked");
     // Sync notebook state before showing #v-collie to avoid layout flash.
-    if (next === "collie") syncNotebookVisibility({ immediate: true });
+    if (next === "collie") {
+      if (typeof armNotebookColdLoad === "function") armNotebookColdLoad();
+      syncNotebookVisibility({ immediate: true });
+    }
     setCollieParked(next !== "collie");
     syncDrawerScrimsForViewport({ force: next === "collie" && !drawerShell().isAnyRightOpen() });
     $("#v-auto").hidden = next !== "auto";

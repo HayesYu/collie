@@ -4,8 +4,8 @@
   var ICON_NP_DETAILS = '<svg class="np-task-foot-ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.2" y="3" width="11.6" height="10" rx="2"/><path d="M5.2 6.8l1.8 1.5-1.8 1.5M8.4 9.8h2.4"/></svg>';
   var ICON_NP_FILE = '<svg class="np-task-foot-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.2 2.2h5.1L12.3 5.2v8.6a.9.9 0 0 1-.9.9H4.2a.9.9 0 0 1-.9-.9V3.1a.9.9 0 0 1 .9-.9z"/><path d="M9.1 2.3v3.1h3.1"/></svg>';
   let inactiveThreadsOpen = false;
-  function invalidateCollieThreadsMenu() {
-    thPopSig = "";
+  function invalidateCollieThreadsMenu(opts) {
+    if (!opts?.keepDomSig) thPopSig = "";
     _thPopInputSig = "";
     _thMenuRowsCache = { key: "", allRows: [], activeRows: [] };
   }
@@ -308,7 +308,8 @@
     const nbTasksFp = typeof notebookTasksFingerprint === "function" ? notebookTasksFingerprint() : "0";
     const pinTopicsFp = typeof pinnedTopicsFingerprint === "function" ? pinnedTopicsFingerprint() : "";
     const rowsKey = `${entriesFingerprint(entries)}|${workerStateFingerprint()}|${pendKey}|ms:${msgStatesFingerprint(sup.msg_states)}|tp:${supTopicsFingerprint(srvTopics)}|wt:${waitingTimersFingerprint(srvWaitingTimers)}|tr:${_topicReadGen}|rc:${readCursorId || ""}|db:${decayBucket}|nt:${nbTasksFp}|pt:${pinTopicsFp}`;
-    const fullInputSig = `${curLang()}|${rowsKey}|${activeThreadRoot || ""}|${dayBounds()}`;
+    const nbColdLoading = typeof isNotebookColdLoading === "function" && isNotebookColdLoading();
+    const fullInputSig = `${curLang()}|${rowsKey}|${activeThreadRoot || ""}|${dayBounds()}|${nbColdLoading ? 1 : 0}`;
     if (fullInputSig === _thPopInputSig) return;
     _thPopInputSig = fullInputSig;
 
@@ -918,6 +919,7 @@
       activeThreadRoot || "",
       allRows.length,
       activeRows.length,
+      nbColdLoading ? 1 : 0,
       shownActive.map(rowSigOf),
       shownInactive.map(rowSigOf),
     ]);
@@ -929,7 +931,9 @@
     thPopSig = sig;
     if (!allRows.length) {
       _npHasExtraThreads = false;
-      thPopList.innerHTML = `<div class="np-empty" role="status">${esc(tx("notes.emptyThreads", "暂无多轮话题线"))}</div>`;
+      thPopList.innerHTML = nbColdLoading
+        ? '<div class="np-skel-row" aria-hidden="true"><span class="np-skel-bar" style="--skel-w:74%"></span></div>'
+        : `<div class="np-empty" role="status">${esc(tx("notes.emptyThreads", "暂无多轮话题线"))}</div>`;
       syncNotebookExpanded();
       if (done) done();
       return;

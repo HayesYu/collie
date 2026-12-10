@@ -1,12 +1,13 @@
   // ───────────────────────────── Notebook Pure-WAAPI Compositor Morph & FLIP Controller
   var _npMorph = null;
-  var NP_MORPH_EASE_OPEN = "cubic-bezier(0.24, 0.82, 0.30, 1)";
-  var NP_MORPH_EASE_CLOSE = "cubic-bezier(0.28, 0.76, 0.28, 1)";
-  var NP_SWAP_FADE_OPEN_DUR = 220;
-  var NP_SWAP_FADE_CLOSE_DUR = 200;
-  var NP_SWAP_STAGGER_STEP = 14;
-  var NP_SWAP_STAGGER_MAX = 72;
-  var NP_FOLD_FADE_DUR = 140;
+  var _inNotebookMorph = false;
+  var NP_MORPH_EASE_OPEN = "cubic-bezier(0.20, 0.88, 0.28, 1)";
+  var NP_MORPH_EASE_CLOSE = "cubic-bezier(0.26, 0.82, 0.32, 1)";
+  var NP_SWAP_FADE_OPEN_DUR = 260;
+  var NP_SWAP_FADE_CLOSE_DUR = 230;
+  var NP_SWAP_STAGGER_STEP = 16;
+  var NP_SWAP_STAGGER_MAX = 80;
+  var NP_FOLD_FADE_DUR = 160;
   function stopNotebookMorph() {
     const m = _npMorph;
     if (!m) return;
@@ -91,7 +92,8 @@
       }
     }
     stopNotebookMorph();
-    mutateFn();
+    _inNotebookMorph = true;
+    try { mutateFn(); } finally { _inNotebookMorph = false; }
     if (opts.resetScrollTop && npBodyEl) npBodyEl.scrollTop = 0;
 
     const toH = (wide && canWAAPI) ? (notesPane.getBoundingClientRect?.()?.height || 0) : 0;
@@ -145,8 +147,8 @@
     for (const it of items) maxD = Math.max(maxD, Math.abs(it.en - it.st));
     const closing = opts.isCollapse != null ? !!opts.isCollapse : deltaH < -0.5;
     const dur = closing
-      ? Math.round(Math.min(275, Math.max(230, 205 + maxD * 0.18)))
-      : Math.round(Math.min(315, Math.max(260, 235 + maxD * 0.24)));
+      ? Math.round(Math.min(325, Math.max(280, 260 + maxD * 0.17)))
+      : Math.round(Math.min(360, Math.max(305, 280 + maxD * 0.22)));
     const ease = closing ? NP_MORPH_EASE_CLOSE : NP_MORPH_EASE_OPEN;
 
     const collectSwapOpenEls = () => {
@@ -260,5 +262,5 @@
     _npMorph = stObj;
     const finish = () => { if (_npMorph === stObj) stopNotebookMorph(); };
     if (lead) lead.onfinish = finish;
-    stObj.timer = setTimeout(finish, Math.max(dur, maxEnd) + 80);
+    stObj.timer = setTimeout(finish, Math.max(dur, maxEnd) + 90);
   }

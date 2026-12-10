@@ -288,9 +288,11 @@
   }
 
   function scheduleAutoWarmup() {
-    if ((autoCache.integrations || intWarmPromise) && (autoCache.settings || settingsWarmPromise)) return;
+    const nbNeedsWarm = typeof needsNotebookWarmup === "function" && needsNotebookWarmup();
+    if (!nbNeedsWarm && (autoCache.integrations || intWarmPromise) && (autoCache.settings || settingsWarmPromise)) return;
     const run = () => {
       if (document.hidden || isLoginVisible()) return;
+      if (typeof warmNotebook === "function") warmNotebook();
       if (!autoCache.integrations) warmAutoIntegrations();
       if (!autoCache.settings) fetchSettingsCached().catch(() => null);
     };

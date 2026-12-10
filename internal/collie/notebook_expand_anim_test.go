@@ -11,14 +11,19 @@ import (
 // across web/ and docs/demo/:
 //   - Real browser-native WAAPI (Element.animate) height transition on #notes-pane
 //     via clipPath inset(0px 0px <bottom>px 0px round 14px) with dynamic duration
-//     (260-315ms open on cubic-bezier(0.24, 0.82, 0.30, 1); 230-275ms close on
-//     cubic-bezier(0.28, 0.76, 0.28, 1)) synced with .np-morph-cap (translate3d + bottom veil)
-//   - Whole-card expand uses gentle staggered pure-opacity 0->1 reveal (220ms, 14ms step
-//     capped at 72ms, ZERO row FLIP, ZERO #np-ref FLIP, ZERO whole-card .is-np-folding)
-//   - Whole-card collapse uses clean unified pure-opacity 0->1 swap (200ms) with ZERO row FLIP
+//     (305-360ms open on cubic-bezier(0.20, 0.88, 0.28, 1); 280-325ms close on
+//     cubic-bezier(0.26, 0.82, 0.32, 1)) synced with .np-morph-cap (translate3d + bottom veil)
+//   - Whole-card expand uses gentle staggered pure-opacity 0->1 reveal (260ms, 16ms step
+//     capped at 80ms, ZERO row FLIP, ZERO #np-ref FLIP, ZERO whole-card .is-np-folding)
+//   - Whole-card collapse uses clean unified pure-opacity 0->1 swap (230ms) with ZERO row FLIP
 //   - Single-section fold / single-task accordion uses rigid downstream opaque-curtain
 //     WAAPI FLIP strictly below the target (.is-np-target z-index:0 + opaque seam covers
-//     + fast 140ms fade-out), freely interruptible mid-flight with 0 JS rAFs
+//     + calm 160ms fade-out), freely interruptible mid-flight with 0 JS rAFs
+//   - Softened open/close transitions across desktop floating card (320ms), tablet side
+//     drawer (330ms), and mobile bottom sheet (340ms) with pure-opacity body reveal
+//   - Per-section content fingerprints skip no-op DOM rebuilds on identical loadNotebook()
+//     responses, isolate partial updates to changed sections only, and eliminate false
+//     empty-state flashes during cold loading with quiet skeleton placeholders
 //   - Preserves constant 1280px-1399px safe right clearance, pure CSS syncCollieLeftShift,
 //     deferred loadNotebook(true), sibling-scoped .super-jump :has() (forbids #v-collie:has()),
 //     and strict prefers-reduced-motion: reduce / #v-collie.no-notes-anim compliance
@@ -61,8 +66,15 @@ assert.ok(!/transition:[^;]*grid-template-rows/.test(nbCssSrc), "05-notebook-sid
 assert.ok(demoCssSrc.startsWith(cssSrc), "docs/demo/app.css must stay strictly synced with web/app.css");
 
 for (const [label, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCssSrc]]) {
-  assert.ok(src.includes("--np-ease: cubic-bezier(.24, .82, .30, 1);"), label + ": defines soft deceleration --np-ease");
-  assert.ok(src.includes("--np-ease-close: cubic-bezier(.28, .76, .28, 1);"), label + ": defines weighted close --np-ease-close");
+  assert.ok(src.includes("--np-ease: cubic-bezier(0.20, 0.88, 0.28, 1);"), label + ": defines gentle deceleration --np-ease");
+  assert.ok(src.includes("--np-ease-close: cubic-bezier(0.26, 0.82, 0.32, 1);"), label + ": defines calm close --np-ease-close");
+  assert.ok(src.includes("transform 320ms var(--np-ease)"), label + ": desktop floating card uses calm 320ms open transform");
+  assert.ok(src.includes("transform 330ms var(--np-ease), visibility 0ms;"), label + ": tablet side drawer uses calm 330ms open slide");
+  assert.ok(src.includes("transform 340ms var(--np-ease), visibility 0ms;"), label + ": mobile bottom sheet uses calm 340ms rise");
+  assert.ok(src.includes(".notepane:not(.is-hidden) .np-body { opacity: 1; transition: opacity 260ms var(--np-ease) 55ms; }"), label + ": tablet drawer softens body entry via pure opacity");
+  assert.ok(src.includes(".notepane:not(.is-hidden) .np-body { opacity: 1; transition: opacity 270ms var(--np-ease) 60ms; }"), label + ": mobile sheet softens body entry via pure opacity");
+  assert.ok(src.includes(".notepane.is-dragging .np-body { opacity: 1; transition: none !important; }"), label + ": dragging sheet keeps body crisp at opacity 1 without transition lag");
+  assert.ok(src.includes(".np-skel-bar {") && src.includes("@keyframes np-skel-pulse"), label + ": defines quiet pure-opacity cold-load skeleton bar");
   assert.ok(!src.includes("--np-cap-y"), label + ": forbids legacy per-frame --np-cap-y CSS variable");
   assert.ok(!src.includes(".notepane.is-np-morph::after"), label + ": replaces ::after pseudo cap with real .np-morph-cap child");
   assert.ok(!src.includes(".np-sec-acts > .np-more-pill"), label + ": removes dead max-inline-size/padding-inline rules on .np-sec-acts > .np-more-pill");
@@ -107,12 +119,14 @@ for (const [label, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoC
     label + ": strictly forbids root-level #v-collie:has( invalidation selector",
   );
   assert.ok(
-    /@media\s*\(min-width:\s*1280px\)\s*and\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*and\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{[^}]*#v-collie\.is-notes-shifting:not\(\.no-notes-anim\)\s*\.thread[^}]*transition:\s*transform 240ms var\(--np-ease\);/m.test(src),
+    /@media\s*\(min-width:\s*1280px\)\s*and\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*and\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{[^}]*#v-collie\.is-notes-shifting:not\(\.no-notes-anim\)\s*\.thread[^}]*transition:\s*transform 310ms var\(--np-ease\);/m.test(src),
     label + ": drives main-chat notebook shift via pure CSS compositor transition",
   );
   const revealKf = src.match(/@keyframes\s+np-reveal\s*\{([\s\S]*?)\n\}/);
   assert.ok(revealKf && revealKf[1].includes("opacity: 0") && revealKf[1].includes("opacity: 1") && !/transform|translate/i.test(revealKf[1]), label + ": @keyframes np-reveal must be pure opacity with zero transform");
-  assert.ok(src.includes(".is-np-reveal { animation: np-reveal 210ms var(--np-ease)"), label + ": uses soft pure-opacity .is-np-reveal");
+  const skelKf = src.match(/@keyframes\s+np-skel-pulse\s*\{([\s\S]*?)\n\}/);
+  assert.ok(skelKf && !/transform|translate|background-position/i.test(skelKf[1]), label + ": @keyframes np-skel-pulse must be pure opacity with zero transform/reflow");
+  assert.ok(src.includes(".is-np-reveal { animation: np-reveal 250ms var(--np-ease)"), label + ": uses soft pure-opacity .is-np-reveal");
   assert.ok(src.includes(".np-more-pill:not([hidden])") && src.includes("@starting-style"), label + ": keeps @starting-style soft opacity entrance on reappearing +N pill");
   assert.ok(src.includes(".np-morph-cap { display: none !important; }") && src.includes(".np-th-chev, .np-th-inactive-body-inner { transition: none; }"), label + ": disables motion and hides .np-morph-cap under prefers-reduced-motion: reduce");
 }
@@ -122,13 +136,14 @@ assert.ok(morphJsSrc.includes(".animate("), "16b-notebook-morph.js must drive an
 assert.ok(morphJsSrc.includes("clipPath:") && morphJsSrc.includes("inset(0px 0px "), "16b-notebook-morph.js must animate card height via WAAPI clipPath inset(...px ... round 14px)");
 assert.ok(morphJsSrc.includes("translate3d(0px, "), "16b-notebook-morph.js must animate .np-morph-cap and FLIP sections via WAAPI translate3d");
 assert.ok(
-  morphJsSrc.includes('NP_MORPH_EASE_OPEN = "cubic-bezier(0.24, 0.82, 0.30, 1)"')
-    && morphJsSrc.includes('NP_MORPH_EASE_CLOSE = "cubic-bezier(0.28, 0.76, 0.28, 1)"')
-    && morphJsSrc.includes("NP_SWAP_FADE_OPEN_DUR = 220")
-    && morphJsSrc.includes("NP_SWAP_FADE_CLOSE_DUR = 200")
-    && morphJsSrc.includes("NP_SWAP_STAGGER_STEP = 14")
-    && morphJsSrc.includes("NP_SWAP_STAGGER_MAX = 72"),
-  "16b-notebook-morph.js must use calm open/close curves and staggered pure-opacity expand reveal",
+  morphJsSrc.includes('NP_MORPH_EASE_OPEN = "cubic-bezier(0.20, 0.88, 0.28, 1)"')
+    && morphJsSrc.includes('NP_MORPH_EASE_CLOSE = "cubic-bezier(0.26, 0.82, 0.32, 1)"')
+    && morphJsSrc.includes("NP_SWAP_FADE_OPEN_DUR = 260")
+    && morphJsSrc.includes("NP_SWAP_FADE_CLOSE_DUR = 230")
+    && morphJsSrc.includes("NP_SWAP_STAGGER_STEP = 16")
+    && morphJsSrc.includes("NP_SWAP_STAGGER_MAX = 80")
+    && morphJsSrc.includes("NP_FOLD_FADE_DUR = 160"),
+  "16b-notebook-morph.js must use gentle open/close curves and staggered pure-opacity expand reveal",
 );
 for (const forbidden of ["requestAnimationFrame", "cancelAnimationFrame", "--np-cap-y"]) {
   assert.ok(!morphJsSrc.includes(forbidden), "16b-notebook-morph.js must not contain " + forbidden);
@@ -428,7 +443,8 @@ async function runSuite(label, src) {
     "    setSidePaneOverlay: (v) => { sidePaneOverlay = v; },",
     "    setSidePanePref: (v) => { sidePanePref = v; },",
     "    syncNotebookVisibility, setNotesExpanded, toggleNotebookRefFold, toggleNotebookTaskExpand, switchNotebookTab, computeCollieShiftPx, stopNotebookMorph,",
-    "    syncCollieLeftShift, clearCollieShiftInline, renderNotebookPins, jumpToPinnedMessage, loadNotebook,",
+    "    syncCollieLeftShift, clearCollieShiftInline, renderNotebookPins, jumpToPinnedMessage, loadNotebook, renderNotebook, isNotebookColdLoading,",
+    "    resetColdState: () => { notebookData = null; notebookFetching = false; _nbLoadSettled = false; _nbInitialLoadArmed = false; _nbFetchPromise = null; _lastNotebookRenderKey = ''; _lastNbDateSig = ''; _lastNbTasksKey = ''; _lastNbPlansSig = ''; _lastNbFilesSig = ''; _lastNbTimersSig = ''; _lastNbColdLoading = false; },",
     "    getMorph: () => _npMorph,",
     "    getNotesExpanded: () => notesExpanded,",
     "  };",
@@ -501,24 +517,24 @@ async function runSuite(label, src) {
     { clipPath: "inset(0px 0px 384.00px 0px round 14px)" },
     { clipPath: "inset(0px 0px 0.00px 0px round 14px)" },
   ], label + ": #notes-pane clipPath keyframes use uniform px units");
-  assert.equal(expandCardAnim.timing.duration, 315);
-  assert.equal(expandCardAnim.timing.easing, "cubic-bezier(0.24, 0.82, 0.30, 1)");
+  assert.equal(expandCardAnim.timing.duration, 360);
+  assert.equal(expandCardAnim.timing.easing, "cubic-bezier(0.20, 0.88, 0.28, 1)");
   assert.ok(expandCapAnim, label + ": .np-morph-cap starts synchronized WAAPI translate3d animation");
   eqKF(expandCapAnim.keyframes, [
     { transform: "translate3d(0px, 360.00px, 0px)" },
     { transform: "translate3d(0px, 744.00px, 0px)" },
   ]);
-  assert.equal(expandCapAnim.timing.duration, 315);
-  assert.equal(expandCapAnim.timing.easing, "cubic-bezier(0.24, 0.82, 0.30, 1)");
+  assert.equal(expandCapAnim.timing.duration, 360);
+  assert.equal(expandCapAnim.timing.easing, "cubic-bezier(0.20, 0.88, 0.28, 1)");
   assert.ok(expandRow1Anim && expandRow2Anim && expandRefAnim, label + ": whole-card expand gently staggers pure-opacity fade across topic cards and #np-ref");
   eqKF(expandRow1Anim.keyframes, [{ opacity: 0 }, { opacity: 1 }]);
   eqKF(expandRow2Anim.keyframes, [{ opacity: 0 }, { opacity: 1 }]);
   eqKF(expandRefAnim.keyframes, [{ opacity: 0 }, { opacity: 1 }]);
-  assert.equal(expandRow1Anim.timing.duration, 220);
+  assert.equal(expandRow1Anim.timing.duration, 260);
   assert.equal(expandRow1Anim.timing.delay ?? 0, 0);
-  assert.equal(expandRow2Anim.timing.delay, 14);
-  assert.equal(expandRefAnim.timing.delay, 28);
-  assert.equal(expandRow1Anim.timing.easing, "cubic-bezier(0.24, 0.82, 0.30, 1)");
+  assert.equal(expandRow2Anim.timing.delay, 16);
+  assert.equal(expandRefAnim.timing.delay, 32);
+  assert.equal(expandRow1Anim.timing.easing, "cubic-bezier(0.20, 0.88, 0.28, 1)");
   assert.equal(animLog.some((a) => (a.el === taskCard || a.el === taskCard2 || a.el === npRef) && a.keyframes.some((k) => "transform" in k)), false, label + ": whole-card expand must NEVER FLIP-translate topic rows or #np-ref");
   assert.equal(animLog.some((a) => a.el === superThread || a.el === colEl), false, label + ": morph never touches #super-thread or #v-collie");
   // Finish WAAPI animation -> cleans up immediately
@@ -557,15 +573,15 @@ async function runSuite(label, src) {
     { clipPath: "inset(0px 0px 0.00px 0px round 14px)" },
     { clipPath: "inset(0px 0px 384.00px 0px round 14px)" },
   ]);
-  assert.equal(collapseCardAnim.timing.duration, 274);
-  assert.equal(collapseCardAnim.timing.easing, "cubic-bezier(0.28, 0.76, 0.28, 1)");
+  assert.equal(collapseCardAnim.timing.duration, 325);
+  assert.equal(collapseCardAnim.timing.easing, "cubic-bezier(0.26, 0.82, 0.32, 1)");
   eqKF(collapseCapAnim.keyframes, [
     { transform: "translate3d(0px, 744.00px, 0px)" },
     { transform: "translate3d(0px, 360.00px, 0px)" },
   ]);
   eqKF(collapsePanelAnim.keyframes, [{ opacity: 0 }, { opacity: 1 }]);
-  assert.equal(collapsePanelAnim.timing.duration, 200);
-  assert.equal(collapsePanelAnim.timing.easing, "cubic-bezier(0.28, 0.76, 0.28, 1)");
+  assert.equal(collapsePanelAnim.timing.duration, 230);
+  assert.equal(collapsePanelAnim.timing.easing, "cubic-bezier(0.26, 0.82, 0.32, 1)");
   eqKF(collapseRefAnim.keyframes, [{ opacity: 0 }, { opacity: 1 }]);
   assert.equal(animLog.some((a) => a.el === taskCard || a.el === taskCard2), false, label + ": whole-card collapse must NEVER stagger or FLIP individual topic rows");
   collapseCardAnim.finish();
@@ -580,7 +596,7 @@ async function runSuite(label, src) {
   T.setNotesExpanded(true);
   const firstAnims = [...animLog];
   assert.ok(firstAnims.length >= 2);
-  nowMs += 157.5; // halfway through 315ms (progress = 0.5 -> visual height = 376 + 384 * 0.5 = 568px)
+  nowMs += 180; // halfway through 360ms (progress = 0.5 -> visual height = 376 + 384 * 0.5 = 568px)
   animLog = [];
   T.setNotesExpanded(false);
   for (const a of firstAnims) assert.equal(a.cancelled, true, label + ": mid-flight reversal cancels prior WAAPI handles");
@@ -597,7 +613,7 @@ async function runSuite(label, src) {
     { transform: "translate3d(0px, 360.00px, 0px)" },
   ]);
   // Safety timeout cleans up even if onfinish doesn't fire
-  advanceTimers(360);
+  advanceTimers(420);
   assert.equal(T.getMorph(), null, label + ": safety timer prevents stuck intermediate morph state");
   assert.equal(notesPane.classList.contains("is-np-swap"), false);
   assert.equal(notesPane.classList.contains("is-np-morph"), false);
@@ -646,7 +662,7 @@ async function runSuite(label, src) {
   assert.equal(taskCard.classList.contains("is-np-folding"), true, label + ": task collapse holds .is-np-folding during shrink");
   assert.equal(taskCard.classList.contains("is-np-target"), true);
   assert.ok(animLog.some((a) => a.el === taskCard2 && a.keyframes[1].transform === "translate3d(0px, -72.00px, 0px)"), label + ": task collapse FLIPs sibling card upward");
-  assert.ok(animLog.some((a) => a.el === taskExpInner && a.keyframes[0].opacity === 1 && a.keyframes[1].opacity === 0 && a.timing.duration === 140), label + ": task collapse fades inner out rapidly (140ms)");
+  assert.ok(animLog.some((a) => a.el === taskExpInner && a.keyframes[0].opacity === 1 && a.keyframes[1].opacity === 0 && a.timing.duration === 160), label + ": task collapse fades inner out calmly (160ms)");
   animLog.find((a) => a.el === notesPane).finish();
   assert.equal(taskCard.classList.contains("is-np-folding"), false);
   assert.equal(taskCard.classList.contains("is-np-target"), false);
@@ -727,8 +743,187 @@ async function runSuite(label, src) {
   await flushMicrotasks();
   assert.equal(npPlansList._htmlSets, plansSetsMidOpen, label + ": mid-slide loadNotebook must defer #np-plans-list DOM refresh until _slideSettleAt");
   assert.equal(getEl("#collie-threads-list")._htmlSets, threadsSetsMidOpen, label + ": mid-slide loadNotebook must defer pinned_topics thread-list DOM rebuild until _slideSettleAt");
-  advanceTimers(260);
+  advanceTimers(320);
   assert.equal(npPlansList.innerHTML.includes("Fresh Goal"), true, label + ": deferred loadNotebook renders fresh notebook data once opening slide settles");
+
+  // 2g-2) Identical loadNotebook response after open MUST trigger 0 DOM rebuilds across every section (strict 0 jump / 0 flicker)
+  const samePayload = {
+    date: "2026-12-09",
+    tasks: [{ id: "t2", title: "Fresh Task", note: "Updated", tone: "active" }],
+    plans: [{ id: "p2", title: "Fresh Goal", status: "doing", state: "doing" }],
+    pinned_topics: ["Topic Alpha"],
+    artifacts: [],
+    timers: [],
+  };
+  const npFilesList = getEl("#np-files-list");
+  const npTimersList = getEl("#np-timers-list");
+  const npPlansGroups = getEl("#np-plans-groups");
+  const countsBeforeSame = {
+    threads: thPopList._htmlSets,
+    plans: npPlansList._htmlSets,
+    groups: npPlansGroups._htmlSets,
+    files: npFilesList._htmlSets,
+    timers: npTimersList._htmlSets,
+    pins: npPinsList._htmlSets,
+  };
+  animLog = [];
+  fetchHandler = (url) => {
+    if (String(url).includes("/api/super/notebook")) {
+      return Promise.resolve({ ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(samePayload)) });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  };
+  await T.loadNotebook(true);
+  await flushMicrotasks();
+  advanceTimers(450);
+  assert.equal(thPopList._htmlSets, countsBeforeSame.threads, label + ": identical loadNotebook must NOT rebuild #collie-threads-list");
+  assert.equal(npPlansList._htmlSets, countsBeforeSame.plans, label + ": identical loadNotebook must NOT rebuild #np-plans-list");
+  assert.equal(npPlansGroups._htmlSets, countsBeforeSame.groups, label + ": identical loadNotebook must NOT rebuild #np-plans-groups");
+  assert.equal(npFilesList._htmlSets, countsBeforeSame.files, label + ": identical loadNotebook must NOT rebuild #np-files-list");
+  assert.equal(npTimersList._htmlSets, countsBeforeSame.timers, label + ": identical loadNotebook must NOT rebuild #np-timers-list");
+  assert.equal(npPinsList._htmlSets, countsBeforeSame.pins, label + ": identical loadNotebook must NOT rebuild #np-pins-list");
+  assert.equal(animLog.length, 0, label + ": identical loadNotebook must schedule 0 WAAPI animations");
+
+  // 2g-3) Partial section update: changing ONLY artifacts updates ONLY #np-files-list (0 rebuilds on plans/timers/threads)
+  const countsBeforePartial = {
+    threads: thPopList._htmlSets,
+    plans: npPlansList._htmlSets,
+    groups: npPlansGroups._htmlSets,
+    files: npFilesList._htmlSets,
+    timers: npTimersList._htmlSets,
+  };
+  const partialPayload = {
+    ...samePayload,
+    artifacts: [{ path: "~/report.md", name: "report.md", title: "Weekly Report", ext: "md", at: "2026-12-09T10:00:00Z" }],
+  };
+  fetchHandler = (url) => {
+    if (String(url).includes("/api/super/notebook")) {
+      return Promise.resolve({ ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(partialPayload)) });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  };
+  await T.loadNotebook(true);
+  await flushMicrotasks();
+  assert.equal(npFilesList._htmlSets, countsBeforePartial.files + 1, label + ": changed artifacts updates #np-files-list once");
+  assert.equal(npFilesList.innerHTML.includes("Weekly Report"), true, label + ": #np-files-list shows newly arrived artifact");
+  assert.equal(npPlansList._htmlSets, countsBeforePartial.plans, label + ": unchanged plans section skipped during partial update");
+  assert.equal(npPlansGroups._htmlSets, countsBeforePartial.groups, label + ": unchanged plans groups skipped during partial update");
+  assert.equal(npTimersList._htmlSets, countsBeforePartial.timers, label + ": unchanged timers section skipped during partial update");
+  assert.equal(thPopList._htmlSets, countsBeforePartial.threads, label + ": unchanged threads section skipped during partial update");
+  assert.equal(npFilesList.classList.contains("is-gm-swap"), true, label + ": partial live update fades changed section gently via pure opacity");
+  advanceTimers(450);
+
+  // 2g-4) Cold open (notebookData === null): NEVER flashes fake empty copy while fetching; reveals cleanly with pure opacity once loaded
+  T.setSidePanePref("none");
+  T.syncNotebookVisibility({ immediate: true });
+  stepRAF(16); stepRAF(16);
+  T.resetColdState();
+  let resolveColdFetch = null;
+  let coldFetchCount = 0;
+  fetchHandler = (url) => {
+    if (String(url).includes("/api/super/notebook")) {
+      coldFetchCount++;
+      return new Promise((res) => { resolveColdFetch = res; });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  };
+  notesBtn.dispatch("click");
+  assert.equal(coldFetchCount, 1, label + ": cold open starts single /api/super/notebook request");
+  assert.equal(T.isNotebookColdLoading(), true, label + ": cold open marks notebook as cold-loading while request is in flight");
+  assert.equal(notesPane.classList.contains("is-np-loading"), true, label + ": cold open sets .is-np-loading on #notes-pane");
+  assert.equal(npRef.getAttribute("aria-busy"), "true", label + ": cold open sets aria-busy=true on #np-ref");
+  assert.equal(npPlans.hidden, true, label + ": cold open keeps #np-sec-plans hidden instead of flashing empty goals");
+  assert.equal(npFilesList.innerHTML.includes("今日暂无新产物"), false, label + ": cold open must NEVER flash 今日暂无新产物");
+  assert.equal(npTimersList.innerHTML.includes("暂无待跑定时"), false, label + ": cold open must NEVER flash 暂无待跑定时");
+  assert.equal(npFilesList.innerHTML.includes("np-skel-bar"), true, label + ": cold open renders quiet skeleton placeholder for files");
+  assert.equal(npTimersList.innerHTML.includes("np-skel-bar"), true, label + ": cold open renders quiet skeleton placeholder for timers");
+  // Duplicate loadNotebook(false) while cold fetch is in flight is deduplicated
+  T.loadNotebook(false);
+  assert.equal(coldFetchCount, 1, label + ": concurrent loadNotebook(false) deduplicates in-flight fetch");
+  // Resolve delayed cold fetch after opening slide has already settled -> smooth pure-opacity reveal
+  advanceTimers(420);
+  resolveColdFetch({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      date: "2026-12-09",
+      tasks: [{ id: "t-cold", title: "Cold Loaded Task", note: "Ready", tone: "active" }],
+      plans: [{ id: "p-cold", title: "Cold Loaded Goal", status: "doing", state: "doing" }],
+      pinned_topics: [],
+      artifacts: [{ path: "~/cold.md", name: "cold.md", title: "Cold File", ext: "md" }],
+      timers: [{ id: "tm-cold", spec: "daily 09:00", text: "Cold Timer", next_run: "2026-12-10T09:00:00Z" }],
+    }),
+  });
+  await flushMicrotasks();
+  assert.equal(T.isNotebookColdLoading(), false, label + ": resolving cold fetch clears cold-loading state");
+  assert.equal(notesPane.classList.contains("is-np-loading"), false, label + ": resolving cold fetch removes .is-np-loading");
+  assert.equal(npRef.getAttribute("aria-busy"), "false", label + ": resolving cold fetch sets aria-busy=false");
+  assert.equal(npPlans.hidden, false, label + ": resolving cold fetch shows #np-sec-plans");
+  assert.equal(npPlansList.innerHTML.includes("Cold Loaded Goal"), true, label + ": cold fetch populates goals");
+  assert.equal(npFilesList.innerHTML.includes("Cold File"), true, label + ": cold fetch populates files");
+  assert.equal(npTimersList.innerHTML.includes("Cold Timer"), true, label + ": cold fetch populates timers");
+  assert.equal(npFilesList.classList.contains("is-np-reveal"), true, label + ": cold-load resolution uses pure-opacity is-np-reveal");
+  assert.equal(npTimersList.classList.contains("is-np-reveal"), true, label + ": cold-load resolution reveals timers with pure-opacity is-np-reveal");
+  advanceTimers(450);
+
+  // 2g-5) Background idle pre-load while closed -> opening click performs 0 synchronous innerHTML writes
+  T.setSidePanePref("none");
+  T.syncNotebookVisibility({ immediate: true });
+  stepRAF(16); stepRAF(16);
+  T.resetColdState();
+  const warmPayload = {
+    date: "2026-12-09",
+    tasks: [{ id: "t-warm", title: "Warmed Task", note: "Ready", tone: "active" }],
+    plans: [{ id: "p-warm", title: "Warmed Goal", status: "doing", state: "doing" }],
+    pinned_topics: [],
+    artifacts: [{ path: "~/warm.md", name: "warm.md", title: "Warmed File", ext: "md" }],
+    timers: [{ id: "tm-warm", spec: "daily 09:00", text: "Warmed Timer", next_run: "2026-12-10T09:00:00Z" }],
+  };
+  fetchHandler = (url) => {
+    if (String(url).includes("/api/super/notebook")) {
+      return Promise.resolve({ ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(warmPayload)) });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  };
+  await T.loadNotebook(false);
+  await flushMicrotasks();
+  advanceTimers(200); // fires idle pre-render while notebook is closed
+  const countsAfterWarm = {
+    threads: thPopList._htmlSets,
+    plans: npPlansList._htmlSets,
+    files: npFilesList._htmlSets,
+    timers: npTimersList._htmlSets,
+    pins: npPinsList._htmlSets,
+  };
+  notesBtn.dispatch("click");
+  assert.equal(thPopList._htmlSets, countsAfterWarm.threads, label + ": opening pre-warmed notebook performs 0 #collie-threads-list innerHTML writes on click frame");
+  assert.equal(npPlansList._htmlSets, countsAfterWarm.plans, label + ": opening pre-warmed notebook performs 0 #np-plans-list innerHTML writes on click frame");
+  assert.equal(npFilesList._htmlSets, countsAfterWarm.files, label + ": opening pre-warmed notebook performs 0 #np-files-list innerHTML writes on click frame");
+  assert.equal(npTimersList._htmlSets, countsAfterWarm.timers, label + ": opening pre-warmed notebook performs 0 #np-timers-list innerHTML writes on click frame");
+  assert.equal(npPinsList._htmlSets, countsAfterWarm.pins, label + ": opening pre-warmed notebook performs 0 #np-pins-list innerHTML writes on click frame");
+  await flushMicrotasks();
+  advanceTimers(450);
+  assert.equal(thPopList._htmlSets, countsAfterWarm.threads, label + ": post-open identical fetch still causes 0 #collie-threads-list rebuilds");
+  assert.equal(npPlansList._htmlSets, countsAfterWarm.plans, label + ": post-open identical fetch still causes 0 #np-plans-list rebuilds");
+  assert.equal(npFilesList._htmlSets, countsAfterWarm.files, label + ": post-open identical fetch still causes 0 #np-files-list rebuilds");
+  assert.equal(npTimersList._htmlSets, countsAfterWarm.timers, label + ": post-open identical fetch still causes 0 #np-timers-list rebuilds");
+
+  // 2g-6) Cold fetch failure exits skeleton gracefully to empty state instead of hanging
+  T.setSidePanePref("none");
+  T.syncNotebookVisibility({ immediate: true });
+  stepRAF(16); stepRAF(16);
+  T.resetColdState();
+  fetchHandler = (url) => {
+    if (String(url).includes("/api/super/notebook")) return Promise.reject(new Error("offline"));
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  };
+  notesBtn.dispatch("click");
+  await flushMicrotasks();
+  advanceTimers(420);
+  assert.equal(T.isNotebookColdLoading(), false, label + ": failed cold fetch exits cold-loading state");
+  assert.equal(notesPane.classList.contains("is-np-loading"), false, label + ": failed cold fetch clears .is-np-loading");
+  assert.equal(npFilesList.innerHTML.includes("今日暂无新产物"), true, label + ": failed cold fetch gracefully falls back to empty state");
+  fetchHandler = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) });
 
   // 2h) Reduced motion & #v-collie.no-notes-anim: skips WAAPI, reveal classes, and CSS shift transition cleanly
   animLog = [];

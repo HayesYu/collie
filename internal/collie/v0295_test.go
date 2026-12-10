@@ -302,7 +302,7 @@ assert.ok(!htmlSrc.includes('id="td-back"'), "thread focus drawer header must om
 assert.ok(!cssSrc.includes(".collie-top::after") && !cssSrc.includes(".collie-top.is-scrolled"), ".collie-top must stay seamless without bottom hairline or fog veil");
 assert.ok(!appSrc.includes("+ 添加好友边牧"), "integrations top status row must not render redundant + 添加好友边牧 CTA button");
 assert.ok(cssSrc.includes("--notes-reserve: calc(var(--notes-w) + var(--notes-gap))"), "wide desktop must preserve v0.2.94 left-biased --notes-reserve layout");
-assert.ok(cssSrc.includes(".notepane.is-hidden") && cssSrc.includes("transform-origin: right top") && cssSrc.includes("translate3d(12px, 0, 0) scale(.985)"), "desktop notebook open/close must use silky compositor transform+opacity");
+assert.ok(cssSrc.includes(".notepane.is-hidden") && cssSrc.includes("transform-origin: right top") && cssSrc.includes("translate3d(10px, 0, 0) scale(.988)"), "desktop notebook open/close must use silky compositor transform+opacity");
 assert.ok(cssSrc.includes("transform: translate3d(var(--notes-shift), 0, 0)"), "main chat yield for notebook must use pure GPU transform translate3d without column-width rewrap");
 assert.ok(cssSrc.includes(".np-fold") && cssSrc.includes("grid-template-rows: 0fr") && cssSrc.includes("grid-template-rows: 1fr"), "notebook compact<->expand must use isolated 0fr->1fr grid-row disclosure");
 assert.ok(cssSrc.includes("#v-collie.is-parked") && cssSrc.includes("contain: strict"), "#v-collie must use parked layer with strict containment instead of display:none churn");

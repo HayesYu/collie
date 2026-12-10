@@ -766,7 +766,7 @@ assert.equal(getEl("#super-composer").style.transform, "", "CSS transition must 
 advanceTimers(120);
 assert.equal(colEl.classList.contains("is-collie-gliding"), true, ".is-collie-gliding stays active mid-transition");
 assert.equal(colEl.classList.contains("is-notes-shifting"), true, ".is-notes-shifting stays active mid-transition");
-advanceTimers(150);
+advanceTimers(230);
 assert.equal(colEl.classList.contains("is-collie-gliding"), false, ".is-collie-gliding clears immediately on settle");
 assert.equal(colEl.classList.contains("is-notes-shifting"), false, ".is-notes-shifting clears immediately on settle");
 

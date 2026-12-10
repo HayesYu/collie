@@ -1599,37 +1599,40 @@
     _pinnedTopicsMigrationPromise = p;
     return p;
   }
-  function reconcileNotebookPinnedTopics(rawList) {
-    if (!Array.isArray(rawList) || _pinnedTopicsMigrating) return;
+  function reconcileNotebookPinnedTopics(rawList, opts = {}) {
+    if (!Array.isArray(rawList) || _pinnedTopicsMigrating) return false;
+    const prevFp = pinnedTopicsFingerprint();
+    const finishReconcile = () => {
+      const changed = pinnedTopicsFingerprint() !== prevFp;
+      if (!changed) return false;
+      if (typeof invalidateCollieThreadsMenu === "function") invalidateCollieThreadsMenu({ keepDomSig: true });
+      if (!opts.skipRender && typeof renderCollieThreadsMenu === "function") renderCollieThreadsMenu();
+      return true;
+    };
     if (rawList.length > 0) {
       serverHasPinnedTopics = true;
       markPinnedTopicsMigrated();
       sup.pinned_topics = rawList.slice();
       syncPinnedTopicsFallbackFromState();
-      if (typeof invalidateCollieThreadsMenu === "function") invalidateCollieThreadsMenu();
-      if (typeof renderCollieThreadsMenu === "function") renderCollieThreadsMenu();
-      return;
+      return finishReconcile();
     }
     if (isPinnedTopicsMigrated()) {
       serverHasPinnedTopics = true;
       sup.pinned_topics = [];
       syncPinnedTopicsFallbackFromState();
-      if (typeof invalidateCollieThreadsMenu === "function") invalidateCollieThreadsMenu();
-      if (typeof renderCollieThreadsMenu === "function") renderCollieThreadsMenu();
-      return;
+      return finishReconcile();
     }
     const legacy = loadCommittedPinnedTopicsFallback();
     const toMigrate = resolveLegacyMigratableTopics(legacy, sup);
     if (toMigrate.length > 0) {
       migrateLegacyPinnedTopics(toMigrate);
-      return;
+      return true;
     }
     serverHasPinnedTopics = true;
     markPinnedTopicsMigrated();
     sup.pinned_topics = [];
     syncPinnedTopicsFallbackFromState();
-    if (typeof invalidateCollieThreadsMenu === "function") invalidateCollieThreadsMenu();
-    if (typeof renderCollieThreadsMenu === "function") renderCollieThreadsMenu();
+    return finishReconcile();
   }
   function topicCandidatePinKeys(th) {
     const keys = [];
@@ -3348,13 +3351,14 @@
 
   const gmLive = () => booted && !cachePreAuth && !prefersReducedMotion() && !document.hidden;
   const gmSw = (e, v, d) => { if (e) { e.setAttribute?.("aria-checked", v ? "true" : "false"); if (d != null) e.disabled = !!d; } };
-  function gmIn(e, c = "is-gm-in", rt) {
+  function gmIn(e, c = "is-gm-in", rt, ms = 0) {
     if (!e?.classList) return;
     if (e._gmI) { clearTimeout(e._gmI[1]); e.classList.remove(e._gmI[0]); e._gmI = 0; }
     if (!c || !gmLive()) return;
     if (rt) void e.offsetWidth;
     e.classList.add(c);
-    e._gmI = [c, setTimeout(() => gmIn(e, ""), 240)];
+    const dur = ms > 0 ? ms : (c === "is-np-reveal" ? 340 : 240);
+    e._gmI = [c, setTimeout(() => gmIn(e, ""), dur)];
   }
   function gmStop(e) {
     if (!e?._gmF) return;

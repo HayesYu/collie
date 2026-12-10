@@ -4162,37 +4162,40 @@
     _pinnedTopicsMigrationPromise = p;
     return p;
   }
-  function reconcileNotebookPinnedTopics(rawList) {
-    if (!Array.isArray(rawList) || _pinnedTopicsMigrating) return;
+  function reconcileNotebookPinnedTopics(rawList, opts = {}) {
+    if (!Array.isArray(rawList) || _pinnedTopicsMigrating) return false;
+    const prevFp = pinnedTopicsFingerprint();
+    const finishReconcile = () => {
+      const changed = pinnedTopicsFingerprint() !== prevFp;
+      if (!changed) return false;
+      if (typeof invalidateCollieThreadsMenu === "function") invalidateCollieThreadsMenu({ keepDomSig: true });
+      if (!opts.skipRender && typeof renderCollieThreadsMenu === "function") renderCollieThreadsMenu();
+      return true;
+    };
     if (rawList.length > 0) {
       serverHasPinnedTopics = true;
       markPinnedTopicsMigrated();
       sup.pinned_topics = rawList.slice();
       syncPinnedTopicsFallbackFromState();
-      if (typeof invalidateCollieThreadsMenu === "function") invalidateCollieThreadsMenu();
-      if (typeof renderCollieThreadsMenu === "function") renderCollieThreadsMenu();
-      return;
+      return finishReconcile();
     }
     if (isPinnedTopicsMigrated()) {
       serverHasPinnedTopics = true;
       sup.pinned_topics = [];
       syncPinnedTopicsFallbackFromState();
-      if (typeof invalidateCollieThreadsMenu === "function") invalidateCollieThreadsMenu();
-      if (typeof renderCollieThreadsMenu === "function") renderCollieThreadsMenu();
-      return;
+      return finishReconcile();
     }
     const legacy = loadCommittedPinnedTopicsFallback();
     const toMigrate = resolveLegacyMigratableTopics(legacy, sup);
     if (toMigrate.length > 0) {
       migrateLegacyPinnedTopics(toMigrate);
-      return;
+      return true;
     }
     serverHasPinnedTopics = true;
     markPinnedTopicsMigrated();
     sup.pinned_topics = [];
     syncPinnedTopicsFallbackFromState();
-    if (typeof invalidateCollieThreadsMenu === "function") invalidateCollieThreadsMenu();
-    if (typeof renderCollieThreadsMenu === "function") renderCollieThreadsMenu();
+    return finishReconcile();
   }
   function topicCandidatePinKeys(th) {
     const keys = [];
@@ -5911,13 +5914,14 @@
 
   const gmLive = () => booted && !cachePreAuth && !prefersReducedMotion() && !document.hidden;
   const gmSw = (e, v, d) => { if (e) { e.setAttribute?.("aria-checked", v ? "true" : "false"); if (d != null) e.disabled = !!d; } };
-  function gmIn(e, c = "is-gm-in", rt) {
+  function gmIn(e, c = "is-gm-in", rt, ms = 0) {
     if (!e?.classList) return;
     if (e._gmI) { clearTimeout(e._gmI[1]); e.classList.remove(e._gmI[0]); e._gmI = 0; }
     if (!c || !gmLive()) return;
     if (rt) void e.offsetWidth;
     e.classList.add(c);
-    e._gmI = [c, setTimeout(() => gmIn(e, ""), 240)];
+    const dur = ms > 0 ? ms : (c === "is-np-reveal" ? 340 : 240);
+    e._gmI = [c, setTimeout(() => gmIn(e, ""), dur)];
   }
   function gmStop(e) {
     if (!e?._gmF) return;
@@ -7909,7 +7913,10 @@
     const colEl = $("#v-collie");
     const wasCollieParked = !!colEl?.classList?.contains("is-parked");
     // Sync notebook state before showing #v-collie to avoid layout flash.
-    if (next === "collie") syncNotebookVisibility({ immediate: true });
+    if (next === "collie") {
+      if (typeof armNotebookColdLoad === "function") armNotebookColdLoad();
+      syncNotebookVisibility({ immediate: true });
+    }
     setCollieParked(next !== "collie");
     syncDrawerScrimsForViewport({ force: next === "collie" && !drawerShell().isAnyRightOpen() });
     $("#v-auto").hidden = next !== "auto";
@@ -25353,9 +25360,11 @@
   }
 
   function scheduleAutoWarmup() {
-    if ((autoCache.integrations || intWarmPromise) && (autoCache.settings || settingsWarmPromise)) return;
+    const nbNeedsWarm = typeof needsNotebookWarmup === "function" && needsNotebookWarmup();
+    if (!nbNeedsWarm && (autoCache.integrations || intWarmPromise) && (autoCache.settings || settingsWarmPromise)) return;
     const run = () => {
       if (document.hidden || isLoginVisible()) return;
+      if (typeof warmNotebook === "function") warmNotebook();
       if (!autoCache.integrations) warmAutoIntegrations();
       if (!autoCache.settings) fetchSettingsCached().catch(() => null);
     };
@@ -57656,9 +57665,23 @@
   let sidePanePref = normalizeSidePanePref(store.get("sidePane", "")) || (store.get("notesClosed", false) ? "none" : "threads");
   var sidePaneActiveMode = sidePanePref === "pins" ? "pins" : "threads";
   let notebookData = null, notebookFetching = false, notebookRefreshTimer = 0, notebookLastRefreshSig = "";
+  let _nbLoadSettled = false, _nbInitialLoadArmed = false, _nbFetchSeq = 0, _nbFetchPromise = null, _nbFetchStartedAt = 0;
   let threadsExpanded = false, _npHasExtraThreads = false, _npHasExtraPlans = false;
   var notesExpanded = false, _npHasExtraPins = false, _lastNotesDrawerMode = null, _nbTaskStuckCount = 0;
   let _npRefExtras = { plans: 0, files: 0, timers: 0 }, _npPlansMoreDoneOnly = false, _lastCollieTopH = 0, _lastNotebookRenderKey = "", _lastNbTasksKey = "";
+  let _lastNbDateSig = "", _lastNbPlansSig = "", _lastNbFilesSig = "", _lastNbTimersSig = "", _lastNbColdLoading = false;
+  function isNotebookColdLoading() {
+    return !notebookData && (notebookFetching || _nbInitialLoadArmed);
+  }
+  function armNotebookColdLoad() {
+    if (!notebookData && !_nbLoadSettled) _nbInitialLoadArmed = true;
+  }
+  function needsNotebookWarmup() {
+    return !notebookData && !notebookFetching && !_nbLoadSettled;
+  }
+  function warmNotebook() {
+    if (!notebookData && !notebookFetching) loadNotebook(false);
+  }
   const notesExpandedTasks = new Set();
   const notesCollapsedTasks = new Set();
   function isAdHocNotebookTask(tk) {
@@ -57850,16 +57873,65 @@
     });
     return items.sort((a, b) => (a.tier - b.tier) || (a.origIdx - b.origIdx));
   }
-  function notebookTasksFingerprint() {
-    const raw = Array.isArray(notebookData?.tasks) ? notebookData.tasks : [];
+  function notebookTasksFingerprint(data = notebookData) {
+    const raw = Array.isArray(data?.tasks) ? data.tasks : [];
     if (!raw.length) return "0";
     return raw.map((tk) => [
       tk?.id || "", tk?.kind || "", tk?.ad_hoc ? 1 : 0, tk?.title || "", tk?.note || "", tk?.tone || "",
-      tk?.worker || "", tk?.entry_id || "", tk?.file_path || tk?.path || "",
+      tk?.pending_kind || "", tk?.worker || "", tk?.entry_id || "", tk?.file_path || tk?.path || "",
       Number(tk?.progress_done) || 0, Number(tk?.progress_in_progress) || 0, Number(tk?.progress_total) || 0,
-      Array.isArray(tk?.workers) ? tk.workers.map((w) => `${w?.name || ""}:${w?.status || ""}`).join(",") : "",
+      Array.isArray(tk?.workers) ? tk.workers.map((w) => `${w?.name || ""}:${w?.status || ""}:${w?.label || ""}`).join(",") : "",
       Array.isArray(tk?.phases) ? tk.phases.map((p) => `${p?.status || ""}:${p?.text || ""}`).join(";") : "",
     ].join("|")).join("\x1e");
+  }
+  function notebookPlanItemSig(p) {
+    if (!p || typeof p !== "object") return "";
+    return [
+      p.id || "", p.title || "", p.status || "", p.state || "",
+      typeof p.progress === "number" && Number.isFinite(p.progress) ? p.progress : "",
+      p.detail || "", p.trigger || "", p.trigger_detail || "", p.objective || "",
+      p.file_path || "", Number(p.line) || 0,
+    ].join("|");
+  }
+  function notebookPlansFingerprint(data = notebookData) {
+    const plans = Array.isArray(data?.plans) ? data.plans : [];
+    const okr = data?.okr && typeof data.okr === "object" ? data.okr : null;
+    const objs = Array.isArray(okr?.objectives)
+      ? okr.objectives.filter((o) => o && Array.isArray(o.items) && o.items.length > 0)
+      : [];
+    const plansPart = plans.length ? plans.map(notebookPlanItemSig).join("\x1e") : "0";
+    const okrPart = okr
+      ? [
+          okr.exists ? 1 : 0, okr.file_path || "", okr.done_exists ? 1 : 0, okr.done_file_path || "",
+          objs.map((o) => [o.id || "", o.title || "", Number(o.line) || 0, o.items.map(notebookPlanItemSig).join("\x1d")].join("|")).join("\x1e"),
+        ].join("\x1c")
+      : "0";
+    return `${plansPart}\x1b${okrPart}`;
+  }
+  function notebookArtifactsFingerprint(data = notebookData) {
+    const files = Array.isArray(data?.artifacts) ? data.artifacts : [];
+    if (!files.length) return "0";
+    return files.map((f) => [f?.path || "", f?.name || "", f?.title || "", f?.ext || "", f?.at || ""].join("|")).join("\x1e");
+  }
+  function notebookTimersFingerprint(data = notebookData) {
+    const timers = Array.isArray(data?.timers) ? data.timers : [];
+    const dayKey = typeof dayBounds === "function" ? dayBounds() : "";
+    if (!timers.length) return `0|${dayKey}`;
+    return `${dayKey}|${timers.map((tm) => [tm?.id || "", tm?.spec || "", tm?.text || "", tm?.next_run || ""].join("|")).join("\x1e")}`;
+  }
+  function notebookPinnedTopicsSig(list) {
+    if (!Array.isArray(list) || !list.length) return "";
+    return list.map((x) => (typeof extractPinnedTopicKeys === "function" ? extractPinnedTopicKeys(x).join(",") : String(x ?? "").trim().toLowerCase())).join("|");
+  }
+  function notebookBodyFingerprint(data = notebookData) {
+    if (!data || typeof data !== "object") return "";
+    return [
+      data.date || "",
+      notebookTasksFingerprint(data),
+      notebookPlansFingerprint(data),
+      notebookArtifactsFingerprint(data),
+      notebookTimersFingerprint(data),
+    ].join("\x1f");
   }
   const notesFolded = new Set((Array.isArray(store.get("notesFold", [])) ? store.get("notesFold", []) : []).filter((k) => NOTES_REF_KEYS.includes(k)));
   const notesRefExpanded = new Set();
@@ -57933,7 +58005,7 @@
         watchEl.removeEventListener?.("transitioncancel", onEnd);
       };
     }
-    _collieShiftTimer = setTimeout(settle, 260);
+    _collieShiftTimer = setTimeout(settle, 340);
   }
   function persistSidePanePref(next) {
     sidePanePref = normalizeSidePanePref(next) || "none";
@@ -57970,6 +58042,8 @@
     return k === "daily" ? tx("timer.modeDaily", "每天") : k === "weekdays" ? tx("timer.modeWeekdays", "工作日") : k === "weekly" ? tx("timer.modeWeekly", "每周") : k === "every" ? tx("timer.badgeEvery", "循环") : (k === "in" || k === "at") ? tx("timer.badgeOnce", "单次") : "";
   }
   const gmNotes = (sel) => {
+    if ((typeof _inNotebookMorph !== "undefined" && _inNotebookMorph)
+      || (notesPane?._slideSettleAt && notesPane._slideSettleAt > performance.now() + 16)) return null;
     const b = notesOpen && gmSnap([npSecPlansEl, $("#np-sec-files"), $("#np-sec-timers")]);
     const w = b && sel && [...(npBodyEl?.querySelectorAll?.(sel) || [])].map((e) => [e, e.innerHTML]);
     return () => { if (!b) return; for (const [e, h] of w || []) if (!e.hidden && e.innerHTML !== h) gmIn(e, "is-gm-swap"); gmFlip(b, npBodyEl, 190); };
@@ -58208,10 +58282,10 @@
     } else mutate();
   }
   function setThreadsExpanded(next) { setNotesExpanded(next); }
-  function renderNotebook() {
-    clearTimeout(_notesIdlePreRenderTimer);
-    _notesIdlePreRenderTimer = 0;
+  function renderNotebook(opts = {}) {
+    clearNotesIdlePreRender();
     if (!notesPane) return;
+    const coldLoading = isNotebookColdLoading();
     const data = notebookData || { date: "", tasks: [], plans: [], okr: null, artifacts: [], timers: [] };
     const rawTasks = Array.isArray(data.tasks) ? data.tasks : [];
     const allTasks = resolveNotebookTasks(rawTasks);
@@ -58224,105 +58298,190 @@
       _nbTaskStuckCount = nextTaskStuck;
       if (typeof syncNotebookPendingIndicators === "function") syncNotebookPendingIndicators();
     }
+    const lang = curLang();
+    const loadTag = coldLoading ? "L" : "R";
+    const dateSig = `${lang}|${loadTag}|${data.date || ""}`;
+    const tasksSig = `${loadTag}|${notebookTasksFingerprint(data)}`;
+    const plansSig = `${lang}|${loadTag}|${notebookPlansFingerprint(data)}`;
+    const filesSig = `${lang}|${loadTag}|${notebookArtifactsFingerprint(data)}`;
+    const timersSig = `${lang}|${loadTag}|${notebookTimersFingerprint(data)}`;
+    const renderKey = `${dateSig}\x1f${tasksSig}\x1f${plansSig}\x1f${filesSig}\x1f${timersSig}`;
+    const forceAll = !_lastNotebookRenderKey;
+    const tasksChanged = forceAll || tasksSig !== _lastNbTasksKey || !!opts.forceTasksRender;
+    if (!forceAll && renderKey === _lastNotebookRenderKey && !opts.forceTasksRender) {
+      notesPane.classList.toggle("is-np-loading", coldLoading);
+      if (npRefEl) npRefEl.setAttribute("aria-busy", coldLoading ? "true" : "false");
+      if (!opts.skipSyncExpanded) syncNotebookExpanded();
+      return;
+    }
+
+    const prevColdLoading = _lastNbColdLoading;
+    const dateChanged = forceAll || dateSig !== _lastNbDateSig;
+    const plansChanged = forceAll || plansSig !== _lastNbPlansSig;
+    const filesChanged = forceAll || filesSig !== _lastNbFilesSig;
+    const timersChanged = forceAll || timersSig !== _lastNbTimersSig;
+
+    _lastNotebookRenderKey = renderKey;
+    _lastNbColdLoading = coldLoading;
+    _lastNbDateSig = dateSig;
+    _lastNbTasksKey = tasksSig;
+    _lastNbPlansSig = plansSig;
+    _lastNbFilesSig = filesSig;
+    _lastNbTimersSig = timersSig;
+
     const allPlans = Array.isArray(data.plans) ? data.plans : [];
     const okr = data.okr && typeof data.okr === "object" ? data.okr : null;
     const allFiles = Array.isArray(data.artifacts) ? data.artifacts : [];
     const allTimers = Array.isArray(data.timers) ? data.timers : [];
-    const tasksSig = notebookTasksFingerprint();
-    const tasksChanged = tasksSig !== _lastNbTasksKey;
-    _lastNbTasksKey = tasksSig;
-    const renderKey = `${curLang()}|${data.date || ""}|${tasksSig}|${JSON.stringify(allPlans)}|${JSON.stringify(okr)}|${JSON.stringify(allFiles)}|${JSON.stringify(allTimers)}`;
-    if (renderKey === _lastNotebookRenderKey) {
-      if (tasksChanged && thPopList && typeof renderCollieThreadsMenu === "function") renderCollieThreadsMenu();
-      syncNotebookExpanded();
-      return;
-    }
-    const done = _lastNotebookRenderKey && gmNotes(".np-list,.np-plans-groups,#np-plans-count");
-    _lastNotebookRenderKey = renderKey;
-    if (npDateEl) npDateEl.textContent = formatNotebookDate(data.date);
-    if (tasksChanged && thPopList && typeof renderCollieThreadsMenu === "function") {
-      renderCollieThreadsMenu();
-    }
 
-    const rawObjs = Array.isArray(okr?.objectives) ? okr.objectives.filter((o) => o && Array.isArray(o.items) && o.items.length > 0) : [];
-    const planGroups = rawObjs.length ? rawObjs : (allPlans.length ? [{ id: "obj-all", title: "", line: 0, items: allPlans }] : []);
-    const hasGoals = allPlans.length > 0;
-    if (npSecPlansEl) npSecPlansEl.hidden = !hasGoals;
-    const topPlans = hasGoals ? pickCompactGoals(allPlans, NOTES_COMPACT_PLANS) : [];
-    const activePlansCnt = hasGoals ? allPlans.filter((p) => p && p.status !== "done" && p.state !== "done").length : 0;
-    const donePlansCnt = hasGoals ? Math.max(0, allPlans.length - activePlansCnt) : 0;
-    const extraActivePlans = activePlansCnt > 0 ? Math.max(0, activePlansCnt - topPlans.length) : 0;
-    _npPlansMoreDoneOnly = hasGoals && activePlansCnt > 0 && extraActivePlans === 0 && donePlansCnt > 0;
-    _npRefExtras.plans = !hasGoals ? 0 : (activePlansCnt > 0 ? (extraActivePlans || donePlansCnt) : Math.max(0, allPlans.length - topPlans.length));
-    _npHasExtraPlans = _npRefExtras.plans > 0;
-    const okrFilePath = okr?.file_path || "", okrDoneFilePath = okr?.done_file_path || "";
-    if (npPlansCountEl) {
-      const cnt = activePlansCnt || allPlans.length;
-      npPlansCountEl.textContent = hasGoals && cnt > 0 ? String(cnt) : "";
-    }
-    const planRowHTML = (p) => {
-      const st = p.state || (p.status === "done" ? "done" : p.status === "doing" ? "doing" : "waiting");
-      const rowCls = st === "ready" ? " is-ready" : st === "confirm" ? " is-confirm" : st === "done" ? " is-done" : st === "doing" ? " is-doing" : "";
-      const cue = planCueText(p);
-      const fp = p.file_path || okrFilePath, lineNum = Number(p.line) > 0 ? String(Number(p.line)) : "";
-      const aria = [p.title, cue].filter(Boolean).join(" · "), tip = [p.objective, p.title, p.trigger_detail || p.detail || cue].filter(Boolean).join(" · ");
-      return `<li><button type="button" class="np-plan-row${rowCls}" data-np-plan="${esc(p.id || "")}" data-np-file-path="${esc(fp)}" data-np-anchor-kind="item" data-np-anchor-title="${esc(p.title || "")}" data-np-anchor-obj="${esc(p.objective || "")}" data-np-anchor-line="${esc(lineNum)}" aria-label="${esc(aria)}" title="${esc(tip)}"><div class="np-plan-main">${planRingSVG(p)}<span class="np-plan-title">${esc(p.title)}</span>${cue ? `<span class="np-plan-cue">${esc(cue)}</span>` : "<span></span>"}</div></button></li>`;
+    const slideSettled = !notesPane._slideSettleAt || performance.now() >= notesPane._slideSettleAt - 16;
+    const wantSmooth = !!opts.smooth && !opts.noMorph && !forceAll && notesOpen
+      && !notesPane.classList.contains("is-hidden") && slideSettled && gmLive();
+    const fadeCls = prevColdLoading && !coldLoading ? "is-np-reveal" : "is-gm-swap";
+    const changedEls = [];
+    const skelRowHTML = (wPct) => `<li class="np-skel-row" aria-hidden="true"><span class="np-skel-bar" style="--skel-w:${wPct}%"></span></li>`;
+
+    const applyDom = () => {
+      notesPane.classList.toggle("is-np-loading", coldLoading);
+      if (npRefEl) npRefEl.setAttribute("aria-busy", coldLoading ? "true" : "false");
+      if (dateChanged && npDateEl) {
+        npDateEl.textContent = coldLoading && !data.date ? "" : formatNotebookDate(data.date);
+      }
+      if (tasksChanged && thPopList && typeof renderCollieThreadsMenu === "function") {
+        const prevThHtml = wantSmooth ? thPopList.innerHTML : "";
+        renderCollieThreadsMenu();
+        if (wantSmooth && !coldLoading && sidePaneActiveMode === "threads" && thPopList.innerHTML !== prevThHtml) {
+          changedEls.push(thPopList);
+        }
+      }
+
+      if (plansChanged) {
+        const wasPlansHidden = !!npSecPlansEl?.hidden;
+        if (coldLoading) {
+          if (npSecPlansEl) npSecPlansEl.hidden = true;
+          _npPlansMoreDoneOnly = false;
+          _npRefExtras.plans = 0;
+          _npHasExtraPlans = false;
+          if (npPlansCountEl) npPlansCountEl.textContent = "";
+          if (npPlansListEl) npPlansListEl.innerHTML = "";
+          if (npPlansGroupsEl) npPlansGroupsEl.innerHTML = "";
+          if (npPlansFootEl) { npPlansFootEl.innerHTML = ""; npPlansFootEl.hidden = true; }
+        } else {
+          const rawObjs = Array.isArray(okr?.objectives) ? okr.objectives.filter((o) => o && Array.isArray(o.items) && o.items.length > 0) : [];
+          const planGroups = rawObjs.length ? rawObjs : (allPlans.length ? [{ id: "obj-all", title: "", line: 0, items: allPlans }] : []);
+          const hasGoals = allPlans.length > 0;
+          if (npSecPlansEl) npSecPlansEl.hidden = !hasGoals;
+          const topPlans = hasGoals ? pickCompactGoals(allPlans, NOTES_COMPACT_PLANS) : [];
+          const activePlansCnt = hasGoals ? allPlans.filter((p) => p && p.status !== "done" && p.state !== "done").length : 0;
+          const donePlansCnt = hasGoals ? Math.max(0, allPlans.length - activePlansCnt) : 0;
+          const extraActivePlans = activePlansCnt > 0 ? Math.max(0, activePlansCnt - topPlans.length) : 0;
+          _npPlansMoreDoneOnly = hasGoals && activePlansCnt > 0 && extraActivePlans === 0 && donePlansCnt > 0;
+          _npRefExtras.plans = !hasGoals ? 0 : (activePlansCnt > 0 ? (extraActivePlans || donePlansCnt) : Math.max(0, allPlans.length - topPlans.length));
+          _npHasExtraPlans = _npRefExtras.plans > 0;
+          const okrFilePath = okr?.file_path || "", okrDoneFilePath = okr?.done_file_path || "";
+          if (npPlansCountEl) {
+            const cnt = activePlansCnt || allPlans.length;
+            npPlansCountEl.textContent = hasGoals && cnt > 0 ? String(cnt) : "";
+          }
+          const planRowHTML = (p) => {
+            const st = p.state || (p.status === "done" ? "done" : p.status === "doing" ? "doing" : "waiting");
+            const rowCls = st === "ready" ? " is-ready" : st === "confirm" ? " is-confirm" : st === "done" ? " is-done" : st === "doing" ? " is-doing" : "";
+            const cue = planCueText(p);
+            const fp = p.file_path || okrFilePath, lineNum = Number(p.line) > 0 ? String(Number(p.line)) : "";
+            const aria = [p.title, cue].filter(Boolean).join(" · "), tip = [p.objective, p.title, p.trigger_detail || p.detail || cue].filter(Boolean).join(" · ");
+            return `<li><button type="button" class="np-plan-row${rowCls}" data-np-plan="${esc(p.id || "")}" data-np-file-path="${esc(fp)}" data-np-anchor-kind="item" data-np-anchor-title="${esc(p.title || "")}" data-np-anchor-obj="${esc(p.objective || "")}" data-np-anchor-line="${esc(lineNum)}" aria-label="${esc(aria)}" title="${esc(tip)}"><div class="np-plan-main">${planRingSVG(p)}<span class="np-plan-title">${esc(p.title)}</span>${cue ? `<span class="np-plan-cue">${esc(cue)}</span>` : "<span></span>"}</div></button></li>`;
+          };
+          if (npPlansListEl) npPlansListEl.innerHTML = topPlans.length ? topPlans.map(planRowHTML).join("") : `<li class="np-empty">${esc(tx("notes.emptyPlans", "暂无目标"))}</li>`;
+          if (npPlansGroupsEl) {
+            npPlansGroupsEl.innerHTML = planGroups.map((g) => {
+              const objLine = Number(g.line) > 0 ? String(Number(g.line)) : "", objFp = okrFilePath || g.items?.[0]?.file_path || "";
+              const cntSpan = `<span class="np-okr-obj-cnt">${g.items.filter((it) => it && (it.status === "done" || it.state === "done")).length}/${g.items.length}</span>`;
+              const headHtml = g.title
+                ? (objFp
+                  ? `<h4 class="np-okr-obj"><button type="button" class="np-okr-obj-btn" data-np-okr-obj="${esc(g.id || "")}" data-np-file-path="${esc(objFp)}" data-np-anchor-kind="heading" data-np-anchor-title="${esc(g.title)}" data-np-anchor-line="${esc(objLine)}" title="${esc(g.title)}"><span class="np-okr-obj-txt">${esc(g.title)}</span>${cntSpan}</button></h4>`
+                  : `<h4 class="np-okr-obj" title="${esc(g.title)}"><span class="np-okr-obj-txt">${esc(g.title)}</span>${cntSpan}</h4>`)
+                : "";
+              return `<div class="np-okr-group">${headHtml}<ul class="np-list" role="list">${g.items.map(planRowHTML).join("")}</ul></div>`;
+            }).join("");
+          }
+          if (npPlansFootEl) {
+            if (okr?.exists && okrFilePath) {
+              const parts = [`<button type="button" class="np-plan-src-link" data-np-okr-open data-np-file-path="${esc(okrFilePath)}" title="${esc(okrFilePath)}">${esc(tx("notes.plansFile", "okr.md"))}</button>`];
+              if (okr.done_exists && okrDoneFilePath) parts.push(`<span class="np-plan-foot-sep" aria-hidden="true">·</span><button type="button" class="np-plan-src-link" data-np-okr-open data-np-file-path="${esc(okrDoneFilePath)}" title="${esc(okrDoneFilePath)}">${esc(tx("notes.plansArchive", "已归档"))} okr-done.md</button>`);
+              npPlansFootEl.innerHTML = parts.join(""); npPlansFootEl.hidden = false;
+            } else { npPlansFootEl.innerHTML = ""; npPlansFootEl.hidden = true; }
+          }
+          if (wantSmooth && hasGoals && npSecPlansEl && !notesFolded.has("plans")) {
+            if (wasPlansHidden) changedEls.push(npSecPlansEl);
+            else {
+              const showTree = isNotebookExpanded() || notesRefExpanded.has("plans");
+              changedEls.push(showTree ? npPlansGroupsEl : npPlansListEl);
+            }
+          }
+        }
+      }
+
+      if (filesChanged) {
+        const filesCntEl = $("#np-files-count");
+        const filesListEl = $("#np-files-list");
+        if (coldLoading) {
+          _npRefExtras.files = 0;
+          if (filesCntEl) filesCntEl.textContent = "";
+          if (filesListEl) filesListEl.innerHTML = skelRowHTML(66);
+        } else {
+          const extraFiles = allFiles.slice(NOTES_COMPACT_FILES);
+          _npRefExtras.files = extraFiles.length;
+          if (filesCntEl) filesCntEl.textContent = allFiles.length > 0 ? String(allFiles.length) : "";
+          const fileRowHTML = (f) => {
+            const ext = String(f.ext || "").toLowerCase(), sub = [f.name, f.at ? hhmm(f.at) : ""].filter(Boolean).join(" · ");
+            const subHtml = sub ? `<div class="np-fold" style="--stagger: 25ms"><div class="np-fold-inner"><div class="np-file-sub">${esc(sub)}</div></div></div>` : "";
+            return `<li><button type="button" class="np-file" data-np-file="${esc(f.path)}" title="${esc(f.path)}"><div class="np-file-main"><svg class="np-file-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg><span class="np-file-title">${esc(f.title || f.name)}</span><span class="np-file-ext${ext === "html" || ext === "htm" ? " is-html" : ""}">${esc(ext.toUpperCase())}</span></div>${subHtml}</button></li>`;
+          };
+          if (filesListEl) {
+            filesListEl.innerHTML = allFiles.length
+              ? allFiles.slice(0, NOTES_COMPACT_FILES).map(fileRowHTML).join("") + (extraFiles.length ? `<li class="np-fold np-fold-more" style="--stagger: 45ms"><div class="np-fold-inner"><ul class="np-list">${extraFiles.map(fileRowHTML).join("")}</ul></div></li>` : "")
+              : `<li class="np-empty">${esc(tx("notes.emptyFiles", "今日暂无新产物"))}</li>`;
+          }
+          if (wantSmooth && filesListEl && !notesFolded.has("files")) changedEls.push(filesListEl);
+        }
+      }
+
+      if (timersChanged) {
+        const timersCntEl = $("#np-timers-count");
+        const timersListEl = $("#np-timers-list");
+        if (coldLoading) {
+          _npRefExtras.timers = 0;
+          if (timersCntEl) timersCntEl.textContent = "";
+          if (timersListEl) timersListEl.innerHTML = skelRowHTML(54);
+        } else {
+          const extraTimers = allTimers.slice(NOTES_COMPACT_TIMERS);
+          _npRefExtras.timers = extraTimers.length;
+          if (timersCntEl) timersCntEl.textContent = allTimers.length > 0 ? String(allTimers.length) : "";
+          const timerRowHTML = (tm) => {
+            const clk = formatNotebookTimerClock(tm.next_run), freq = formatNotebookTimerFreq(tm.spec);
+            const tip = tx("notes.timerOpenTitle", "查看定时详情：{text}", { text: tm.text || "" });
+            return `<li><button type="button" class="np-timer np-timer-btn" data-np-timer="${esc(tm.id || "")}" data-np-timer-spec="${esc(tm.spec || "")}" data-np-timer-text="${esc(tm.text || "")}" data-np-timer-next="${esc(tm.next_run || "")}" title="${esc(tip)}"><span class="np-timer-at">${esc(clk)}</span><span class="np-timer-txt">${esc(tm.text)}</span>${freq ? `<span class="np-timer-freq">${esc(freq)}</span>` : "<span></span>"}</button></li>`;
+          };
+          if (timersListEl) {
+            timersListEl.innerHTML = allTimers.length
+              ? allTimers.slice(0, NOTES_COMPACT_TIMERS).map(timerRowHTML).join("") + (extraTimers.length ? `<li class="np-fold np-fold-more" style="--stagger: 45ms"><div class="np-fold-inner"><ul class="np-list">${extraTimers.map(timerRowHTML).join("")}</ul></div></li>` : "")
+              : `<li class="np-empty">${esc(tx("notes.emptyTimers", "暂无待跑定时"))}</li>`;
+          }
+          if (wantSmooth && timersListEl && !notesFolded.has("timers")) changedEls.push(timersListEl);
+        }
+      }
+
+      if (!opts.skipSyncExpanded) syncNotebookExpanded();
+      else syncNotebookRefSections();
     };
-    if (npPlansListEl) npPlansListEl.innerHTML = topPlans.length ? topPlans.map(planRowHTML).join("") : `<li class="np-empty">${esc(tx("notes.emptyPlans", "暂无目标"))}</li>`;
-    if (npPlansGroupsEl) {
-      npPlansGroupsEl.innerHTML = planGroups.map((g) => {
-        const objLine = Number(g.line) > 0 ? String(Number(g.line)) : "", objFp = okrFilePath || g.items?.[0]?.file_path || "";
-        const cntSpan = `<span class="np-okr-obj-cnt">${g.items.filter((it) => it && (it.status === "done" || it.state === "done")).length}/${g.items.length}</span>`;
-        const headHtml = g.title
-          ? (objFp
-            ? `<h4 class="np-okr-obj"><button type="button" class="np-okr-obj-btn" data-np-okr-obj="${esc(g.id || "")}" data-np-file-path="${esc(objFp)}" data-np-anchor-kind="heading" data-np-anchor-title="${esc(g.title)}" data-np-anchor-line="${esc(objLine)}" title="${esc(g.title)}"><span class="np-okr-obj-txt">${esc(g.title)}</span>${cntSpan}</button></h4>`
-            : `<h4 class="np-okr-obj" title="${esc(g.title)}"><span class="np-okr-obj-txt">${esc(g.title)}</span>${cntSpan}</h4>`)
-          : "";
-        return `<div class="np-okr-group">${headHtml}<ul class="np-list" role="list">${g.items.map(planRowHTML).join("")}</ul></div>`;
-      }).join("");
-    }
-    if (npPlansFootEl) {
-      if (okr?.exists && okrFilePath) {
-        const parts = [`<button type="button" class="np-plan-src-link" data-np-okr-open data-np-file-path="${esc(okrFilePath)}" title="${esc(okrFilePath)}">${esc(tx("notes.plansFile", "okr.md"))}</button>`];
-        if (okr.done_exists && okrDoneFilePath) parts.push(`<span class="np-plan-foot-sep" aria-hidden="true">·</span><button type="button" class="np-plan-src-link" data-np-okr-open data-np-file-path="${esc(okrDoneFilePath)}" title="${esc(okrDoneFilePath)}">${esc(tx("notes.plansArchive", "已归档"))} okr-done.md</button>`);
-        npPlansFootEl.innerHTML = parts.join(""); npPlansFootEl.hidden = false;
-      } else { npPlansFootEl.innerHTML = ""; npPlansFootEl.hidden = true; }
-    }
 
-    const extraFiles = allFiles.slice(NOTES_COMPACT_FILES);
-    _npRefExtras.files = extraFiles.length;
-    const filesCntEl = $("#np-files-count");
-    if (filesCntEl) filesCntEl.textContent = allFiles.length > 0 ? String(allFiles.length) : "";
-    const fileRowHTML = (f) => {
-      const ext = String(f.ext || "").toLowerCase(), sub = [f.name, f.at ? hhmm(f.at) : ""].filter(Boolean).join(" · ");
-      const subHtml = sub ? `<div class="np-fold" style="--stagger: 25ms"><div class="np-fold-inner"><div class="np-file-sub">${esc(sub)}</div></div></div>` : "";
-      return `<li><button type="button" class="np-file" data-np-file="${esc(f.path)}" title="${esc(f.path)}"><div class="np-file-main"><svg class="np-file-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg><span class="np-file-title">${esc(f.title || f.name)}</span><span class="np-file-ext${ext === "html" || ext === "htm" ? " is-html" : ""}">${esc(ext.toUpperCase())}</span></div>${subHtml}</button></li>`;
-    };
-    const filesListEl = $("#np-files-list");
-    if (filesListEl) {
-      filesListEl.innerHTML = allFiles.length
-        ? allFiles.slice(0, NOTES_COMPACT_FILES).map(fileRowHTML).join("") + (extraFiles.length ? `<li class="np-fold np-fold-more" style="--stagger: 45ms"><div class="np-fold-inner"><ul class="np-list">${extraFiles.map(fileRowHTML).join("")}</ul></div></li>` : "")
-        : `<li class="np-empty">${esc(tx("notes.emptyFiles", "今日暂无新产物"))}</li>`;
+    if (wantSmooth && typeof runNotebookMorph === "function") {
+      runNotebookMorph(applyDom, { skipRowFlip: true });
+      for (const el of changedEls) if (el && !el.hidden) gmIn(el, fadeCls);
+    } else {
+      applyDom();
+      if (wantSmooth) for (const el of changedEls) if (el && !el.hidden) gmIn(el, fadeCls);
     }
-
-    const extraTimers = allTimers.slice(NOTES_COMPACT_TIMERS);
-    _npRefExtras.timers = extraTimers.length;
-    const timersCntEl = $("#np-timers-count");
-    if (timersCntEl) timersCntEl.textContent = allTimers.length > 0 ? String(allTimers.length) : "";
-    const timerRowHTML = (tm) => {
-      const clk = formatNotebookTimerClock(tm.next_run), freq = formatNotebookTimerFreq(tm.spec);
-      const tip = tx("notes.timerOpenTitle", "查看定时详情：{text}", { text: tm.text || "" });
-      return `<li><button type="button" class="np-timer np-timer-btn" data-np-timer="${esc(tm.id || "")}" data-np-timer-spec="${esc(tm.spec || "")}" data-np-timer-text="${esc(tm.text || "")}" data-np-timer-next="${esc(tm.next_run || "")}" title="${esc(tip)}"><span class="np-timer-at">${esc(clk)}</span><span class="np-timer-txt">${esc(tm.text)}</span>${freq ? `<span class="np-timer-freq">${esc(freq)}</span>` : "<span></span>"}</button></li>`;
-    };
-    const timersListEl = $("#np-timers-list");
-    if (timersListEl) {
-      timersListEl.innerHTML = allTimers.length
-        ? allTimers.slice(0, NOTES_COMPACT_TIMERS).map(timerRowHTML).join("") + (extraTimers.length ? `<li class="np-fold np-fold-more" style="--stagger: 45ms"><div class="np-fold-inner"><ul class="np-list">${extraTimers.map(timerRowHTML).join("")}</ul></div></li>` : "")
-        : `<li class="np-empty">${esc(tx("notes.emptyTimers", "暂无待跑定时"))}</li>`;
-    }
-
-    syncNotebookExpanded();
-    if (done) done();
   }
 
   let _noNotesAnimRAF = 0, _notesClosingTimer = 0;
@@ -58387,7 +58546,7 @@
     } else if (hadNotes && !keepSlot && !wideNotes) {
       if (_notesClosingTimer) clearTimeout(_notesClosingTimer);
       col.classList.add("is-notes-closing");
-      _notesClosingTimer = setTimeout(() => { _notesClosingTimer = 0; col.classList.remove("is-notes-closing"); }, 280);
+      _notesClosingTimer = setTimeout(() => { _notesClosingTimer = 0; col.classList.remove("is-notes-closing"); }, 320);
     }
     const wantBodyNotes = keepSlot && wideNotes;
     if (document.body?.classList?.contains("collie-has-notes") !== wantBodyNotes) {
@@ -58400,10 +58559,11 @@
       _collieShiftTarget = shiftMode === "notes" && wideNotes ? computeCollieShiftPx(280, preSideW) : 0;
     } else syncCollieLeftShift(shiftMode, { immediate: immediate || view !== "collie" || blockedByDrawer, sideW: preSideW });
     if (wasHidden !== !wantOpen) {
-      notesPane._slideSettleAt = (!immediate && wantOpen) ? performance.now() + (opts.fromDrawerClose ? 350 : 300) : 0;
+      const openSettleMs = opts.fromDrawerClose ? 400 : (wideNotes ? 340 : 360);
+      notesPane._slideSettleAt = (!immediate && wantOpen) ? performance.now() + openSettleMs : 0;
       if (innerWidth <= 760) {
         if (immediate) { clearSheetWillChange(notesPane); if (notesScrim) clearSheetWillChange(notesScrim); }
-        else { promoteSheetWillChange(notesPane, "transform", 320); if (notesScrim) promoteSheetWillChange(notesScrim, "opacity", 320); }
+        else { promoteSheetWillChange(notesPane, "transform", 380); if (notesScrim) promoteSheetWillChange(notesScrim, "opacity", 380); }
       }
       notesPane.classList.toggle("is-handoff-in", !!(wantOpen && opts.fromDrawerClose && !immediate));
       notesPane.classList.toggle("is-hidden", !wantOpen);
@@ -58445,7 +58605,7 @@
     }
     if (wantOpen) {
       if (wideNotes && !col.hidden && !col.classList.contains("is-parked") && (_lastCollieTopH <= 0 || drawerChanged)) syncCollieTopHeight();
-      renderNotebook();
+      renderNotebook({ noMorph: true, skipSyncExpanded: true });
       if (mode === "threads") renderCollieThreadsMenu();
       if (typeof renderNotebookPins === "function") renderNotebookPins();
       if (opts.animateModeSwap && modeChanged && !wasHidden && !immediate) {
@@ -58454,7 +58614,7 @@
         if (incoming) {
           clearTimeout(_npModeAnimTimer);
           incoming.classList.remove("is-mode-entering"); void incoming.offsetWidth; incoming.classList.add("is-mode-entering");
-          _npModeAnimTimer = setTimeout(() => { _npModeAnimTimer = 0; incoming.classList.remove("is-mode-entering"); }, 220);
+          _npModeAnimTimer = setTimeout(() => { _npModeAnimTimer = 0; incoming.classList.remove("is-mode-entering"); }, 260);
         }
         if (swapDone) swapDone();
       }
@@ -58485,51 +58645,112 @@
     if (shouldMorph) runNotebookMorph(run, { swapTab: true, skipRowFlip: true, resetScrollTop: true });
     else { run(); if (npBodyEl) npBodyEl.scrollTop = 0; }
   }
-  let _notesDeferredRenderTimer = 0, _notesIdlePreRenderTimer = 0;
-  async function loadNotebook(force = false) {
-    if (notebookFetching && !force) return;
+  let _notesDeferredRenderTimer = 0, _notesIdlePreRenderTimer = 0, _notesIdlePreRenderIdle = 0;
+  function clearNotesIdlePreRender() {
+    if (_notesIdlePreRenderTimer) { clearTimeout(_notesIdlePreRenderTimer); _notesIdlePreRenderTimer = 0; }
+    if (_notesIdlePreRenderIdle && typeof cancelIdleCallback === "function") { cancelIdleCallback(_notesIdlePreRenderIdle); _notesIdlePreRenderIdle = 0; }
+  }
+  function scheduleNotesIdlePreRender() {
+    clearNotesIdlePreRender();
+    if (!notesPane || notesOpen || !notebookData || view !== "collie") return;
+    const run = () => {
+      clearNotesIdlePreRender();
+      if (!notesOpen && notebookData && view === "collie") {
+        renderNotebook({ noMorph: true });
+        if (typeof renderCollieThreadsMenu === "function") renderCollieThreadsMenu();
+        if (typeof renderNotebookPins === "function") renderNotebookPins();
+      }
+    };
+    if (typeof requestIdleCallback === "function") _notesIdlePreRenderIdle = requestIdleCallback(run, { timeout: 220 });
+    else _notesIdlePreRenderTimer = setTimeout(run, 120);
+  }
+  function loadNotebook(force = false) {
+    if (_nbFetchPromise) {
+      if (!force || (performance.now() - _nbFetchStartedAt) < 1200) return _nbFetchPromise;
+    } else if (notebookFetching && !force) {
+      return Promise.resolve();
+    }
+    const mySeq = ++_nbFetchSeq;
+    const wasColdLoading = isNotebookColdLoading();
     notebookFetching = true;
+    _nbInitialLoadArmed = false;
+    _nbFetchStartedAt = performance.now();
     const pinSeqBefore = _topicPinSeq;
-    try {
-      const r = await api("/api/super/notebook");
-      if (r && typeof r === "object") {
-        notebookData = r;
-        const applyLoaded = () => {
-          if (hasExplicitPinnedTopics(r) && _topicPinSeq === pinSeqBefore && !pinnedTopicsLocal.size && !_pinnedTopicsMigrating) {
-            reconcileNotebookPinnedTopics(r.pinned_topics);
-          }
-          if (notesOpen) renderNotebook();
-        };
-        if (notesOpen) {
-          const remain = notesPane?._slideSettleAt ? (notesPane._slideSettleAt - performance.now()) : 0;
-          if (remain > 16) {
-            clearTimeout(_notesDeferredRenderTimer);
-            _notesDeferredRenderTimer = setTimeout(() => { _notesDeferredRenderTimer = 0; if (notesOpen) applyLoaded(); }, Math.min(360, Math.ceil(remain)));
-          } else applyLoaded();
-        } else if (typeof isLayoutGliding === "function" && isLayoutGliding()) {
-          clearTimeout(_notesDeferredRenderTimer);
-          _notesDeferredRenderTimer = setTimeout(() => {
-            _notesDeferredRenderTimer = 0;
+    const p = (async () => {
+      try {
+        const r = await api("/api/super/notebook");
+        if (mySeq !== _nbFetchSeq) return;
+        if (r && typeof r === "object") {
+          const prevData = notebookData;
+          const prevBodySig = prevData ? notebookBodyFingerprint(prevData) : "";
+          const nextBodySig = notebookBodyFingerprint(r);
+          notebookData = r;
+          _nbLoadSettled = true;
+          const bodyUnchanged = !!prevData && !wasColdLoading && !_lastNbColdLoading && nextBodySig === prevBodySig && !!_lastNotebookRenderKey;
+          const canCheckPins = hasExplicitPinnedTopics(r) && _topicPinSeq === pinSeqBefore && !pinnedTopicsLocal.size && !_pinnedTopicsMigrating;
+          const pinsUnchanged = !canCheckPins || (serverHasPinnedTopics && notebookPinnedTopicsSig(r.pinned_topics) === notebookPinnedTopicsSig(sup?.pinned_topics));
+          if (bodyUnchanged && pinsUnchanged) return;
+          const applyLoaded = () => {
+            let pinsChanged = false;
+            if (hasExplicitPinnedTopics(r) && _topicPinSeq === pinSeqBefore && !pinnedTopicsLocal.size && !_pinnedTopicsMigrating) {
+              pinsChanged = reconcileNotebookPinnedTopics(r.pinned_topics, { skipRender: notesOpen }) === true;
+            }
             if (notesOpen) {
-              const rem = notesPane?._slideSettleAt ? (notesPane._slideSettleAt - performance.now()) : 0;
-              if (rem > 16) {
-                _notesDeferredRenderTimer = setTimeout(() => { _notesDeferredRenderTimer = 0; if (notesOpen) applyLoaded(); }, Math.min(360, Math.ceil(rem)));
-              } else applyLoaded();
-            } else if (hasExplicitPinnedTopics(r) && _topicPinSeq === pinSeqBefore && !pinnedTopicsLocal.size && !_pinnedTopicsMigrating) {
+              renderNotebook({ smooth: true, forceTasksRender: pinsChanged });
+            }
+          };
+          if (notesOpen) {
+            const remain = notesPane?._slideSettleAt ? (notesPane._slideSettleAt - performance.now()) : 0;
+            if (remain > 16) {
+              clearTimeout(_notesDeferredRenderTimer);
+              _notesDeferredRenderTimer = setTimeout(() => { _notesDeferredRenderTimer = 0; if (notesOpen) applyLoaded(); }, Math.min(420, Math.ceil(remain)));
+            } else applyLoaded();
+          } else if (typeof isLayoutGliding === "function" && isLayoutGliding()) {
+            clearTimeout(_notesDeferredRenderTimer);
+            _notesDeferredRenderTimer = setTimeout(() => {
+              _notesDeferredRenderTimer = 0;
+              if (notesOpen) {
+                const rem = notesPane?._slideSettleAt ? (notesPane._slideSettleAt - performance.now()) : 0;
+                if (rem > 16) {
+                  _notesDeferredRenderTimer = setTimeout(() => { _notesDeferredRenderTimer = 0; if (notesOpen) applyLoaded(); }, Math.min(420, Math.ceil(rem)));
+                } else applyLoaded();
+              } else {
+                if (hasExplicitPinnedTopics(r) && _topicPinSeq === pinSeqBefore && !pinnedTopicsLocal.size && !_pinnedTopicsMigrating) {
+                  reconcileNotebookPinnedTopics(r.pinned_topics);
+                }
+                scheduleNotesIdlePreRender();
+              }
+            }, 340);
+          } else {
+            if (hasExplicitPinnedTopics(r) && _topicPinSeq === pinSeqBefore && !pinnedTopicsLocal.size && !_pinnedTopicsMigrating) {
               reconcileNotebookPinnedTopics(r.pinned_topics);
             }
-          }, 320);
-        } else {
-          if (hasExplicitPinnedTopics(r) && _topicPinSeq === pinSeqBefore && !pinnedTopicsLocal.size && !_pinnedTopicsMigrating) {
-            reconcileNotebookPinnedTopics(r.pinned_topics);
-          }
-          if (notesPane && !isWideNotesViewport()) {
-            clearTimeout(_notesIdlePreRenderTimer);
-            _notesIdlePreRenderTimer = setTimeout(() => { _notesIdlePreRenderTimer = 0; if (!notesOpen && notebookData && view === "collie") renderNotebook(); }, 120);
+            scheduleNotesIdlePreRender();
           }
         }
+      } catch {
+        if (mySeq === _nbFetchSeq) {
+          _nbLoadSettled = true;
+          notebookFetching = false;
+          _nbInitialLoadArmed = false;
+          if (!notebookData && notesOpen && _lastNbColdLoading) {
+            const remain = notesPane?._slideSettleAt ? (notesPane._slideSettleAt - performance.now()) : 0;
+            if (remain > 16) {
+              clearTimeout(_notesDeferredRenderTimer);
+              _notesDeferredRenderTimer = setTimeout(() => { _notesDeferredRenderTimer = 0; if (notesOpen && !notebookData) renderNotebook({ smooth: true }); }, Math.min(420, Math.ceil(remain)));
+            } else renderNotebook({ smooth: true });
+          }
+        }
+      } finally {
+        if (mySeq === _nbFetchSeq) {
+          notebookFetching = false;
+          _nbInitialLoadArmed = false;
+          _nbFetchPromise = null;
+        }
       }
-    } catch {} finally { notebookFetching = false; }
+    })();
+    _nbFetchPromise = p;
+    return p;
   }
   function scheduleNotebookRefresh(sig = "") {
     if (!notesOpen) return;
@@ -58556,6 +58777,7 @@
     const targetMode = normalizeNotesTab(sidePaneActiveMode);
     if (isWideNotesViewport()) persistSidePanePref(targetMode);
     else sidePaneOverlay = targetMode;
+    if (!notebookData) _nbInitialLoadArmed = true;
     const hadThread = !!activeThreadRoot, hadWorker = !!activeWorkerKey, hadFile = !!$("#app")?.classList?.contains("has-file");
     if (hadThread || hadWorker || hadFile) {
       if (targetMode === "threads") { const entries = allKnownEntries(); renderCollieThreadsMenu(computeReplyThreads(entries), entries); }
@@ -58877,13 +59099,14 @@
   })();
   // ───────────────────────────── Notebook Pure-WAAPI Compositor Morph & FLIP Controller
   var _npMorph = null;
-  var NP_MORPH_EASE_OPEN = "cubic-bezier(0.24, 0.82, 0.30, 1)";
-  var NP_MORPH_EASE_CLOSE = "cubic-bezier(0.28, 0.76, 0.28, 1)";
-  var NP_SWAP_FADE_OPEN_DUR = 220;
-  var NP_SWAP_FADE_CLOSE_DUR = 200;
-  var NP_SWAP_STAGGER_STEP = 14;
-  var NP_SWAP_STAGGER_MAX = 72;
-  var NP_FOLD_FADE_DUR = 140;
+  var _inNotebookMorph = false;
+  var NP_MORPH_EASE_OPEN = "cubic-bezier(0.20, 0.88, 0.28, 1)";
+  var NP_MORPH_EASE_CLOSE = "cubic-bezier(0.26, 0.82, 0.32, 1)";
+  var NP_SWAP_FADE_OPEN_DUR = 260;
+  var NP_SWAP_FADE_CLOSE_DUR = 230;
+  var NP_SWAP_STAGGER_STEP = 16;
+  var NP_SWAP_STAGGER_MAX = 80;
+  var NP_FOLD_FADE_DUR = 160;
   function stopNotebookMorph() {
     const m = _npMorph;
     if (!m) return;
@@ -58968,7 +59191,8 @@
       }
     }
     stopNotebookMorph();
-    mutateFn();
+    _inNotebookMorph = true;
+    try { mutateFn(); } finally { _inNotebookMorph = false; }
     if (opts.resetScrollTop && npBodyEl) npBodyEl.scrollTop = 0;
 
     const toH = (wide && canWAAPI) ? (notesPane.getBoundingClientRect?.()?.height || 0) : 0;
@@ -59022,8 +59246,8 @@
     for (const it of items) maxD = Math.max(maxD, Math.abs(it.en - it.st));
     const closing = opts.isCollapse != null ? !!opts.isCollapse : deltaH < -0.5;
     const dur = closing
-      ? Math.round(Math.min(275, Math.max(230, 205 + maxD * 0.18)))
-      : Math.round(Math.min(315, Math.max(260, 235 + maxD * 0.24)));
+      ? Math.round(Math.min(325, Math.max(280, 260 + maxD * 0.17)))
+      : Math.round(Math.min(360, Math.max(305, 280 + maxD * 0.22)));
     const ease = closing ? NP_MORPH_EASE_CLOSE : NP_MORPH_EASE_OPEN;
 
     const collectSwapOpenEls = () => {
@@ -59137,7 +59361,7 @@
     _npMorph = stObj;
     const finish = () => { if (_npMorph === stObj) stopNotebookMorph(); };
     if (lead) lead.onfinish = finish;
-    stObj.timer = setTimeout(finish, Math.max(dur, maxEnd) + 80);
+    stObj.timer = setTimeout(finish, Math.max(dur, maxEnd) + 90);
   }
   // ───────────────────────────── natural reply-chain thread drawer
   var thPopSig = "";
@@ -59145,8 +59369,8 @@
   var ICON_NP_DETAILS = '<svg class="np-task-foot-ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.2" y="3" width="11.6" height="10" rx="2"/><path d="M5.2 6.8l1.8 1.5-1.8 1.5M8.4 9.8h2.4"/></svg>';
   var ICON_NP_FILE = '<svg class="np-task-foot-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.2 2.2h5.1L12.3 5.2v8.6a.9.9 0 0 1-.9.9H4.2a.9.9 0 0 1-.9-.9V3.1a.9.9 0 0 1 .9-.9z"/><path d="M9.1 2.3v3.1h3.1"/></svg>';
   let inactiveThreadsOpen = false;
-  function invalidateCollieThreadsMenu() {
-    thPopSig = "";
+  function invalidateCollieThreadsMenu(opts) {
+    if (!opts?.keepDomSig) thPopSig = "";
     _thPopInputSig = "";
     _thMenuRowsCache = { key: "", allRows: [], activeRows: [] };
   }
@@ -59449,7 +59673,8 @@
     const nbTasksFp = typeof notebookTasksFingerprint === "function" ? notebookTasksFingerprint() : "0";
     const pinTopicsFp = typeof pinnedTopicsFingerprint === "function" ? pinnedTopicsFingerprint() : "";
     const rowsKey = `${entriesFingerprint(entries)}|${workerStateFingerprint()}|${pendKey}|ms:${msgStatesFingerprint(sup.msg_states)}|tp:${supTopicsFingerprint(srvTopics)}|wt:${waitingTimersFingerprint(srvWaitingTimers)}|tr:${_topicReadGen}|rc:${readCursorId || ""}|db:${decayBucket}|nt:${nbTasksFp}|pt:${pinTopicsFp}`;
-    const fullInputSig = `${curLang()}|${rowsKey}|${activeThreadRoot || ""}|${dayBounds()}`;
+    const nbColdLoading = typeof isNotebookColdLoading === "function" && isNotebookColdLoading();
+    const fullInputSig = `${curLang()}|${rowsKey}|${activeThreadRoot || ""}|${dayBounds()}|${nbColdLoading ? 1 : 0}`;
     if (fullInputSig === _thPopInputSig) return;
     _thPopInputSig = fullInputSig;
 
@@ -60059,6 +60284,7 @@
       activeThreadRoot || "",
       allRows.length,
       activeRows.length,
+      nbColdLoading ? 1 : 0,
       shownActive.map(rowSigOf),
       shownInactive.map(rowSigOf),
     ]);
@@ -60070,7 +60296,9 @@
     thPopSig = sig;
     if (!allRows.length) {
       _npHasExtraThreads = false;
-      thPopList.innerHTML = `<div class="np-empty" role="status">${esc(tx("notes.emptyThreads", "暂无多轮话题线"))}</div>`;
+      thPopList.innerHTML = nbColdLoading
+        ? '<div class="np-skel-row" aria-hidden="true"><span class="np-skel-bar" style="--skel-w:74%"></span></div>'
+        : `<div class="np-empty" role="status">${esc(tx("notes.emptyThreads", "暂无多轮话题线"))}</div>`;
       syncNotebookExpanded();
       if (done) done();
       return;

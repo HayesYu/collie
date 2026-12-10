@@ -572,6 +572,7 @@ dialog.sc-sheet[data-closing]::backdrop {
 }
 .sc-user-meta {
   font-size: 11px;
+  line-height: 1.35;
   color: var(--fg-3);
   display: inline-flex;
   align-items: center;
@@ -579,7 +580,8 @@ dialog.sc-sheet[data-closing]::backdrop {
 }
 .sc-user-meta .sc-mono { font-family: var(--mono); }
 .sc-user-bubble {
-  max-width: 88%;
+  max-width: 86%;
+  min-width: 48px;
   padding: 10px 14px;
   border-radius: 16px 16px 4px 16px;
   background: var(--user-bubble-bg, var(--human-bg));
@@ -1054,11 +1056,31 @@ dialog.sc-sheet[data-closing]::backdrop {
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: 0 6px;
+  overflow: hidden;
+  white-space: nowrap;
   font-family: var(--mono);
   font-size: 10.5px;
   letter-spacing: .04em;
   color: var(--sc-redact-fg);
   pointer-events: none;
+}
+.sc-user-bubble.sc-redactable {
+  border-radius: 16px 16px 4px 16px;
+}
+.sc-user-bubble.is-redacted {
+  min-width: 124px;
+  border-radius: 16px 16px 4px 16px;
+}
+.sc-user-bubble .sc-user-p.is-redacted {
+  min-width: 108px;
+  min-height: 21px;
+}
+:root[lang^="en"] .sc-user-bubble.is-redacted {
+  min-width: 212px;
+}
+:root[lang^="en"] .sc-user-bubble .sc-user-p.is-redacted {
+  min-width: 196px;
 }
 
 .sc-sens-mask {

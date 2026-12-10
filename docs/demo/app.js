@@ -8010,7 +8010,7 @@
     if (view === "auto" && next !== "auto") { clearInterval(autoTimer); clearMemoryHighlights(); disconnectInboxObserver(); }
     if (view === "devices" && next !== "devices") { clearInterval(devTimer); devTimer = 0; disconnectDevAgentsObserver(); }
     if (prevView === "collie" && next !== "collie") {
-      if (replyTo && isSuperComposerEmpty()) setReply(null);
+      if (replyTo?.mode === "supplement" && isSuperComposerEmpty()) setReply(null);
       if (activeThreadRoot) {
         threadByIdx.set(prevIdx, {
           rootId: activeThreadRoot,
@@ -23646,6 +23646,7 @@
       setReply(null);
       return;
     }
+    if (replyTo.mode !== "supplement") return;
     const baseNum = entryIdNum(replyToSetLatestId);
     for (let i = (allEntries?.length || 0) - 1; i >= 0; i--) {
       const e = allEntries[i];
@@ -24246,7 +24247,7 @@
     inlineDecisionDrafts.delete(id);
     if (openInlineDecisionId === id) openInlineDecisionId = null;
     if (lastInlineFocusMeta?.id === id) lastInlineFocusMeta = null;
-    if (replyTo && (replyTo.entry === id || isSuperComposerEmpty())) setReply(null);
+    if (replyTo?.mode === "supplement" && (replyTo.entry === id || isSuperComposerEmpty())) setReply(null);
     const e = findChatEntryById(id);
     const sc = viewScroller("collie");
     const nearBot = !anchorWin && isCollieNearBottom(sc);
@@ -24442,7 +24443,7 @@
     inlineDecisionDrafts.delete(id);
     if (openInlineDecisionId === id) openInlineDecisionId = null;
     if (lastInlineFocusMeta?.id === id) lastInlineFocusMeta = null;
-    if (replyTo && (replyTo.entry === id || isSuperComposerEmpty())) setReply(null);
+    if (replyTo?.mode === "supplement" && (replyTo.entry === id || isSuperComposerEmpty())) setReply(null);
     const canPlayOptSettle = !prefersReducedMotion() && !document.hidden
       && typeof grp.getAnimations === "function" && !!grp.classList && !!b.classList;
     if (canPlayOptSettle) {
@@ -52694,7 +52695,8 @@
       }
       invalidateEntryCaches();
     }
-    if (replyTo && (!contiguous || gone.has(replyTo.entry))) setReply(null);
+    const replySurvived = !!(replyTo && !gone.has(replyTo.entry) && Array.isArray(s.entries) && s.entries.some((e) => e && e.id === replyTo.entry));
+    if (replyTo && (gone.has(replyTo.entry) || (!contiguous && !replySurvived))) setReply(null);
     if (activeThreadRoot && (!contiguous || gone.has(activeThreadRoot))) closeThreadDrawer({ dismissAll: true });
     closeSuperSearchFn?.(false);
     hideSearchPanel();
@@ -52916,6 +52918,20 @@
     renderChatUndoBar();
     return item;
   }
+  function restoreReplySnapshot(prev) {
+    if (!prev?.entry || replyTo) return;
+    const hit = findChatEntryById(prev.entry) || {
+      id: prev.entry,
+      role: prev.who === tx("common.you", "你") ? "user" : "collie",
+      text: prev.text || "",
+    };
+    setReply(hit, {
+      focus: false,
+      mode: prev.mode,
+      ...(prev.excerpt ? { excerptText: prev.text } : {}),
+      ...(prev.topic ? { topic: prev.topic } : {}),
+    });
+  }
   function undoPendingChatDelete() {
     const item = pendingChatDelete;
     if (!item || item.committed) return false;
@@ -52926,9 +52942,7 @@
     if (item.held) {
       api("/api/chat/delete", { body: { id: item.id, scope: "release", ids: item.ids } }).catch(() => {});
     }
-    if (item.prevReplyTo && !replyTo) {
-      setReply(item.prevReplyTo);
-    }
+    restoreReplySnapshot(item.prevReplyTo);
     rerenderAfterPendingChatDelete(item.foldSnap);
     return true;
   }
@@ -52981,9 +52995,7 @@
       if (item.held) {
         api("/api/chat/delete", { body: { id: item.id, scope: "release", ids: item.ids } }).catch(() => {});
       }
-      if (item.prevReplyTo && !replyTo) {
-        setReply(item.prevReplyTo);
-      }
+      restoreReplySnapshot(item.prevReplyTo);
       rerenderAfterPendingChatDelete(item.foldSnap);
       toast(chatDeleteError(err), "attn");
     }
@@ -59228,6 +59240,7 @@
     return k === "daily" ? tx("timer.modeDaily", "每天") : k === "weekdays" ? tx("timer.modeWeekdays", "工作日") : k === "weekly" ? tx("timer.modeWeekly", "每周") : k === "every" ? tx("timer.badgeEvery", "循环") : (k === "in" || k === "at") ? tx("timer.badgeOnce", "单次") : "";
   }
   var _inNotebookColdReveal = false;
+  var _inNotebookSilentUpdate = false;
   var _nbColdHydrateTimer = 0;
   function clearNotebookColdHydrating(reveal = true) {
     if (_nbColdHydrateTimer) { clearTimeout(_nbColdHydrateTimer); _nbColdHydrateTimer = 0; }
@@ -59237,13 +59250,14 @@
       gmIn(notesPane, "is-np-reveal");
     }
   }
-  const gmNotes = (sel) => {
+  const gmNotes = () => {
     if ((typeof _inNotebookMorph !== "undefined" && _inNotebookMorph)
+      || (typeof _npMorph !== "undefined" && _npMorph)
       || _inNotebookColdReveal
+      || _inNotebookSilentUpdate
       || (notesPane?._slideSettleAt && notesPane._slideSettleAt > performance.now() + 16)) return null;
     const b = notesOpen && gmSnap([npSecPlansEl, $("#np-sec-files"), $("#np-sec-timers")]);
-    const w = b && sel && [...(npBodyEl?.querySelectorAll?.(sel) || [])].map((e) => [e, e.innerHTML]);
-    return () => { if (!b) return; for (const [e, h] of w || []) if (!e.hidden && e.innerHTML !== h) gmIn(e, "is-gm-swap"); gmFlip(b, npBodyEl, 190); };
+    return () => { if (!b) return; gmFlip(b, npBodyEl, 190); };
   };
   function syncNotebookRefSections() {
     const allOpen = isNotebookExpanded();
@@ -59536,8 +59550,7 @@
     const wantSmooth = !!opts.smooth && !opts.noMorph && !forceAll && notesOpen
       && !notesPane.classList.contains("is-hidden") && slideSettled && gmLive();
     const isColdReveal = prevColdLoading && !coldLoading;
-    const wantMorph = wantSmooth && !isColdReveal;
-    const fadeCls = isColdReveal ? "is-np-reveal" : "is-gm-swap";
+    const wantColdReveal = wantSmooth && isColdReveal;
     const changedEls = [];
     const skelRowHTML = (wPct) => `<li class="np-skel-row" aria-hidden="true"><span class="np-skel-bar" style="--skel-w:${wPct}%"></span></li>`;
 
@@ -59548,9 +59561,9 @@
         npDateEl.textContent = coldLoading && !data.date ? "" : formatNotebookDate(data.date);
       }
       if (tasksChanged && thPopList && typeof renderCollieThreadsMenu === "function") {
-        const prevThHtml = wantSmooth ? thPopList.innerHTML : "";
+        const prevThHtml = wantColdReveal ? thPopList.innerHTML : "";
         renderCollieThreadsMenu();
-        if (wantSmooth && !coldLoading && sidePaneActiveMode === "threads" && thPopList.innerHTML !== prevThHtml) {
+        if (wantColdReveal && !coldLoading && sidePaneActiveMode === "threads" && thPopList.innerHTML !== prevThHtml) {
           changedEls.push(thPopList);
         }
       }
@@ -59611,7 +59624,7 @@
               npPlansFootEl.innerHTML = parts.join(""); npPlansFootEl.hidden = false;
             } else { npPlansFootEl.innerHTML = ""; npPlansFootEl.hidden = true; }
           }
-          if (wantSmooth && hasGoals && npSecPlansEl && !notesFolded.has("plans")) {
+          if (wantColdReveal && hasGoals && npSecPlansEl && !notesFolded.has("plans")) {
             if (wasPlansHidden) changedEls.push(npSecPlansEl);
             else {
               const showTree = isNotebookExpanded() || notesRefExpanded.has("plans");
@@ -59642,7 +59655,7 @@
               ? allFiles.slice(0, NOTES_COMPACT_FILES).map(fileRowHTML).join("") + (extraFiles.length ? `<li class="np-fold np-fold-more" style="--stagger: 45ms"><div class="np-fold-inner"><ul class="np-list">${extraFiles.map(fileRowHTML).join("")}</ul></div></li>` : "")
               : `<li class="np-empty">${esc(tx("notes.emptyFiles", "今日暂无新产物"))}</li>`;
           }
-          if (wantSmooth && filesListEl && !notesFolded.has("files")) changedEls.push(filesListEl);
+          if (wantColdReveal && filesListEl && !notesFolded.has("files")) changedEls.push(filesListEl);
         }
       }
 
@@ -59667,7 +59680,7 @@
               ? allTimers.slice(0, NOTES_COMPACT_TIMERS).map(timerRowHTML).join("") + (extraTimers.length ? `<li class="np-fold np-fold-more" style="--stagger: 45ms"><div class="np-fold-inner"><ul class="np-list">${extraTimers.map(timerRowHTML).join("")}</ul></div></li>` : "")
               : `<li class="np-empty">${esc(tx("notes.emptyTimers", "暂无待跑定时"))}</li>`;
           }
-          if (wantSmooth && timersListEl && !notesFolded.has("timers")) changedEls.push(timersListEl);
+          if (wantColdReveal && timersListEl && !notesFolded.has("timers")) changedEls.push(timersListEl);
         }
       }
 
@@ -59675,15 +59688,16 @@
       else syncNotebookRefSections();
     };
 
-    if (wantMorph && typeof runNotebookMorph === "function") {
-      runNotebookMorph(applyDom, { skipRowFlip: true });
-      for (const el of changedEls) if (el && !el.hidden) gmIn(el, fadeCls);
-    } else {
-      _inNotebookColdReveal = isColdReveal;
-      try { applyDom(); } finally { _inNotebookColdReveal = false; }
-      if (!coldLoading) clearNotebookColdHydrating(true);
-      if (wantSmooth) for (const el of changedEls) if (el && !el.hidden) gmIn(el, fadeCls);
+    const doneSilent = (wantSmooth && !isColdReveal) ? gmNotes() : null;
+    _inNotebookColdReveal = isColdReveal;
+    _inNotebookSilentUpdate = !!doneSilent;
+    try { applyDom(); } finally {
+      _inNotebookColdReveal = false;
+      _inNotebookSilentUpdate = false;
     }
+    if (doneSilent) doneSilent();
+    if (!coldLoading) clearNotebookColdHydrating(true);
+    if (wantColdReveal) for (const el of changedEls) if (el && !el.hidden) gmIn(el, "is-np-reveal");
   }
 
   let _noNotesAnimRAF = 0, _notesClosingTimer = 0, _notesCloseOnEnd = null;
@@ -60360,6 +60374,13 @@
   var NP_SWAP_STAGGER_STEP = 12;
   var NP_SWAP_STAGGER_MAX = 56;
   var NP_FOLD_FADE_DUR = 140;
+  var NP_SHADOW_COMPACT_OP = 0.76;
+  function clearNotebookShadowStyles(msTop, msMid, msMidBox, msBtm) {
+    if (msTop?.style) msTop.style.height = msTop.style.clipPath = "";
+    if (msMid?.style) msMid.style.top = msMid.style.height = "";
+    if (msMidBox?.style) msMidBox.style.top = msMidBox.style.height = msMidBox.style.clipPath = "";
+    if (msBtm?.style) msBtm.style.height = msBtm.style.clipPath = "";
+  }
   function stopNotebookMorph() {
     const m = _npMorph;
     if (!m) return;
@@ -60373,8 +60394,10 @@
     m.holdEl?.classList?.remove("is-np-folding", "is-np-folding-open");
     m.targetEl?.classList?.remove("is-np-target");
     if (m.capEl) m.capEl.hidden = true;
+    if (m.shadowEl) m.shadowEl.hidden = true;
+    clearNotebookShadowStyles(m.msTop, m.msMid, m.msMidBox, m.msBtm);
     if (notesPane) {
-      notesPane.classList?.remove("is-np-morph", "is-np-flip", "is-np-swap");
+      notesPane.classList?.remove("is-np-morph", "is-np-flip", "is-np-swap", "is-np-shadow-exp");
       if (notesPane.style) notesPane.style.height = notesPane.style.maxHeight = "";
     }
   }
@@ -60414,6 +60437,15 @@
       const t = (typeof p === "number" && Number.isFinite(p)) ? p : Math.min(1, Math.max(0, (performance.now() - m.t0) / Math.max(1, m.dur)));
       return m.fromH + (m.toH - m.fromH) * t;
     };
+    const liveShadowOp = () => {
+      const m = _npMorph;
+      if (!m || !m.morphCard || !m.shadowExp) return null;
+      const p = m.shadowOpAnim?.effect?.getComputedTiming?.()?.progress;
+      const t = (typeof p === "number" && Number.isFinite(p)) ? p : Math.min(1, Math.max(0, (performance.now() - m.t0) / Math.max(1, m.dur)));
+      return m.fromShadowOp + (m.toShadowOp - m.fromShadowOp) * t;
+    };
+    const wasExpanded = notesPane.classList.contains("is-expanded");
+    const prevShadowOp = liveShadowOp();
     const fromH = (wide && canWAAPI) ? (liveH() || (notesPane.getBoundingClientRect?.()?.height || 0)) : 0;
     const bodyRectBefore = (swapTab || swapBody) ? (npBodyEl?.getBoundingClientRect?.() || null) : null;
     const refSecs = [npSecPlansEl, $("#np-sec-files"), $("#np-sec-timers")].filter(Boolean);
@@ -60611,7 +60643,8 @@
     const clip = (b) => `inset(0px 0px ${Math.max(0, b).toFixed(2)}px 0px round 14px)`;
     const trY = (y) => `translate3d(0px, ${y.toFixed(2)}px, 0px)`;
     const anims = [];
-    let cardAnim = null, capEl = null, lead = null, maxEnd = 0;
+    let cardAnim = null, capEl = null, shadowEl = null, shadowOpAnim = null, msTop = null, msMid = null, msMidBox = null, msBtm = null, lead = null, maxEnd = 0;
+    let shadowExp = false, fromShadowOp = 1, toShadowOp = 1;
     const track = (a, endMs) => {
       if (!a) return;
       anims.push(a);
@@ -60624,11 +60657,72 @@
       activeTarget?.classList?.add("is-np-target");
     }
     if (morphCard) {
+      const innerEl = notesPane.querySelector?.(".np-inner");
+      const clipTarget = (innerEl && typeof innerEl.animate === "function") ? innerEl : notesPane;
+      const nowExpanded = notesPane.classList.contains("is-expanded");
       notesPane.classList.add("is-np-morph");
       notesPane.style.height = boxH.toFixed(2) + "px";
       notesPane.style.maxHeight = "none";
-      cardAnim = startNotebookWAAPI(notesPane, [{ clipPath: clip(boxH - fromH) }, { clipPath: clip(boxH - toH) }], timing);
+      cardAnim = startNotebookWAAPI(clipTarget, [{ clipPath: clip(boxH - fromH) }, { clipPath: clip(boxH - toH) }], timing);
       track(cardAnim, dur);
+      shadowEl = $("#np-morph-shadow") || notesPane.querySelector?.(".np-morph-shadow") || null;
+      if (shadowEl) {
+        msTop = shadowEl.querySelector?.(".np-ms-top") || null;
+        msMid = shadowEl.querySelector?.(".np-ms-mid") || null;
+        msMidBox = shadowEl.querySelector?.(".np-ms-mid-box") || null;
+        msBtm = shadowEl.querySelector?.(".np-ms-btm") || null;
+        if (msTop && msMid && msMidBox && msBtm) {
+          const minH = Math.min(fromH, toH);
+          const topKeep = Math.min(72, Math.max(1, Math.floor(minH * 0.45)));
+          const btmKeep = Math.min(48, Math.max(1, Math.floor(minH * 0.30)));
+          const capH = Math.min(boxH, Math.max(160, topKeep + btmKeep + 40));
+          const refMidH = Math.max(1, boxH - topKeep - btmKeep);
+          const midFrom = Math.max(0.5, fromH - topKeep - btmKeep);
+          const midTo = Math.max(0.5, toH - topKeep - btmKeep);
+          shadowExp = wasExpanded !== nowExpanded || prevShadowOp !== null;
+          if (shadowExp) {
+            notesPane.classList.add("is-np-shadow-exp");
+            fromShadowOp = prevShadowOp !== null ? prevShadowOp : (wasExpanded ? 1 : NP_SHADOW_COMPACT_OP);
+            toShadowOp = nowExpanded ? 1 : NP_SHADOW_COMPACT_OP;
+          }
+          if (msTop.style) {
+            msTop.style.height = capH.toFixed(2) + "px";
+            msTop.style.clipPath = `inset(-64px -64px ${Math.max(0, capH - topKeep).toFixed(2)}px -64px)`;
+          }
+          if (msMid.style) {
+            msMid.style.top = topKeep + "px";
+            msMid.style.height = refMidH.toFixed(2) + "px";
+          }
+          if (msMidBox.style) {
+            msMidBox.style.top = (-topKeep) + "px";
+            msMidBox.style.height = boxH.toFixed(2) + "px";
+            msMidBox.style.clipPath = `inset(${topKeep}px -64px ${btmKeep}px -64px)`;
+          }
+          if (msBtm.style) {
+            msBtm.style.height = capH.toFixed(2) + "px";
+            msBtm.style.clipPath = `inset(${Math.max(0, capH - btmKeep).toFixed(2)}px -64px -64px -64px)`;
+          }
+          shadowEl.hidden = false;
+          const midAnim = startNotebookWAAPI(msMid, [
+            { transform: `translate3d(0px, 0px, 0px) scaleY(${(midFrom / refMidH).toFixed(5)})` },
+            { transform: `translate3d(0px, 0px, 0px) scaleY(${(midTo / refMidH).toFixed(5)})` },
+          ], timing);
+          const btmAnim = startNotebookWAAPI(msBtm, [
+            { transform: trY(fromH - capH) },
+            { transform: trY(toH - capH) },
+          ], timing);
+          if (midAnim) track(midAnim, dur);
+          if (btmAnim) track(btmAnim, dur);
+          if (shadowExp && Math.abs(toShadowOp - fromShadowOp) >= 0.005) {
+            shadowOpAnim = startNotebookWAAPI(shadowEl, [{ opacity: fromShadowOp }, { opacity: toShadowOp }], timing);
+            if (shadowOpAnim) track(shadowOpAnim, dur);
+          }
+          if (!midAnim && !btmAnim) {
+            shadowEl.hidden = true;
+            clearNotebookShadowStyles(msTop, msMid, msMidBox, msBtm);
+          }
+        }
+      }
       capEl = $("#np-morph-cap") || notesPane.querySelector?.(".np-morph-cap") || null;
       if (capEl) {
         capEl.hidden = false;
@@ -60651,11 +60745,13 @@
       holdEl?.classList?.remove("is-np-folding", "is-np-folding-open");
       activeTarget?.classList?.remove("is-np-target");
       if (capEl) capEl.hidden = true;
-      notesPane.classList.remove("is-np-morph", "is-np-flip", "is-np-swap");
+      if (shadowEl) shadowEl.hidden = true;
+      clearNotebookShadowStyles(msTop, msMid, msMidBox, msBtm);
+      notesPane.classList.remove("is-np-morph", "is-np-flip", "is-np-swap", "is-np-shadow-exp");
       notesPane.style.height = notesPane.style.maxHeight = "";
       return;
     }
-    const stObj = { anims, cardAnim, capEl, holdEl, targetEl: activeTarget, morphCard, fromH, toH, boxH, dur, t0: performance.now(), timer: 0 };
+    const stObj = { anims, cardAnim, capEl, shadowEl, shadowOpAnim, shadowExp, fromShadowOp, toShadowOp, msTop, msMid, msMidBox, msBtm, holdEl, targetEl: activeTarget, morphCard, fromH, toH, boxH, dur, t0: performance.now(), timer: 0 };
     _npMorph = stObj;
     const finish = () => { if (_npMorph === stObj) stopNotebookMorph(); };
     if (lead) lead.onfinish = finish;
@@ -61590,7 +61686,7 @@
       syncNotebookExpanded();
       return;
     }
-    const done = thPopSig && sidePaneActiveMode === "threads" && gmNotes("#collie-threads-list");
+    const done = thPopSig && sidePaneActiveMode === "threads" && gmNotes();
     thPopSig = sig;
     if (!allRows.length) {
       _npHasExtraThreads = false;
@@ -63270,7 +63366,7 @@
   function openThreadDrawer(rootId, focusMsgId = "", anchorId = "", opts = {}) {
     if (!tdDrawer || !rootId) return;
     const myOpenSeq = ++tdOpenSeq;
-    if (replyTo && isSuperComposerEmpty()) setReply(null);
+    if (replyTo?.mode === "supplement" && isSuperComposerEmpty()) setReply(null);
     cancelInitialAnchor();
     const allEntries = allKnownEntries();
     const info = computeReplyThreads(allEntries);
@@ -63964,7 +64060,7 @@
             ? info.byId.get(drawerReplyTarget)
             : fallbackLatest;
           if (!targetMsg?.id) return false;
-          if (replyTo && (replyTo.entry === targetMsg.id || isSuperComposerEmpty())) setReply(null);
+          if (replyTo?.mode === "supplement" && (replyTo.entry === targetMsg.id || isSuperComposerEmpty())) setReply(null);
           const excerpt = cleanSelectionQuoteText(drawerReplyExcerpt);
           const tdTopic = cleanTopicText(th.topic || resolveQuoteEntryTopic(targetMsg));
           const ctx = {

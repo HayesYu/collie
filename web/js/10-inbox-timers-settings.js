@@ -530,7 +530,6 @@
       default: return spec;
     }
   }
-  const pad2 = (n) => String(n).padStart(2, "0");
   const localStamp = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
   // The spec the timer form describes, or an error to show.
   function timerSpec(f) {

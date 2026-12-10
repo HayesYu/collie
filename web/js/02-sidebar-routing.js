@@ -14,7 +14,7 @@
     const html = cur ? `<span class="sub-todo-ratio">${esc(ratio)}</span> · ${esc(cur)}` : `<span class="sub-todo-ratio">${esc(ratio)}</span>`;
     return { text, html };
   }
-  function itemSpec(v, workerThreadMap = null, allEntries = null, seenMap = null) {
+  function itemSpec(v, workerThreadMap = null, allEntries = null, seenMap = null, opts = null) {
     const isRealAgent = v.is_agent && v.name !== ROUTER;
     const supW = isRealAgent ? findWorkerForAgent(v) : null;
     const effKind = isRealAgent
@@ -54,8 +54,17 @@
     const nmTitle = sumFull ? `${nameTip} — ${sumFull}` : nameTip;
     const todoInfo = (isRealAgent && (effStatus === "working" || isAutoRetrying)) ? formatSidebarTodo(v.todo) : null;
     const tipMeta = isRealAgent ? [engBadge.tip, locTail].filter(Boolean).join(" · ") : sub;
+    const isRunningLive = isRealAgent && !(opts && opts.inRecent) && (effStatus === "working" || effStatus === "blocked" || effStatus === "waiting" || effStatus === "starting" || effStatus === "retrying");
+    const startedMs = isRunningLive ? liveCreatedMs(v) : 0;
+    const ageText = startedMs ? formatCompactElapsed(startedMs) : "";
+    const ageTip = startedMs ? tx("side.startedAtTip", "启动于 {time}", { time: fullTime(startedMs) }) : "";
+    const endMs = (opts && opts.inRecent) ? (toValidTs(supW?.ended_at) || toValidTs(v.updated) || liveCreatedMs(v)) : 0;
+    const timeText = endMs ? formatHHMM24(endMs) : "";
+    const timeTip = endMs ? fullTime(endMs) : "";
+    const timeIso = endMs ? new Date(endMs).toISOString() : "";
     const baseCardTitle = tipMeta && tipMeta !== sumFull ? `${nmTitle} · ${tipMeta}` : nmTitle;
-    const cardTitle = lastErr ? `${baseCardTitle} · ${stBadgeText}: ${lastErr}` : todoInfo ? `${baseCardTitle} · ${todoInfo.text}` : baseCardTitle;
+    const baseCardWithState = lastErr ? `${baseCardTitle} · ${stBadgeText}: ${lastErr}` : todoInfo ? `${baseCardTitle} · ${todoInfo.text}` : baseCardTitle;
+    const cardTitle = ageTip ? `${baseCardWithState} · ${ageTip}` : timeTip ? `${baseCardWithState} · ${timeTip}` : baseCardWithState;
     const herd = herdStateOf(v, seenMap);
     const herdCls = herd ? ` is-${herd}` : "";
     let dotCls = isAutoRetrying ? "dot working" : `dot ${effStatus || ""}`;
@@ -106,13 +115,15 @@
         ? `<div class="${subCls}" title="${esc(subTitle)}">${esc(subText)}</div>`
         : `<div class="${subCls}">${esc(subText)}</div>`;
     const isCollieWorker = isCollieOwned(v) && v.name !== ROUTER;
-    const itemCls = `item${sumText || isTerminalErr || todoInfo ? " has-sum" : ""}${herdCls}`;
+    const itemCls = `item${sumText || isTerminalErr || todoInfo ? " has-sum" : ""}${ageText ? " has-age" : ""}${timeText ? " has-time" : ""}${herdCls}`;
     const href = `#/p/${encodeURIComponent(v.pane_id)}`;
     const workerAttr = isCollieWorker ? ` data-side-worker="${esc(v.name)}"` : "";
     const paneAttr = v.pane_id ? ` data-pane-id="${esc(v.pane_id)}"` : "";
+    const ageHtml = ageText ? `<span class="item-age" title="${esc(ageTip)}">${esc(ageText)}</span>` : "";
+    const timeHtml = !ageHtml && timeText ? `<time class="item-time" datetime="${esc(timeIso)}" title="${esc(timeTip)}">${esc(timeText)}</time>` : "";
     const nameInner = hasStBadge
-      ? `<span class="nm" title="${esc(nmTitle)}">${esc(label)}</span><span class="item-st-badge is-${esc(effStatus)}">${esc(stBadgeText)}</span>`
-      : `<span class="nm" title="${esc(nmTitle)}">${esc(label)}</span>`;
+      ? `<span class="nm" title="${esc(nmTitle)}">${esc(label)}</span><span class="item-st-badge is-${esc(effStatus)}">${esc(stBadgeText)}</span>${timeHtml}`
+      : `<span class="nm" title="${esc(nmTitle)}">${esc(label)}</span>${ageHtml}${timeHtml}`;
     const glyphHtml = isRealAgent ? engineGlyph(effKind) : glyph(v);
     const glyphTitle = isRealAgent ? (engBadge.engineName || "") : "";
     const card = `<a class="${itemCls}" href="${href}"${workerAttr}${paneAttr} title="${esc(cardTitle)}">
@@ -129,6 +140,7 @@
         sideWorker: isCollieWorker ? v.name : "",
         paneId: v.pane_id || "",
         isCollieWorker, hasStBadge, stBadgeText, label, nmTitle, sub, sumText, sumFull,
+        ageText, ageTip, timeText, timeTip, timeIso,
         subCls, subText, subTitle,
         status: effStatus || "", statusTitle,
         dotCls, subHtml, glyphHtml, glyphTitle,

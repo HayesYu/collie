@@ -1064,6 +1064,10 @@ html.is-idle .np-skel-bar { animation: none; }
   .notepane .th-pop-dot.is-worker { margin-top: 5px; }
   .notepane .th-pop-main > .np-task-ring { margin-top: 3.5px; }
   .notepane .th-pop-cue { margin-top: 2px; font-size: 10.5px; }
+  .notepane .th-pop-date { margin-top: 2px; font-size: 10.5px; }
+  .notepane .th-pop-main > .th-tail { margin-top: 2px; }
+  .notepane .th-tail > .th-pop-cue,
+  .notepane .th-tail > .th-pop-date { margin-top: 0; }
   .notepane .th-pop-title {
     font-size: 13px; line-height: 1.45;
     white-space: normal; overflow-wrap: anywhere;

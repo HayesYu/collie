@@ -377,19 +377,69 @@
     } catch {}
   }
 
-  let _dayBoundsAt = 0, _todayStart = 0, _yestStart = 0, _tomorrowStart = 0, _dayStamp = "";
+  let _dayBoundsAt = 0, _todayStart = 0, _yestStart = 0, _tomorrowStart = 0, _todayYear = 0, _dayStamp = "";
+  function pad2(n) { return String(n).padStart(2, "0"); }
   function dayBounds() {
     const now = Date.now();
-    if (now >= _tomorrowStart || now - _dayBoundsAt > 30000 || !_todayStart) {
+    if (now < _todayStart || now >= _tomorrowStart || now - _dayBoundsAt > 30000 || now < _dayBoundsAt || !_todayStart) {
       const d = new Date(now);
-      d.setHours(0, 0, 0, 0);
-      _todayStart = d.getTime();
-      _yestStart = _todayStart - 86400e3;
-      _tomorrowStart = _todayStart + 86400e3;
+      const y = d.getFullYear(), m = d.getMonth(), day = d.getDate();
+      _todayYear = y;
+      _todayStart = new Date(y, m, day).getTime();
+      _yestStart = new Date(y, m, day - 1).getTime();
+      _tomorrowStart = new Date(y, m, day + 1).getTime();
       _dayBoundsAt = now;
-      _dayStamp = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+      _dayStamp = `${y}-${m}-${day}`;
     }
     return _dayStamp;
+  }
+  function toValidTs(t) {
+    if (t == null || t === "" || t === false) return 0;
+    const ms = typeof t === "number" ? t : (t instanceof Date ? t.getTime() : Date.parse(String(t)));
+    return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  }
+  function formatHHMM24(t) {
+    const ms = toValidTs(t);
+    if (!ms) return "";
+    const d = new Date(ms);
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+  function localCalendarDayKey(t) {
+    const ms = toValidTs(t);
+    if (!ms) return "";
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  }
+  function formatSubtleDayLabel(t, opts = null) {
+    const ms = toValidTs(t);
+    if (!ms) return "";
+    dayBounds();
+    if (ms >= _todayStart && ms < _tomorrowStart) {
+      return opts && opts.hideToday ? "" : tx("mem.bucketToday", "今天");
+    }
+    if (ms >= _yestStart && ms < _todayStart) {
+      return tx("mem.bucketYesterday", "昨天");
+    }
+    const d = new Date(ms);
+    const md = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    return d.getFullYear() === _todayYear ? md : `${d.getFullYear()}-${md}`;
+  }
+  function formatCompactElapsed(startedAt, nowMs) {
+    const ms = toValidTs(startedAt);
+    if (!ms) return "";
+    const now = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
+    const sec = Math.max(0, Math.floor((now - ms) / 1000));
+    if (sec < 60) return "<1m";
+    if (sec < 3600) return `${Math.floor(sec / 60)}m`;
+    if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
+    return `${Math.floor(sec / 86400)}d`;
+  }
+  function formatCalendarTimeCompact(t) {
+    const ms = toValidTs(t);
+    if (!ms) return "";
+    const hm = formatHHMM24(ms);
+    const day = formatSubtleDayLabel(ms, { hideToday: true });
+    return day ? `${day} ${hm}` : hm;
   }
   const hhmm = (t) => {
     const ms = typeof t === "number" ? t : +new Date(t);

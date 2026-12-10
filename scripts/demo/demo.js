@@ -1233,6 +1233,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
           progress_total: 3,
           path: "tasks/v1.4-release.md",
           file_path: "~/.collie/router/memory/tasks/v1.4-release.md",
+          updated_at: ago(14),
         },
         {
           id: "migrations-cleanup",
@@ -1251,6 +1252,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
           progress_total: 3,
           path: "tasks/migrations-cleanup.md",
           file_path: "~/.collie/router/memory/tasks/migrations-cleanup.md",
+          updated_at: ago(60 * 26),
         },
         {
           id: "mobile-lcp",
@@ -1268,6 +1270,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
           progress_total: 4,
           path: "tasks/mobile-lcp.md",
           file_path: "~/.collie/router/memory/tasks/mobile-lcp.md",
+          updated_at: ago(60 * 74),
         },
         {
           id: "w:claude-1",
@@ -1278,6 +1281,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
           tone: "active",
           worker: "claude-1",
           workers: [{ name: "claude-1", label: "首页暗色模式适配", status: "working" }],
+          updated_at: ago(38),
         },
       ],
       plans: [o1Items[0], o1Items[1], o1Items[2], o2Items[0], o2Items[1], o1Items[3]],

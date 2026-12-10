@@ -167,6 +167,14 @@ for (const coat of NON_DEFAULT_COATS) {
   }
 }
 
+// Peers modal inherits global coat tokens while keeping elevated dark surfaces & readable QR plate
+for (const [label, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCssSrc]]) {
+  const pmLight = cssBlock(src, 'dialog.int-sheet[data-modal-kind="peers"]');
+  const pmDark = cssBlock(src, ':root[data-theme="dark"] dialog.int-sheet[data-modal-kind="peers"]');
+  assert.equal(pmLight.includes("--pm-surface: var(--bg);") && pmLight.includes("--pm-fg: var(--fg);") && pmLight.includes("--pm-accent: var(--accent);"), true, label + " peers modal light tokens must inherit global coat variables");
+  assert.equal(pmDark.includes("--pm-surface: var(--bg-2);") && pmDark.includes("--pm-surface-2: var(--bg-3);") && pmDark.includes("--pm-qr-plate: #e5e5e1;"), true, label + " peers modal dark tokens must elevate via coat variables and preserve readable QR plate");
+}
+
 // Demo parity checks
 assert.equal(demoHtmlSrc.includes('g("coat")'), true, "docs/demo/index.html must include pre-paint coat script");
 assert.equal(demoHtmlSrc.includes('g("accent")'), false, "docs/demo/index.html must not restore legacy collie.accent");

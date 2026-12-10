@@ -2394,14 +2394,44 @@
   /* ──────────────────────────────────────────────────────────────────────────
      6. Pure Frontend Canvas 2D Engine (2× Retina, True Pixel Redaction)
      ────────────────────────────────────────────────────────────────────────── */
+  const USER_BUBBLE_RADII = Object.freeze([16, 16, 4, 16]);
+  const USER_BUBBLE_PAD_X = 14;
+  const USER_BUBBLE_PAD_Y = 10;
+  const USER_BUBBLE_LINE_H = 21;
+  const USER_BUBBLE_BLOCK_GAP = 6;
+  const USER_BUBBLE_MIN_W = 48;
+  const USER_BUBBLE_REDACTED_MIN_W = 124;
+  const USER_BUBBLE_BASELINE_OFFSET = 15.5;
+  const USER_META_GAP = 5;
+  const USER_META_TO_BUBBLE_Y = 8;
+
   function roundRectPath(ctx, x, y, w, h, r) {
-    const rr = Math.max(0, Math.min(r, w / 2, h / 2));
+    let tl, tr, br, bl;
+    if (Array.isArray(r)) {
+      tl = Math.max(0, Number(r[0]) || 0);
+      tr = Math.max(0, Number(r[1] ?? r[0]) || 0);
+      br = Math.max(0, Number(r[2] ?? r[0]) || 0);
+      bl = Math.max(0, Number(r[3] ?? r[1] ?? r[0]) || 0);
+    } else {
+      tl = tr = br = bl = Math.max(0, Number(r) || 0);
+    }
+    const f = Math.min(
+      1,
+      tl + tr > 0 ? w / (tl + tr) : 1,
+      bl + br > 0 ? w / (bl + br) : 1,
+      tl + bl > 0 ? h / (tl + bl) : 1,
+      tr + br > 0 ? h / (tr + br) : 1,
+    );
+    tl *= f;
+    tr *= f;
+    br *= f;
+    bl *= f;
     ctx.beginPath();
-    ctx.moveTo(x + rr, y);
-    ctx.arcTo(x + w, y, x + w, y + h, rr);
-    ctx.arcTo(x + w, y + h, x, y + h, rr);
-    ctx.arcTo(x, y + h, x, y, rr);
-    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.moveTo(x + tl, y);
+    ctx.arcTo(x + w, y, x + w, y + h, tr);
+    ctx.arcTo(x + w, y + h, x, y + h, br);
+    ctx.arcTo(x, y + h, x, y, bl);
+    ctx.arcTo(x, y, x + w, y, tl);
     ctx.closePath();
   }
 
@@ -2468,9 +2498,9 @@
     ctx.restore();
   }
 
-  function drawRedactedBlockCanvas(ctx, x, y, w, h, pal) {
+  function drawRedactedBlockCanvas(ctx, x, y, w, h, pal, radius = 6) {
     ctx.save();
-    roundRectPath(ctx, x, y, w, h, 6);
+    roundRectPath(ctx, x, y, w, h, radius);
     ctx.fillStyle = pal.redactBg;
     ctx.fill();
     ctx.clip();
@@ -3441,30 +3471,41 @@
       }
 
       if (m.role === "user") {
-        const maxBubInnerW = Math.floor(innerW * 0.82) - 30;
+        const maxBubW = Math.floor(innerW * 0.86);
+        const maxBubInnerW = Math.floor(innerW * 0.82) - USER_BUBBLE_PAD_X * 2;
         const laidBlocks = [];
-        let maxLineW = 140;
+        let maxLineW = 0;
         let totalTextH = 0;
+        let hasRedacted = false;
         for (let bi = 0; bi < m.blocks.length; bi++) {
           const b = m.blocks[bi];
+          if (model.redactedIds?.has(b.rid)) hasRedacted = true;
           const txt = b.type === "attach" ? formatUserAttachLabel(b) : b.text;
           const lines = layoutInlineLines(mCtx, txt, maxBubInnerW, 13.5, pal, model.sanitize, 400);
           for (const ln of lines) {
             const lw = ln.reduce((acc, seg) => acc + seg.w, 0);
             if (lw > maxLineW) maxLineW = lw;
           }
-          const h = Math.max(21, lines.length * 21);
+          const h = Math.max(USER_BUBBLE_LINE_H, lines.length * USER_BUBBLE_LINE_H);
           laidBlocks.push({ rid: b.rid, lines, h, offsetY: totalTextH });
-          totalTextH += h + (bi < m.blocks.length - 1 ? 8 : 0);
+          totalTextH += h + (bi < m.blocks.length - 1 ? USER_BUBBLE_BLOCK_GAP : 0);
         }
-        const bubW = Math.min(Math.floor(innerW * 0.86), Math.max(168, Math.ceil(maxLineW) + 30));
-        const bubH = totalTextH + 20;
+        const minBubW = hasRedacted ? USER_BUBBLE_REDACTED_MIN_W : USER_BUBBLE_MIN_W;
+        const bubW = Math.min(maxBubW, Math.max(minBubW, Math.ceil(maxLineW) + USER_BUBBLE_PAD_X * 2));
+        const bubH = totalTextH + USER_BUBBLE_PAD_Y * 2;
         ops.push({
           kind: "user-turn",
           y,
           time: m.time,
           bubW,
           bubH,
+          padX: USER_BUBBLE_PAD_X,
+          padY: USER_BUBBLE_PAD_Y,
+          lineH: USER_BUBBLE_LINE_H,
+          baselineOffset: USER_BUBBLE_BASELINE_OFFSET,
+          radii: USER_BUBBLE_RADII,
+          maxLineW,
+          hasRedacted,
           blocks: laidBlocks,
         });
         y += 18 + bubH + 18;
@@ -3576,34 +3617,63 @@
           ctx.stroke();
           ctx.restore();
         } else if (op.kind === "user-turn") {
-          const metaTxt = !model.hideUser && op.time ? `${model.userLabel}  ·  ${op.time}` : model.userLabel;
-          ctx.font = `400 11px ${pal.bodyFont}`;
+          const rightX = x0 + innerW;
           ctx.fillStyle = pal.fg3;
           ctx.textAlign = "right";
           ctx.textBaseline = "alphabetic";
-          ctx.fillText(metaTxt, x0 + innerW, oy);
+          if (!model.hideUser && op.time) {
+            ctx.font = `400 11px ${pal.monoFont}`;
+            ctx.fillText(op.time, rightX, oy);
+            const timeW = measureTextWidth(ctx, op.time);
+            ctx.font = `400 11px ${pal.bodyFont}`;
+            const dotX = rightX - timeW - USER_META_GAP;
+            ctx.fillText("·", dotX, oy);
+            const dotW = measureTextWidth(ctx, "·");
+            ctx.fillText(model.userLabel, dotX - dotW - USER_META_GAP, oy);
+          } else {
+            ctx.font = `400 11px ${pal.bodyFont}`;
+            ctx.fillText(model.userLabel, rightX, oy);
+          }
           ctx.textAlign = "left";
 
-          const bubX = x0 + innerW - op.bubW;
-          const bubY = oy + 8;
+          const bubX = rightX - op.bubW;
+          const bubY = oy + USER_META_TO_BUBBLE_Y;
+          const bubPadX = op.padX ?? USER_BUBBLE_PAD_X;
+          const bubPadY = op.padY ?? USER_BUBBLE_PAD_Y;
+          const bubLineH = op.lineH ?? USER_BUBBLE_LINE_H;
+          const baselineOff = op.baselineOffset ?? USER_BUBBLE_BASELINE_OFFSET;
+          const bubRadii = op.radii || USER_BUBBLE_RADII;
           const single = op.blocks.length === 1;
           if (single && redacted.has(op.blocks[0].rid)) {
-            drawRedactedBlockCanvas(ctx, bubX, bubY, op.bubW, op.bubH, pal);
+            drawRedactedBlockCanvas(ctx, bubX, bubY, op.bubW, op.bubH, pal, bubRadii);
           } else {
-            roundRectPath(ctx, bubX, bubY, op.bubW, op.bubH, 16);
+            roundRectPath(ctx, bubX, bubY, op.bubW, op.bubH, bubRadii);
             ctx.fillStyle = pal.humanBg;
             ctx.fill();
             if (pal.isDark) {
+              roundRectPath(
+                ctx,
+                bubX + 0.5,
+                bubY + 0.5,
+                Math.max(0, op.bubW - 1),
+                Math.max(0, op.bubH - 1),
+                bubRadii.map((r) => Math.max(0, r - 0.5)),
+              );
               ctx.strokeStyle = "rgba(255,255,255,0.08)";
               ctx.lineWidth = 1;
               ctx.stroke();
             }
+            const innerContentW = op.bubW - bubPadX * 2;
+            const extraX = (!op.hasRedacted && op.maxLineW > 0 && op.maxLineW < innerContentW)
+              ? (innerContentW - op.maxLineW) / 2
+              : 0;
+            const textX = bubX + bubPadX + extraX;
             for (const blk of op.blocks) {
-              const by = bubY + 10 + blk.offsetY;
+              const by = bubY + bubPadY + blk.offsetY;
               if (redacted.has(blk.rid)) {
-                drawRedactedBlockCanvas(ctx, bubX + 12, by, op.bubW - 24, blk.h, pal);
+                drawRedactedBlockCanvas(ctx, bubX + bubPadX, by, Math.max(0, op.bubW - bubPadX * 2), blk.h, pal);
               } else {
-                paintInlineLines(ctx, blk.lines, bubX + 15, by + 14, 21, 13.5, pal.humanFg, pal, true, 400);
+                paintInlineLines(ctx, blk.lines, textX, by + baselineOff, bubLineH, 13.5, pal.humanFg, pal, true, 400);
               }
             }
           }
@@ -4623,6 +4693,7 @@
       layoutInlineTokens,
       layoutInlineLines,
       computeTableColWidths,
+      roundRectPath,
       renderShareCanvas,
       layoutCardCanvas,
       canvasToPngBlob,

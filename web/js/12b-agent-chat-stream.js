@@ -116,10 +116,7 @@
       metaAgent = !!(meta && meta.kind && meta.status !== "shell");
       metaStatus = meta?.status || "";
       if (meta && meta.structured === true) {
-        if (th._startup?.timer) {
-          clearTimeout(th._startup.timer);
-          th._startup.timer = 0;
-        }
+        syncStartupStatus(th, meta.status || "", { structured: true });
         return;
       }
       if (meta && meta.status && !th._msgs?.length) {
@@ -142,12 +139,18 @@
       if (!alive()) return;
       receivedPatch = true;
       applyPatch(th, JSON.parse(e.data));
+      if (th._msgs?.length) clearStartupFallback(th);
       scheduleShowPane(null);
     });
     es.addEventListener("messages", (e) => {
       if (!alive()) return;
       receivedPatch = true;
-      scheduleShowPane(JSON.parse(e.data));
+      const incoming = JSON.parse(e.data);
+      if (Array.isArray(incoming) && incoming.length) {
+        th._msgs = incoming;
+        clearStartupFallback(th);
+      }
+      scheduleShowPane(incoming);
     }); // an older computer
     es.addEventListener("log", (e) => {
       if (!alive()) return;
@@ -169,7 +172,7 @@
       if (lv && lv.status !== "working" && chatPatchDrawPending) flushChatPatchDraw();
       if (lv && lv.status) {
         metaStatus = lv.status;
-        if (!th._msgs?.length) syncStartupStatus(th, lv.status);
+        if (!th._msgs?.length) syncStartupStatus(th, lv.status, lv);
       }
       drawLive(lv);
     });

@@ -380,6 +380,8 @@
       "side.recentFindClose": "清空并收起 (Esc)",
       "side.recentFindEmpty": "无匹配任务",
       "side.recentFindClear": "清空",
+      "side.startedAtTip": "启动于 {time}",
+      "side.endedAtTip": "结束于 {time}",
 
       // ── Collie main view
       "collie.notes": "小本本",
@@ -3366,6 +3368,8 @@
       "side.recentFindClose": "Clear & close (Esc)",
       "side.recentFindEmpty": "No matching tasks",
       "side.recentFindClear": "Clear",
+      "side.startedAtTip": "Started {time}",
+      "side.endedAtTip": "Ended {time}",
 
       // ── Collie main view
       "collie.notes": "Notes",

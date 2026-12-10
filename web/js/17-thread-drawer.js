@@ -378,7 +378,7 @@
         const isPinned = isTopicRowPinned(th, null, srvPinSet);
         const isStub = th.totalCount < 3 && !inProgress;
         if (th.totalCount < 3 && !inProgress && !unread && !th.topic && !isPinned) continue;
-        const latestAt = +new Date(th.latest?.at || 0) || 0;
+        const latestAt = toValidTs(th.latest?.at);
         const isRecentlyActive = !isStub && latestAt > 0 && (now - latestAt) <= TOPIC_RECENT_ACTIVE_MS;
         const tier = rowTierOf(hasBlockedWorker, pending, unread, isStub, hasActiveWorker, hasCollieBusy, hasWaitingTimer, isRecentlyActive);
         const urgentTargetId = hasBlockedWorker
@@ -497,7 +497,7 @@
             const effTotal = Math.max(existing.th.totalCount || 0, Number(st.total_count) || 0);
             existing.hasTopic = existing.hasTopic || !!topicStr || effTotal >= 2;
             existing.isStub = effTotal < 3 && !existing.inProgress;
-            const stLatestAt = +new Date(st.latest_at || 0) || 0;
+            const stLatestAt = toValidTs(st.latest_at);
             if (stLatestAt > (existing.latestAt || 0)) existing.latestAt = stLatestAt;
             existing.isRecentlyActive = !existing.isStub && existing.latestAt > 0 && (now - existing.latestAt) <= TOPIC_RECENT_ACTIVE_MS;
             existing.tier = rowTierOf(existing.hasBlockedWorker, existing.pending, existing.unread, existing.isStub, existing.hasActiveWorker, existing.hasCollieBusy, existing.hasWaitingTimer, existing.isRecentlyActive);
@@ -546,7 +546,7 @@
           const isPinned = isTopicRowPinned(th, st, srvPinSet);
           const isStub = totalCount < 3 && !inProgress;
           if (totalCount < 3 && !inProgress && !unread && !topicStr && !isPinned) continue;
-          const latestAt = +new Date(latestEnt.at || 0) || 0;
+          const latestAt = toValidTs(latestEnt.at);
           const isRecentlyActive = !isStub && latestAt > 0 && (now - latestAt) <= TOPIC_RECENT_ACTIVE_MS;
           const tier = rowTierOf(hasBlockedWorker, pending, unread, isStub, hasActiveWorker, hasCollieBusy, hasWaitingTimer, isRecentlyActive);
           const row = {
@@ -659,7 +659,7 @@
           const anyTaskActive = row.tasks.some((t) => t.state === "active" || t.state === "stuck" || t.state === "attn" || (t.runningCount || 0) > 0);
           if (anyTaskActive) row.inProgress = true;
           row.isStub = false;
-          const tkAt = +new Date(nt.tk.updated_at || 0) || 0;
+          const tkAt = toValidTs(nt.tk.updated_at);
           if (tkAt > (row.latestAt || 0)) row.latestAt = tkAt;
           row.tier = rowTierOf(row.hasBlockedWorker, row.pending, row.unread, row.isStub, row.hasActiveWorker, row.hasCollieBusy, row.hasWaitingTimer, row.isRecentlyActive, anyTaskActive, false, !anyTaskActive);
         };
@@ -712,7 +712,7 @@
                 hasCollieBusy: false,
                 hasWaitingTimer: false,
                 waitingTimerNextRun: "",
-                latestAt: +new Date(nt.tk.updated_at || 0) || 0,
+                latestAt: toValidTs(nt.tk.updated_at),
                 isRecentlyActive: false,
                 inProgress: taskActive,
                 task: nt,
@@ -734,12 +734,14 @@
             if (!wName) continue;
             const dispTitle = cleanTopicText(nt.tk.title || nt.workers?.[0]?.displayName || wName) || wName;
             const isStuck = nt.state === "stuck";
+            const adHocW = wCtx.workerByName.get(wName);
+            const adHocAt = Math.max(toValidTs(nt.tk.updated_at), toValidTs(adHocW?.report_at), toValidTs(adHocW?.created_at));
             const th = {
               rootId: "",
               root: null,
               missingRoot: null,
               list: [],
-              latest: { id: nt.targetEntryId || nt.tk.entry_id || "", at: nt.tk.updated_at || "" },
+              latest: { id: nt.targetEntryId || nt.tk.entry_id || "", at: nt.tk.updated_at || adHocW?.report_at || adHocW?.created_at || "" },
               replyCount: 0,
               totalCount: 0,
               branchCount: 0,
@@ -768,7 +770,7 @@
               hasCollieBusy: false,
               hasWaitingTimer: false,
               waitingTimerNextRun: "",
-              latestAt: +new Date(nt.tk.updated_at || 0) || 0,
+              latestAt: adHocAt,
               isRecentlyActive: false,
               inProgress: true,
               task: nt,
@@ -881,7 +883,7 @@
     const unpinnedActive = activeRows.filter((r) => !r.isPinned);
     const shownActive = [...pinnedActive, ...unpinnedActive.slice(0, 20)];
     const shownInactive = inactiveRows.slice(0, Math.max(0, 30 - Math.min(20, shownActive.length)));
-    const rowSigOf = ({ th, tier, isPinned, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, activeWorkers, hasBlockedWorker, hasCollieBusy, hasWaitingTimer, waitingTimerNextRun, isRecentlyActive, inProgress, hasTask, standaloneTask, standaloneWorker, pinnedFallback, task, tasks }) => {
+    const rowSigOf = ({ th, tier, isPinned, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, activeWorkers, hasBlockedWorker, hasCollieBusy, hasWaitingTimer, waitingTimerNextRun, latestAt, isRecentlyActive, inProgress, hasTask, standaloneTask, standaloneWorker, pinnedFallback, task, tasks }) => {
       const rowTasks = Array.isArray(tasks) && tasks.length ? tasks : (hasTask && task ? [task] : []);
       return [
         th.rootId || th._pinKey || "",
@@ -893,6 +895,7 @@
         th.branchCount,
         th.latest?.id || "",
         th.latest?.at || "",
+        latestAt || 0,
         th.title,
         th.preview || "",
         pending ? 1 : 0,
@@ -916,6 +919,7 @@
     // Stable DOM signature: intentionally excludes notesExpanded so CSS 0fr -> 1fr runs without DOM rebuild.
     const sig = JSON.stringify([
       curLang(),
+      dayBounds(),
       activeThreadRoot || "",
       allRows.length,
       activeRows.length,
@@ -990,6 +994,12 @@
         : standaloneWorker
           ? `<span class="th-pop-dot is-worker${stuck ? " is-stuck" : ""}" aria-hidden="true"></span>${srPrefix ? `<span class="visually-hidden">${esc(srPrefix)}</span>` : ""}`
           : `<span class="th-pop-dot${dotCls ? " " + dotCls : ""}" aria-hidden="true"></span>${srPrefix ? `<span class="visually-hidden">${esc(srPrefix)}</span>` : ""}`;
+      const rowAt = toValidTs(r.latestAt) || toValidTs(th.latest?.at);
+      const crossDayDate = formatSubtleDayLabel(rowAt, { hideToday: true });
+      const fullDateTip = rowAt ? fullTime(rowAt) : "";
+      const dateHtml = crossDayDate
+        ? `<time class="th-pop-date" datetime="${esc(new Date(rowAt).toISOString())}" title="${esc(fullDateTip)}">${esc(crossDayDate)}</time>`
+        : "";
       let cueHtml = "";
       if (hasTask && rowTasks.length) {
         const tailParts = [];
@@ -999,9 +1009,15 @@
         } else if (!cue && aggRunning > 1) {
           tailParts.push(`<span class="th-pop-cue is-stat" aria-hidden="true">${esc(tx("notes.runningCount", "{n} 在跑", { n: aggRunning }))}</span>`);
         }
-        if (tailParts.length) cueHtml = `<span class="th-tail">${tailParts.slice(0, 2).join("")}</span>`;
+        const concise = tailParts.slice(0, 2);
+        if (dateHtml) concise.push(dateHtml);
+        if (concise.length) cueHtml = `<span class="th-tail">${concise.join("")}</span>`;
+      } else if (cue && dateHtml) {
+        cueHtml = `<span class="th-tail"><span class="th-pop-cue is-${cue.kind}" aria-hidden="true">${esc(cue.label)}</span>${dateHtml}</span>`;
       } else if (cue) {
         cueHtml = `<span class="th-pop-cue is-${cue.kind}" aria-hidden="true">${esc(cue.label)}</span>`;
+      } else if (dateHtml) {
+        cueHtml = dateHtml;
       }
 
       // Task card accordion details (phases + Continue / Run details / Task file footer; supports 1..N tasks on one topic row)
@@ -1091,11 +1107,12 @@
           ? `${th.rootId ? `data-th-pick="${esc(th.rootId)}" ` : ""}data-np-task-toggle="${esc(taskId)}" data-np-task="${esc(taskId)}" aria-expanded="${taskIsOpen ? "true" : "false"}"`
           : `data-th-pick="${esc(th.rootId)}"`;
       const rowMetaAttrs = `${th.rootId ? ` data-th-latest="${esc(entryKey(th.latest))}" data-th-focus="${esc(urgentTargetId || entryKey(th.latest))}"` : ""}${hasTopic ? ' data-th-has-topic="1"' : ""}${stuck ? ' data-th-stuck="1"' : ""}${pending ? ` data-th-pending="1" data-th-pending-kind="${pendingKind}"` : ""}${hasCollieBusy ? ' data-th-collie-busy="1"' : ""}${hasWaitingTimer ? ' data-th-waiting="1"' : ""}${waitingTimerNextRun ? ` data-th-waiting-next="${esc(waitingTimerNextRun)}"` : ""}${unread ? ' data-th-unread="1"' : ""}${inProgress ? ' data-th-active="1"' : ""}${isStub ? ' data-th-stub="1"' : ""}${isPinned ? ' data-th-pinned="1"' : ""}${pinnedFallback ? ' data-th-pinned-fallback="1"' : ""}${cleanRowTopic ? ` data-th-topic="${esc(cleanRowTopic)}"` : ""}`;
-      const rowTitleTip = (hasTask && taskHasExp)
+      const baseRowTitleTip = (hasTask && taskHasExp)
         ? (taskIsOpen ? tx("notes.taskToggleCollapse", "{title} · 点击收起任务步骤", { title: th.title }) : tx("notes.taskToggleExpand", "{title} · 点击展开任务步骤", { title: th.title }))
         : (pinnedFallback && !th.rootId)
           ? tx("notes.pinnedFallbackTip", "{title} · 点击查找历史对话", { title: th.title })
           : (th.fullTitle || th.title);
+      const rowTitleTip = crossDayDate && fullDateTip ? `${baseRowTitleTip} · ${fullDateTip}` : baseRowTitleTip;
       const cardAttr = hasTask ? ` data-np-task-card="${esc(taskId)}" data-np-has-exp="${taskHasExp ? "1" : "0"}"` : "";
 
       return `<div class="th-card${hasTask ? " has-task" : ""}${taskIsOpen ? " is-open" : ""}${isPinned ? " is-pinned" : ""}${standaloneTask ? " is-standalone-task" : ""}${standaloneWorker ? " is-standalone-worker" : ""}" role="listitem"${cardAttr}>

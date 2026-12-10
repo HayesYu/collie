@@ -3462,6 +3462,12 @@
     if (!!closeBtn !== hasClose) return false;
     const a = li.querySelector("a.item");
     if (!a) return false;
+    const hadAge = a.classList.contains("has-age");
+    const wantAge = !!p.ageText;
+    if (hadAge !== wantAge) return false;
+    const hadTime = a.classList.contains("has-time");
+    const wantTime = !!p.timeText;
+    if (hadTime !== wantTime) return false;
     const keepActive = a.classList.contains("active");
     const nextCls = p.itemCls + (keepActive ? " active" : "");
     if (a.className !== nextCls) a.className = nextCls;
@@ -3494,6 +3500,19 @@
         const wantBadgeCls = "item-st-badge is-" + p.status;
         if (stBadge.className !== wantBadgeCls) stBadge.className = wantBadgeCls;
         if (stBadge.textContent !== p.stBadgeText) stBadge.textContent = p.stBadgeText;
+      }
+      if (wantAge) {
+        const ageEl = nameEl.querySelector(".item-age");
+        if (!ageEl) return false;
+        if (ageEl.textContent !== p.ageText) ageEl.textContent = p.ageText;
+        if (ageEl.title !== p.ageTip) ageEl.title = p.ageTip;
+      }
+      if (wantTime) {
+        const timeEl = nameEl.querySelector(".item-time");
+        if (!timeEl) return false;
+        if (timeEl.textContent !== p.timeText) timeEl.textContent = p.timeText;
+        if (timeEl.title !== p.timeTip) timeEl.title = p.timeTip;
+        if (p.timeIso && timeEl.getAttribute?.("datetime") !== p.timeIso) timeEl.setAttribute?.("datetime", p.timeIso);
       }
     }
     const subEl = a.querySelector(".sub");

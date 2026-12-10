@@ -144,14 +144,35 @@
           ? tx("search.groupArchived", "已归档任务")
           : tx("search.groupTasks", "任务");
         parts.push(`<div class="ss-group-head${searchHits.length ? " has-sep" : ""}" role="presentation"><span>${esc(groupTitle)}</span>${moreBtn}</div>`);
+        const parsedTaskQ = isEmptyQuery ? { statusFilter: "archived", textQuery: "" } : parseTaskStatusPrefix(q);
+        const groupTasksByDay = isEmptyQuery || (!parsedTaskQ.textQuery && (parsedTaskQ.statusFilter === "archived" || parsedTaskQ.statusFilter === "ended"));
+        let lastTaskDayKey = "";
         shownTasks.forEach((t, ti) => {
           const idx = optIdx++;
           searchFlat.push({ kind: "task", key: "t:" + t.key, task: t });
-          const whenStr = t.timeMs ? ago(t.timeMs) : "";
+          if (groupTasksByDay) {
+            const dk = localCalendarDayKey(t.timeMs) || "unknown";
+            if (dk !== lastTaskDayKey) {
+              lastTaskDayKey = dk;
+              const dLabel = formatSubtleDayLabel(t.timeMs) || tx("mem.bucketEarlier", "更早");
+              parts.push(`<div class="ss-day-head" role="presentation" data-day="${esc(dk)}">${esc(dLabel)}</div>`);
+            }
+          }
+          const isLiveTask = t.stateBucket === "active" || t.stateBucket === "blocked";
+          let whenStr = "", whenTip = "";
+          if (isLiveTask) {
+            const stMs = toValidTs(t.startedMs) || toValidTs(t.timeMs);
+            whenStr = stMs ? formatCompactElapsed(stMs) : "";
+            whenTip = stMs ? tx("side.startedAtTip", "启动于 {time}", { time: fullTime(stMs) }) : "";
+          } else {
+            const ts = toValidTs(t.timeMs);
+            whenStr = ts ? (groupTasksByDay ? formatHHMM24(ts) : formatCalendarTimeCompact(ts)) : "";
+            whenTip = ts ? fullTime(ts) : "";
+          }
           const snipHtml = t.briefSnippet ? `<div class="ss-snip">${highlightTermsHTML(t.briefSnippet, t.highlightQuery)}</div>` : "";
           const stateCls = t.isAttn ? " is-attn" : t.isArchivedWorker ? " is-archived" : "";
           parts.push(`<button type="button" class="ss-item" id="ss-opt-${idx}" role="option" aria-selected="false" data-task-idx="${ti}">
-          <div class="ss-top"><span class="ss-dot ${esc(t.dotCls)}" aria-hidden="true"></span><span class="ss-who task">${highlightTermsHTML(t.displayTitle, t.highlightQuery)}</span><span class="ss-state-txt${stateCls}">${esc(t.stateLabel)}</span><span class="ss-when"${t.timeMs ? ` title="${esc(fullTime(t.timeMs))}"` : ""}>${esc(whenStr)}</span></div>
+          <div class="ss-top"><span class="ss-dot ${esc(t.dotCls)}" aria-hidden="true"></span><span class="ss-who task">${highlightTermsHTML(t.displayTitle, t.highlightQuery)}</span><span class="ss-state-txt${stateCls}">${esc(t.stateLabel)}</span><span class="ss-when"${whenTip ? ` title="${esc(whenTip)}"` : ""}>${esc(whenStr)}</span></div>
           ${snipHtml}
         </button>`);
         });

@@ -605,6 +605,10 @@ func (s *Server) superNotebook(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+		adHocUpdated := wk.CreatedAt
+		if wk.ReportAt.After(adHocUpdated) {
+			adHocUpdated = wk.ReportAt
+		}
 		taskItems = append(taskItems, notebookTask{
 			ID:        "w:" + wk.Name,
 			Kind:      "ad_hoc",
@@ -615,7 +619,7 @@ func (s *Server) superNotebook(w http.ResponseWriter, r *http.Request) {
 			Worker:    wk.Name,
 			Workers:   []notebookTaskWorker{{Name: wk.Name, Label: clip(stripMarkdownInline(oneLine(wk.Label)), 48), Status: wk.Status}},
 			EntryID:   matchedEntry,
-			UpdatedAt: wk.CreatedAt,
+			UpdatedAt: adHocUpdated,
 		})
 	}
 	if taskItems == nil {

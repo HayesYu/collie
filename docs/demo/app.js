@@ -380,19 +380,69 @@
     } catch {}
   }
 
-  let _dayBoundsAt = 0, _todayStart = 0, _yestStart = 0, _tomorrowStart = 0, _dayStamp = "";
+  let _dayBoundsAt = 0, _todayStart = 0, _yestStart = 0, _tomorrowStart = 0, _todayYear = 0, _dayStamp = "";
+  function pad2(n) { return String(n).padStart(2, "0"); }
   function dayBounds() {
     const now = Date.now();
-    if (now >= _tomorrowStart || now - _dayBoundsAt > 30000 || !_todayStart) {
+    if (now < _todayStart || now >= _tomorrowStart || now - _dayBoundsAt > 30000 || now < _dayBoundsAt || !_todayStart) {
       const d = new Date(now);
-      d.setHours(0, 0, 0, 0);
-      _todayStart = d.getTime();
-      _yestStart = _todayStart - 86400e3;
-      _tomorrowStart = _todayStart + 86400e3;
+      const y = d.getFullYear(), m = d.getMonth(), day = d.getDate();
+      _todayYear = y;
+      _todayStart = new Date(y, m, day).getTime();
+      _yestStart = new Date(y, m, day - 1).getTime();
+      _tomorrowStart = new Date(y, m, day + 1).getTime();
       _dayBoundsAt = now;
-      _dayStamp = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+      _dayStamp = `${y}-${m}-${day}`;
     }
     return _dayStamp;
+  }
+  function toValidTs(t) {
+    if (t == null || t === "" || t === false) return 0;
+    const ms = typeof t === "number" ? t : (t instanceof Date ? t.getTime() : Date.parse(String(t)));
+    return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  }
+  function formatHHMM24(t) {
+    const ms = toValidTs(t);
+    if (!ms) return "";
+    const d = new Date(ms);
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+  function localCalendarDayKey(t) {
+    const ms = toValidTs(t);
+    if (!ms) return "";
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  }
+  function formatSubtleDayLabel(t, opts = null) {
+    const ms = toValidTs(t);
+    if (!ms) return "";
+    dayBounds();
+    if (ms >= _todayStart && ms < _tomorrowStart) {
+      return opts && opts.hideToday ? "" : tx("mem.bucketToday", "今天");
+    }
+    if (ms >= _yestStart && ms < _todayStart) {
+      return tx("mem.bucketYesterday", "昨天");
+    }
+    const d = new Date(ms);
+    const md = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    return d.getFullYear() === _todayYear ? md : `${d.getFullYear()}-${md}`;
+  }
+  function formatCompactElapsed(startedAt, nowMs) {
+    const ms = toValidTs(startedAt);
+    if (!ms) return "";
+    const now = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
+    const sec = Math.max(0, Math.floor((now - ms) / 1000));
+    if (sec < 60) return "<1m";
+    if (sec < 3600) return `${Math.floor(sec / 60)}m`;
+    if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
+    return `${Math.floor(sec / 86400)}d`;
+  }
+  function formatCalendarTimeCompact(t) {
+    const ms = toValidTs(t);
+    if (!ms) return "";
+    const hm = formatHHMM24(ms);
+    const day = formatSubtleDayLabel(ms, { hideToday: true });
+    return day ? `${day} ${hm}` : hm;
   }
   const hhmm = (t) => {
     const ms = typeof t === "number" ? t : +new Date(t);
@@ -6067,6 +6117,12 @@
     if (!!closeBtn !== hasClose) return false;
     const a = li.querySelector("a.item");
     if (!a) return false;
+    const hadAge = a.classList.contains("has-age");
+    const wantAge = !!p.ageText;
+    if (hadAge !== wantAge) return false;
+    const hadTime = a.classList.contains("has-time");
+    const wantTime = !!p.timeText;
+    if (hadTime !== wantTime) return false;
     const keepActive = a.classList.contains("active");
     const nextCls = p.itemCls + (keepActive ? " active" : "");
     if (a.className !== nextCls) a.className = nextCls;
@@ -6099,6 +6155,19 @@
         const wantBadgeCls = "item-st-badge is-" + p.status;
         if (stBadge.className !== wantBadgeCls) stBadge.className = wantBadgeCls;
         if (stBadge.textContent !== p.stBadgeText) stBadge.textContent = p.stBadgeText;
+      }
+      if (wantAge) {
+        const ageEl = nameEl.querySelector(".item-age");
+        if (!ageEl) return false;
+        if (ageEl.textContent !== p.ageText) ageEl.textContent = p.ageText;
+        if (ageEl.title !== p.ageTip) ageEl.title = p.ageTip;
+      }
+      if (wantTime) {
+        const timeEl = nameEl.querySelector(".item-time");
+        if (!timeEl) return false;
+        if (timeEl.textContent !== p.timeText) timeEl.textContent = p.timeText;
+        if (timeEl.title !== p.timeTip) timeEl.title = p.timeTip;
+        if (p.timeIso && timeEl.getAttribute?.("datetime") !== p.timeIso) timeEl.setAttribute?.("datetime", p.timeIso);
       }
     }
     const subEl = a.querySelector(".sub");
@@ -6359,7 +6428,7 @@
     const html = cur ? `<span class="sub-todo-ratio">${esc(ratio)}</span> · ${esc(cur)}` : `<span class="sub-todo-ratio">${esc(ratio)}</span>`;
     return { text, html };
   }
-  function itemSpec(v, workerThreadMap = null, allEntries = null, seenMap = null) {
+  function itemSpec(v, workerThreadMap = null, allEntries = null, seenMap = null, opts = null) {
     const isRealAgent = v.is_agent && v.name !== ROUTER;
     const supW = isRealAgent ? findWorkerForAgent(v) : null;
     const effKind = isRealAgent
@@ -6399,8 +6468,17 @@
     const nmTitle = sumFull ? `${nameTip} — ${sumFull}` : nameTip;
     const todoInfo = (isRealAgent && (effStatus === "working" || isAutoRetrying)) ? formatSidebarTodo(v.todo) : null;
     const tipMeta = isRealAgent ? [engBadge.tip, locTail].filter(Boolean).join(" · ") : sub;
+    const isRunningLive = isRealAgent && !(opts && opts.inRecent) && (effStatus === "working" || effStatus === "blocked" || effStatus === "waiting" || effStatus === "starting" || effStatus === "retrying");
+    const startedMs = isRunningLive ? liveCreatedMs(v) : 0;
+    const ageText = startedMs ? formatCompactElapsed(startedMs) : "";
+    const ageTip = startedMs ? tx("side.startedAtTip", "启动于 {time}", { time: fullTime(startedMs) }) : "";
+    const endMs = (opts && opts.inRecent) ? (toValidTs(supW?.ended_at) || toValidTs(v.updated) || liveCreatedMs(v)) : 0;
+    const timeText = endMs ? formatHHMM24(endMs) : "";
+    const timeTip = endMs ? fullTime(endMs) : "";
+    const timeIso = endMs ? new Date(endMs).toISOString() : "";
     const baseCardTitle = tipMeta && tipMeta !== sumFull ? `${nmTitle} · ${tipMeta}` : nmTitle;
-    const cardTitle = lastErr ? `${baseCardTitle} · ${stBadgeText}: ${lastErr}` : todoInfo ? `${baseCardTitle} · ${todoInfo.text}` : baseCardTitle;
+    const baseCardWithState = lastErr ? `${baseCardTitle} · ${stBadgeText}: ${lastErr}` : todoInfo ? `${baseCardTitle} · ${todoInfo.text}` : baseCardTitle;
+    const cardTitle = ageTip ? `${baseCardWithState} · ${ageTip}` : timeTip ? `${baseCardWithState} · ${timeTip}` : baseCardWithState;
     const herd = herdStateOf(v, seenMap);
     const herdCls = herd ? ` is-${herd}` : "";
     let dotCls = isAutoRetrying ? "dot working" : `dot ${effStatus || ""}`;
@@ -6451,13 +6529,15 @@
         ? `<div class="${subCls}" title="${esc(subTitle)}">${esc(subText)}</div>`
         : `<div class="${subCls}">${esc(subText)}</div>`;
     const isCollieWorker = isCollieOwned(v) && v.name !== ROUTER;
-    const itemCls = `item${sumText || isTerminalErr || todoInfo ? " has-sum" : ""}${herdCls}`;
+    const itemCls = `item${sumText || isTerminalErr || todoInfo ? " has-sum" : ""}${ageText ? " has-age" : ""}${timeText ? " has-time" : ""}${herdCls}`;
     const href = `#/p/${encodeURIComponent(v.pane_id)}`;
     const workerAttr = isCollieWorker ? ` data-side-worker="${esc(v.name)}"` : "";
     const paneAttr = v.pane_id ? ` data-pane-id="${esc(v.pane_id)}"` : "";
+    const ageHtml = ageText ? `<span class="item-age" title="${esc(ageTip)}">${esc(ageText)}</span>` : "";
+    const timeHtml = !ageHtml && timeText ? `<time class="item-time" datetime="${esc(timeIso)}" title="${esc(timeTip)}">${esc(timeText)}</time>` : "";
     const nameInner = hasStBadge
-      ? `<span class="nm" title="${esc(nmTitle)}">${esc(label)}</span><span class="item-st-badge is-${esc(effStatus)}">${esc(stBadgeText)}</span>`
-      : `<span class="nm" title="${esc(nmTitle)}">${esc(label)}</span>`;
+      ? `<span class="nm" title="${esc(nmTitle)}">${esc(label)}</span><span class="item-st-badge is-${esc(effStatus)}">${esc(stBadgeText)}</span>${timeHtml}`
+      : `<span class="nm" title="${esc(nmTitle)}">${esc(label)}</span>${ageHtml}${timeHtml}`;
     const glyphHtml = isRealAgent ? engineGlyph(effKind) : glyph(v);
     const glyphTitle = isRealAgent ? (engBadge.engineName || "") : "";
     const card = `<a class="${itemCls}" href="${href}"${workerAttr}${paneAttr} title="${esc(cardTitle)}">
@@ -6474,6 +6554,7 @@
         sideWorker: isCollieWorker ? v.name : "",
         paneId: v.pane_id || "",
         isCollieWorker, hasStBadge, stBadgeText, label, nmTitle, sub, sumText, sumFull,
+        ageText, ageTip, timeText, timeTip, timeIso,
         subCls, subText, subTitle,
         status: effStatus || "", statusTitle,
         dotCls, subHtml, glyphHtml, glyphTitle,
@@ -16640,14 +16721,35 @@
           ? tx("search.groupArchived", "已归档任务")
           : tx("search.groupTasks", "任务");
         parts.push(`<div class="ss-group-head${searchHits.length ? " has-sep" : ""}" role="presentation"><span>${esc(groupTitle)}</span>${moreBtn}</div>`);
+        const parsedTaskQ = isEmptyQuery ? { statusFilter: "archived", textQuery: "" } : parseTaskStatusPrefix(q);
+        const groupTasksByDay = isEmptyQuery || (!parsedTaskQ.textQuery && (parsedTaskQ.statusFilter === "archived" || parsedTaskQ.statusFilter === "ended"));
+        let lastTaskDayKey = "";
         shownTasks.forEach((t, ti) => {
           const idx = optIdx++;
           searchFlat.push({ kind: "task", key: "t:" + t.key, task: t });
-          const whenStr = t.timeMs ? ago(t.timeMs) : "";
+          if (groupTasksByDay) {
+            const dk = localCalendarDayKey(t.timeMs) || "unknown";
+            if (dk !== lastTaskDayKey) {
+              lastTaskDayKey = dk;
+              const dLabel = formatSubtleDayLabel(t.timeMs) || tx("mem.bucketEarlier", "更早");
+              parts.push(`<div class="ss-day-head" role="presentation" data-day="${esc(dk)}">${esc(dLabel)}</div>`);
+            }
+          }
+          const isLiveTask = t.stateBucket === "active" || t.stateBucket === "blocked";
+          let whenStr = "", whenTip = "";
+          if (isLiveTask) {
+            const stMs = toValidTs(t.startedMs) || toValidTs(t.timeMs);
+            whenStr = stMs ? formatCompactElapsed(stMs) : "";
+            whenTip = stMs ? tx("side.startedAtTip", "启动于 {time}", { time: fullTime(stMs) }) : "";
+          } else {
+            const ts = toValidTs(t.timeMs);
+            whenStr = ts ? (groupTasksByDay ? formatHHMM24(ts) : formatCalendarTimeCompact(ts)) : "";
+            whenTip = ts ? fullTime(ts) : "";
+          }
           const snipHtml = t.briefSnippet ? `<div class="ss-snip">${highlightTermsHTML(t.briefSnippet, t.highlightQuery)}</div>` : "";
           const stateCls = t.isAttn ? " is-attn" : t.isArchivedWorker ? " is-archived" : "";
           parts.push(`<button type="button" class="ss-item" id="ss-opt-${idx}" role="option" aria-selected="false" data-task-idx="${ti}">
-          <div class="ss-top"><span class="ss-dot ${esc(t.dotCls)}" aria-hidden="true"></span><span class="ss-who task">${highlightTermsHTML(t.displayTitle, t.highlightQuery)}</span><span class="ss-state-txt${stateCls}">${esc(t.stateLabel)}</span><span class="ss-when"${t.timeMs ? ` title="${esc(fullTime(t.timeMs))}"` : ""}>${esc(whenStr)}</span></div>
+          <div class="ss-top"><span class="ss-dot ${esc(t.dotCls)}" aria-hidden="true"></span><span class="ss-who task">${highlightTermsHTML(t.displayTitle, t.highlightQuery)}</span><span class="ss-state-txt${stateCls}">${esc(t.stateLabel)}</span><span class="ss-when"${whenTip ? ` title="${esc(whenTip)}"` : ""}>${esc(whenStr)}</span></div>
           ${snipHtml}
         </button>`);
         });
@@ -35885,7 +35987,6 @@
       default: return spec;
     }
   }
-  const pad2 = (n) => String(n).padStart(2, "0");
   const localStamp = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
   // The spec the timer form describes, or an error to show.
   function timerSpec(f) {
@@ -38772,6 +38873,7 @@
         stateLabel = effStatus === "done" ? tx("st.done", "已完成") : tx("search.taskStatusEnded", "已结束");
       }
       const timeMs = parseCreatedMs(a.updated || w?.updated_at || w?.created_at || a.started || a.created_at);
+      const startedMs = liveCreatedMs(a) || parseCreatedMs(w?.created_at || a.started || a.created_at);
       out.push({
         key: "p:" + (a.pane_id || a.name || ""),
         source: "live-agent",
@@ -38787,6 +38889,7 @@
         stateLabel,
         isAttn,
         timeMs,
+        startedMs,
         kind: a.kind || "agent",
         glyphHtml: glyph(a),
         action: isCollie
@@ -38814,7 +38917,7 @@
       const kind = w.kind || h?.kind || "agent";
       const machine = w.machine || h?.machine || "";
       const wBadge = renderEngineModelBadge({ kind, run: resolveWorkerRunTuple(null, w, h), machine, omitIcon: true });
-      const subFallback = [wBadge.text || wBadge.engineName || "", many && machine ? machineName(machine) : "", timeMs ? ago(timeMs) : ""].filter(Boolean).join(" · ");
+      const subFallback = [wBadge.text || wBadge.engineName || "", many && machine ? machineName(machine) : ""].filter(Boolean).join(" · ");
       const rawSearchBrief = [briefText, w.task || "", w.note || "", w.last_report || "", h?.title || "", subFallback].filter(Boolean).join(" ");
       const stateLabel = w.status === "failed"
         ? tx("st.execFailed", "执行失败")
@@ -38858,8 +38961,8 @@
       const isGoing = goingFn(e);
       const displayTitle = extName(e);
       const timeMs = parseCreatedMs(e.updated || e.started);
-      const open = e.live && e.status === "idle";
-      const subText = [e.app || KIND_LABEL[e.kind] || e.kind, many && e.machine ? machineName(e.machine) : "", e.live && !open ? "" : (timeMs ? ago(timeMs) : "")].filter(Boolean).join(" · ");
+      const startedMs = parseCreatedMs(e.started || e.created_at || e.updated);
+      const subText = [e.app || KIND_LABEL[e.kind] || e.kind, many && e.machine ? machineName(e.machine) : ""].filter(Boolean).join(" · ");
       const rawSearchBrief = [e.app || "", e.cwd || "", e.kind || "", subText].filter(Boolean).join(" ");
       const stateBucket = e.status === "blocked" ? "blocked" : isGoing ? "active" : "ended";
       out.push({
@@ -38881,6 +38984,7 @@
             : tx("search.taskStatusEnded", "已结束"),
         isAttn: stateBucket === "blocked",
         timeMs,
+        startedMs,
         kind: e.kind || "agent",
         glyphHtml: engineGlyph(e.kind),
         liveExt: !!e.live,
@@ -38939,7 +39043,7 @@
       const displayTitle = histName(h);
       const timeMs = parseCreatedMs(h.ended);
       const hBadge = renderEngineModelBadge({ kind: h.kind, model: h.model, effort: h.effort, machine: h.machine || "", omitIcon: true });
-      const subText = [hBadge.text || hBadge.engineName || "", many && h.machine ? machineName(h.machine) : "", timeMs ? ago(timeMs) : ""].filter(Boolean).join(" · ");
+      const subText = [hBadge.text || hBadge.engineName || "", many && h.machine ? machineName(h.machine) : ""].filter(Boolean).join(" · ");
       const topic = cleanLabel(h.topic || "");
       const briefText = topic || subText;
       const rawSearchBrief = [topic, h.name || "", h.cwd || "", h.kind || "", subText].filter(Boolean).join(" ");
@@ -39224,29 +39328,55 @@
     const many = (state.machines || []).length > 1;
     let herdSeen = null;
     const getHerdSeen = () => (herdSeen || (herdSeen = readHerdSeenCache()));
-    const extRow = (e) => {
+    const extRow = (e, rowOpts = null) => {
       const open = e.live && e.status === "idle";
       const name = extName(e);
       const engName = engineDisplayName(e.kind);
-      const where = [e.app || engName, many && e.machine ? machineName(e.machine) : "", e.live && !open ? "" : ago(e.updated || e.started)].filter(Boolean).join(" · ");
+      const isLiveGoing = !!(e.live && !open && !(rowOpts && rowOpts.grouped));
+      const where = [e.app || engName, many && e.machine ? machineName(e.machine) : ""].filter(Boolean).join(" · ");
+      let metaHtml = "";
+      let metaCls = "";
+      let metaTip = "";
+      if (isLiveGoing) {
+        const startedMs = toValidTs(e.started || e.created_at || e.updated);
+        const ageText = startedMs ? formatCompactElapsed(startedMs) : "";
+        if (ageText) {
+          metaTip = tx("side.startedAtTip", "启动于 {time}", { time: fullTime(startedMs) });
+          metaHtml = `<span class="item-age" title="${esc(metaTip)}">${esc(ageText)}</span>`;
+          metaCls = " has-age";
+        }
+      } else {
+        const ts = toValidTs(e.updated || e.started);
+        const hm = ts ? formatHHMM24(ts) : "";
+        if (hm) {
+          metaTip = fullTime(ts);
+          metaHtml = `<time class="item-time" datetime="${esc(new Date(ts).toISOString())}" title="${esc(metaTip)}">${esc(hm)}</time>`;
+          metaCls = " has-time";
+        }
+      }
+      const tip = [name, where, metaTip].filter(Boolean).join(" · ");
       const dot = e.live ? `<span class="dot ${esc(e.status || "unknown")}" title="${esc(EXT_STATE[e.status] || tx("ext.st.running", "正在运行"))}"></span>` : "";
-      return `<li><a class="item ${e.live ? "" : "ended"}" href="#/x/${encodeURIComponent(e.id)}" title="${esc(name)}">
+      return `<li><a class="item ${e.live ? "" : "ended"}${metaCls}" href="#/x/${encodeURIComponent(e.id)}" title="${esc(tip)}">
         <span class="glyph"${engName ? ` title="${esc(engName)}"` : ""}>${engineGlyph(e.kind)}</span>
-        <span class="body"><div class="name">${esc(name)}</div><div class="sub">${esc(where)}</div></span>${dot}</a></li>`;
+        <span class="body"><div class="name"><span class="nm">${esc(name)}</span>${metaHtml}</div><div class="sub">${esc(where)}</div></span>${dot}</a></li>`;
     };
     const histRow = (h) => {
       const name = histName(h);
       const hBadge = renderEngineModelBadge({ kind: h.kind, model: h.model, effort: h.effort, machine: h.machine || "", omitIcon: true, className: "eng-meta-sm" });
-      const tailParts = [many ? machineName(h.machine) : "", ago(h.ended)].filter(Boolean);
+      const ts = toValidTs(h.ended);
+      const hm = ts ? formatHHMM24(ts) : "";
+      const full = ts ? fullTime(ts) : "";
+      const timeHtml = hm ? `<time class="item-time" datetime="${esc(new Date(ts).toISOString())}" title="${esc(full)}">${esc(hm)}</time>` : "";
+      const tailParts = [many ? machineName(h.machine) : ""].filter(Boolean);
       const subParts = [hBadge.text, ...tailParts].filter(Boolean);
       const subText = subParts.join(" · ") || hBadge.engineName || "";
       const subHtml = hBadge.html
         ? `${hBadge.html}${tailParts.length ? `<span class="eng-sep" aria-hidden="true"> · </span>${esc(tailParts.join(" · "))}` : ""}`
         : esc(subText);
-      const tip = [name, hBadge.tip, ...tailParts].filter(Boolean).join(" · ");
-      return `<li><a class="item ended" href="#/h/${encodeURIComponent(h.id)}" title="${esc(tip)}">
+      const tip = [name, hBadge.tip, ...tailParts, full].filter(Boolean).join(" · ");
+      return `<li><a class="item ended${hm ? " has-time" : ""}" href="#/h/${encodeURIComponent(h.id)}" title="${esc(tip)}">
         <span class="glyph"${hBadge.engineName ? ` title="${esc(hBadge.engineName)}"` : ""}>${engineGlyph(h.kind)}</span>
-        <span class="body"><div class="name">${esc(name)}</div><div class="sub"${hBadge.tip ? ` title="${esc(hBadge.tip)}"` : ""}>${subHtml}</div></span></a></li>`;
+        <span class="body"><div class="name"><span class="nm">${esc(name)}</span>${timeHtml}</div><div class="sub"${hBadge.tip ? ` title="${esc(hBadge.tip)}"` : ""}>${subHtml}</div></span></a></li>`;
     };
 
     const { sessionKey, isCollieExternal, isCollieHist } = buildCollieSessionFilter();
@@ -39382,6 +39512,15 @@
     let recentSpecs;
     let recentMatchCount = 0;
     let recentTotalCount = 0;
+    const pushDayHeaderSpec = (specs, seenKeys, prefix, tsMs) => {
+      const dayKey = localCalendarDayKey(tsMs) || "unknown";
+      const dayLabel = formatSubtleDayLabel(tsMs) || tx("mem.bucketEarlier", "更早");
+      const n = (seenKeys.get(dayKey) || 0) + 1;
+      seenKeys.set(dayKey, n);
+      const key = n === 1 ? `${prefix}${dayKey}` : `${prefix}${dayKey}:${n}`;
+      const html = `<li class="side-day-head" role="presentation" data-day="${esc(dayKey)}">${esc(dayLabel)}</li>`;
+      specs.push({ key, sig: html, html });
+    };
     if (activeRecentQuery) {
       const pool = collectSearchableTasks(wtMap, entries);
       const matches = scoreAndFilterTasks(pool, activeRecentQuery, { recentOnly: true });
@@ -39390,9 +39529,40 @@
         const emptyHtml = `<li class="empty-hint">${esc(tx("side.recentFindEmpty", "没有匹配的任务"))}<button type="button" class="recent-empty-clear" data-act="recent-find-clear">${esc(tx("side.recentFindClear", "清空"))}</button></li>`;
         recentSpecs = [{ key: "__recent_find_empty__", sig: emptyHtml, html: emptyHtml }];
       } else {
-        recentSpecs = matches.map((t) => {
+        const parsedFind = parseTaskStatusPrefix(activeRecentQuery);
+        const groupFindByDay = !parsedFind.textQuery && (parsedFind.statusFilter === "ended" || parsedFind.statusFilter === "archived");
+        recentSpecs = [];
+        const seenFindDays = new Map();
+        let lastFindDay = "";
+        for (const t of matches) {
           const isEnded = t.stateBucket === "ended" && !t.liveExt;
-          const itemCls = `item${isEnded ? " ended" : ""}${t.stateBucket === "blocked" ? " is-blocked" : ""}`;
+          const isLiveRow = t.stateBucket === "active" || t.stateBucket === "blocked";
+          if (groupFindByDay) {
+            const dk = localCalendarDayKey(t.timeMs) || "unknown";
+            if (dk !== lastFindDay) {
+              lastFindDay = dk;
+              pushDayHeaderSpec(recentSpecs, seenFindDays, "__rfday:", t.timeMs);
+            }
+          }
+          let metaHtml = "", metaCls = "", metaTip = "";
+          if (isLiveRow) {
+            const stMs = toValidTs(t.startedMs) || toValidTs(t.timeMs);
+            const ageText = stMs ? formatCompactElapsed(stMs) : "";
+            if (ageText) {
+              metaTip = tx("side.startedAtTip", "启动于 {time}", { time: fullTime(stMs) });
+              metaHtml = `<span class="item-age" title="${esc(metaTip)}">${esc(ageText)}</span>`;
+              metaCls = " has-age";
+            }
+          } else {
+            const ts = toValidTs(t.timeMs);
+            const tStr = ts ? (groupFindByDay ? formatHHMM24(ts) : formatCalendarTimeCompact(ts)) : "";
+            if (tStr) {
+              metaTip = fullTime(ts);
+              metaHtml = `<time class="item-time" datetime="${esc(new Date(ts).toISOString())}" title="${esc(metaTip)}">${esc(tStr)}</time>`;
+              metaCls = " has-time";
+            }
+          }
+          const itemCls = `item${isEnded ? " ended" : ""}${t.stateBucket === "blocked" ? " is-blocked" : ""}${metaCls}`;
           let href = "#/collie";
           let attrs = "";
           if (t.action.kind === "worker") {
@@ -39413,32 +39583,41 @@
               ? `<span class="dot ${esc(t.effStatus === "retrying" ? "working" : (t.effStatus || "working"))}" title="${esc(t.stateLabel)}" aria-hidden="true"></span>`
               : (t.liveExt ? `<span class="dot ${esc(t.extStatus || "idle")}" title="${esc(EXT_STATE[t.extStatus] || tx("ext.st.running", "正在运行"))}" aria-hidden="true"></span>` : "");
           const subRaw = t.briefSnippet || t.subText || "";
-          const html = `<li><a class="${itemCls}" href="${href}"${attrs} title="${esc(t.displayTitle)}">
+          const rowTip = metaTip ? `${t.displayTitle} · ${metaTip}` : t.displayTitle;
+          const html = `<li><a class="${itemCls}" href="${href}"${attrs} title="${esc(rowTip)}">
         <span class="glyph">${t.glyphHtml}</span>
-        <span class="body"><div class="name">${highlightTermsHTML(t.displayTitle, t.highlightQuery)}</div><div class="sub">${highlightTermsHTML(subRaw, t.highlightQuery)}</div></span>${dotHtml}</a></li>`;
-          return { key: "rf:" + t.key, sig: html, html };
-        });
+        <span class="body"><div class="name"><span class="nm">${highlightTermsHTML(t.displayTitle, t.highlightQuery)}</span>${metaHtml}</div><div class="sub">${highlightTermsHTML(subRaw, t.highlightQuery)}</div></span>${dotHtml}</a></li>`;
+          recentSpecs.push({ key: "rf:" + t.key, sig: html, html });
+        }
       }
     } else {
       const agyHistory = new Set(visibleExt.filter((e) => e.app === "Antigravity CLI").map(sessionKey).filter(Boolean));
       const recent = [
         // Retired error workers stay quietly reviewable here (neutral row + small red dot + full error in tooltip/drawer).
-        ...retiredErrPanes.map((a) => ({ kind: "pane", id: "p:" + a.pane_id, t: liveCreatedMs(a) || 0, raw: a })),
-        ...visibleExt.filter((e) => !going(e)).map((e) => ({ kind: "ext", id: e.id, t: +new Date(e.updated || e.started) || 0, raw: e })),
-        ...hist.filter((h) => !isCollieHist(h) && !(h.kind === "agy" && agyHistory.has(sessionKey(h)))).map((h) => ({ kind: "hist", id: "h:" + h.id, t: +new Date(h.ended) || 0, raw: h })),
+        ...retiredErrPanes.map((a) => ({ kind: "pane", id: "p:" + a.pane_id, t: toValidTs(findWorkerForAgent(a)?.ended_at) || toValidTs(a.updated) || liveCreatedMs(a) || 0, raw: a })),
+        ...visibleExt.filter((e) => !going(e)).map((e) => ({ kind: "ext", id: e.id, t: toValidTs(e.updated || e.started) || 0, raw: e })),
+        ...hist.filter((h) => !isCollieHist(h) && !(h.kind === "agy" && agyHistory.has(sessionKey(h)))).map((h) => ({ kind: "hist", id: "h:" + h.id, t: toValidTs(h.ended) || 0, raw: h })),
       ].sort((x, y) => y.t - x.t);
       recentTotalCount = recent.length;
       let shown = extAll ? recent : recent.slice(0, RECENT_PLAN_A_N);
       const cur = view === "ext" && extCur && !shown.some((x) => x.id === extCur) && recent.find((x) => x.id === extCur);
       if (cur) shown = [...shown, cur];
-      recentSpecs = shown.map((x) => {
+      recentSpecs = [];
+      const seenRecentDays = new Map();
+      let lastRecentDay = "";
+      for (const x of shown) {
+        const dk = localCalendarDayKey(x.t) || "unknown";
+        if (dk !== lastRecentDay) {
+          lastRecentDay = dk;
+          pushDayHeaderSpec(recentSpecs, seenRecentDays, "__rday:", x.t);
+        }
         const html = x.kind === "pane"
-          ? itemSpec(x.raw, wtMap, entries).html
+          ? itemSpec(x.raw, wtMap, entries, getHerdSeen, { inRecent: true }).html
           : x.kind === "ext"
-            ? extRow(x.raw)
+            ? extRow(x.raw, { grouped: true })
             : histRow(x.raw);
-        return { key: "rc:" + x.id, sig: html, html };
-      });
+        recentSpecs.push({ key: "rc:" + x.id, sig: html, html });
+      }
       const recentRest = Math.max(0, recent.length - RECENT_PLAN_A_N);
       if (recent.length > RECENT_PLAN_A_N) {
         const moreLabel = extAll
@@ -59088,6 +59267,7 @@
     return raw.map((tk) => [
       tk?.id || "", tk?.kind || "", tk?.ad_hoc ? 1 : 0, tk?.title || "", tk?.note || "", tk?.tone || "",
       tk?.pending_kind || "", tk?.worker || "", tk?.entry_id || "", tk?.file_path || tk?.path || "",
+      tk?.updated_at || "",
       Number(tk?.progress_done) || 0, Number(tk?.progress_in_progress) || 0, Number(tk?.progress_total) || 0,
       Array.isArray(tk?.workers) ? tk.workers.map((w) => `${w?.name || ""}:${w?.status || ""}:${w?.label || ""}`).join(",") : "",
       Array.isArray(tk?.phases) ? tk.phases.map((p) => `${p?.status || ""}:${p?.text || ""}`).join(";") : "",
@@ -61148,7 +61328,7 @@
         const isPinned = isTopicRowPinned(th, null, srvPinSet);
         const isStub = th.totalCount < 3 && !inProgress;
         if (th.totalCount < 3 && !inProgress && !unread && !th.topic && !isPinned) continue;
-        const latestAt = +new Date(th.latest?.at || 0) || 0;
+        const latestAt = toValidTs(th.latest?.at);
         const isRecentlyActive = !isStub && latestAt > 0 && (now - latestAt) <= TOPIC_RECENT_ACTIVE_MS;
         const tier = rowTierOf(hasBlockedWorker, pending, unread, isStub, hasActiveWorker, hasCollieBusy, hasWaitingTimer, isRecentlyActive);
         const urgentTargetId = hasBlockedWorker
@@ -61267,7 +61447,7 @@
             const effTotal = Math.max(existing.th.totalCount || 0, Number(st.total_count) || 0);
             existing.hasTopic = existing.hasTopic || !!topicStr || effTotal >= 2;
             existing.isStub = effTotal < 3 && !existing.inProgress;
-            const stLatestAt = +new Date(st.latest_at || 0) || 0;
+            const stLatestAt = toValidTs(st.latest_at);
             if (stLatestAt > (existing.latestAt || 0)) existing.latestAt = stLatestAt;
             existing.isRecentlyActive = !existing.isStub && existing.latestAt > 0 && (now - existing.latestAt) <= TOPIC_RECENT_ACTIVE_MS;
             existing.tier = rowTierOf(existing.hasBlockedWorker, existing.pending, existing.unread, existing.isStub, existing.hasActiveWorker, existing.hasCollieBusy, existing.hasWaitingTimer, existing.isRecentlyActive);
@@ -61316,7 +61496,7 @@
           const isPinned = isTopicRowPinned(th, st, srvPinSet);
           const isStub = totalCount < 3 && !inProgress;
           if (totalCount < 3 && !inProgress && !unread && !topicStr && !isPinned) continue;
-          const latestAt = +new Date(latestEnt.at || 0) || 0;
+          const latestAt = toValidTs(latestEnt.at);
           const isRecentlyActive = !isStub && latestAt > 0 && (now - latestAt) <= TOPIC_RECENT_ACTIVE_MS;
           const tier = rowTierOf(hasBlockedWorker, pending, unread, isStub, hasActiveWorker, hasCollieBusy, hasWaitingTimer, isRecentlyActive);
           const row = {
@@ -61429,7 +61609,7 @@
           const anyTaskActive = row.tasks.some((t) => t.state === "active" || t.state === "stuck" || t.state === "attn" || (t.runningCount || 0) > 0);
           if (anyTaskActive) row.inProgress = true;
           row.isStub = false;
-          const tkAt = +new Date(nt.tk.updated_at || 0) || 0;
+          const tkAt = toValidTs(nt.tk.updated_at);
           if (tkAt > (row.latestAt || 0)) row.latestAt = tkAt;
           row.tier = rowTierOf(row.hasBlockedWorker, row.pending, row.unread, row.isStub, row.hasActiveWorker, row.hasCollieBusy, row.hasWaitingTimer, row.isRecentlyActive, anyTaskActive, false, !anyTaskActive);
         };
@@ -61482,7 +61662,7 @@
                 hasCollieBusy: false,
                 hasWaitingTimer: false,
                 waitingTimerNextRun: "",
-                latestAt: +new Date(nt.tk.updated_at || 0) || 0,
+                latestAt: toValidTs(nt.tk.updated_at),
                 isRecentlyActive: false,
                 inProgress: taskActive,
                 task: nt,
@@ -61504,12 +61684,14 @@
             if (!wName) continue;
             const dispTitle = cleanTopicText(nt.tk.title || nt.workers?.[0]?.displayName || wName) || wName;
             const isStuck = nt.state === "stuck";
+            const adHocW = wCtx.workerByName.get(wName);
+            const adHocAt = Math.max(toValidTs(nt.tk.updated_at), toValidTs(adHocW?.report_at), toValidTs(adHocW?.created_at));
             const th = {
               rootId: "",
               root: null,
               missingRoot: null,
               list: [],
-              latest: { id: nt.targetEntryId || nt.tk.entry_id || "", at: nt.tk.updated_at || "" },
+              latest: { id: nt.targetEntryId || nt.tk.entry_id || "", at: nt.tk.updated_at || adHocW?.report_at || adHocW?.created_at || "" },
               replyCount: 0,
               totalCount: 0,
               branchCount: 0,
@@ -61538,7 +61720,7 @@
               hasCollieBusy: false,
               hasWaitingTimer: false,
               waitingTimerNextRun: "",
-              latestAt: +new Date(nt.tk.updated_at || 0) || 0,
+              latestAt: adHocAt,
               isRecentlyActive: false,
               inProgress: true,
               task: nt,
@@ -61651,7 +61833,7 @@
     const unpinnedActive = activeRows.filter((r) => !r.isPinned);
     const shownActive = [...pinnedActive, ...unpinnedActive.slice(0, 20)];
     const shownInactive = inactiveRows.slice(0, Math.max(0, 30 - Math.min(20, shownActive.length)));
-    const rowSigOf = ({ th, tier, isPinned, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, activeWorkers, hasBlockedWorker, hasCollieBusy, hasWaitingTimer, waitingTimerNextRun, isRecentlyActive, inProgress, hasTask, standaloneTask, standaloneWorker, pinnedFallback, task, tasks }) => {
+    const rowSigOf = ({ th, tier, isPinned, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, activeWorkers, hasBlockedWorker, hasCollieBusy, hasWaitingTimer, waitingTimerNextRun, latestAt, isRecentlyActive, inProgress, hasTask, standaloneTask, standaloneWorker, pinnedFallback, task, tasks }) => {
       const rowTasks = Array.isArray(tasks) && tasks.length ? tasks : (hasTask && task ? [task] : []);
       return [
         th.rootId || th._pinKey || "",
@@ -61663,6 +61845,7 @@
         th.branchCount,
         th.latest?.id || "",
         th.latest?.at || "",
+        latestAt || 0,
         th.title,
         th.preview || "",
         pending ? 1 : 0,
@@ -61686,6 +61869,7 @@
     // Stable DOM signature: intentionally excludes notesExpanded so CSS 0fr -> 1fr runs without DOM rebuild.
     const sig = JSON.stringify([
       curLang(),
+      dayBounds(),
       activeThreadRoot || "",
       allRows.length,
       activeRows.length,
@@ -61760,6 +61944,12 @@
         : standaloneWorker
           ? `<span class="th-pop-dot is-worker${stuck ? " is-stuck" : ""}" aria-hidden="true"></span>${srPrefix ? `<span class="visually-hidden">${esc(srPrefix)}</span>` : ""}`
           : `<span class="th-pop-dot${dotCls ? " " + dotCls : ""}" aria-hidden="true"></span>${srPrefix ? `<span class="visually-hidden">${esc(srPrefix)}</span>` : ""}`;
+      const rowAt = toValidTs(r.latestAt) || toValidTs(th.latest?.at);
+      const crossDayDate = formatSubtleDayLabel(rowAt, { hideToday: true });
+      const fullDateTip = rowAt ? fullTime(rowAt) : "";
+      const dateHtml = crossDayDate
+        ? `<time class="th-pop-date" datetime="${esc(new Date(rowAt).toISOString())}" title="${esc(fullDateTip)}">${esc(crossDayDate)}</time>`
+        : "";
       let cueHtml = "";
       if (hasTask && rowTasks.length) {
         const tailParts = [];
@@ -61769,9 +61959,15 @@
         } else if (!cue && aggRunning > 1) {
           tailParts.push(`<span class="th-pop-cue is-stat" aria-hidden="true">${esc(tx("notes.runningCount", "{n} 在跑", { n: aggRunning }))}</span>`);
         }
-        if (tailParts.length) cueHtml = `<span class="th-tail">${tailParts.slice(0, 2).join("")}</span>`;
+        const concise = tailParts.slice(0, 2);
+        if (dateHtml) concise.push(dateHtml);
+        if (concise.length) cueHtml = `<span class="th-tail">${concise.join("")}</span>`;
+      } else if (cue && dateHtml) {
+        cueHtml = `<span class="th-tail"><span class="th-pop-cue is-${cue.kind}" aria-hidden="true">${esc(cue.label)}</span>${dateHtml}</span>`;
       } else if (cue) {
         cueHtml = `<span class="th-pop-cue is-${cue.kind}" aria-hidden="true">${esc(cue.label)}</span>`;
+      } else if (dateHtml) {
+        cueHtml = dateHtml;
       }
 
       // Task card accordion details (phases + Continue / Run details / Task file footer; supports 1..N tasks on one topic row)
@@ -61861,11 +62057,12 @@
           ? `${th.rootId ? `data-th-pick="${esc(th.rootId)}" ` : ""}data-np-task-toggle="${esc(taskId)}" data-np-task="${esc(taskId)}" aria-expanded="${taskIsOpen ? "true" : "false"}"`
           : `data-th-pick="${esc(th.rootId)}"`;
       const rowMetaAttrs = `${th.rootId ? ` data-th-latest="${esc(entryKey(th.latest))}" data-th-focus="${esc(urgentTargetId || entryKey(th.latest))}"` : ""}${hasTopic ? ' data-th-has-topic="1"' : ""}${stuck ? ' data-th-stuck="1"' : ""}${pending ? ` data-th-pending="1" data-th-pending-kind="${pendingKind}"` : ""}${hasCollieBusy ? ' data-th-collie-busy="1"' : ""}${hasWaitingTimer ? ' data-th-waiting="1"' : ""}${waitingTimerNextRun ? ` data-th-waiting-next="${esc(waitingTimerNextRun)}"` : ""}${unread ? ' data-th-unread="1"' : ""}${inProgress ? ' data-th-active="1"' : ""}${isStub ? ' data-th-stub="1"' : ""}${isPinned ? ' data-th-pinned="1"' : ""}${pinnedFallback ? ' data-th-pinned-fallback="1"' : ""}${cleanRowTopic ? ` data-th-topic="${esc(cleanRowTopic)}"` : ""}`;
-      const rowTitleTip = (hasTask && taskHasExp)
+      const baseRowTitleTip = (hasTask && taskHasExp)
         ? (taskIsOpen ? tx("notes.taskToggleCollapse", "{title} · 点击收起任务步骤", { title: th.title }) : tx("notes.taskToggleExpand", "{title} · 点击展开任务步骤", { title: th.title }))
         : (pinnedFallback && !th.rootId)
           ? tx("notes.pinnedFallbackTip", "{title} · 点击查找历史对话", { title: th.title })
           : (th.fullTitle || th.title);
+      const rowTitleTip = crossDayDate && fullDateTip ? `${baseRowTitleTip} · ${fullDateTip}` : baseRowTitleTip;
       const cardAttr = hasTask ? ` data-np-task-card="${esc(taskId)}" data-np-has-exp="${taskHasExp ? "1" : "0"}"` : "";
 
       return `<div class="th-card${hasTask ? " has-task" : ""}${taskIsOpen ? " is-open" : ""}${isPinned ? " is-pinned" : ""}${standaloneTask ? " is-standalone-task" : ""}${standaloneWorker ? " is-standalone-worker" : ""}" role="listitem"${cardAttr}>

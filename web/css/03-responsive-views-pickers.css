@@ -2922,14 +2922,27 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
 .item.is-error { background: var(--danger-soft); }
 .item.is-error:hover { background: color-mix(in oklab, var(--danger) 12%, var(--bg-2)); }
 .item.is-error.active { background: var(--bg); box-shadow: 0 0 0 1px color-mix(in oklab, var(--danger) 42%, var(--line)); }
-.item .name:has(.item-st-badge) { display: flex; align-items: center; }
-.item .name .nm { min-width: 0; margin-right: 6px; overflow: hidden; text-overflow: ellipsis; }
+.item .name:has(.item-st-badge, .item-age, .item-time),
+.item.has-age .name,
+.item.has-time .name { display: flex; align-items: center; gap: 6px; }
+.item .name .nm { flex: 0 1 auto; min-width: 0; margin-right: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item .name:has(.item-age, .item-time) .nm,
+.item.has-age .name .nm,
+.item.has-time .name .nm { margin-right: 0; }
 .item .name .item-st-badge {
   flex: none; margin-left: auto;
   padding: 0 5.5px; border-radius: 5px;
   font: 500 10.5px/16px var(--sans, inherit);
   white-space: nowrap;
 }
+.item .name .item-age,
+.item .name .item-time {
+  flex: none; margin-left: auto;
+  font-size: 11px; font-weight: 450; line-height: 1.2;
+  color: var(--fg-3); font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.item .name .item-st-badge + .item-time { margin-left: 0; }
 .item .name .item-st-badge.is-error {
   color: var(--danger);
   background: color-mix(in oklab, var(--danger) 11%, var(--bg));
@@ -2937,6 +2950,8 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
 }
 @media (forced-colors: active) {
   .item .name .item-st-badge { border: 1px solid CanvasText; }
+  .item .name .item-age,
+  .item .name .item-time { color: GrayText; }
 }
 .list .empty-hint { list-style: none; padding: 4px 0; }
 
@@ -3353,6 +3368,13 @@ html.is-idle .th-pop-dot.is-worker::after {
 .th-pop-cue.is-unread { color: var(--fg-3); color: color-mix(in oklab, var(--fg-2) 48%, var(--fg-3)); font-weight: 450; }
 .th-pop-cue.is-waiting { color: var(--fg-3); font-weight: 450; font-variant-numeric: tabular-nums; }
 .th-pop-cue.is-stat { font: 450 10px/1.2 var(--mono); font-variant-numeric: tabular-nums; color: var(--fg-3); letter-spacing: 0; }
+.th-pop-date {
+  flex: none; justify-self: end; white-space: nowrap;
+  font-size: 10px; font-weight: 450; line-height: 1.2; letter-spacing: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-3);
+  padding: 1px 0; border: 0; background: transparent;
+}
 .th-pin-btn {
   position: absolute; top: 12px; left: 2px; transform: translateY(-50%); z-index: 2;
   width: 18px; height: 18px; padding: 0; border: 0; border-radius: 5px;
@@ -3461,7 +3483,7 @@ html.is-idle .th-pop-dot.is-worker::after {
   .th-pop-item.is-attn .np-task-ring .np-ring-fl { stroke: Highlight; forced-color-adjust: none; }
   .th-pin-btn.is-pinned, .th-pin-mark { color: Highlight; }
   .np-pin-row.is-cur::before { background: Highlight; forced-color-adjust: none; }
-  .th-pop-cue, .np-item-cue, .np-item-stat { border: 0; color: CanvasText; background: transparent; }
+  .th-pop-cue, .th-pop-date, .np-item-cue, .np-item-stat { border: 0; color: CanvasText; background: transparent; }
   .th-pop-cue.is-stuck, .th-pop-cue.is-opt, .np-item-cue.is-stuck, .np-item-cue.is-opt, .np-task-foot-btn.is-stuck, .np-adhoc-link.is-stuck { color: Highlight; }
   .np-phase-dot.is-doing { background: CanvasText; forced-color-adjust: none; }
   .np-phase-dot.is-todo { border-color: GrayText; forced-color-adjust: none; }

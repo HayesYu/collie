@@ -328,7 +328,10 @@ type searchSync struct {
 	lastWALPassive     time.Time
 	lastWALTruncate    time.Time
 	dbMaintMu          sync.Mutex
+	dbMaintRunning     atomic.Bool
+	dbMaintWG          sync.WaitGroup
 	lastDBMaint        time.Time
+	lastDBMaintLoaded  bool
 	searchBackfillOnce sync.Once
 	searchBackfillDone chan struct{}
 	searchStop         chan struct{} // closed on shutdown to abort a running backfill
@@ -673,6 +676,7 @@ func newSuper(s *Server, dir string) (*Super, error) {
 	if sp.st, err = initState(db, s.home, func(home string) Settings { return detectInitialSettingsFn(s, home) }); err != nil {
 		return nil, err
 	}
+	sp.loadLastDBMaint()
 	_, sp.activeDreamPending = sp.loadActiveDream()
 	if hm, ok := sp.loadActiveHandover(); ok {
 		sp.handover = &handover{

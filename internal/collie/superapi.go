@@ -238,11 +238,12 @@ type superView struct {
 	// for unclosed active human chat:main messages. Replied messages are omitted.
 	MsgStates map[string]MsgStateView `json:"msg_states,omitempty"`
 	// LastReadEntryID: persisted main-chat read watermark shared across devices.
-	LastReadEntryID     string    `json:"last_read_entry_id,omitempty"`
-	Workers             []*Worker `json:"workers"`
-	EndedWorkersTotal   int       `json:"ended_workers_total,omitempty"`
-	EndedWorkersOmitted int       `json:"ended_workers_omitted,omitempty"`
-	Queued              int       `json:"queued"`
+	LastReadEntryID     string                  `json:"last_read_entry_id,omitempty"`
+	Workers             []*Worker               `json:"workers"`
+	EndedWorkerIndex    []EndedWorkerIndexEntry `json:"ended_worker_index,omitempty"`
+	EndedWorkersTotal   int                     `json:"ended_workers_total,omitempty"`
+	EndedWorkersOmitted int                     `json:"ended_workers_omitted,omitempty"`
+	Queued              int                     `json:"queued"`
 	// QueuedRouter: those waiting for Collie itself, not for a worker.
 	QueuedRouter int  `json:"queued_router"`
 	Paused       bool `json:"paused"`
@@ -272,6 +273,51 @@ type superView struct {
 type followView struct {
 	Next     time.Time `json:"next"`
 	NextText string    `json:"next_text"` // what it will look at then
+}
+
+// EndedWorkerIndexEntry carries minimal metadata for ended workers within the
+// 12h snapshot window that fall beyond superDefaultEndedWorkersCap. Heavy text
+// fields (task, last_report, last_error, note, workspace_history) are omitted
+// so /api/super stays compact while sidebar session filtering, task search,
+// inline worker chips, and memory crew links retain 100% fidelity.
+type EndedWorkerIndexEntry struct {
+	Name       string    `json:"name"`
+	Label      string    `json:"label,omitempty"`
+	Kind       string    `json:"kind,omitempty"`
+	Machine    string    `json:"machine,omitempty"`
+	Status     string    `json:"status"`
+	Ended      bool      `json:"ended"`
+	Session    string    `json:"session,omitempty"`
+	SessionKey string    `json:"session_key,omitempty"`
+	CreatedBy  string    `json:"created_by,omitempty"`
+	CreatedAt  time.Time `json:"created_at,omitempty"`
+	EndedAt    time.Time `json:"ended_at,omitzero"`
+	Topic      string    `json:"topic,omitempty"`
+}
+
+func workerSessionKey(machine, session string) string {
+	if session == "" {
+		return ""
+	}
+	b, _ := json.Marshal([3]string{"", machine, session})
+	return string(b)
+}
+
+func endedWorkerIndexEntry(cp *Worker) EndedWorkerIndexEntry {
+	return EndedWorkerIndexEntry{
+		Name:       cp.Name,
+		Label:      cp.Label,
+		Kind:       cp.Kind,
+		Machine:    cp.Machine,
+		Status:     cp.Status,
+		Ended:      true,
+		Session:    cp.Session,
+		SessionKey: workerSessionKey(cp.Machine, cp.Session),
+		CreatedBy:  cp.CreatedBy,
+		CreatedAt:  cp.CreatedAt,
+		EndedAt:    cp.EndedAt,
+		Topic:      cp.Topic,
+	}
 }
 
 const (
@@ -357,6 +403,7 @@ func slimEndedWorkerView(cp *Worker, now time.Time) {
 	}
 	if note := clipWorkerSummaryRunes(cp.Note, endedWorkerNoteMaxRunes); note != cp.Note {
 		cp.Note = note
+		cp.NoteClipped = true
 	}
 	cp.WorkspaceHistory = nil
 }
@@ -507,6 +554,7 @@ func (s *Server) superStateWithLiveOpts(live map[string]liveAgent, opts superSta
 			activeWorkers = append(activeWorkers, cp)
 		}
 	}
+	v.EndedWorkersTotal = len(endedWorkers)
 	if !opts.allWorkers && len(endedWorkers) > superDefaultEndedWorkersCap {
 		sort.Slice(endedWorkers, func(i, j int) bool {
 			ri, rj := endedWorkerRefTime(endedWorkers[i]), endedWorkerRefTime(endedWorkers[j])
@@ -521,8 +569,12 @@ func (s *Server) superStateWithLiveOpts(live map[string]liveAgent, opts superSta
 			}
 			return endedWorkers[i].PaneID < endedWorkers[j].PaneID
 		})
-		v.EndedWorkersTotal = len(endedWorkers)
 		v.EndedWorkersOmitted = len(endedWorkers) - superDefaultEndedWorkersCap
+		omitted := endedWorkers[superDefaultEndedWorkersCap:]
+		v.EndedWorkerIndex = make([]EndedWorkerIndexEntry, 0, len(omitted))
+		for _, ow := range omitted {
+			v.EndedWorkerIndex = append(v.EndedWorkerIndex, endedWorkerIndexEntry(ow))
+		}
 		endedWorkers = endedWorkers[:superDefaultEndedWorkersCap]
 	}
 	v.Workers = make([]*Worker, 0, len(activeWorkers)+len(endedWorkers))

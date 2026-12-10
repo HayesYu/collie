@@ -165,8 +165,17 @@
     if (!force && maxAgeMs > 0 && superPeersCache && (Date.now() - superPeersFetchedAt) < maxAgeMs) {
       return Promise.resolve(superPeersCache);
     }
-    const p = api("/api/super/peers", opts.etagKey === false ? undefined : { etagKey: "peers" }).then((pr) => {
-      if (pr && !pr._notModified) {
+    const useEtag = opts.etagKey !== false;
+    if (useEtag && !superPeersCache) apiEtags.delete("peers");
+    const p = api("/api/super/peers", useEtag ? { etagKey: "peers" } : undefined).then((pr) => {
+      if (pr?._notModified) {
+        if (superPeersCache) {
+          superPeersFetchedAt = Date.now();
+          return superPeersCache;
+        }
+        return pr;
+      }
+      if (pr) {
         superPeersCache = pr;
         superPeersFetchedAt = Date.now();
         if (seedPeerAvatarData(pr)) repaintPeerAvatarSurfaces();
@@ -1125,7 +1134,7 @@
     userScrolledSinceCacheHydrate = false;
     collieUserGestureSinceHydrate = false;
     cachedUnreadFirstId = "";
-    sup = { router: { status: "asleep" }, entries: [], workers: [], pending: [], topics: [], queued: 0 };
+    sup = { router: { status: "asleep" }, entries: [], workers: [], ended_worker_index: [], pending: [], topics: [], queued: 0 };
     localState = { ok: false, agents: [], shells: [] };
     state = localState;
     older = [];

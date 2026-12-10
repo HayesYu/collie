@@ -112,8 +112,8 @@ func TestP0aSuperWorkersCapAllParamAndPayloadReduction(t *testing.T) {
 	if err := json.Unmarshal(allRec.Body.Bytes(), &allView); err != nil {
 		t.Fatalf("unmarshal allView: %v", err)
 	}
-	if len(allView.Workers) != 75 || allView.EndedWorkersOmitted != 0 {
-		t.Fatalf("?workers=all len=%d omitted=%d, want 75 and 0", len(allView.Workers), allView.EndedWorkersOmitted)
+	if len(allView.Workers) != 75 || allView.EndedWorkersOmitted != 0 || allView.EndedWorkersTotal != 66 {
+		t.Fatalf("?workers=all len=%d total=%d omitted=%d, want 75, 66, and 0", len(allView.Workers), allView.EndedWorkersTotal, allView.EndedWorkersOmitted)
 	}
 	allWorkersBytes, _ := json.Marshal(allView.Workers)
 
@@ -152,8 +152,8 @@ func TestP0aSuperWorkersCapAllParamAndPayloadReduction(t *testing.T) {
 		if w == nil {
 			t.Fatalf("recent ended worker %s missing from top-%d", name, superDefaultEndedWorkersCap)
 		}
-		if !w.TaskClipped || !w.LastReportClipped {
-			t.Fatalf("ended worker %s must set task_clipped and last_report_clipped: %+v", name, w)
+		if !w.TaskClipped || !w.LastReportClipped || !w.NoteClipped {
+			t.Fatalf("ended worker %s must set task_clipped, last_report_clipped, and note_clipped: %+v", name, w)
 		}
 		if len(w.WorkspaceHistory) != 0 {
 			t.Fatalf("ended worker %s must omit workspace_history in /api/super", name)
@@ -162,11 +162,28 @@ func TestP0aSuperWorkersCapAllParamAndPayloadReduction(t *testing.T) {
 			t.Fatalf("ended worker %s note not clipped: runes=%d", name, utf8.RuneCountInString(w.Note))
 		}
 	}
-	// Older ended workers (wk-ended-16 .. wk-ended-65) omitted from default /api/super.
+	// Older ended workers (wk-ended-16 .. wk-ended-65) omitted from default /api/super Workers,
+	// but preserved in compact EndedWorkerIndex with name/label/status/ended/session/session_key/created_by.
+	if len(defView.EndedWorkerIndex) != 50 {
+		t.Fatalf("EndedWorkerIndex len=%d, want 50", len(defView.EndedWorkerIndex))
+	}
+	idxByName := map[string]EndedWorkerIndexEntry{}
+	for _, entry := range defView.EndedWorkerIndex {
+		idxByName[entry.Name] = entry
+	}
 	for i := superDefaultEndedWorkersCap + 1; i <= 65; i++ {
 		name := fmt.Sprintf("wk-ended-%02d", i)
 		if byName[name] != nil {
 			t.Fatalf("older ended worker %s should be omitted from default /api/super", name)
+		}
+		ie, ok := idxByName[name]
+		if !ok {
+			t.Fatalf("older ended worker %s missing from EndedWorkerIndex", name)
+		}
+		wantLabel := fmt.Sprintf("Ended Job %02d", i)
+		wantSess := fmt.Sprintf("sess-ended-%02d", i)
+		if ie.Label != wantLabel || !ie.Ended || ie.Status != "done" || ie.Session != wantSess || ie.SessionKey != workerSessionKey("", wantSess) {
+			t.Fatalf("unexpected EndedWorkerIndex entry for %s: %+v", name, ie)
 		}
 	}
 
@@ -184,7 +201,7 @@ func TestP0aSuperWorkersCapAllParamAndPayloadReduction(t *testing.T) {
 	if detOut.Worker == nil || !strings.Contains(detOut.Worker.Task, "TASK_TAIL_50") || !strings.Contains(detOut.Worker.LastReport, "REPORT_TAIL_50") {
 		t.Fatalf("single worker detail must be lossless: %+v", detOut.Worker)
 	}
-	if detOut.Worker.TaskClipped || detOut.Worker.LastReportClipped || detOut.Worker.LastErrorClipped {
+	if detOut.Worker.TaskClipped || detOut.Worker.LastReportClipped || detOut.Worker.LastErrorClipped || detOut.Worker.NoteClipped {
 		t.Fatalf("single worker detail must clear clipped flags: %+v", detOut.Worker)
 	}
 
@@ -444,17 +461,119 @@ func TestP0bDBGovernancePureHelpers(t *testing.T) {
 
 	oldTime := now.Add(-45 * 24 * time.Hour)
 	recentTime := now.Add(-5 * 24 * time.Hour)
-	if isStaleDisabledTimer(&Timer{ID: "t1", Enabled: true, LastRun: &oldTime}, cutoff30) {
+	if isStaleDisabledTimer(&Timer{ID: "t1", Spec: "at 2026-10-20 09:00", Enabled: true, LastRun: &oldTime}, cutoff30) {
 		t.Fatalf("enabled timer must never be considered stale")
 	}
-	if isStaleDisabledTimer(&Timer{ID: "t2", Enabled: false, LastRun: &recentTime}, cutoff30) {
+	if isStaleDisabledTimer(&Timer{ID: "t2", Spec: "at 2026-12-07 09:00", Enabled: false, LastRun: &recentTime}, cutoff30) {
 		t.Fatalf("recently disabled timer must be kept")
 	}
-	if isStaleDisabledTimer(&Timer{ID: "t3", Enabled: false}, cutoff30) {
+	if isStaleDisabledTimer(&Timer{ID: "t3", Spec: "at 2026-10-20 09:00", Enabled: false}, cutoff30) {
 		t.Fatalf("disabled timer without timestamps must fail safe and be kept")
 	}
-	if !isStaleDisabledTimer(&Timer{ID: "t4", Enabled: false, LastRun: &oldTime, NextRun: oldTime}, cutoff30) {
-		t.Fatalf("disabled timer idle >30d should be pruned")
+	if isStaleDisabledTimer(&Timer{ID: "t3b", Spec: "at 2026-10-20 09:00", Enabled: false, NextRun: oldTime}, cutoff30) {
+		t.Fatalf("unfired disabled one-shot timer must be kept")
+	}
+	for _, spec := range []string{"daily 09:00", "weekdays 09:00", "weekly mon,thu 09:00", "every 2h", "0 9 * * 1-5", ""} {
+		if isStaleDisabledTimer(&Timer{ID: "t-rec", Spec: spec, Enabled: false, LastRun: &oldTime, NextRun: oldTime, FireCount: 3}, cutoff30) {
+			t.Fatalf("user-paused recurring/non-oneshot timer (%q) must NEVER be pruned", spec)
+		}
+	}
+	if !isStaleDisabledTimer(&Timer{ID: "t4", Spec: "at 2026-10-20 09:00", Enabled: false, LastRun: &oldTime, NextRun: oldTime}, cutoff30) {
+		t.Fatalf("completed disabled 'at' one-shot timer idle >30d should be pruned")
+	}
+	if !isStaleDisabledTimer(&Timer{ID: "t5", Spec: "in 30m", Enabled: false, LastRun: &oldTime, FireCount: 1}, cutoff30) {
+		t.Fatalf("completed disabled 'in' one-shot timer idle >30d should be pruned")
+	}
+}
+
+func TestP2DBMaintenanceAsyncReentrancyPausedRecurringAndKVPersist(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "herd.db")
+	db, err := openDB(dbPath)
+	if err != nil {
+		t.Fatalf("openDB: %v", err)
+	}
+	defer db.Close()
+
+	st, err := loadState(db, dir)
+	if err != nil {
+		t.Fatalf("loadState: %v", err)
+	}
+	srv := &Server{token: "p2-maint-tok", home: dir}
+	sp := &Super{s: srv, db: db, dir: dir, st: st, subs: map[chan struct{}]bool{}}
+	srv.sup = sp
+
+	lowPeak := time.Date(2026, 12, 10, 3, 15, 0, 0, time.Local)
+	old45d := lowPeak.Add(-45 * 24 * time.Hour)
+
+	sp.mu.Lock()
+	sp.st.Timers = append(sp.st.Timers,
+		&Timer{ID: "tm-paused-daily", Spec: "daily 09:00", Thread: mainThread, Text: "Paused daily", NextRun: old45d, LastRun: &old45d, FireCount: 5, Enabled: false},
+		&Timer{ID: "tm-paused-weekly", Spec: "weekly mon 09:00", Thread: mainThread, Text: "Paused weekly", NextRun: old45d, LastRun: &old45d, FireCount: 2, Enabled: false},
+		&Timer{ID: "tm-paused-every", Spec: "every 4h", Thread: mainThread, Text: "Paused every", NextRun: old45d, LastRun: &old45d, FireCount: 4, Enabled: false},
+		&Timer{ID: "tm-done-oneshot", Spec: "in 15m", Thread: mainThread, Text: "Done once", NextRun: old45d, LastRun: &old45d, FireCount: 1, Enabled: false},
+	)
+	sp.changedLocked()
+	sp.mu.Unlock()
+	sp.flush()
+
+	// 1) Atomic re-entrancy guard blocks overlapping async runs while dbMaintRunning is set.
+	sp.dbMaintRunning.Store(true)
+	if started := sp.maybeRunScheduledDBMaintenance(lowPeak); started {
+		t.Fatalf("maybeRunScheduledDBMaintenance must not start while dbMaintRunning=true")
+	}
+	if started := sp.maybeRunNightlyDBMaintenance(lowPeak); started {
+		t.Fatalf("maybeRunNightlyDBMaintenance must not start while dbMaintRunning=true")
+	}
+	sp.dbMaintRunning.Store(false)
+
+	// 2) Async scheduled maintenance runs in background goroutine and completes cleanly.
+	if started := sp.maybeRunScheduledDBMaintenance(lowPeak); !started {
+		t.Fatalf("expected maybeRunScheduledDBMaintenance to start async pass at low-peak %v", lowPeak)
+	}
+	sp.waitDBMaintenance()
+
+	// Verify ONLY completed one-shot timer was pruned; all 3 paused recurring timers are preserved.
+	sp.mu.Lock()
+	var keptIDs []string
+	for _, tm := range sp.st.Timers {
+		keptIDs = append(keptIDs, tm.ID)
+	}
+	sp.mu.Unlock()
+	if len(keptIDs) != 3 {
+		t.Fatalf("expected 3 paused recurring timers preserved, got %v", keptIDs)
+	}
+	for _, want := range []string{"tm-paused-daily", "tm-paused-weekly", "tm-paused-every"} {
+		found := false
+		for _, id := range keptIDs {
+			if id == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("paused recurring timer %q was wrongly pruned; kept=%v", want, keptIDs)
+		}
+	}
+
+	// 3) Verify last_db_maint was persisted in kv and prevents duplicate VACUUM after restart within 02:00-05:00.
+	persisted := loadLastDBMaintFromDB(db)
+	if persisted.IsZero() {
+		t.Fatalf("expected %s to be persisted in kv table", dbMaintLastRunKVKey)
+	}
+	st2, err := loadState(db, dir)
+	if err != nil {
+		t.Fatalf("reload state: %v", err)
+	}
+	spRestarted := &Super{s: srv, db: db, dir: dir, st: st2, subs: map[chan struct{}]bool{}}
+	if started := spRestarted.maybeRunScheduledDBMaintenance(lowPeak.Add(30 * time.Minute)); started {
+		spRestarted.waitDBMaintenance()
+		t.Fatalf("restarted hub within low-peak window must respect persisted kv[%s] and skip duplicate maintenance", dbMaintLastRunKVKey)
+	}
+	if started := spRestarted.maybeRunNightlyDBMaintenance(lowPeak.Add(time.Hour)); started {
+		spRestarted.waitDBMaintenance()
+		t.Fatalf("restarted hub must respect persisted kv[%s] for nightly maintenance too", dbMaintLastRunKVKey)
 	}
 }
 

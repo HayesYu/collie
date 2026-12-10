@@ -79,6 +79,7 @@ type Worker struct {
 	TaskClipped       bool      `json:"task_clipped,omitempty"`
 	LastReportClipped bool      `json:"last_report_clipped,omitempty"`
 	LastErrorClipped  bool      `json:"last_error_clipped,omitempty"`
+	NoteClipped       bool      `json:"note_clipped,omitempty"`
 	AskSilenced       bool      `json:"ask_silenced,omitempty"`
 	ReportAt          time.Time `json:"report_at,omitempty"`
 	Ended             bool      `json:"ended,omitempty"`

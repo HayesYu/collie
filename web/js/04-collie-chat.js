@@ -793,9 +793,24 @@
     const parts = String(inner || "").split(/[\s·•\/,|｜\-—–+]+/).filter(Boolean);
     return !parts.length || parts.every((p) => META_PAREN_TOKEN_RE.test(p));
   }
+  var _allKnownWorkersCache = null;
+  function allKnownWorkers() {
+    const ws = Array.isArray(sup?.workers) ? sup.workers : [];
+    const idx = Array.isArray(sup?.ended_worker_index) ? sup.ended_worker_index : [];
+    if (!idx.length) return ws;
+    if (_allKnownWorkersCache && _allKnownWorkersCache.wRef === ws && _allKnownWorkersCache.wLen === ws.length
+      && _allKnownWorkersCache.iRef === idx && _allKnownWorkersCache.iLen === idx.length) {
+      return _allKnownWorkersCache.list;
+    }
+    const list = ws.concat(idx.map((e) => (e && typeof e === "object"
+      ? { ...e, ended: true, task_clipped: true, _indexOnly: true }
+      : null)).filter(Boolean));
+    _allKnownWorkersCache = { wRef: ws, wLen: ws.length, iRef: idx, iLen: idx.length, list };
+    return list;
+  }
   let _workerLookupCache = { ref: null, len: -1, byPane: new Map(), byName: new Map() };
   function getWorkerLookup() {
-    const workers = sup.workers || [];
+    const workers = allKnownWorkers();
     if (_workerLookupCache.ref === workers && _workerLookupCache.len === workers.length) {
       return _workerLookupCache;
     }
@@ -809,7 +824,10 @@
       }
       if (w.name) {
         const prevN = byName.get(w.name);
-        if (!prevN || (prevN.ended && !w.ended) || (!!prevN.ended === !!w.ended && (+new Date(w.created_at) || 0) >= (+new Date(prevN.created_at) || 0))) {
+        if (!prevN
+          || (prevN.ended && !w.ended)
+          || (!!prevN.ended === !!w.ended && !!prevN._indexOnly && !w._indexOnly)
+          || (!!prevN.ended === !!w.ended && !!prevN._indexOnly === !!w._indexOnly && (+new Date(w.created_at) || 0) >= (+new Date(prevN.created_at) || 0))) {
           byName.set(w.name, w);
         }
       }

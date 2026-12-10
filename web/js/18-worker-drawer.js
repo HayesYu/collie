@@ -437,7 +437,7 @@
   }
   function isClippedWorkerSummary(w) {
     if (!w) return false;
-    if (w.task_clipped || w.last_report_clipped || w.last_error_clipped) return true;
+    if (w.task_clipped || w.last_report_clipped || w.last_error_clipped || w.note_clipped || w._indexOnly) return true;
     const rep = String(w.last_report || "").trim();
     const err = String(w.last_error || "").trim();
     return (rep.length >= 200 && (rep.endsWith("…") || rep.endsWith("...")))
@@ -474,7 +474,7 @@
   }
   function mergeWorkerDetail(supW, detail) {
     if (!detail?.worker) return supW;
-    return { ...(supW || {}), ...detail.worker, task_clipped: false, last_report_clipped: false, last_error_clipped: false };
+    return { ...(supW || {}), ...detail.worker, task_clipped: false, last_report_clipped: false, last_error_clipped: false, note_clipped: false, _indexOnly: false };
   }
   function detailToTranscriptTarget(detail, mergedW, nameHint = "") {
     if (detail?.history?.session && detail.history.kind) {

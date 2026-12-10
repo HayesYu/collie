@@ -2,7 +2,7 @@
   display: none; position: fixed; inset: 0; z-index: var(--z-drawer-scrim);
   background: rgba(10, 10, 12, .32);
   opacity: 0; pointer-events: none;
-  transition: opacity 320ms cubic-bezier(0.20, 0.88, 0.28, 1);
+  transition: opacity 260ms cubic-bezier(.24, .82, .30, 1);
   overflow: hidden; overscroll-behavior: contain; touch-action: none;
 }
 :root[data-theme="dark"] .notes-scrim { background: rgba(0, 0, 0, .58); }
@@ -12,8 +12,10 @@
 .notepane {
   --np-bg: var(--bg);
   --np-border: var(--line);
-  --np-ease: cubic-bezier(0.20, 0.88, 0.28, 1);
-  --np-ease-close: cubic-bezier(0.26, 0.82, 0.32, 1);
+  --np-shadow: 0 1px 2px rgba(0, 0, 0, .03), 0 8px 24px rgba(0, 0, 0, .06);
+  --np-shadow-exp: 0 2px 6px rgba(0, 0, 0, .04), 0 12px 32px rgba(0, 0, 0, .085);
+  --np-ease: cubic-bezier(.24, .82, .30, 1);
+  --np-ease-close: cubic-bezier(.28, .76, .28, 1);
   position: absolute;
   top: calc(var(--collie-top-h, var(--head-h, 60px)) + 6px);
   left: auto;
@@ -26,7 +28,7 @@
   border-radius: 14px;
   border: 1px solid var(--np-border);
   background: var(--np-bg);
-  box-shadow: none;
+  box-shadow: var(--np-shadow);
   overflow: hidden;
   overscroll-behavior: contain;
   cursor: default;
@@ -35,6 +37,22 @@
   visibility: visible;
   transform: translate3d(0, 0, 0) scale(1);
 }
+:root[data-theme="dark"] .notepane {
+  --np-bg: color-mix(in srgb, var(--fg) 4.5%, var(--bg));
+  --np-shadow: inset 0 1px 0 rgba(255, 255, 255, .045), 0 2px 6px rgba(0, 0, 0, .28), 0 12px 28px rgba(0, 0, 0, .36);
+  --np-shadow-exp: inset 0 1px 0 rgba(255, 255, 255, .055), 0 4px 10px rgba(0, 0, 0, .34), 0 16px 36px rgba(0, 0, 0, .44);
+  --bg-2: color-mix(in srgb, var(--fg) 5.5%, var(--np-bg));
+  --bg-3: color-mix(in srgb, var(--fg) 9%, var(--np-bg));
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .notepane {
+    --np-bg: color-mix(in srgb, var(--fg) 4.5%, var(--bg));
+    --np-shadow: inset 0 1px 0 rgba(255, 255, 255, .045), 0 2px 6px rgba(0, 0, 0, .28), 0 12px 28px rgba(0, 0, 0, .36);
+    --np-shadow-exp: inset 0 1px 0 rgba(255, 255, 255, .055), 0 4px 10px rgba(0, 0, 0, .34), 0 16px 36px rgba(0, 0, 0, .44);
+    --bg-2: color-mix(in srgb, var(--fg) 5.5%, var(--np-bg));
+    --bg-3: color-mix(in srgb, var(--fg) 9%, var(--np-bg));
+  }
+}
 .notepane.is-hidden {
   opacity: 0;
   visibility: hidden;
@@ -42,10 +60,9 @@
   pointer-events: none;
 }
 .notepane.is-expanded {
-  --np-border: var(--line-2);
   width: var(--notes-w);
   max-height: min(calc(100% - var(--collie-top-h, var(--head-h, 60px)) - 16px), 760px);
-  border-color: var(--line-2);
+  box-shadow: var(--np-shadow-exp);
 }
 .np-morph-cap {
   display: none;
@@ -77,33 +94,33 @@
 .notepane.is-hidden .np-body { opacity: 0; }
 @media (prefers-reduced-motion: no-preference) {
   /* Pure GPU compositor transitions (transform / opacity / WAAPI clip-path only, 0 per-frame layout reflow) */
-  .np-sec-panel.is-mode-entering { animation: np-mode-enter 230ms var(--np-ease); }
-  .is-np-reveal { animation: np-reveal 250ms var(--np-ease) var(--stagger, 0ms) backwards; }
+  .np-sec-panel.is-mode-entering { animation: np-mode-enter 180ms var(--np-ease); }
+  .is-np-reveal { animation: np-reveal 200ms var(--np-ease) var(--stagger, 0ms) backwards; }
   .notepane {
     will-change: transform, opacity;
     transition:
-      opacity 220ms var(--np-ease-close),
-      transform 260ms var(--np-ease-close),
-      visibility 0ms linear 260ms;
+      opacity 180ms var(--np-ease-close),
+      transform 220ms var(--np-ease-close),
+      visibility 0ms linear 220ms;
   }
-  .notepane .np-body { transition: opacity 180ms var(--np-ease-close); }
+  .notepane .np-body { transition: opacity 150ms var(--np-ease-close); }
   .notepane:not(.is-hidden) {
     transition:
-      opacity 290ms var(--np-ease),
-      transform 320ms var(--np-ease),
+      opacity 240ms var(--np-ease),
+      transform 270ms var(--np-ease),
       visibility 0ms;
   }
   .notepane:not(.is-hidden) .np-body {
-    transition: opacity 280ms var(--np-ease) 40ms;
+    transition: opacity 210ms var(--np-ease);
   }
   .notepane.is-handoff-in:not(.is-hidden) {
     transition:
-      opacity 290ms var(--np-ease) 65ms,
-      transform 320ms var(--np-ease) 65ms,
+      opacity 240ms var(--np-ease) 55ms,
+      transform 270ms var(--np-ease) 55ms,
       visibility 0ms;
   }
   .notepane.is-handoff-in:not(.is-hidden) .np-body {
-    transition: opacity 280ms var(--np-ease) 95ms;
+    transition: opacity 210ms var(--np-ease) 55ms;
   }
 }
 @keyframes np-mode-enter {
@@ -116,7 +133,6 @@
 }
 @media (min-width: 1280px) and (hover: hover) and (pointer: fine) {
   .notepane { cursor: pointer; }
-  .notepane:not(.is-hidden):not(.is-expanded):hover { border-color: var(--line-2); }
   .notepane .np-task-exp,
   .notepane .np-pin-grp { cursor: default; }
 }
@@ -235,11 +251,11 @@
 }
 @media (prefers-reduced-motion: no-preference) {
   .np-fold > .np-fold-inner {
-    transition: opacity 200ms var(--np-ease-close);
+    transition: opacity 160ms var(--np-ease-close);
   }
   .notepane.is-expanded .np-sec-primary .np-fold > .np-fold-inner,
   .np-ref-sec.is-ref-open .np-fold > .np-fold-inner {
-    transition: opacity 250ms var(--np-ease) var(--stagger, 20ms);
+    transition: opacity 200ms var(--np-ease) var(--stagger, 15ms);
   }
   @starting-style {
     .np-more-pill:not([hidden]) {
@@ -269,7 +285,7 @@
   fill: none; stroke: currentColor; stroke-width: 1.8;
   stroke-linecap: round; stroke-linejoin: round;
   opacity: 0; transform: rotate(0deg);
-  transition: transform 280ms var(--np-ease), opacity 180ms ease;
+  transition: transform 240ms var(--np-ease), opacity 160ms ease;
 }
 .np-sec-toggle:hover .np-sec-chev,
 .np-sec-toggle:focus-visible .np-sec-chev,
@@ -389,11 +405,11 @@ html.is-idle .np-skel-bar { animation: none; }
 @media (prefers-reduced-motion: no-preference) {
   .np-task-exp > .np-task-exp-inner,
   .np-adhoc-body > .np-adhoc-body-inner {
-    transition: opacity 200ms var(--np-ease-close);
+    transition: opacity 160ms var(--np-ease-close);
   }
   .np-task-card.is-open > .np-task-exp > .np-task-exp-inner,
   .np-adhoc-row.is-open > .np-adhoc-body > .np-adhoc-body-inner {
-    transition: opacity 250ms var(--np-ease);
+    transition: opacity 200ms var(--np-ease);
   }
 }
 .np-task-detail {
@@ -746,7 +762,7 @@ html.is-idle .np-skel-bar { animation: none; }
 }
 @media (min-width: 1280px) and (hover: hover) and (pointer: fine) {
   #v-collie {
-    --np-ease: cubic-bezier(0.20, 0.88, 0.28, 1);
+    --np-ease: cubic-bezier(.24, .82, .30, 1);
     --notes-reserve: calc(var(--notes-w) + var(--notes-gap));
     /* Viewport-right anchor independent of --side-w so left-sidebar expand/collapse keeps #notes-pane rock-solid (dx=0, dy=0). */
     --np-ref-side: clamp(268px, calc(108px + 16vw), 300px);
@@ -868,7 +884,7 @@ html.is-idle .np-skel-bar { animation: none; }
   #v-collie.is-notes-shifting:not(.no-notes-anim) .thread,
   #v-collie.is-notes-shifting:not(.no-notes-anim) .working-row,
   #v-collie.is-notes-shifting:not(.no-notes-anim) .composer {
-    transition: transform 310ms var(--np-ease);
+    transition: transform 240ms var(--np-ease);
   }
 }
 /* Instant steady-state snap when returning to #/collie from another route (zero replay flicker) */
@@ -909,10 +925,13 @@ html.is-idle .np-skel-bar { animation: none; }
     transform-origin: right center;
     opacity: 1; visibility: visible;
     transform: translate3d(0, 0, 0);
-    transition: transform 330ms var(--np-ease), visibility 0ms;
+    transition: transform 270ms var(--np-ease), visibility 0ms;
   }
   :root[data-theme="dark"] .notepane,
   :root[data-theme="dark"] .notepane.is-expanded {
+    --np-bg: var(--bg);
+    --bg-2: #151518;
+    --bg-3: #1b1b1f;
     background: var(--bg);
     border-color: var(--line);
     box-shadow: var(--shadow-lg);
@@ -925,11 +944,11 @@ html.is-idle .np-skel-bar { animation: none; }
     opacity: 1; visibility: hidden;
     transform: translate3d(100%, 0, 0);
     pointer-events: none;
-    transition: transform 270ms var(--np-ease-close), visibility 0ms linear 270ms;
+    transition: transform 230ms var(--np-ease-close), visibility 0ms linear 230ms;
   }
   .notepane.is-hidden .np-body { opacity: 0; transform: none; }
-  .notepane .np-body { opacity: 1; transition: opacity 180ms var(--np-ease-close); }
-  .notepane:not(.is-hidden) .np-body { opacity: 1; transition: opacity 260ms var(--np-ease) 55ms; }
+  .notepane .np-body { opacity: 1; transition: opacity 150ms var(--np-ease-close); }
+  .notepane:not(.is-hidden) .np-body { opacity: 1; transition: opacity 200ms var(--np-ease); }
   .notepane.is-dragging .np-body { opacity: 1; transition: none !important; }
   .notepane .np-head {
     height: var(--head-h);
@@ -1039,6 +1058,9 @@ html.is-idle .np-skel-bar { animation: none; }
 @media (max-width: 1279px) and (prefers-color-scheme: dark), (hover: none) and (prefers-color-scheme: dark), (pointer: coarse) and (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .notepane,
   :root:not([data-theme="light"]) .notepane.is-expanded {
+    --np-bg: var(--bg);
+    --bg-2: #151518;
+    --bg-3: #1b1b1f;
     background: var(--bg);
     border-color: var(--line);
     box-shadow: var(--shadow-lg);
@@ -1054,7 +1076,7 @@ html.is-idle .np-skel-bar { animation: none; }
   :root { --head-h: 54px; --strip-h: 36px; }
   .notes-scrim {
     background: rgba(10, 10, 12, .38);
-    transition: opacity 340ms cubic-bezier(0.20, 0.88, 0.28, 1);
+    transition: opacity 260ms var(--np-ease);
   }
   :root[data-theme="dark"] .notes-scrim { background: rgba(0, 0, 0, .62); }
   .notepane,
@@ -1073,10 +1095,13 @@ html.is-idle .np-skel-bar { animation: none; }
     opacity: 1; visibility: visible;
     transform: translate3d(0, 0, 0);
     will-change: auto;
-    transition: transform 340ms var(--np-ease), visibility 0ms;
+    transition: transform 270ms var(--np-ease), visibility 0ms;
   }
   :root[data-theme="dark"] .notepane,
   :root[data-theme="dark"] .notepane.is-expanded {
+    --np-bg: var(--bg);
+    --bg-2: #151518;
+    --bg-3: #1b1b1f;
     background: var(--bg);
     border-color: var(--line-2);
     box-shadow: 0 -2px 14px rgba(0, 0, 0, .36);
@@ -1085,11 +1110,11 @@ html.is-idle .np-skel-bar { animation: none; }
     opacity: 1; visibility: hidden;
     transform: translate3d(0, 100%, 0);
     pointer-events: none;
-    transition: transform 280ms var(--np-ease-close), visibility 0ms linear 280ms;
+    transition: transform 240ms var(--np-ease-close), visibility 0ms linear 240ms;
   }
   .notepane.is-hidden .np-body { opacity: 0; }
-  .notepane .np-body { opacity: 1; transition: opacity 180ms var(--np-ease-close); }
-  .notepane:not(.is-hidden) .np-body { opacity: 1; transition: opacity 270ms var(--np-ease) 60ms; }
+  .notepane .np-body { opacity: 1; transition: opacity 150ms var(--np-ease-close); }
+  .notepane:not(.is-hidden) .np-body { opacity: 1; transition: opacity 200ms var(--np-ease); }
   .notepane.is-dragging .np-body { opacity: 1; transition: none !important; }
   .notepane.is-dragging,
   .notepane.is-dragging:not(.is-hidden),

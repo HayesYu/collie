@@ -13,8 +13,9 @@
   }
   function currentMdWorkerState() {
     const m = new Map();
-    for (const w of sup.workers || []) {
-      if (w?.name && w.name !== ROUTER) {
+    const ws = typeof allKnownWorkers === "function" ? allKnownWorkers() : (sup.workers || []);
+    for (const w of ws) {
+      if (w?.name && w.name !== ROUTER && (!m.has(w.name) || (!w.ended && !w._indexOnly))) {
         const pId = paneOf(w.name) || (!w.ended ? w.pane_id || "" : "");
         m.set(w.name, `${pId}|${workerDisplayName(w)}|${workerLinkStatus(w, null)}`);
       }

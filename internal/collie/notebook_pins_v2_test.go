@@ -73,7 +73,7 @@ for (const [label, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoC
   assert.ok(!css.includes(".np-pin-filter {") && !css.includes(".np-pin-manage-btn") && !css.includes(".np-pin-meta {") && !css.includes(".np-summary-strip {") && !css.includes(".notepane.is-expanded .np-ref {") && !css.includes(".notepane.is-expanded .np-pin-txt {"), label + ": removed filter/manage/meta/2-line-clamp/summary-strip/hide-ref CSS");
   assert.ok(!css.includes(".np-th-inactive-body { transition: grid-template-rows"), label + ": history threads fold avoids grid-template-rows reflow transition");
   const npRule = (css.match(/^\.notepane\s*\{[^}]*\}/m) || [""])[0];
-  assert.ok(npRule.includes("border: 1px solid var(--np-border);") && npRule.includes("box-shadow: none;"), label + ": desktop floating card uses 1px hairline border with zero shadow");
+  assert.ok(npRule.includes("border: 1px solid var(--np-border);") && npRule.includes("box-shadow: var(--np-shadow);"), label + ": desktop floating card uses 1px hairline border with subtle floating shadow");
   assert.ok(css.includes(".np-ring { width: 12px; height: 12px;") && css.includes(".np-pin-time {") && !css.includes(".notepane.is-expanded .np-ref .np-more-pill {"), label + ": 12px progress ring, single-line pin time, and unified expanded +N pill hiding CSS defined");
 }
 

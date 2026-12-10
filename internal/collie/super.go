@@ -302,6 +302,8 @@ type deliveryQueue struct {
 	routerDebounceDueAt          time.Time               // scheduled fire time of routerDebounceTimer
 	lastChatDelete               []string
 	lastChatDeleteUntil          time.Time
+	chatDeleteHold               map[string]time.Time  // entry ID → hold deadline during client 5s undo window
+	chatDeleteHoldTimer          *time.Timer           // wakes router loop when earliest delete hold expires
 	entryCache                   map[string]*Entry     // older later/pending entries resolved from SQLite
 	sayDedup                     map[string]sayReceipt // client_msg_id → recent /api/super/say receipt
 	approvalTokens               map[string]*approvalToken

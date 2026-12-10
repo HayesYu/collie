@@ -1602,7 +1602,7 @@
   // lands in another panel would then be silently written back by the next autosave of an
   // untouched field, so every successful settings write pushes the notification keys into
   // all live bases.
-  const NOTIFY_BASE_KEYS = ["notify_level", "notify_lark", "notify_webhook", "always_notify", "auto_update"];
+  const NOTIFY_BASE_KEYS = ["notify_level", "notify_lark", "notify_webhook", "always_notify", "auto_update", "delegate_decision_enabled", "delegate_decision_label"];
   const notifyBaseSync = new Set();
   function absorbNotifySettings(target, settings) {
     if (!target || !settings || typeof settings !== "object") return;

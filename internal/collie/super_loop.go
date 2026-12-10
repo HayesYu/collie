@@ -1120,8 +1120,12 @@ func (sp *Super) reconcileWorkerSteadyStateLocked(w *Worker, a liveAgent, now ti
 
 func (sp *Super) routeQueuedTriggersLocked(plan *tickPlan) {
 	// Route queued triggers to sessions: subscribed workers first (fast path), router otherwise.
+	now := sp.now()
 	for _, t := range sp.st.Triggers {
 		if t.Status != "queued" {
+			continue
+		}
+		if sp.isChatDeleteHeldLocked(t, now) {
 			continue
 		}
 		if len(t.Targets) == 0 {

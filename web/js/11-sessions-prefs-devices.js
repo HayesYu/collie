@@ -1631,6 +1631,8 @@
     notify: () => store.get("notify", true),
     fold: () => store.get("fold", true),
     devMode: () => !!store.get("devMode", false),
+    delegateDecisionEnabled: () => delegateDecisionEnabled(),
+    delegateDecisionLabel: () => delegateDecisionCustomLabel(),
   };
   const darkMQ = matchMedia("(prefers-color-scheme: dark)");
   function syncThemeColor(t, dark, coatId = prefs.coat()) {
@@ -1689,6 +1691,12 @@
     if (!ev.key || ev.key === "collie.devMode") {
       syncDevModeUI();
       if (view === "prefs") renderPrefs();
+    }
+    if (!ev.key || ev.key === "collie.delegateDecisionEnabled" || ev.key === "collie.delegateDecisionLabel") {
+      applyDelegateDecisionPref({
+        enabled: store.get("delegateDecisionEnabled", true) !== false,
+        label: store.get("delegateDecisionLabel", ""),
+      }, { persist: false, rerender: true });
     }
   });
   applyLook();
@@ -1780,6 +1788,12 @@
     }
     fetchSettingsCached().then((r) => {
       if (seq !== prefsSettingsSeq || view !== "prefs" || !r?.settings) return;
+      if (Object.prototype.hasOwnProperty.call(r.settings, "delegate_decision_enabled") || Object.prototype.hasOwnProperty.call(r.settings, "delegate_decision_label")) {
+        applyDelegateDecisionPref({
+          ...(Object.prototype.hasOwnProperty.call(r.settings, "delegate_decision_enabled") ? { enabled: r.settings.delegate_decision_enabled !== false } : {}),
+          ...(Object.prototype.hasOwnProperty.call(r.settings, "delegate_decision_label") ? { label: r.settings.delegate_decision_label || "" } : {}),
+        }, { persist: true, rerender: false });
+      }
       const wm = r.settings.worker_machine || "";
       if (wm && !pluginCatalogByMachine.has(wm)) {
         loadAgentPlugins(wm, false).then(() => {
@@ -1808,6 +1822,7 @@
     const machSig = machines.map((m) => `${m.id}:${m.alias || m.name}:${m.online ? 1 : 0}`).join(",");
     const sig = [
       curLang(), prefsTab, langPref, prefs.theme(), prefs.coat(), prefs.font(), prefs.text(), mode, prefs.sendKey(), prefs.fold(), devOn ? 1 : 0,
+      `del:${delegateDecisionPrefSig()}`,
       env.active ? 1 : 0, env.supported ? 1 : 0, env.warn ? 1 : 0, env.text, mac ? 1 : 0,
       `id:${identityProfile.rev}:${identityProfile.loaded ? 1 : 0}`,
       `set:${setSig}`, `m:${machSig}`,
@@ -1902,6 +1917,11 @@
     const devSummary = machines.length > 1
       ? tx("side.machinesOnline", "{online}/{total} 台电脑在线", { online: onlineCnt, total: machines.length })
       : (onlineCnt > 0 ? tx("side.localOnline", "本机在线") : tx("side.herdrUnavailable", "herdr 不可用"));
+    const delEnabled = delegateDecisionEnabled();
+    const delCustom = delegateDecisionCustomLabel();
+    const delDefault = delegateDecisionDefaultLabel();
+    const delPlaceholder = tx("prefs.delegateLabelPlaceholder", "{def}（如：从第一性原理出发）", { def: delDefault });
+    const delLabelRowHtml = delEnabled ? `<div class="pref pref-delegate-label"><div class="pl"><label for="prefs-delegate-label"><b>${esc(tx("prefs.delegateLabel", "委托键文案"))}</b></label><small>${esc(tx("prefs.delegateLabelSub", "留空自动回退默认「{def}」，跨设备同步，最多 {max} 字", { def: delDefault, max: DELEGATE_DECISION_MAX_RUNES }))}</small></div><div class="prefs-delegate-ctl"><div class="prefs-delegate-row"><input type="text" id="prefs-delegate-label" class="prefs-delegate-input" maxlength="48" autocomplete="off" placeholder="${esc(delPlaceholder)}" value="${esc(delCustom)}"><span class="prefs-delegate-cnt" id="prefs-delegate-cnt">${runeCount(delCustom)}/${DELEGATE_DECISION_MAX_RUNES}</span><button type="button" class="btn small primary prefs-delegate-save" data-delegate-act="save-label">${esc(tx("prefs.delegateLabelSave", "保存"))}</button></div><div class="prefs-delegate-err" id="prefs-delegate-err" role="alert"></div></div></div>` : "";
     const appearancePanelHtml = `<div class="prefs">
       ${identityCardHtml}
       <div class="card"><div class="card-h">${esc(tx("prefs.appearance", "外观"))}</div>
@@ -1914,6 +1934,8 @@
       <div class="card"><div class="card-h">${esc(tx("prefs.chat", "对话"))}</div>
         ${row(esc(tx("prefs.sendKey", "发送消息")), esc(tx("prefs.sendKeySub", "另一种按法用来换行；Shift+Enter 总是换行")), seg("sendKey", prefs.sendKey(), [["enter", "Enter"], ["mod", mac ? "⌘ Enter" : "Ctrl Enter"]]))}
         ${row(esc(tx("prefs.fold", "折叠连续的工具步骤")), esc(tx("prefs.foldSub", "超过 3 步时收成一行，只露出最后一步")), sw("fold", prefs.fold()))}
+        ${row(esc(tx("prefs.delegateDecision", "决策条委托键")), esc(tx("prefs.delegateDecisionSub", "在多选项决策条末尾显示 1 个快捷委托键，一键把决定权交回 Collie")), `<button type="button" class="switch" role="switch" aria-checked="${delEnabled}" data-delegate-pref="enabled" aria-label="${esc(tx("prefs.delegateDecision", "决策条委托键"))}"></button>`)}
+        ${delLabelRowHtml}
       </div>
       <div class="card"><div class="card-h">${esc(tx("dev.title", "设备"))}</div>
         ${row(esc(tx("side.devicesConn", "设备与连接")), esc(devSummary), `<a class="btn small" href="#/devices">${esc(tx("prefs.manageDevices", "管理设备与配对"))}</a>`)}
@@ -2026,6 +2048,112 @@
       if (key === "sendKey") syncThreadComposerHint();
     }
     renderPrefs();
+  });
+
+  let delegateLabelSaving = false;
+  let delegateLabelLastReq = null;
+  async function saveDelegateDecisionEnabled(nextEnabled) {
+    const on = !!nextEnabled;
+    applyDelegateDecisionPref({ enabled: on }, { persist: true, rerender: true });
+    renderPrefs();
+    try {
+      const res = await api("/api/super/settings", { body: { delegate_decision_enabled: on } });
+      if (res?.settings) {
+        cacheSettingsData(res, true);
+        noteSettingsSaved(res.settings);
+        applyDelegateDecisionPref({
+          enabled: res.settings.delegate_decision_enabled !== false,
+          ...(Object.prototype.hasOwnProperty.call(res.settings, "delegate_decision_label") ? { label: res.settings.delegate_decision_label || "" } : {}),
+        }, { persist: true, rerender: true });
+      }
+      toast(tx("common.saved", "已保存"));
+    } catch (err) {
+      toast(err?.status ? (err.message || tx("common.saveFailed", "保存失败")) : tx("prefs.delegateSavedLocal", "已在当前设备生效（网络恢复后可再次保存同步全端）"), "attn");
+    }
+  }
+  async function saveDelegateDecisionLabel(rawVal, opts = {}) {
+    const v = validateDelegateDecisionLabel(rawVal);
+    const errEl = $("#prefs-delegate-err");
+    if (!v.ok) {
+      if (errEl) errEl.textContent = tx("prefs.delegateLabelTooLong", "文案最多 {max} 个字符", { max: DELEGATE_DECISION_MAX_RUNES });
+      return false;
+    }
+    if (errEl) errEl.textContent = "";
+    const cur = delegateDecisionCustomLabel();
+    if (!opts.explicit && v.value === cur) return true;
+    if (delegateLabelSaving && delegateLabelLastReq === v.value) return true;
+    delegateLabelSaving = true;
+    delegateLabelLastReq = v.value;
+    const input = $("#prefs-delegate-label");
+    if (input && input.value !== v.value) input.value = v.value;
+    const cnt = $("#prefs-delegate-cnt");
+    if (cnt) {
+      cnt.textContent = `${v.runes}/${DELEGATE_DECISION_MAX_RUNES}`;
+      cnt.classList.remove("is-over");
+    }
+    applyDelegateDecisionPref({ enabled: delegateDecisionEnabled(), label: v.value }, { persist: true, rerender: true });
+    try {
+      const res = await api("/api/super/settings", { body: { delegate_decision_label: v.value } });
+      if (res?.settings) {
+        cacheSettingsData(res, true);
+        noteSettingsSaved(res.settings);
+        applyDelegateDecisionPref({
+          enabled: res.settings.delegate_decision_enabled !== false,
+          label: res.settings.delegate_decision_label || "",
+        }, { persist: true, rerender: true });
+      }
+      toast(v.value ? tx("common.saved", "已保存") : tx("prefs.delegateLabelResetToast", "已恢复默认委托文案"));
+      return true;
+    } catch (err) {
+      if (err?.status === 400) {
+        if (errEl) errEl.textContent = tx("prefs.delegateLabelTooLong", "文案最多 {max} 个字符", { max: DELEGATE_DECISION_MAX_RUNES });
+        return false;
+      }
+      toast(tx("prefs.delegateSavedLocal", "已在当前设备生效（网络恢复后可再次保存同步全端）"), "attn");
+      return false;
+    } finally {
+      delegateLabelSaving = false;
+      delegateLabelLastReq = null;
+    }
+  }
+  $("#prefs-body").addEventListener("click", (e) => {
+    const swDel = e.target.closest?.('button.switch[data-delegate-pref="enabled"]');
+    if (swDel && !swDel.disabled) {
+      const next = swDel.getAttribute("aria-checked") !== "true";
+      void saveDelegateDecisionEnabled(next);
+      return;
+    }
+    const saveDel = e.target.closest?.('button[data-delegate-act="save-label"]');
+    if (saveDel && !saveDel.disabled) {
+      const inp = $("#prefs-delegate-label");
+      void saveDelegateDecisionLabel(inp?.value || "", { explicit: true });
+    }
+  });
+  $("#prefs-body").addEventListener("input", (e) => {
+    const input = e.target;
+    if (!input || input.id !== "prefs-delegate-label") return;
+    const v = validateDelegateDecisionLabel(input.value);
+    const cnt = $("#prefs-delegate-cnt");
+    if (cnt) {
+      cnt.textContent = `${v.runes}/${DELEGATE_DECISION_MAX_RUNES}`;
+      cnt.classList.toggle("is-over", !v.ok);
+    }
+    const errEl = $("#prefs-delegate-err");
+    if (errEl && v.ok) errEl.textContent = "";
+  });
+  $("#prefs-body").addEventListener("keydown", (e) => {
+    if (e.target?.id !== "prefs-delegate-label") return;
+    if (e.key === "Enter" && !e.isComposing) {
+      e.preventDefault();
+      void saveDelegateDecisionLabel(e.target.value, { explicit: true });
+    }
+  });
+  $("#prefs-body").addEventListener("change", (e) => {
+    if (e.target?.id !== "prefs-delegate-label") return;
+    const v = validateDelegateDecisionLabel(e.target.value);
+    if (v.ok && v.value !== delegateDecisionCustomLabel()) {
+      void saveDelegateDecisionLabel(e.target.value, { explicit: false });
+    }
   });
 
   // ── #t17083 identity card: nickname save / avatar crop-upload / reset ──

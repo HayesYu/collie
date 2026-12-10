@@ -152,6 +152,7 @@
   const sup = () => ({
     router: { alive: true, status: routerStatus, pane_id: "w1:p1", kind: routerRun.kind, context: 23, rotate_at: 70, model: routerRun.model, effort: routerRun.effort, pending: routerPending(), handover: routerHandover },
     entries, pending: computePending(), pinned: computePinned(), pinned_topics: [...pinnedTopics], ...(lastReadEntryId ? { last_read_entry_id: lastReadEntryId } : {}), workers, queued: 0, queued_router: 0, paused: !!settings.settings.paused, earlier: true,
+    delegate_decision: { enabled: settings.settings.delegate_decision_enabled !== false, ...(settings.settings.delegate_decision_label ? { label: settings.settings.delegate_decision_label } : {}) },
     follow: { next: new Date(new Date().setHours(33, 0, 0, 0)).toISOString(), next_text: "复查首页暗色模式的回归测试" }, // a check-again tomorrow 09:00
     timers_count: timers.filter((t) => t.enabled).length,
     integrations_summary: {
@@ -1414,10 +1415,14 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       if (method === "POST") {
         if (body.settings) settings.settings = { ...settings.settings, ...body.settings };
         if (typeof body.auto_update === "boolean") settings.settings.auto_update = body.auto_update;
+        if (typeof body.delegate_decision_enabled === "boolean") settings.settings.delegate_decision_enabled = body.delegate_decision_enabled;
+        if (typeof body.delegate_decision_label === "string") settings.settings.delegate_decision_label = body.delegate_decision_label.trim().slice(0, 24);
         if (body.policies) settings.policies = body.policies;
         pushAll();
       }
       if (typeof settings.settings.auto_update !== "boolean") settings.settings.auto_update = true;
+      if (typeof settings.settings.delegate_decision_enabled !== "boolean") settings.settings.delegate_decision_enabled = true;
+      if (typeof settings.settings.delegate_decision_label !== "string") settings.settings.delegate_decision_label = "";
       return json(settings);
     }
     if (p === "/api/super/router/recover" && method === "POST") {

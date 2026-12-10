@@ -152,6 +152,8 @@ func (sp *Super) settingsSnapshotLocked() Settings {
 	st.EngineOverrides = cloneEngineOverrides(st.EngineOverrides)
 	st.MorningBrief, st.WeeklyReview, st.StaleFollow, st.ProactiveCheckin = st.effectiveRoutines()
 	st.AutoUpdate = newBool(st.autoUpdateEnabled())
+	st.DelegateDecisionEnabled = newBool(st.delegateDecisionEnabled())
+	st.DelegateDecisionLabel = newString(st.delegateDecisionLabel())
 	return st
 }
 
@@ -268,6 +270,14 @@ type superView struct {
 	// TasksSig is a lightweight signature (count + mtime hash) of memory/tasks/*.md
 	// so live clients refresh the notebook automatically on background task edits.
 	TasksSig string `json:"tasks_sig,omitempty"`
+	// DelegateDecision carries cross-device preference for the single
+	// decision-bar delegate button (enabled flag + optional custom copy).
+	DelegateDecision *DelegateDecisionPrefView `json:"delegate_decision,omitempty"`
+}
+
+type DelegateDecisionPrefView struct {
+	Enabled bool   `json:"enabled"`
+	Label   string `json:"label,omitempty"`
 }
 
 type followView struct {
@@ -654,6 +664,10 @@ func (s *Server) superStateWithLiveOpts(live map[string]liveAgent, opts superSta
 	v.MsgStates, processingEntries = sp.computeMsgStatesLocked(v.Router, retrying, now)
 	v.PendingUpdate = sp.pendingUpdateViewLocked()
 	v.UpdateError = sp.lastUpdateErrorViewLocked(now)
+	v.DelegateDecision = &DelegateDecisionPrefView{
+		Enabled: sp.st.Settings.delegateDecisionEnabled(),
+		Label:   sp.st.Settings.delegateDecisionLabel(),
+	}
 	if start > 0 {
 		v.Topics = sp.superTopicsWithIndexLocked(now, start, v.Pending, processingEntries, entryIdx)
 	}

@@ -1056,6 +1056,25 @@ a.foot-status:focus-visible { outline: none; box-shadow: 0 0 0 2.5px color-mix(i
 .pref-test-btn { height: 28px; padding: 0 10px; font-size: 12px; color: var(--fg-2); border: 1px solid var(--line-2); }
 .pref-test-btn:hover { color: var(--fg); border-color: var(--fg-3); background: var(--bg-2); }
 .pref-hint-warn { color: var(--attn) !important; }
+.pref.pref-delegate-label { flex-direction: column; align-items: stretch; gap: 10px; }
+.prefs-delegate-ctl { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.prefs-delegate-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.prefs-delegate-input {
+  flex: 1 1 auto; min-width: 0; height: 36px; padding: 0 11px;
+  border: 1px solid var(--line-2); border-radius: 9px;
+  background: var(--bg-2); color: var(--fg); font: 400 13.5px/1 var(--sans);
+  transition: border-color .15s ease;
+}
+.prefs-delegate-input:focus { outline: none; border-color: var(--accent); }
+.prefs-delegate-cnt { flex: none; font-size: 11.5px; color: var(--fg-3); font-variant-numeric: tabular-nums; }
+.prefs-delegate-cnt.is-over { color: var(--danger); font-weight: 600; }
+.prefs-delegate-save { flex: none; }
+.prefs-delegate-err { font-size: 12px; line-height: 1.45; color: var(--danger); }
+.prefs-delegate-err:empty { display: none; }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .prefs-delegate-input { font-size: 16px; min-height: 40px; }
+  .prefs-delegate-save { min-height: 36px; }
+}
 @media (pointer: coarse) {
   .pref-test-btn { height: 34px; padding: 0 12px; font-size: 13px; }
 }

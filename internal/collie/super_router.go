@@ -2277,8 +2277,9 @@ func (s *Server) resolveRouterQuotaKind(agentKind string, overrides map[string]E
 const routerActivityRetrying = "retrying"
 
 func (sp *Super) hasQueuedRouterChatLocked() bool {
+	now := sp.now()
 	for _, t := range sp.st.Triggers {
-		if t.Status == "queued" && t.Source == "chat" && (len(t.Targets) == 0 || slices.Contains(t.Targets, routerName)) {
+		if t.Status == "queued" && t.Source == "chat" && !sp.isChatDeleteHeldLocked(t, now) && (len(t.Targets) == 0 || slices.Contains(t.Targets, routerName)) {
 			return true
 		}
 	}

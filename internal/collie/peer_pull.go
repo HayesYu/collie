@@ -1279,6 +1279,7 @@ func (pm *PeerManager) consumePollEvents(peerID string, events []PeerOutboxEvent
 			_, code := pm.handleInboundWithOpts(cur, msg, inboundOpts{fromPull: true})
 			switch {
 			case code == http.StatusOK || code == http.StatusAccepted:
+				// The inbox handler confirms a durable duplicate or a committed receipt.
 				acked = append(acked, ev.ID)
 			case code == http.StatusTooManyRequests:
 				hit429 = true

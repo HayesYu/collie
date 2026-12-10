@@ -1828,19 +1828,12 @@ func (sp *Super) IngestIntegration(source, thread, from, text, key, target, ref,
 // waking Router (status="done") and posts a concise summary to the user stream
 // and configured notification channels.
 func (sp *Super) IngestNotify(source, thread, from, text, key, ref, summary, tone string) *Trigger {
-	return sp.ingestNotify(source, thread, from, text, key, ref, summary, tone, true)
-}
-
-// IngestSilentNotify records a lightweight event in the inbox and user stream
-// without waking Router and without pushing to Feishu/webhook outboxes (e.g.
-// peer ack receipts).
-func (sp *Super) IngestSilentNotify(source, thread, from, text, key, ref, summary, tone string) *Trigger {
-	return sp.ingestNotify(source, thread, from, text, key, ref, summary, tone, false)
-}
-
-func (sp *Super) ingestNotify(source, thread, from, text, key, ref, summary, tone string, pushOutbox bool) *Trigger {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
+	return sp.ingestNotifyLocked(source, thread, from, text, key, ref, summary, tone)
+}
+
+func (sp *Super) ingestNotifyLocked(source, thread, from, text, key, ref, summary, tone string) *Trigger {
 	if key != "" {
 		for i := len(sp.st.Triggers) - 1; i >= 0 && i > len(sp.st.Triggers)-400; i-- {
 			if sp.st.Triggers[i].Key == key {
@@ -1869,7 +1862,7 @@ func (sp *Super) ingestNotify(source, thread, from, text, key, ref, summary, ton
 	}
 	e := sp.addEntryLocked("event", mainThread, sum, ref, tone)
 	t.Entry = e.ID
-	if pushOutbox && tone == "info" {
+	if tone == "info" {
 		// addEntryLocked only auto-queues error/blocked events; notify-only
 		// summaries should still reach Feishu/webhook outbox when away.
 		sp.queueNotifyLocked("event", sum, tone, nil, false)
@@ -1878,51 +1871,6 @@ func (sp *Super) ingestNotify(source, thread, from, text, key, ref, summary, ton
 			sp.notifyBuf[n-1].topic = sp.effectiveEntryTopicDisplayLocked(e)
 			sp.notifyBuf[n-1].workerLabel = sp.effectiveEntryWorkerLabelLocked(e)
 		}
-	}
-	sp.changedLocked()
-	return t
-}
-
-// IngestPeerNote records a sanitized, visible notify-mode pal message directly
-// in the main conversation without waking Router (0 tokens), queuing only a
-// quiet plain-text summary for away Feishu/webhook batches (no <at> mention).
-func (sp *Super) IngestPeerNote(source, thread, from, triggerText, key, ref, noteMarkdown, notifySummary string) *Trigger {
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	if key != "" {
-		for i := len(sp.st.Triggers) - 1; i >= 0 && i > len(sp.st.Triggers)-400; i-- {
-			if sp.st.Triggers[i].Key == key {
-				return nil
-			}
-		}
-	}
-	if thread == "" {
-		thread = mainThread
-	}
-	now := time.Now()
-	t := &Trigger{
-		ID: sp.st.nextID("t"), Source: source, Thread: thread, From: from, Text: triggerText,
-		At: now, Action: "notify", Status: "done", Key: key, Ref: ref,
-	}
-	sp.st.Triggers = append(sp.st.Triggers, t)
-	th := sp.threadLocked(thread)
-	th.LastAt = now
-	th.Triggers = append(th.Triggers, t.ID)
-
-	e := &Entry{
-		ID: sp.st.nextID("e"), Role: "collie", Thread: mainThread,
-		Text: noteMarkdown, At: now, Ref: ref, Tone: "peer-note",
-	}
-	sp.st.Entries = append(sp.st.Entries, e)
-	t.Entry = e.ID
-
-	sum := strings.TrimSpace(notifySummary)
-	if sum == "" {
-		sum = clip(oneLine(stripPeerNoteMarkup(noteMarkdown)), 220)
-	}
-	sp.queueNotifyLocked("event", sum, "info", nil, false)
-	if n := len(sp.notifyBuf); n > 0 {
-		sp.notifyBuf[n-1].entryID = e.ID
 	}
 	sp.changedLocked()
 	return t
@@ -1974,7 +1922,6 @@ func (sp *Super) isPeerFYIEntry(entryID string) bool {
 }
 
 func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref string) *Trigger {
-	text = strings.ToValidUTF8(text, "\ufffd")
 	if key != "" {
 		for i := len(sp.st.Triggers) - 1; i >= 0 && i > len(sp.st.Triggers)-400; i-- {
 			if sp.st.Triggers[i].Key == key {
@@ -1985,6 +1932,24 @@ func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref strin
 	if thread == "" {
 		thread = mainThread
 	}
+	t := sp.newTriggerLocked(source, thread, from, text, key, target, ref)
+	t.ID = sp.st.nextID("t")
+	sp.st.Triggers = append(sp.st.Triggers, t)
+	th := sp.threadLocked(thread)
+	th.LastAt = t.At
+	th.Triggers = append(th.Triggers, t.ID)
+	sp.wakeForTriggerLocked(t)
+	sp.changedLocked()
+	return t
+}
+
+func (sp *Super) wakeForTriggerLocked(t *Trigger) {
+	if t.Status == "queued" && (len(t.Targets) == 0 || slices.Contains(t.Targets, routerName)) && t.Source != "chat" {
+		sp.scheduleRouterDebounceWakeLocked(routerDebounceBackground, t.At)
+	}
+}
+
+func (sp *Super) newTriggerLocked(source, thread, from, text, key, target, ref string) *Trigger {
 	pol := sp.st.policyFor(source)
 	action := pol.Action
 	if len(pol.Allow) > 0 && !contains(pol.Allow, from) {
@@ -1999,7 +1964,7 @@ func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref strin
 		entry = ref
 	}
 	t := &Trigger{
-		ID: sp.st.nextID("t"), Source: source, Thread: thread, From: from, Topic: topic, Text: text,
+		Source: source, Thread: thread, From: from, Topic: topic, Text: strings.ToValidUTF8(text, "\ufffd"),
 		At: sp.now(), Action: action, Status: "queued", Key: key, Ref: ref, Entry: entry,
 	}
 	if action == "ignore" {
@@ -2007,14 +1972,6 @@ func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref strin
 	} else if target != "" {
 		t.Targets = []string{target}
 	}
-	sp.st.Triggers = append(sp.st.Triggers, t)
-	th := sp.threadLocked(thread)
-	th.LastAt = t.At
-	th.Triggers = append(th.Triggers, t.ID)
-	if t.Status == "queued" && (len(t.Targets) == 0 || slices.Contains(t.Targets, routerName)) && t.Source != "chat" {
-		sp.scheduleRouterDebounceWakeLocked(routerDebounceBackground, t.At)
-	}
-	sp.changedLocked()
 	return t
 }
 

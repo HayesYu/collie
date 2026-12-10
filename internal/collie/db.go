@@ -771,6 +771,15 @@ func boolToInt(b bool) int {
 	return 0
 }
 
+const (
+	upsertKVSQL      = `INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`
+	insertTriggerSQL = `INSERT INTO triggers(id,n,at,status,source,thread,data) VALUES(?,?,?,?,?,?,?)`
+	upsertTriggerSQL = insertTriggerSQL + ` ON CONFLICT(id) DO UPDATE SET status=excluded.status, data=excluded.data`
+	upsertThreadSQL  = `INSERT INTO threads(id,last_at,data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET last_at=excluded.last_at, data=excluded.data`
+	insertEntrySQL   = `INSERT INTO entries(id,n,at,thread,data,claps,downvoted,source_label,source_url,source_handoff) VALUES(?,?,?,?,?,?,?,?,?,?)`
+	upsertEntrySQL   = insertEntrySQL + ` ON CONFLICT(id) DO UPDATE SET data=excluded.data, claps=excluded.claps, downvoted=excluded.downvoted, source_label=excluded.source_label, source_url=excluded.source_url, source_handoff=excluded.source_handoff`
+)
+
 func upsertEntryClaps(db *sql.DB, e *Entry) error {
 	return upsertEntryClapsPinned(db, e, nil)
 }
@@ -800,8 +809,7 @@ func upsertEntryClapsPinned(db *sql.DB, e *Entry, pinned map[string]bool) error 
 	}
 	defer tx.Rollback()
 	if _, err = tx.Exec(
-		`INSERT INTO entries(id,n,at,thread,data,claps,downvoted,source_label,source_url,source_handoff) VALUES(?,?,?,?,?,?,?,?,?,?)
-		 ON CONFLICT(id) DO UPDATE SET data=excluded.data, claps=excluded.claps, downvoted=excluded.downvoted, source_label=excluded.source_label, source_url=excluded.source_url, source_handoff=excluded.source_handoff`,
+		upsertEntrySQL,
 		cp.ID, idNum(cp.ID), cp.At.Unix(), cp.Thread, string(b), cp.Claps, boolToInt(cp.Downvoted), cp.SourceLabel, cp.SourceURL, boolToInt(cp.SourceHandoff),
 	); err != nil {
 		return err
@@ -1392,7 +1400,7 @@ func saveStateWithChatDelete(db *sql.DB, st *State, deletedTimers []string, cach
 			return
 		}
 		if kvStmt == nil {
-			kvStmt, err = tx.Prepare(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`)
+			kvStmt, err = tx.Prepare(upsertKVSQL)
 			if err != nil {
 				return
 			}
@@ -1465,8 +1473,7 @@ func saveStateWithChatDelete(db *sql.DB, st *State, deletedTimers []string, cach
 			continue
 		}
 		if trigStmt == nil {
-			trigStmt, err = tx.Prepare(`INSERT INTO triggers(id,n,at,status,source,thread,data) VALUES(?,?,?,?,?,?,?)
-		     ON CONFLICT(id) DO UPDATE SET status=excluded.status, data=excluded.data`)
+			trigStmt, err = tx.Prepare(upsertTriggerSQL)
 			if err != nil {
 				break
 			}
@@ -1485,7 +1492,7 @@ func saveStateWithChatDelete(db *sql.DB, st *State, deletedTimers []string, cach
 			continue
 		}
 		if threadStmt == nil {
-			threadStmt, err = tx.Prepare(`INSERT INTO threads(id,last_at,data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET last_at=excluded.last_at, data=excluded.data`)
+			threadStmt, err = tx.Prepare(upsertThreadSQL)
 			if err != nil {
 				break
 			}
@@ -1549,7 +1556,7 @@ func saveStateWithChatDelete(db *sql.DB, st *State, deletedTimers []string, cach
 			continue
 		}
 		if entryStmt == nil {
-			entryStmt, err = tx.Prepare(`INSERT INTO entries(id,n,at,thread,data,claps,downvoted,source_label,source_url,source_handoff) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data, claps=excluded.claps, downvoted=excluded.downvoted, source_label=excluded.source_label, source_url=excluded.source_url, source_handoff=excluded.source_handoff`)
+			entryStmt, err = tx.Prepare(upsertEntrySQL)
 			if err != nil {
 				break
 			}

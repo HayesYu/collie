@@ -8342,7 +8342,7 @@
     }
   }
 
-  const CHP_ENGINE_SHORT = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", cursor: "Cursor" };
+  const CHP_ENGINE_SHORT = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", cursor: "Cursor", pi: "Pi", omp: "Oh My Pi" };
 
   const chpPopEl = () => $("#collie-head-pop");
   const chpBtnEl = () => $("#collie-head-btn");
@@ -8365,7 +8365,7 @@
   function supportsChpNativeAnchor() {
     return supportsNativeAnchorPositioning();
   }
-  const chpKindKey = (k) => (k === "antigravity" ? "agy" : k === "cursor-agent" ? "cursor" : (k || "claude"));
+  const chpKindKey = (k) => (k === "antigravity" ? "agy" : k === "cursor-agent" ? "cursor" : k === "oh-my-pi" ? "omp" : (k || "claude"));
   const chpRouterKindKey = (k) => (k ? chpKindKey(k) : "");
   const chpHasRouterSnap = (r) => !!(r && (r.kind || r.model || r.status || r.alive || r.pending));
   const chpRouterSyncKey = (r) => {
@@ -8473,7 +8473,7 @@
     const raw = (chpUseSettingsBase(r) && chpSettingsBase.router_kind) || r.kind || (chpSettingsBase && chpSettingsBase.router_kind) || "claude";
     return chpKindKey(raw);
   }
-  const chpWebKindOf = (k) => (k === "agy" ? "antigravity" : k === "cursor-agent" ? "cursor" : (k || "claude"));
+  const chpWebKindOf = (k) => (k === "agy" ? "antigravity" : k === "cursor-agent" ? "cursor" : k === "oh-my-pi" ? "omp" : (k || "claude"));
   function chpCurrentWebKind() {
     const r = sup.router || {};
     const fromSettings = chpUseSettingsBase(r) && chpSettingsBase.router_kind;
@@ -8481,8 +8481,9 @@
     return chpWebKindOf(r.kind || (chpSettingsBase && chpSettingsBase.router_kind) || "claude");
   }
   function chpEngineLabel(webKind) {
-    const e = (chpEngines || []).find((x) => x && x.kind === webKind);
-    return (e && e.label) || CHP_ENGINE_SHORT[webKind] || webKind;
+    const wk = webKind ? chpWebKindOf(webKind) : "";
+    const e = (chpEngines || []).find((x) => x && x.kind === wk);
+    return (e && e.label) || CHP_ENGINE_SHORT[wk] || webKind;
   }
 
   async function ensureChpEngines(force) {
@@ -19332,17 +19333,23 @@
       : wk === "claude" ? "Claude Code"
       : wk === "codex" ? "Codex"
       : wk === "cursor" ? "Cursor"
+      : wk === "pi" ? "Pi"
+      : wk === "omp" ? "Oh My Pi"
       : (onbEngineName(wk) || wk || "CLI");
     const bin = wk === "antigravity" ? "agy"
       : wk === "claude" ? "claude"
       : wk === "codex" ? "codex"
       : wk === "cursor" ? "cursor-agent"
+      : wk === "pi" ? "pi"
+      : wk === "omp" ? "omp"
       : (wk || "cli");
     const cmd = String(loginCmd || "").trim() || (
       wk === "antigravity" ? "agy"
         : wk === "claude" ? "claude auth login"
         : wk === "codex" ? "codex login"
         : wk === "cursor" ? "cursor-agent login"
+        : wk === "pi" ? "pi"
+        : wk === "omp" ? "omp"
         : bin
     );
     return { wk, engine, bin, cmd };
@@ -19353,6 +19360,8 @@
         : kind === "claude" ? "claude auth login"
         : kind === "codex" ? "codex login"
         : kind === "cursor" ? "cursor-agent login"
+        : kind === "pi" ? "pi"
+        : kind === "omp" ? "omp"
         : "";
       if (cmd) return { cmd };
     }
@@ -19628,7 +19637,8 @@
   function onbWebKind(k) {
     if (k === "agy") return "antigravity";
     if (k === "cursor-agent") return "cursor";
-    if (k === "claude" || k === "codex" || k === "antigravity" || k === "cursor") return k;
+    if (k === "oh-my-pi") return "omp";
+    if (k === "claude" || k === "codex" || k === "antigravity" || k === "cursor" || k === "pi" || k === "omp") return k;
     return "";
   }
   function onbHistoryFree(entries) {
@@ -36632,6 +36642,7 @@
     const s = String(k || "").trim();
     if (s === "agy") return "antigravity";
     if (s === "cursor-agent") return "cursor";
+    if (s === "oh-my-pi") return "omp";
     return s;
   }
   function encodeRouterFallback(kind, model) {
@@ -36650,7 +36661,7 @@
   }
   function routerFallbackEngineLabel(kind) {
     const k = normRouterFallbackKind(kind);
-    const map = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", cursor: "Cursor" };
+    const map = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", cursor: "Cursor", pi: "Pi", omp: "Oh My Pi" };
     if (map[k]) return map[k];
     const eng = (chpEngines || []).find((e) => e && normRouterFallbackKind(e.kind) === k);
     if (eng && eng.label) return eng.label;
@@ -36659,7 +36670,7 @@
   function routerFallbackGlyph(kind) {
     const k = normRouterFallbackKind(kind);
     if (k === "antigravity") return "agy";
-    if (k === "claude" || k === "codex" || k === "cursor") return k;
+    if (k === "claude" || k === "codex" || k === "cursor" || k === "pi" || k === "omp") return k;
     const p = standalonePluginsFor("").find((x) => x.id === k);
     return p ? pluginGlyphKey(p) : "plugin";
   }
@@ -37331,8 +37342,8 @@
   }
 
   function settingsRouterKindOptsHTML(v) {
-    const cur = v === "cursor-agent" ? "cursor" : v;
-    const builtins = [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"], ["cursor", "Cursor", "cursor"]];
+    const cur = v === "oh-my-pi" ? "omp" : v === "cursor-agent" ? "cursor" : v;
+    const builtins = [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"], ["cursor", "Cursor", "cursor"], ["pi", "Pi", "pi"], ["omp", "Oh My Pi", "omp"]];
     const plugins = standalonePluginsFor("").filter((p) => p.installed || p.id === cur);
     const out = builtins.map(([k, l, g]) => `<option value="${k}" data-glyph="${g}" ${cur === k ? "selected" : ""}>${l}</option>`);
     for (const p of plugins) {

@@ -11,10 +11,10 @@ import (
 )
 
 // routerEngineWebKinds are the web-facing RouterKind values that can run as
-// the Collie router: the three native Router-capable agents plus Cursor via
-// the built-in ACP bridge (`collie _bridge cursor`). Other bridge kinds
-// (doubao/pi/omp) remain worker-only and are rejected as RouterKind.
-var routerEngineWebKinds = []string{"claude", "codex", "antigravity", "cursor"}
+// the Collie router: the three native Router-capable agents plus built-in
+// bridge engines (Cursor, Pi, Oh My Pi). Doubao and Windows Codex remain
+// worker-only and are rejected as RouterKind.
+var routerEngineWebKinds = []string{"claude", "codex", "antigravity", "cursor", "pi", "omp"}
 
 // isRouterKind reports whether a canonical herdr kind is allowed to run as
 // the Collie router.
@@ -344,6 +344,9 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	webKind := strings.TrimSpace(body.Kind)
+	if webKind == "oh-my-pi" {
+		webKind = "omp"
+	}
 	canon, ok := kinds[webKind]
 	var plugin *AgentPluginSpec
 	if !ok || !slices.Contains(routerEngineWebKinds, webKind) {

@@ -118,6 +118,9 @@ func effectiveEffort(kind, model, effort string) string {
 		if _, _, hasThinking := splitPiModelThinking(model); hasThinking {
 			return ""
 		}
+		if canon == "pi" && strings.EqualFold(effort, "auto") {
+			return ""
+		}
 	}
 	return effort
 }
@@ -197,8 +200,24 @@ func fallbackRouterEffort(kind, model, prevEffort string) string {
 		default:
 			return ""
 		}
-	case "pi", "omp":
-		return e
+	case "pi":
+		switch low {
+		case "off", "minimal", "low", "medium", "high", "xhigh", "max":
+			return low
+		case "ultra":
+			return "max"
+		default:
+			return ""
+		}
+	case "omp":
+		switch low {
+		case "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto":
+			return low
+		case "ultra":
+			return "max"
+		default:
+			return ""
+		}
 	case "cursor":
 		return ""
 	default:

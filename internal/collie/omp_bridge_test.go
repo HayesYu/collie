@@ -226,6 +226,7 @@ for raw in sys.stdin:
         send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "bash", "kind": "execute", "status": "in_progress", "rawInput": {"command": "go test ./..."}}}})
         send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-1", "title": "bash", "kind": "execute", "status": "completed", "rawOutput": "PASS\n"}}})
         send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "messageId": "m1", "content": {"type": "text", "text": f"mode={mode} thinking={thinking} perm={chosen}"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "usage_update", "used": 152000, "size": 200000}}})
         send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
 `
 	if err := os.WriteFile(fakeOmp, []byte(script), 0o755); err != nil {
@@ -351,6 +352,12 @@ for raw in sys.stdin:
 	if err != nil {
 		t.Fatalf("transcript missing: %v", err)
 	}
+	if u := contextUsage(logPath, "omp", 200000); u.Used != 152000 || u.Window != 200000 || u.Pct() != 76 {
+		t.Fatalf("omp contextUsage = %+v, want Used=152000 Window=200000 Pct=76", u)
+	}
+	if rotate, why := shouldRotateForSize(contextUsage(logPath, "omp", 200000), defaultRotatePct); !rotate || why != "pct" {
+		t.Fatalf("omp shouldRotateForSize = (%v, %q), want (true, pct)", rotate, why)
+	}
 	tr := newTranscript(logPath, "omp")
 	tr.update()
 	msgs := tr.view()
@@ -447,7 +454,7 @@ for raw in sys.stdin:
 	}
 }
 
-func TestSuperSaveSettingsPiAndOmpWorkerOnly(t *testing.T) {
+func TestSuperSaveSettingsPiAndOmpRouterAndWorker(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	db, err := openDB(filepath.Join(dir, "herd.db"))
@@ -466,26 +473,36 @@ func TestSuperSaveSettingsPiAndOmpWorkerOnly(t *testing.T) {
 	srv.sup = &Super{s: srv, dir: dir, db: db, st: st, subs: map[chan struct{}]bool{}}
 
 	for _, tc := range []struct {
-		routerKind   string
-		workerKind   string
-		workerModel  string
-		workerEffort string
-		wantWorker   string
-		wantEffort   string
+		routerKind       string
+		routerModel      string
+		routerEffort     string
+		fallbackKind     string
+		workerKind       string
+		workerModel      string
+		workerEffort     string
+		wantRouter       string
+		wantRouterEffort string
+		wantFallback     string
+		wantWorker       string
+		wantWorkerEffort string
 	}{
-		{"pi", "pi", "anthropic/claude-sonnet-4-5", "high", "pi", "high"},
-		{"omp", "omp", "openai/gpt-5.4:high", "medium", "omp", ""},
-		{"oh-my-pi", "oh-my-pi", "deepseek/deepseek-chat", "auto", "oh-my-pi", "auto"},
+		{"pi", "anthropic/claude-sonnet-4-5", "high", "oh-my-pi", "pi", "anthropic/claude-sonnet-4-5", "high", "pi", "high", "omp", "pi", "high"},
+		{"pi", "anthropic/claude-sonnet-4-5", "auto", "pi", "pi", "anthropic/claude-sonnet-4-5", "auto", "pi", "", "pi", "pi", ""},
+		{"omp", "openai/gpt-5.4:high", "medium", "pi", "omp", "openai/gpt-5.4:high", "medium", "omp", "", "pi", "omp", ""},
+		{"oh-my-pi", "deepseek/deepseek-chat", "auto", "oh-my-pi", "oh-my-pi", "deepseek/deepseek-chat", "auto", "omp", "auto", "omp", "oh-my-pi", "auto"},
 	} {
 		payload := map[string]any{
 			"settings": map[string]any{
-				"router_kind":   tc.routerKind,
-				"worker_kind":   tc.workerKind,
-				"worker_model":  tc.workerModel,
-				"worker_effort": tc.workerEffort,
-				"worker_cwd":    dir,
-				"notify_level":  "quiet",
-				"dream_at":      "04:00",
+				"router_kind":          tc.routerKind,
+				"router_model":         tc.routerModel,
+				"router_effort":        tc.routerEffort,
+				"router_fallback_kind": tc.fallbackKind,
+				"worker_kind":          tc.workerKind,
+				"worker_model":         tc.workerModel,
+				"worker_effort":        tc.workerEffort,
+				"worker_cwd":           dir,
+				"notify_level":         "quiet",
+				"dream_at":             "04:00",
 			},
 		}
 		raw, _ := json.Marshal(payload)
@@ -496,14 +513,49 @@ func TestSuperSaveSettingsPiAndOmpWorkerOnly(t *testing.T) {
 			t.Fatalf("%s: status = %d, body = %s", tc.workerKind, rec.Code, rec.Body.String())
 		}
 		got := srv.sup.st.Settings
-		if got.RouterKind != "claude" {
-			t.Fatalf("%s: RouterKind = %q, want claude (forbidden as router)", tc.routerKind, got.RouterKind)
+		if got.RouterKind != tc.wantRouter {
+			t.Fatalf("%s: RouterKind = %q, want %q", tc.routerKind, got.RouterKind, tc.wantRouter)
+		}
+		if got.RouterEffort != tc.wantRouterEffort {
+			t.Fatalf("%s/%s: RouterEffort = %q, want %q", tc.routerKind, tc.routerModel, got.RouterEffort, tc.wantRouterEffort)
+		}
+		if got.RouterFallbackKind != tc.wantFallback {
+			t.Fatalf("%s: RouterFallbackKind = %q, want %q", tc.fallbackKind, got.RouterFallbackKind, tc.wantFallback)
 		}
 		if got.WorkerKind != tc.wantWorker {
 			t.Fatalf("WorkerKind = %q, want %q", got.WorkerKind, tc.wantWorker)
 		}
-		if got.WorkerEffort != tc.wantEffort {
-			t.Fatalf("%s: WorkerEffort = %q, want %q", tc.workerKind, got.WorkerEffort, tc.wantEffort)
+		if got.WorkerEffort != tc.wantWorkerEffort {
+			t.Fatalf("%s: WorkerEffort = %q, want %q", tc.workerKind, got.WorkerEffort, tc.wantWorkerEffort)
+		}
+	}
+
+	// Worker-only bridge kinds (doubao / windows-codex) must still be rejected as RouterKind.
+	prevRouter := srv.sup.st.Settings.RouterKind
+	for _, blocked := range []string{"doubao", windowsCodexKind} {
+		payload := map[string]any{
+			"settings": map[string]any{
+				"router_kind":          blocked,
+				"router_fallback_kind": blocked,
+				"worker_kind":          blocked,
+				"worker_cwd":           dir,
+				"notify_level":         "quiet",
+				"dream_at":             "04:00",
+			},
+		}
+		raw, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/api/super/settings", bytes.NewReader(raw))
+		rec := httptest.NewRecorder()
+		srv.superSaveSettings(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("%s: status = %d, body = %s", blocked, rec.Code, rec.Body.String())
+		}
+		got := srv.sup.st.Settings
+		if got.RouterKind != prevRouter {
+			t.Fatalf("%s must remain worker-only: RouterKind = %q, want %q", blocked, got.RouterKind, prevRouter)
+		}
+		if got.RouterFallbackKind != "" {
+			t.Fatalf("%s must not be accepted as RouterFallbackKind: got %q", blocked, got.RouterFallbackKind)
 		}
 	}
 }

@@ -42,17 +42,23 @@
       : wk === "claude" ? "Claude Code"
       : wk === "codex" ? "Codex"
       : wk === "cursor" ? "Cursor"
+      : wk === "pi" ? "Pi"
+      : wk === "omp" ? "Oh My Pi"
       : (onbEngineName(wk) || wk || "CLI");
     const bin = wk === "antigravity" ? "agy"
       : wk === "claude" ? "claude"
       : wk === "codex" ? "codex"
       : wk === "cursor" ? "cursor-agent"
+      : wk === "pi" ? "pi"
+      : wk === "omp" ? "omp"
       : (wk || "cli");
     const cmd = String(loginCmd || "").trim() || (
       wk === "antigravity" ? "agy"
         : wk === "claude" ? "claude auth login"
         : wk === "codex" ? "codex login"
         : wk === "cursor" ? "cursor-agent login"
+        : wk === "pi" ? "pi"
+        : wk === "omp" ? "omp"
         : bin
     );
     return { wk, engine, bin, cmd };
@@ -63,6 +69,8 @@
         : kind === "claude" ? "claude auth login"
         : kind === "codex" ? "codex login"
         : kind === "cursor" ? "cursor-agent login"
+        : kind === "pi" ? "pi"
+        : kind === "omp" ? "omp"
         : "";
       if (cmd) return { cmd };
     }
@@ -338,7 +346,8 @@
   function onbWebKind(k) {
     if (k === "agy") return "antigravity";
     if (k === "cursor-agent") return "cursor";
-    if (k === "claude" || k === "codex" || k === "antigravity" || k === "cursor") return k;
+    if (k === "oh-my-pi") return "omp";
+    if (k === "claude" || k === "codex" || k === "antigravity" || k === "cursor" || k === "pi" || k === "omp") return k;
     return "";
   }
   function onbHistoryFree(entries) {

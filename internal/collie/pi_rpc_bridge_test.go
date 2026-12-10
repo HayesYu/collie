@@ -843,3 +843,201 @@ func TestPiBridgeConcurrentToolAndDialogGuards(t *testing.T) {
 	_ = rpcInW.Close()
 	<-sentDone
 }
+
+func TestPiBridgeUsageTranscriptionAndContextParsing(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	fakePi := filepath.Join(tmp, "fake-pi-usage")
+	script := `#!/usr/bin/env python3
+import json, sys
+
+session_id = "pi-usage-001"
+if "--session" in sys.argv:
+    session_id = sys.argv[sys.argv.index("--session") + 1]
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    mid = msg.get("id")
+    if t == "get_state":
+        send({
+            "id": mid, "type": "response", "command": "get_state", "success": True,
+            "data": {
+                "sessionId": session_id,
+                "thinkingLevel": "medium",
+                "model": {
+                    "id": "claude-sonnet-4-5",
+                    "name": "Claude Sonnet 4.5",
+                    "provider": "anthropic",
+                    "contextWindow": 256000,
+                },
+            },
+        })
+    elif t == "get_messages":
+        send({
+            "id": mid, "type": "response", "command": "get_messages", "success": True,
+            "data": {
+                "messages": [
+                    {"role": "user", "content": "resumed question"},
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "resumed answer"}],
+                        "stopReason": "stop",
+                        "usage": {"input": 4000, "cacheRead": 96000, "cacheWrite": 1000, "output": 500, "totalTokens": 101500},
+                    },
+                ],
+            },
+        })
+    elif t == "prompt":
+        text = msg.get("message", "")
+        send({"id": mid, "type": "response", "command": "prompt", "success": True})
+        send({"type": "agent_start"})
+        if "turn-one" in text:
+            send({"type": "message_start", "message": {"role": "assistant"}})
+            send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "first reply"}})
+            send({
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "stop",
+                    "usage": {"input": 12000, "cacheRead": 108000, "cacheWrite": 4000, "output": 1600, "totalTokens": 125600},
+                },
+            })
+        elif "turn-two" in text:
+            send({
+                "type": "model_select",
+                "model": {"id": "gpt-5.4", "name": "GPT-5.4", "contextWindow": 200000},
+            })
+            send({"type": "message_start", "message": {"role": "assistant"}})
+            send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "second reply"}})
+            # Omit totalTokens to verify component sum (input + cacheRead + cacheWrite + output).
+            send({
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "stop",
+                    "usage": {"input": 5000, "cacheRead": 145000, "cacheWrite": 2000, "output": 800},
+                },
+            })
+            # Error and aborted messages must not overwrite valid usage.
+            send({
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "error",
+                    "errorMessage": "transient error",
+                    "usage": {"input": 1, "output": 1, "totalTokens": 2},
+                },
+            })
+            send({
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "aborted",
+                    "usage": {"input": 1, "output": 1, "totalTokens": 2},
+                },
+            })
+        send({"type": "agent_end", "messages": [], "willRetry": False})
+        send({"type": "agent_settled"})
+`
+	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	collieHome := filepath.Join(tmp, "collie-home")
+	transcriptDir := filepath.Join(collieHome, "transcripts", "pi")
+	logPath := filepath.Join(transcriptDir, "pi-usage-001.jsonl")
+
+	pr, pw := io.Pipe()
+	var outBuf bytes.Buffer
+	b := &piRPCBridge{
+		cfg: acpBridgeConfig{
+			Cwd:        tmp,
+			CollieHome: collieHome,
+			Bin:        fakePi,
+			Bypass:     true,
+		},
+		paneID:        "w8:p1",
+		transcriptDir: transcriptDir,
+		stdin:         pr,
+		stdout:        &outBuf,
+		stderr:        &outBuf,
+	}
+
+	var uAfterTurn1 ctxUsage
+	go func() {
+		deadline := time.Now().Add(8 * time.Second)
+		waitForOut := func(sub string) {
+			for time.Now().Before(deadline) {
+				b.outMu.Lock()
+				has := strings.Contains(outBuf.String(), sub)
+				b.outMu.Unlock()
+				if has {
+					return
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+		}
+		waitForOut("❯ ")
+		_, _ = pw.Write([]byte("turn-one\r"))
+		waitForOut("first reply")
+		time.Sleep(50 * time.Millisecond)
+		uAfterTurn1 = contextUsage(logPath, "pi", 200000)
+
+		_, _ = pw.Write([]byte("turn-two\r"))
+		waitForOut("second reply")
+		time.Sleep(50 * time.Millisecond)
+		_ = pw.Close()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := b.run(ctx); err != nil {
+		t.Fatalf("pi usage bridge run failed: %v\nstdout:\n%s", err, outBuf.String())
+	}
+
+	if uAfterTurn1.Used != 125600 || uAfterTurn1.Window != 256000 || uAfterTurn1.Pct() != 49 {
+		t.Fatalf("after turn 1 contextUsage = %+v, want Used=125600 Window=256000 Pct=49", uAfterTurn1)
+	}
+
+	uFinal := contextUsage(logPath, "pi", 200000)
+	if uFinal.Used != 152800 || uFinal.Window != 200000 || uFinal.Pct() != 76 {
+		t.Fatalf("after turn 2 contextUsage = %+v, want Used=152800 Window=200000 Pct=76", uFinal)
+	}
+	if rotate, why := shouldRotateForSize(uFinal, defaultRotatePct); !rotate || why != "pct" {
+		t.Fatalf("pi shouldRotateForSize = (%v, %q), want (true, pct)", rotate, why)
+	}
+
+	// Verify resume without local JSONL backfills assistant usage + get_state contextWindow.
+	_ = os.Remove(logPath)
+	prR, pwR := io.Pipe()
+	_ = pwR.Close()
+	var outR bytes.Buffer
+	bR := &piRPCBridge{
+		cfg: acpBridgeConfig{
+			Cwd:        tmp,
+			CollieHome: collieHome,
+			Bin:        fakePi,
+			Bypass:     true,
+			Resume:     "pi-usage-001",
+		},
+		transcriptDir: transcriptDir,
+		stdin:         prR,
+		stdout:        &outR,
+		stderr:        &outR,
+	}
+	if err := bR.run(ctx); err != nil {
+		t.Fatalf("pi resume usage backfill failed: %v", err)
+	}
+	uResumed := contextUsage(logPath, "pi", 200000)
+	if uResumed.Used != 101500 || uResumed.Window != 256000 || uResumed.Pct() != 39 {
+		t.Fatalf("resumed pi contextUsage = %+v, want Used=101500 Window=256000 Pct=39", uResumed)
+	}
+}

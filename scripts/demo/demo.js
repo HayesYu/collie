@@ -139,7 +139,7 @@
   let routerRun = { kind: "claude", model: "sonnet", effort: "", args: "", ask_permissions: false };
   let routerHandover = false;
   const routerSig = (s) => ({
-    kind: s.router_kind === "antigravity" ? "agy" : (s.router_kind || "claude"),
+    kind: s.router_kind === "antigravity" ? "agy" : s.router_kind === "oh-my-pi" ? "omp" : (s.router_kind || "claude"),
     model: s.router_model || "",
     effort: s.router_effort || "",
     args: (s.router_args || []).join(" "),

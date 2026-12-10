@@ -86,11 +86,11 @@ func decodeEngineBody(t *testing.T, rec *httptest.ResponseRecorder) map[string]a
 func TestRouterEngineViewsDetection(t *testing.T) {
 	t.Parallel()
 
-	views := routerEngineViews(engineTestLookup("agy", "claude", "cursor-agent"))
-	if len(views) != 4 {
-		t.Fatalf("views len = %d, want 4 (fixed web-kind order)", len(views))
+	views := routerEngineViews(engineTestLookup("agy", "claude", "cursor-agent", "pi", "omp"))
+	if len(views) != 6 {
+		t.Fatalf("views len = %d, want 6 (fixed web-kind order)", len(views))
 	}
-	wantKinds := []string{"claude", "codex", "antigravity", "cursor"}
+	wantKinds := []string{"claude", "codex", "antigravity", "cursor", "pi", "omp"}
 	for i, want := range wantKinds {
 		if views[i].Kind != want {
 			t.Fatalf("views[%d].Kind = %q, want %q", i, views[i].Kind, want)
@@ -112,6 +112,12 @@ func TestRouterEngineViewsDetection(t *testing.T) {
 	if !byKind["cursor"].Installed || byKind["cursor"].Bin != "/fake/bin/cursor-agent" || byKind["cursor"].Label != "Cursor" {
 		t.Fatalf("cursor view wrong: %+v", byKind["cursor"])
 	}
+	if !byKind["pi"].Installed || byKind["pi"].Bin != "/fake/bin/pi" || byKind["pi"].Label != "Pi" {
+		t.Fatalf("pi view wrong: %+v", byKind["pi"])
+	}
+	if !byKind["omp"].Installed || byKind["omp"].Bin != "/fake/bin/omp" || byKind["omp"].Label != "Oh My Pi" {
+		t.Fatalf("omp view wrong: %+v", byKind["omp"])
+	}
 
 	// A nil lookup must not panic and reports nothing installed.
 	for _, v := range routerEngineViews(nil) {
@@ -125,7 +131,7 @@ func TestSuperRouterEnginesEndpoint(t *testing.T) {
 	t.Parallel()
 
 	srv, sp := newHandoverTestSuper(t)
-	srv.engineLookup = engineTestLookup("agy", "claude", "codex", "cursor-agent")
+	srv.engineLookup = engineTestLookup("agy", "claude", "codex", "cursor-agent", "pi", "omp")
 	sp.st.Settings.RouterKind = "antigravity"
 
 	rec := engineSwitchRequest(t, srv, http.MethodGet, "/api/super/engines", "")
@@ -137,15 +143,19 @@ func TestSuperRouterEnginesEndpoint(t *testing.T) {
 		t.Fatalf("current = %v, want antigravity", body["current"])
 	}
 	engines, ok := body["engines"].([]any)
-	if !ok || len(engines) != 4 {
-		t.Fatalf("engines = %#v, want 4 installed", body["engines"])
+	if !ok || len(engines) != 6 {
+		t.Fatalf("engines = %#v, want 6 installed", body["engines"])
 	}
 	first := engines[0].(map[string]any)
 	if first["kind"] != "claude" || first["installed"] != true {
 		t.Fatalf("first engine = %#v", first)
 	}
-	last := engines[3].(map[string]any)
-	if last["kind"] != "cursor" || last["installed"] != true {
+	fifth := engines[4].(map[string]any)
+	if fifth["kind"] != "pi" || fifth["label"] != "Pi" || fifth["installed"] != true {
+		t.Fatalf("fifth engine = %#v", fifth)
+	}
+	last := engines[5].(map[string]any)
+	if last["kind"] != "omp" || last["label"] != "Oh My Pi" || last["installed"] != true {
 		t.Fatalf("last engine = %#v", last)
 	}
 
@@ -164,10 +174,10 @@ func TestSuperSwitchRouterEngineValidation(t *testing.T) {
 	t.Parallel()
 
 	srv, _ := newHandoverTestSuper(t)
-	srv.engineLookup = engineTestLookup("agy", "claude", "codex", "cursor-agent")
+	srv.engineLookup = engineTestLookup("agy", "claude", "codex", "cursor-agent", "pi", "omp")
 
 	// Unknown / worker-only bridge kinds are rejected as invalid_engine.
-	for _, kind := range []string{"", "doubao", "pi", "omp", "gemini", "cursor-agent"} {
+	for _, kind := range []string{"", "doubao", "windows-codex", "gemini", "cursor-agent"} {
 		rec := engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
 			`{"kind":"`+kind+`","confirm":true}`)
 		if rec.Code != http.StatusBadRequest {
@@ -191,7 +201,7 @@ func TestSuperSwitchRouterEngineValidation(t *testing.T) {
 
 	// An engine not present on this machine is rejected.
 	srv.engineLookup = engineTestLookup("claude")
-	for _, missing := range []string{"codex", "cursor"} {
+	for _, missing := range []string{"codex", "cursor", "pi", "omp", "oh-my-pi"} {
 		rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
 			`{"kind":"`+missing+`","model":"gpt-5","confirm":true}`)
 		if rec.Code != http.StatusBadRequest {
@@ -284,6 +294,78 @@ func TestSuperSwitchRouterEnginePersistsAndRestarts(t *testing.T) {
 	body = decodeEngineBody(t, rec)
 	if body["mode"] != "model" || body["switched"] != false {
 		t.Fatalf("same-kind response = %#v", body)
+	}
+
+	waitRouterFilesSettled(t, sp.dir)
+}
+
+func TestSuperSwitchRouterEnginePiAndOmpAlias(t *testing.T) {
+	t.Parallel()
+
+	srv, sp := newHandoverTestSuper(t)
+	srv.engineLookup = engineTestLookup("claude", "pi", "omp")
+	sp.st.Settings.RouterKind = "claude"
+	sp.st.Settings.RouterModel = "sonnet"
+	sp.st.Settings.RouterEffort = "high"
+
+	// 1) Switching via oh-my-pi alias normalizes to omp and accepts auto effort.
+	rec := engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"oh-my-pi","model":"openai/gpt-5.4","effort":"auto","confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("oh-my-pi switch status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	body := decodeEngineBody(t, rec)
+	if body["kind"] != "omp" || body["current"] != "omp" || body["switched"] != true {
+		t.Fatalf("oh-my-pi switch response = %#v", body)
+	}
+	sp.mu.Lock()
+	got := sp.st.Settings
+	sp.mu.Unlock()
+	if got.RouterKind != "omp" || got.RouterModel != "openai/gpt-5.4" || got.RouterEffort != "auto" {
+		t.Fatalf("omp persisted settings = %+v", got)
+	}
+
+	// 2) Cross-engine switch from omp (effort=auto) to pi without explicit effort
+	// drops omp-only "auto" so pi never starts with an invalid --thinking auto flag.
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"pi","model":"anthropic/claude-sonnet-4-5","confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("pi switch status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	body = decodeEngineBody(t, rec)
+	if body["kind"] != "pi" || body["current"] != "pi" || body["switched"] != true {
+		t.Fatalf("pi switch response = %#v", body)
+	}
+	sp.mu.Lock()
+	got = sp.st.Settings
+	sp.mu.Unlock()
+	if got.RouterKind != "pi" || got.RouterModel != "anthropic/claude-sonnet-4-5" || got.RouterEffort != "" {
+		t.Fatalf("pi persisted settings = %+v (want empty effort after dropping auto)", got)
+	}
+
+	// 3) Pi with :thinking suffix suppresses independent effort, while plain model keeps minimal.
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"pi","model":"anthropic/claude-sonnet-4-5","effort":"minimal","confirm":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pi same-kind effort update status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	sp.mu.Lock()
+	got = sp.st.Settings
+	sp.mu.Unlock()
+	if got.RouterEffort != "minimal" {
+		t.Fatalf("pi minimal effort = %q, want minimal", got.RouterEffort)
+	}
+
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"pi","model":"anthropic/claude-sonnet-4-5:high","effort":"minimal","confirm":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pi suffixed model update status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	sp.mu.Lock()
+	got = sp.st.Settings
+	sp.mu.Unlock()
+	if got.RouterModel != "anthropic/claude-sonnet-4-5:high" || got.RouterEffort != "" {
+		t.Fatalf("pi suffixed model = %q effort = %q, want empty effort", got.RouterModel, got.RouterEffort)
 	}
 
 	waitRouterFilesSettled(t, sp.dir)

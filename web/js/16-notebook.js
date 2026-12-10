@@ -395,6 +395,7 @@
     return k === "daily" ? tx("timer.modeDaily", "每天") : k === "weekdays" ? tx("timer.modeWeekdays", "工作日") : k === "weekly" ? tx("timer.modeWeekly", "每周") : k === "every" ? tx("timer.badgeEvery", "循环") : (k === "in" || k === "at") ? tx("timer.badgeOnce", "单次") : "";
   }
   var _inNotebookColdReveal = false;
+  var _inNotebookSilentUpdate = false;
   var _nbColdHydrateTimer = 0;
   function clearNotebookColdHydrating(reveal = true) {
     if (_nbColdHydrateTimer) { clearTimeout(_nbColdHydrateTimer); _nbColdHydrateTimer = 0; }
@@ -404,13 +405,14 @@
       gmIn(notesPane, "is-np-reveal");
     }
   }
-  const gmNotes = (sel) => {
+  const gmNotes = () => {
     if ((typeof _inNotebookMorph !== "undefined" && _inNotebookMorph)
+      || (typeof _npMorph !== "undefined" && _npMorph)
       || _inNotebookColdReveal
+      || _inNotebookSilentUpdate
       || (notesPane?._slideSettleAt && notesPane._slideSettleAt > performance.now() + 16)) return null;
     const b = notesOpen && gmSnap([npSecPlansEl, $("#np-sec-files"), $("#np-sec-timers")]);
-    const w = b && sel && [...(npBodyEl?.querySelectorAll?.(sel) || [])].map((e) => [e, e.innerHTML]);
-    return () => { if (!b) return; for (const [e, h] of w || []) if (!e.hidden && e.innerHTML !== h) gmIn(e, "is-gm-swap"); gmFlip(b, npBodyEl, 190); };
+    return () => { if (!b) return; gmFlip(b, npBodyEl, 190); };
   };
   function syncNotebookRefSections() {
     const allOpen = isNotebookExpanded();
@@ -703,8 +705,7 @@
     const wantSmooth = !!opts.smooth && !opts.noMorph && !forceAll && notesOpen
       && !notesPane.classList.contains("is-hidden") && slideSettled && gmLive();
     const isColdReveal = prevColdLoading && !coldLoading;
-    const wantMorph = wantSmooth && !isColdReveal;
-    const fadeCls = isColdReveal ? "is-np-reveal" : "is-gm-swap";
+    const wantColdReveal = wantSmooth && isColdReveal;
     const changedEls = [];
     const skelRowHTML = (wPct) => `<li class="np-skel-row" aria-hidden="true"><span class="np-skel-bar" style="--skel-w:${wPct}%"></span></li>`;
 
@@ -715,9 +716,9 @@
         npDateEl.textContent = coldLoading && !data.date ? "" : formatNotebookDate(data.date);
       }
       if (tasksChanged && thPopList && typeof renderCollieThreadsMenu === "function") {
-        const prevThHtml = wantSmooth ? thPopList.innerHTML : "";
+        const prevThHtml = wantColdReveal ? thPopList.innerHTML : "";
         renderCollieThreadsMenu();
-        if (wantSmooth && !coldLoading && sidePaneActiveMode === "threads" && thPopList.innerHTML !== prevThHtml) {
+        if (wantColdReveal && !coldLoading && sidePaneActiveMode === "threads" && thPopList.innerHTML !== prevThHtml) {
           changedEls.push(thPopList);
         }
       }
@@ -778,7 +779,7 @@
               npPlansFootEl.innerHTML = parts.join(""); npPlansFootEl.hidden = false;
             } else { npPlansFootEl.innerHTML = ""; npPlansFootEl.hidden = true; }
           }
-          if (wantSmooth && hasGoals && npSecPlansEl && !notesFolded.has("plans")) {
+          if (wantColdReveal && hasGoals && npSecPlansEl && !notesFolded.has("plans")) {
             if (wasPlansHidden) changedEls.push(npSecPlansEl);
             else {
               const showTree = isNotebookExpanded() || notesRefExpanded.has("plans");
@@ -809,7 +810,7 @@
               ? allFiles.slice(0, NOTES_COMPACT_FILES).map(fileRowHTML).join("") + (extraFiles.length ? `<li class="np-fold np-fold-more" style="--stagger: 45ms"><div class="np-fold-inner"><ul class="np-list">${extraFiles.map(fileRowHTML).join("")}</ul></div></li>` : "")
               : `<li class="np-empty">${esc(tx("notes.emptyFiles", "今日暂无新产物"))}</li>`;
           }
-          if (wantSmooth && filesListEl && !notesFolded.has("files")) changedEls.push(filesListEl);
+          if (wantColdReveal && filesListEl && !notesFolded.has("files")) changedEls.push(filesListEl);
         }
       }
 
@@ -834,7 +835,7 @@
               ? allTimers.slice(0, NOTES_COMPACT_TIMERS).map(timerRowHTML).join("") + (extraTimers.length ? `<li class="np-fold np-fold-more" style="--stagger: 45ms"><div class="np-fold-inner"><ul class="np-list">${extraTimers.map(timerRowHTML).join("")}</ul></div></li>` : "")
               : `<li class="np-empty">${esc(tx("notes.emptyTimers", "暂无待跑定时"))}</li>`;
           }
-          if (wantSmooth && timersListEl && !notesFolded.has("timers")) changedEls.push(timersListEl);
+          if (wantColdReveal && timersListEl && !notesFolded.has("timers")) changedEls.push(timersListEl);
         }
       }
 
@@ -842,15 +843,16 @@
       else syncNotebookRefSections();
     };
 
-    if (wantMorph && typeof runNotebookMorph === "function") {
-      runNotebookMorph(applyDom, { skipRowFlip: true });
-      for (const el of changedEls) if (el && !el.hidden) gmIn(el, fadeCls);
-    } else {
-      _inNotebookColdReveal = isColdReveal;
-      try { applyDom(); } finally { _inNotebookColdReveal = false; }
-      if (!coldLoading) clearNotebookColdHydrating(true);
-      if (wantSmooth) for (const el of changedEls) if (el && !el.hidden) gmIn(el, fadeCls);
+    const doneSilent = (wantSmooth && !isColdReveal) ? gmNotes() : null;
+    _inNotebookColdReveal = isColdReveal;
+    _inNotebookSilentUpdate = !!doneSilent;
+    try { applyDom(); } finally {
+      _inNotebookColdReveal = false;
+      _inNotebookSilentUpdate = false;
     }
+    if (doneSilent) doneSilent();
+    if (!coldLoading) clearNotebookColdHydrating(true);
+    if (wantColdReveal) for (const el of changedEls) if (el && !el.hidden) gmIn(el, "is-np-reveal");
   }
 
   let _noNotesAnimRAF = 0, _notesClosingTimer = 0, _notesCloseOnEnd = null;

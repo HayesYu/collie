@@ -44234,10 +44234,7 @@
       metaAgent = !!(meta && meta.kind && meta.status !== "shell");
       metaStatus = meta?.status || "";
       if (meta && meta.structured === true) {
-        if (th._startup?.timer) {
-          clearTimeout(th._startup.timer);
-          th._startup.timer = 0;
-        }
+        syncStartupStatus(th, meta.status || "", { structured: true });
         return;
       }
       if (meta && meta.status && !th._msgs?.length) {
@@ -44260,12 +44257,18 @@
       if (!alive()) return;
       receivedPatch = true;
       applyPatch(th, JSON.parse(e.data));
+      if (th._msgs?.length) clearStartupFallback(th);
       scheduleShowPane(null);
     });
     es.addEventListener("messages", (e) => {
       if (!alive()) return;
       receivedPatch = true;
-      scheduleShowPane(JSON.parse(e.data));
+      const incoming = JSON.parse(e.data);
+      if (Array.isArray(incoming) && incoming.length) {
+        th._msgs = incoming;
+        clearStartupFallback(th);
+      }
+      scheduleShowPane(incoming);
     }); // an older computer
     es.addEventListener("log", (e) => {
       if (!alive()) return;
@@ -44287,7 +44290,7 @@
       if (lv && lv.status !== "working" && chatPatchDrawPending) flushChatPatchDraw();
       if (lv && lv.status) {
         metaStatus = lv.status;
-        if (!th._msgs?.length) syncStartupStatus(th, lv.status);
+        if (!th._msgs?.length) syncStartupStatus(th, lv.status, lv);
       }
       drawLive(lv);
     });
@@ -50730,11 +50733,20 @@
 
   const STARTUP_FALLBACK_MS = 20000;
   const STARTUP_FALLBACK_WARM_MS = 3000;
-  const STARTUP_CMD_RE = /--dangerously-|--full-auto|--ask-for-approval|--sandbox\b|--allowedTools|--append-system-prompt|\bcollie\s+_bridge\b/;
+  const STARTUP_CMD_RE = /--dangerously-|--full-auto|--ask-for-approval|--sandbox\b|--allowedTools|--append-system-prompt|--auto-approve|--approve\b|\bcollie\s+_bridge\b/;
+  const STARTUP_UNIX_PROMPT_RE = /^(?:[\w.-]+@[\w.-]+[:\s][^\n]*?[$%#❯›>]|\[[^\]]+\][$%#]|[$%#])\s*\S/;
+  const STARTUP_LAUNCH_CLI_RE = /^(?:(?:[\w.-]+@[\w.-]+[:\s][^\n]*?[$%#❯›>]|\[[^\]]+\][$%#]|[$%#❯›>])\s*)?(?:(?:env|exec|nohup|cd\s+(?:'[^']*'|"[^"]*"|\S+)\s*&&)\s+)*(?:[A-Z_][A-Z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)*(?:~?\/[\w./-]+\/)?(?:claude|codex|gemini|agy|antigravity|cursor-agent|cursor|doubao|pi|omp|oh-my-pi|collie)\b/;
+  const STARTUP_SHELL_INIT_LINE_RE = /^(?:-?(?:ba|z|da|k|c|tc|fi)?sh:\s+|last login:\s|[\w.-]+@[\w.-]+[:\s][^\n]*?[$%#❯›>]\s*$|\[[^\]]+\][$%#]\s*$|[$%#]\s*$)/i;
+  const STARTUP_SHELL_RC_NOISE_RE = /^-?(?:ba|z|da|k|c|tc|fi)?sh:\s+(?:(?:[^:\s]*[/\\])?(?:\.(?:bash_profile|bash_aliases|bashrc|profile|zshrc|zprofile|zshenv|zlogin)|\/etc\/(?:profile(?:\.d\/\S+)?|bash\.bashrc|bashrc|zshrc)):|(?:line\s+\d+:\s+)?(?:dircolors|mesg|tput|stty|compinit|complete|bind|shopt|locale|fortune|neofetch|fastfetch|direnv|starship|oh-my-posh|zoxide)\s*:\s*(?:command not found|no such file or directory)|command not found:\s*(?:dircolors|mesg|tput|stty|compinit|complete|bind|shopt|locale|fortune|neofetch|fastfetch|direnv|starship|oh-my-posh|zoxide)\b)/i;
+  const STARTUP_SHELL_ERR_RE = /\b(?:command not found|permission denied|no such file or directory|no such file|exec format error|cannot execute|segmentation fault|cannot find module)\b|\bexited with code [1-9]\d*\b/i;
+  const STARTUP_HARD_ERR_LEAD_RE = /^(?:api )?error[:：\s]|^fatal[:：]|^panic:/i;
+  const STARTUP_AGENT_BANNER_RE = /^(?:claude code|>?_?\s*openai codex|gemini cli|antigravity|cursor agent|welcome to |loading\b|initializing\b|booting\b|starting\b|connecting\b|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s|\?\s*for shortcuts|shift\+tab)/i;
+  const STARTUP_AGENT_ACTIVE_RE = /(?:^[○●]\s*(?:thought\s+for\s+\d|thinking\b|ran\s+(?:\d+\s+)?commands?\b|ran\s+\(|running\s+command|explored\s+\d+\s+files?\b|edited\s+\d+\s+files?\b|read\s+\d+\s+files?\b|searched\b)|(?:^|[\s·•第])\d+\/\d+\s*(?:steps?\b|步)|\b(?:esc|ctrl\+c)\s+to\s+(?:interrupt|cancel)\b|\bctrl\+o\s+to\s+expand\b)/i;
+  const STARTUP_LIVE_ACTIVE_TAIL_RE = /(?:thought\s+for\s+\d|\b(?:thinking|pondering|working|running(?:\s+command)?|reading|writing|editing|searching|exploring|executing|compacting|planning)\b|\bran\s+(?:\d+\s+)?commands?\b|(?:^|[\s·•第])\d+\/\d+\s*(?:steps?\b|步)|正在(?:思考|运行|执行|读取|编辑|搜索))/i;
   const STARTUP_ALERT_RES = [
     ["prompt", /do you trust|trust this |hooks need review|enter to confirm|信任此文件夹|是否信任/i],
     ["auth", /select (?:login|auth)|sign in with|codex login|not (?:logged|signed) in|please sign in|login (?:reached|timed|expired)|(?:^|[\s·•])\/login\b|invalid api key|登录(?:超时|已?过期)|未登录|请重新登录/i],
-    ["error", /\b(?:command not found|permission denied|no such file)\b|^(?:api )?error[:：\s]|^fatal[:：]|^panic:/i],
+    ["error", /\b(?:command not found|permission denied|no such file|exec format error|cannot execute|segmentation fault|cannot find module)\b|\bexited with code [1-9]\d*\b|^(?:api )?error[:：\s]|^fatal[:：]|^panic:/i],
   ];
   const STARTUP_ALERT_TX = {
     auth: ["worker.startupAlertAuth", "检测到登录提示"],
@@ -50752,16 +50764,69 @@
   function resolveStartupLogAlert(cleaned, opts) {
     if (typeof opts?.alert === "string") return opts.alert;
     if (opts?.ready || opts?.bootOnly || !cleaned) return "";
+    const kept = [];
     for (const raw of cleaned.split("\n")) {
       const ln = raw.trim();
-      if (!ln || STARTUP_CMD_RE.test(ln) || /^[$%#❯›>]\s*(?:claude|codex|gemini|agy|collie|env)\b/.test(ln)) continue;
-      const lead = ln.replace(/^[⚠■✗✘⎿⏺●•❯›>\s]+/, "").trim();
-      for (const [kind, re] of STARTUP_ALERT_RES) {
-        if (re.test(ln) || (lead && re.test(lead))) return kind;
+      if (!ln) continue;
+      const isCmd = STARTUP_LAUNCH_CLI_RE.test(ln) ||
+        (STARTUP_CMD_RE.test(ln) && !STARTUP_SHELL_ERR_RE.test(ln) && !STARTUP_HARD_ERR_LEAD_RE.test(ln) && !/^[✗✘■]\s+\S/.test(ln));
+      if (isCmd) {
+        const shouldReset = STARTUP_UNIX_PROMPT_RE.test(ln) ||
+          STARTUP_CMD_RE.test(ln) ||
+          (kept.length > 0 && kept.every((k) => STARTUP_SHELL_INIT_LINE_RE.test(k)));
+        if (shouldReset) kept.length = 0;
+        continue;
       }
-      if (/^[✗✘■]\s+\S/.test(ln) && !/\b0\s+errors?\b/i.test(ln)) return "error";
+      kept.push(ln);
+    }
+    if (!kept.length) return "";
+    const promptRe = STARTUP_ALERT_RES[0][1];
+    const authRe = STARTUP_ALERT_RES[1][1];
+    const errRe = STARTUP_ALERT_RES[2][1];
+    let lastAgentUI = -1;
+    let lastActiveWork = -1;
+    let lastPrompt = -1;
+    for (let i = 0; i < kept.length; i++) {
+      const ln = kept[i];
+      const lead = ln.replace(/^[⚠■✗✘⎿⏺●•❯›>\s]+/, "").trim();
+      if (authRe.test(ln) || (lead && authRe.test(lead))) return "auth";
+      if (promptRe.test(ln) || (lead && promptRe.test(lead))) lastPrompt = i;
+      const isErr = errRe.test(ln) || (lead && errRe.test(lead)) || (/^[✗✘■]\s+\S/.test(ln) && !/\b0\s+errors?\b/i.test(ln));
+      if (!isErr) {
+        if (STARTUP_AGENT_ACTIVE_RE.test(ln)) {
+          lastActiveWork = i;
+          lastAgentUI = i;
+        } else if (STARTUP_AGENT_BANNER_RE.test(ln)) {
+          lastAgentUI = i;
+        }
+      }
+    }
+    if (lastPrompt >= 0 && lastPrompt > lastActiveWork) return "prompt";
+    for (let i = 0; i < kept.length; i++) {
+      const ln = kept[i];
+      if (STARTUP_SHELL_RC_NOISE_RE.test(ln)) continue;
+      const lead = ln.replace(/^[⚠■✗✘⎿⏺●•❯›>\s]+/, "").trim();
+      const isShellErr = STARTUP_SHELL_ERR_RE.test(ln) || (lead && STARTUP_SHELL_ERR_RE.test(lead));
+      const isHardErr = (/^[✗✘■]\s+\S/.test(ln) && !/\b0\s+errors?\b/i.test(ln)) ||
+        STARTUP_HARD_ERR_LEAD_RE.test(ln) ||
+        (lead && STARTUP_HARD_ERR_LEAD_RE.test(lead));
+      if (!isShellErr && !isHardErr) continue;
+      if (i < lastActiveWork) continue;
+      if (isShellErr && !isHardErr && i < lastAgentUI) continue;
+      if (isShellErr && !isHardErr && lastActiveWork >= 0 && /^[└├╰│┃]/.test(ln)) continue;
+      return "error";
     }
     return "";
+  }
+
+  function isLiveActiveWorkingProgress(live) {
+    if (!live || live.status !== "working") return false;
+    const tail = String(live.tail || "").trim();
+    const meta = String(live.meta || "").trim();
+    if (!tail && !meta) return false;
+    if (tail && resolveStartupLogAlert(tail, {})) return false;
+    if (meta) return true;
+    return STARTUP_LIVE_ACTIVE_TAIL_RE.test(tail);
   }
 
   function startupTermBtnHtml(scope, paneId, btnLabel, ghost = false) {
@@ -50835,7 +50900,8 @@
     }
     const effSt = resolveEffectiveWorkerStatus(opts.supW, opts.liveAgent);
     const isSettledIdle = opts.status === "idle" || opts.status === "done";
-    if (!st.alert && !st.ready && !opts.ready && !isSettledIdle && (effSt === "error" || effSt === "failed")) {
+    const serverClearedAlert = opts.alert === "";
+    if (!st.alert && !st.ready && !opts.ready && !isSettledIdle && !opts.suppressEffError && !serverClearedAlert && (effSt === "error" || effSt === "failed")) {
       st.alert = "error";
       st.delayed = true;
       if (st.timer) { clearTimeout(st.timer); st.timer = 0; }
@@ -50867,11 +50933,27 @@
     return st;
   }
 
-  function syncStartupStatus(el, status) {
-    if (!el || el._msgs?.length) return false;
+  function syncStartupStatus(el, status, info = null) {
+    if (!el) return false;
+    if (el._msgs?.length) {
+      clearStartupFallback(el);
+      return false;
+    }
     const st = el._startup;
     if (!st) return false;
-    if (status !== "idle" && status !== "done") return false;
+    const isStructured = !!info?.structured;
+    const isIdleOrDone = status === "idle" || status === "done";
+    const isActiveWorking = isLiveActiveWorkingProgress(info);
+    if (isStructured) {
+      if (st.timer) { clearTimeout(st.timer); st.timer = 0; }
+      if (st.alert === "auth" || (!st.alert && !st.delayed)) return false;
+      st.alert = "";
+      st.detail = "";
+      st.delayed = false;
+      renderStartupPlaceholder(el, st.task);
+      return true;
+    }
+    if (!isIdleOrDone && !isActiveWorking) return false;
     if (!st.alert || st.alert === "auth") return false;
     st.alert = "";
     st.detail = "";
@@ -50883,6 +50965,7 @@
         task: st.task,
         isAlive: st.isAlive,
         status,
+        suppressEffError: true,
       });
     }
     renderStartupPlaceholder(el, st.task);
@@ -50890,7 +50973,11 @@
   }
 
   function recordStartupLog(el, text, opts = {}) {
-    if (!el || el._msgs?.length) return;
+    if (!el) return;
+    if (el._msgs?.length) {
+      clearStartupFallback(el);
+      return;
+    }
     const st = scheduleStartupFallback(el, opts);
     if (!st) return;
     const cleaned = text ? cleanLog(String(text)) : "";
@@ -50920,7 +51007,7 @@
       st.alert = "";
       st.detail = "";
       st.delayed = false;
-      scheduleStartupFallback(el, opts);
+      scheduleStartupFallback(el, { ...opts, suppressEffError: true });
     } else if (st.ready && (opts?.ready === false || hasServerAlert)) {
       st.ready = false;
       scheduleStartupFallback(el, opts);
@@ -67738,10 +67825,7 @@
         wdMetaAgent = !!(meta && meta.kind && meta.status !== "shell");
         wdMetaStatus = meta?.status || "";
         if (meta && meta.structured === true) {
-          if (wdThreadEl._startup?.timer) {
-            clearTimeout(wdThreadEl._startup.timer);
-            wdThreadEl._startup.timer = 0;
-          }
+          syncStartupStatus(wdThreadEl, meta.status || "", { structured: true });
           return;
         }
         if (meta && meta.status && !wdThreadEl._msgs?.length) {
@@ -67753,12 +67837,18 @@
         if (!alive()) return;
         receivedPatch = true;
         applyPatch(wdThreadEl, JSON.parse(e.data));
+        if (wdThreadEl._msgs?.length) clearStartupFallback(wdThreadEl);
         scheduleShowPane(null);
       });
       wdStream.addEventListener("messages", (e) => {
         if (!alive()) return;
         receivedPatch = true;
-        scheduleShowPane(JSON.parse(e.data));
+        const incoming = JSON.parse(e.data);
+        if (Array.isArray(incoming) && incoming.length) {
+          wdThreadEl._msgs = incoming;
+          clearStartupFallback(wdThreadEl);
+        }
+        scheduleShowPane(incoming);
       });
       wdStream.addEventListener("log", (e) => {
         if (!alive()) return;
@@ -67771,7 +67861,7 @@
         if (lv && lv.status !== "working" && wdPatchDrawPending) flushWdPatchDraw();
         if (lv && lv.status) {
           wdMetaStatus = lv.status;
-          if (!wdThreadEl._msgs?.length) syncStartupStatus(wdThreadEl, lv.status);
+          if (!wdThreadEl._msgs?.length) syncStartupStatus(wdThreadEl, lv.status, lv);
         }
         drawWdLive(lv);
         if (lv && lv.status && lv.status !== "shell" && /\b(starting|shell)\b/.test(wdStatusEl?.className || "")) {

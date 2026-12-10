@@ -34,12 +34,17 @@ func isStreamChatFast(status string, tr *transcript, lastWrite, now time.Time) b
 
 var (
 	startupShellPromptRe      = regexp.MustCompile(`^(?:[\w.-]+@[\w.-]+[:\s][^\n]*?[$%#❯›>]|\[[^\]]+\][$%#]|[$%#❯›>])\s*(.*)$`)
+	startupUnixShellPromptRe  = regexp.MustCompile(`^(?:[\w.-]+@[\w.-]+[:\s][^\n]*?[$%#❯›>]|\[[^\]]+\][$%#]|[$%#])\s*\S`)
 	startupLaunchFlagsRe      = regexp.MustCompile(`(?:--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--full-auto|--ask-for-approval|--sandbox\b|model_reasoning_effort=|--allowedTools|--disallowedTools|--permission-mode|--append-system-prompt|--output-format|--input-format|--session-id|--resume\b|--auto-approve|--approve\b|\bcollie\s+_bridge\b)`)
-	startupCLIBinRe           = regexp.MustCompile(`^(?:(?:env|exec|nohup|cd\s+\S+\s*&&)\s+)*(?:[A-Z_][A-Z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)*(?:/[\w./-]+/)?(?:claude|codex|gemini|agy|antigravity|cursor-agent|cursor|doubao|pi|omp|oh-my-pi|collie)\b`)
+	startupCLIBinRe           = regexp.MustCompile(`^(?:(?:env|exec|nohup|cd\s+(?:'[^']*'|"[^"]*"|\S+)\s*&&)\s+)*(?:[A-Z_][A-Z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)*(?:~?/[\w./-]+/)?(?:claude|codex|gemini|agy|antigravity|cursor-agent|cursor|doubao|pi|omp|oh-my-pi|collie)\b`)
 	startupLaunchContRe       = regexp.MustCompile(`^(?:--?[\w-]+|['"\x60,/]|Bash\(|Read\b|Edit\b|Write\b|Grep\b|Glob\b)`)
 	startupTrustPromptRe      = regexp.MustCompile(`(?i)(?:do you trust (?:the (?:files|contents) (?:in|of) )?this (?:folder|directory|workspace|project)|trust this (?:folder|directory|workspace|project)|yes,\s*(?:i\s+)?trust\s+this\s+folder|hooks\s+need\s+review|continue\s+without\s+trusting|quick safety check|do you want to (?:proceed|continue|allow|trust)|press enter to (?:continue|confirm)|enter to confirm|信任此文件夹|是否信任|确认继续|按回车继续)`)
 	startupShellErrRe         = regexp.MustCompile(`(?i)(?:\b(?:command not found|no such file or directory|permission denied|exec format error|cannot execute|segmentation fault|cannot find module)\b|\bexited with code [1-9]\d*\b|^panic:|^traceback \(most recent call last\)|^(?:syntax|reference|type)error\s*:)`)
+	startupShellInitLineRe    = regexp.MustCompile(`(?i)^(?:-?(?:ba|z|da|k|c|tc|fi)?sh:\s+|last login:\s)`)
+	startupShellRCNoiseRe     = regexp.MustCompile(`(?i)^-?(?:ba|z|da|k|c|tc|fi)?sh:\s+(?:(?:[^:\s]*[/\\])?(?:\.(?:bash_profile|bash_aliases|bashrc|profile|zshrc|zprofile|zshenv|zlogin)|/etc/(?:profile(?:\.d/\S+)?|bash\.bashrc|bashrc|zshrc)):|(?:line\s+\d+:\s+)?(?:dircolors|mesg|tput|stty|compinit|complete|bind|shopt|locale|fortune|neofetch|fastfetch|direnv|starship|oh-my-posh|zoxide)\s*:\s*(?:command not found|no such file or directory)|command not found:\s*(?:dircolors|mesg|tput|stty|compinit|complete|bind|shopt|locale|fortune|neofetch|fastfetch|direnv|starship|oh-my-posh|zoxide)\b)`)
 	startupBannerLineRe       = regexp.MustCompile(`(?i)^(?:claude code|>?_?\s*openai codex|gemini cli|antigravity|cursor agent|welcome to |loading\b|initializing\b|booting\b|starting\b|connecting\b|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s|\?\s*for shortcuts|shift\+tab)`)
+	startupBootSpinnerLineRe  = regexp.MustCompile(`(?i)^[\x{2801}-\x{28ff}]\s*(?:loading|initializing|booting|starting|connecting|launching)\b`)
+	startupAgentActivityRe    = regexp.MustCompile(`(?i)(?:^[○●]\s*(?:thought\s+for\s+\d|thinking\b|ran\s+(?:\d+\s+)?commands?\b|ran\s+\(|running\s+command|explored\s+\d+\s+files?\b|edited\s+\d+\s+files?\b|read\s+\d+\s+files?\b|searched\b)|(?:^|[\s·•第])\d+/\d+\s*(?:steps?\b|步)|\bctrl\+o\s+to\s+expand\b)`)
 	startupArtLineRe          = regexp.MustCompile(`^[\s█▀▄▌▐░▒▓╔╗╚╝═║╭╮╰╯─━│┃┌┐└┘├┤┬┴┼·•~]+$`)
 	startupZeroErrRe          = regexp.MustCompile(`(?i)\b0\s+errors?\b`)
 	startupDetailQuotedFlagRe = regexp.MustCompile(`['"]--[A-Za-z][A-Za-z0-9_-]*(?:=[^'"]*)?['"]`)
@@ -193,10 +198,112 @@ func sanitizeStartupErrorDetail(raw string) string {
 	return clipRunes(s, startupErrorDetailMaxRunes)
 }
 
+func isStartupShellPreLaunchLine(rl string) bool {
+	ln := strings.TrimSpace(rl)
+	if ln == "" {
+		return true
+	}
+	if m := startupShellPromptRe.FindStringSubmatch(ln); len(m) > 1 && strings.TrimSpace(m[1]) == "" {
+		return true
+	}
+	return bareShellLineRe.MatchString(ln) || startupShellInitLineRe.MatchString(ln) || strings.ContainsAny(ln, "\ue0b0\ue0b2\ue0b4\ue0b6")
+}
+
+func isStartupLaunchResetBoundary(ln string, prevKept []string) bool {
+	if len(prevKept) == 0 {
+		return false
+	}
+	if startupUnixShellPromptRe.MatchString(ln) || startupLaunchFlagsRe.MatchString(ln) {
+		return true
+	}
+	for _, prev := range prevKept {
+		if !isStartupShellPreLaunchLine(prev) {
+			return false
+		}
+	}
+	return true
+}
+
+func isShellOnlyStartupError(ln, lead string) bool {
+	if !(startupShellErrRe.MatchString(ln) || (lead != "" && startupShellErrRe.MatchString(lead))) {
+		return false
+	}
+	if lead != "" && strings.HasPrefix(lead, "{") && hasExplicitErrorPrefix(ln) {
+		if _, ok := extractCodexJSONError(lead); ok {
+			return false
+		}
+	}
+	if lead != "" && workerSummaryLeadRe.MatchString(lead) {
+		return false
+	}
+	if hasHardStartupErrorPrefix(ln) && lead != "" && !startupZeroErrRe.MatchString(ln) {
+		return false
+	}
+	return true
+}
+
+func isStartupAgentActivityLine(ln string) bool {
+	if ln == "" {
+		return false
+	}
+	lead := trimWorkerErrorLine(ln)
+	if ok, _ := matchStartupErrorLine(ln, lead); ok {
+		return false
+	}
+	if startupBootSpinnerLineRe.MatchString(ln) {
+		return false
+	}
+	if activeInterruptRe.MatchString(ln) || brailleSpinnerRe.MatchString(ln) || startupAgentActivityRe.MatchString(ln) {
+		return true
+	}
+	if activeGlyphSpinnerRe.MatchString(ln) {
+		if completedSummaryRe.MatchString(ln) &&
+			!strings.Contains(ln, "…") &&
+			!strings.Contains(ln, "...") &&
+			!strings.Contains(ln, "↓") {
+			return false
+		}
+		return true
+	}
+	if strings.HasPrefix(ln, "•") || strings.HasPrefix(ln, "·") || strings.HasPrefix(ln, "*") {
+		if _, meta := splitCounters(ln); meta != "" {
+			return true
+		}
+		if activeWorkingVerbRe.MatchString(ln) && (strings.Contains(ln, "…") || strings.Contains(ln, "...")) {
+			return true
+		}
+	}
+	return false
+}
+
+func isStartupAgentUILine(ln string) bool {
+	if ln == "" {
+		return false
+	}
+	return startupBannerLineRe.MatchString(ln) || idleFooterLineRe.MatchString(ln) || isStartupAgentActivityLine(ln)
+}
+
+func screenHasStartupActiveWork(screen string) bool {
+	if strings.TrimSpace(screen) == "" || screenLooksLikeBareShell(screen) {
+		return false
+	}
+	if screenLooksActivelyWorking(screen) || hasBackground(screen) {
+		return true
+	}
+	for _, l := range bottomNonEmptyLines(screen, 15) {
+		if gcActiveFooterRe.MatchString(l) || isStartupAgentActivityLine(l) {
+			return true
+		}
+	}
+	return false
+}
+
 // classifyStartupLog inspects raw terminal output captured before a worker's
-// structured transcript appears. It filters out shell prompts and CLI launch
-// command lines (e.g. --dangerously-skip-permissions --allowedTools ...) so
-// startup flags never trigger false alerts or leak as body text, and returns:
+// structured transcript appears. It filters out pre-launch shell profile/rc
+// noise, shell prompts, and CLI launch command lines (e.g.
+// --dangerously-skip-permissions --allowedTools ...) so startup flags or
+// benign shell initialization output never trigger false alerts or leak as
+// body text, and returns:
 //   - bootOnly: true when only shell prompts, CLI launch commands, ASCII art,
 //     or boot banners/spinners are present;
 //   - alert: "prompt" | "auth" | "error" when an interactive trust/confirm
@@ -228,6 +335,9 @@ func classifyStartupLog(raw string) (bootOnly bool, alert, detail string) {
 			continue
 		}
 		if isStartupLaunchCmdLine(ln) {
+			if isStartupLaunchResetBoundary(ln, kept) {
+				kept = kept[:0]
+			}
 			openQuote = 0
 			updateQuote(ln)
 			inLaunch = openQuote != 0 || strings.HasSuffix(ln, `\`) || strings.HasSuffix(ln, ",") || strings.HasSuffix(ln, "=") ||
@@ -256,14 +366,44 @@ func classifyStartupLog(raw string) (bootOnly bool, alert, detail string) {
 	if _, ok := detectCLIAuthWall(body); ok {
 		return false, "auth", ""
 	}
-	if screenAsks(body) || startupTrustPromptRe.MatchString(body) {
+	lastAgentUIIdx := -1
+	lastActiveWorkIdx := -1
+	lastTrustIdx := -1
+	for i, rl := range kept {
+		ln := strings.TrimSpace(rl)
+		if startupTrustPromptRe.MatchString(ln) {
+			lastTrustIdx = i
+		}
+		if isStartupAgentActivityLine(ln) {
+			lastActiveWorkIdx = i
+			lastAgentUIIdx = i
+		} else if isStartupAgentUILine(ln) {
+			lastAgentUIIdx = i
+		}
+	}
+	if screenAsks(body) || (lastTrustIdx >= 0 && lastTrustIdx > lastActiveWorkIdx) {
 		return false, "prompt", ""
 	}
 	bootOnly = true
-	for _, rl := range kept {
+	for i, rl := range kept {
 		ln := strings.TrimSpace(rl)
+		if startupShellRCNoiseRe.MatchString(ln) {
+			continue
+		}
 		lead := trimWorkerErrorLine(ln)
 		if ok, rawDetail := matchStartupErrorLine(ln, lead); ok {
+			shellOnly := isShellOnlyStartupError(ln, lead)
+			if i < lastActiveWorkIdx {
+				bootOnly = false
+				continue
+			}
+			if shellOnly && i < lastAgentUIIdx {
+				continue
+			}
+			if shellOnly && lastActiveWorkIdx >= 0 && isToolOutputLine(rl) {
+				bootOnly = false
+				continue
+			}
 			return false, "error", sanitizeStartupErrorDetail(rawDetail)
 		}
 		if m := startupShellPromptRe.FindStringSubmatch(ln); len(m) > 1 && strings.TrimSpace(m[1]) == "" {
@@ -416,6 +556,21 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
+			var detectRead bool
+			var detectText string
+			readDetection := func() (string, bool) {
+				if detectRead {
+					return detectText, true
+				}
+				res, e := s.herdr.Read(ctx, id, "detection", "text", 0)
+				if e != nil {
+					return "", false
+				}
+				detectRead = true
+				detectText = res.Text
+				return detectText, true
+			}
+
 			if tr != nil {
 				if !flushTranscript() {
 					cancel()
@@ -425,6 +580,8 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 				// Known agent/worker without a structured transcript yet: if the
 				// session is already idle/done at an interactive prompt without an
 				// auth wall, treat it as ready and waiting for the first message;
+				// if it is already actively working in its TUI (without an auth
+				// wall or interactive prompt), suppress stale startup errors;
 				// otherwise classify startup alerts server-side and emit structured
 				// status only — never stream raw terminal text into the chat feed.
 				if res, e := s.herdr.Read(ctx, id, "recent_unwrapped", "text", 400); e == nil {
@@ -436,7 +593,23 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 					if !ready {
-						bootOnly, alert, detail = classifyStartupLog(res.Text)
+						if status == "working" {
+							checkText := res.Text
+							if dt, ok := readDetection(); ok && strings.TrimSpace(dt) != "" {
+								checkText = dt
+							}
+							if screenHasStartupActiveWork(checkText) {
+								if _, authWall := detectCLIAuthWall(checkText); authWall {
+									alert = "auth"
+								} else if screenAsks(checkText) {
+									alert = "prompt"
+								}
+							} else {
+								bootOnly, alert, detail = classifyStartupLog(res.Text)
+							}
+						} else {
+							bootOnly, alert, detail = classifyStartupLog(res.Text)
+						}
 					}
 					sig := boolStr(ready) + "|" + boolStr(bootOnly) + "|" + alert + "|" + detail
 					if sig != lastAgentLogSig {
@@ -487,17 +660,17 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 				if s.sup != nil && s.sup.isPaneAskSilenced(id, agentName, pollNow) {
 					live["ask_silenced"] = true
 					live["asking"] = false
-				} else if res, e := s.herdr.Read(ctx, id, "detection", "text", 0); e == nil {
-					if screenAsks(res.Text) {
+				} else if dt, ok := readDetection(); ok {
+					if screenAsks(dt) {
 						live["asking"] = true
-						live["approval"] = parseApproval(res.Text)
+						live["approval"] = parseApproval(dt)
 					} else {
 						live["asking"] = false
 					}
 				}
 			} else if status == "working" {
-				if res, e := s.herdr.Read(ctx, id, "detection", "text", 0); e == nil {
-					live["tail"], live["meta"] = activityLine(res.Text)
+				if dt, ok := readDetection(); ok {
+					live["tail"], live["meta"] = activityLine(dt)
 				}
 			}
 			cancel()

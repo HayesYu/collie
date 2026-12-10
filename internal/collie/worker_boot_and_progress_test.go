@@ -280,6 +280,132 @@ func TestClassifyStartupLog(t *testing.T) {
 			wantBootOnly: true,
 			wantAlert:    "",
 		},
+		{
+			name: "pre_launch_dircolors_with_launch_cmd_and_active_tui_never_false_alerts",
+			raw: strings.Join([]string{
+				`bash: dircolors: command not found`,
+				`dev@box:~/repo$ agy --auto-approve`,
+				`○ Thought for 3m 39s`,
+				`● Ran commands`,
+				`2/4 steps Running command...`,
+			}, "\n"),
+			wantBootOnly: false,
+			wantAlert:    "",
+		},
+		{
+			name: "pre_launch_dircolors_without_launch_cmd_and_active_tui_never_false_alerts",
+			raw: strings.Join([]string{
+				`bash: dircolors: command not found`,
+				`○ Thought for 3m 39s`,
+				`● Ran commands`,
+				`2/4 steps Running command...`,
+			}, "\n"),
+			wantBootOnly: false,
+			wantAlert:    "",
+		},
+		{
+			name: "pre_launch_custom_shell_rc_error_before_launch_cmd_reset",
+			raw: strings.Join([]string{
+				`bash: custom_rc_helper: command not found`,
+				`dev@box:~/repo$ agy --auto-approve`,
+				`Antigravity CLI`,
+				`Loading…`,
+			}, "\n"),
+			wantBootOnly: true,
+			wantAlert:    "",
+		},
+		{
+			name: "pre_launch_custom_shell_rc_error_superseded_by_agent_tui_banner",
+			raw: strings.Join([]string{
+				`bash: custom_rc_helper: command not found`,
+				`Antigravity CLI`,
+				`Loading…`,
+			}, "\n"),
+			wantBootOnly: true,
+			wantAlert:    "",
+		},
+		{
+			name: "pre_launch_bashrc_noise_only_stays_boot_only",
+			raw: strings.Join([]string{
+				`-bash: /home/dev/.bashrc: line 42: dircolors: command not found`,
+				`dev@box:~/repo$ `,
+			}, "\n"),
+			wantBootOnly: true,
+			wantAlert:    "",
+		},
+		{
+			name: "tool_output_shell_error_inside_active_agent_tui_never_false_alerts",
+			raw: strings.Join([]string{
+				`○ Thought for 1m 12s`,
+				`● Ran commands`,
+				`│ ls: /tmp/missing: No such file or directory`,
+				`2/4 步 · Running command...`,
+			}, "\n"),
+			wantBootOnly: false,
+			wantAlert:    "",
+		},
+		{
+			name: "scrolled_up_trust_prompt_superseded_by_active_agent_work",
+			raw: strings.Join([]string{
+				`Do you trust the files in this folder?`,
+				`○ Thought for 18s`,
+				`2/4 steps Running command...`,
+			}, "\n"),
+			wantBootOnly: false,
+			wantAlert:    "",
+		},
+		{
+			name: "real_agent_binary_missing_after_dircolors_still_reports_error",
+			raw: strings.Join([]string{
+				`bash: dircolors: command not found`,
+				`dev@box:~/repo$ claude --dangerously-skip-permissions`,
+				`bash: claude: command not found`,
+			}, "\n"),
+			wantBootOnly: false,
+			wantAlert:    "error",
+			wantDetail:   "bash: claude: command not found",
+		},
+		{
+			name: "real_agent_exited_with_code_1_after_launch_still_reports_error",
+			raw: strings.Join([]string{
+				`dev@box:~/repo$ codex --dangerously-bypass-approvals-and-sandbox`,
+				`Process exited with code 1`,
+			}, "\n"),
+			wantBootOnly: false,
+			wantAlert:    "error",
+			wantDetail:   "Process exited with code 1",
+		},
+		{
+			name: "real_agent_permission_denied_after_launch_still_reports_error",
+			raw: strings.Join([]string{
+				`dev@box:~/repo$ /opt/agents/claude --dangerously-skip-permissions`,
+				`bash: /opt/agents/claude: Permission denied`,
+			}, "\n"),
+			wantBootOnly: false,
+			wantAlert:    "error",
+			wantContains: []string{"bash: …/claude: Permission denied"},
+			wantAbsent:   []string{"/opt/agents"},
+		},
+		{
+			name: "real_agent_exec_format_error_still_reports_error",
+			raw: strings.Join([]string{
+				`dev@box:~/repo$ agy --auto-approve`,
+				`bash: /usr/local/bin/agy: cannot execute binary file: Exec format error`,
+			}, "\n"),
+			wantBootOnly: false,
+			wantAlert:    "error",
+			wantContains: []string{"Exec format error"},
+		},
+		{
+			name: "post_error_prose_mentioning_cli_does_not_reset_error",
+			raw: strings.Join([]string{
+				`✗ Startup failed: missing credentials`,
+				`claude auth login`,
+			}, "\n"),
+			wantBootOnly: false,
+			wantAlert:    "error",
+			wantDetail:   "Startup failed: missing credentials",
+		},
 	}
 
 	for _, tc := range cases {
@@ -818,7 +944,7 @@ vm.runInNewContext(i18nSrc, ctx, { filename: "web/i18n.js" });
 const marker = "  boot();\n})();";
 const instrumented = appSrc.replace(
   marker,
-  "  globalThis.__test = { setView: (v) => { view = v; }, setCurrent: (c) => { current = c; }, setSup: (s) => { sup = normSup(s); }, setState: (s) => { state = s; }, openWorkerDrawer, closeWorkerDrawer, curWdMode, curMode, openChat, closeStream, drawThread, groupThreadMsgs, itemSpec, patchSidebarItemInPlace, formatSidebarTodo, STARTUP_FALLBACK_MS, store, syncDevModeUI };\n})();",
+  "  globalThis.__test = { setView: (v) => { view = v; }, setCurrent: (c) => { current = c; }, setSup: (s) => { sup = normSup(s); }, setState: (s) => { state = s; }, openWorkerDrawer, closeWorkerDrawer, curWdMode, curMode, openChat, resetChat, closeStream, drawThread, groupThreadMsgs, itemSpec, patchSidebarItemInPlace, formatSidebarTodo, resolveStartupLogAlert, isLiveActiveWorkingProgress, STARTUP_FALLBACK_MS, store, syncDevModeUI };\n})();",
 );
 vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
 const T = ctx.__test;
@@ -1246,6 +1372,149 @@ for (const [idx, [label, engineKind, logPayload, wantCls, wantCopy]] of [
   T.setView("collie");
 }
 
+// ─── Case G: Pre-launch shell RC noise suppression & stale startup error clearing on active working progress / structured meta / messages ───
+{
+  // G1: Client fallback resolveStartupLogAlert ignores pre-launch RC noise & active-TUI-superseded noise, keeps genuine startup errors
+  assert.equal(
+    T.resolveStartupLogAlert(
+      "bash: dircolors: command not found\ndev@box:~/repo$ agy --auto-approve\n○ Thought for 3m 39s\n● Ran commands\n2/4 steps Running command...",
+      {},
+    ),
+    "",
+    "pre-launch dircolors + launch cmd + active TUI must not false-alert",
+  );
+  assert.equal(
+    T.resolveStartupLogAlert(
+      "bash: dircolors: command not found\n○ Thought for 3m 39s\n● Ran commands\n2/4 步 · Running command...",
+      {},
+    ),
+    "",
+    "pre-launch dircolors without echoed launch cmd + active TUI must not false-alert",
+  );
+  assert.equal(
+    T.resolveStartupLogAlert("bash: custom_rc_helper: command not found\nAntigravity CLI\nLoading…", {}),
+    "",
+    "pre-launch shell error superseded by Agent TUI banner must not false-alert",
+  );
+  assert.equal(
+    T.resolveStartupLogAlert(
+      "bash: dircolors: command not found\ndev@box:~/repo$ claude --dangerously-skip-permissions\nbash: claude: command not found",
+      {},
+    ),
+    "error",
+    "genuine claude command not found after launch must still alert error",
+  );
+  assert.equal(
+    T.resolveStartupLogAlert("dev@box:~/repo$ codex --full-auto\nProcess exited with code 1", {}),
+    "error",
+    "genuine exited with code 1 must still alert error",
+  );
+  assert.equal(
+    T.resolveStartupLogAlert("dev@box:~/repo$ /opt/agents/claude\nbash: /opt/agents/claude: Permission denied", {}),
+    "error",
+    "genuine permission denied must still alert error",
+  );
+  assert.equal(
+    T.resolveStartupLogAlert("bash: /usr/local/bin/agy: cannot execute binary file: Exec format error", {}),
+    "error",
+    "genuine exec format error must still alert error",
+  );
+
+  // isLiveActiveWorkingProgress guards against empty or error tails while recognizing real progress
+  assert.equal(T.isLiveActiveWorkingProgress({ status: "working", tail: "2/4 步 · Running command..." }), true);
+  assert.equal(T.isLiveActiveWorkingProgress({ status: "working", tail: "2/4 步" }), true);
+  assert.equal(T.isLiveActiveWorkingProgress({ status: "working", tail: "Thought for 3m 39s" }), true);
+  assert.equal(T.isLiveActiveWorkingProgress({ status: "working", tail: "Step 2", meta: "12s · 3.2k tokens" }), true);
+  assert.equal(T.isLiveActiveWorkingProgress({ status: "working", tail: "" }), false);
+  assert.equal(T.isLiveActiveWorkingProgress({ status: "working", tail: "bash: claude: command not found" }), false);
+  assert.equal(T.isLiveActiveWorkingProgress({ status: "starting", tail: "2/4 steps Running command..." }), false);
+
+  // G2: Worker Drawer (#wd-thread) clears stale startup error card on active live progress, structured meta, and messages
+  const createdNow = new FakeDate(nowMs - 3000).toISOString();
+  T.setState({
+    ok: true,
+    agents: [
+      { pane_id: "w1:p88", name: "wk-agy", label: "实时进度恢复", kind: "antigravity", status: "working", is_agent: true, cwd: "/tmp/repo", created_at: createdNow },
+    ],
+    shells: [],
+    machines: [{ id: "", name: "local", local: true, online: true }],
+  });
+  T.setSup({
+    router: { status: "idle", alive: true },
+    workers: [
+      { name: "wk-agy", label: "实时进度恢复", pane_id: "w1:p88", kind: "antigravity", status: "error", task: "Verify startup alert clearing", cwd: "/tmp/repo", created_at: createdNow, ended: false },
+    ],
+    entries: [],
+  });
+  T.openWorkerDrawer({ worker: "wk-agy", immediate: true });
+  const esG2 = openedES[openedES.length - 1];
+  esG2.emit("meta", { kind: "antigravity", status: "working", structured: false });
+  esG2.emit("log", { text: "", alert: "error", detail: "bash: dircolors: command not found" });
+  assert.equal(wdThread.innerHTML.includes("is-alert-error"), true, "stale error card mounts before active progress arrives");
+  assert.equal(wdThread.innerHTML.includes("bash: dircolors: command not found"), true, "stale error detail renders");
+
+  // Empty tail or error tail while status=working MUST NOT falsely clear an error card
+  esG2.emit("live", { status: "working", tail: "" });
+  assert.equal(wdThread.innerHTML.includes("is-alert-error"), true, "empty working live tail must not clear error card");
+  esG2.emit("live", { status: "working", tail: "bash: claude: command not found" });
+  assert.equal(wdThread.innerHTML.includes("is-alert-error"), true, "error-looking working live tail must not clear error card");
+
+  // Active working progress clears stale error card immediately even when supW.status was transiently "error"
+  esG2.emit("live", { status: "working", tail: "2/4 步 · Running command..." });
+  assert.equal(wdThread.innerHTML.includes("is-alert-error"), false, "active live progress clears stale startup error card");
+  assert.equal(wdThread.innerHTML.includes("bash: dircolors: command not found"), false, "active live progress clears stale error detail");
+  assert.equal(wdThread.innerHTML.includes("正在启动，等待首条输出…"), true, "clearing error restores quiet startup rail");
+
+  // Re-mount error, then meta.structured=true clears it and suppresses 20s timeout
+  esG2.emit("log", { text: "", alert: "error", detail: "bash: dircolors: command not found" });
+  assert.equal(wdThread.innerHTML.includes("is-alert-error"), true, "error re-mounted before structured meta");
+  esG2.emit("meta", { kind: "antigravity", status: "working", structured: true });
+  assert.equal(wdThread.innerHTML.includes("is-alert-error"), false, "meta.structured=true clears stale startup error card");
+  advanceTimers(T.STARTUP_FALLBACK_MS + 5000);
+  assert.equal(wdThread.innerHTML.includes("is-timeout"), false, "meta.structured=true stops startup timeout timer");
+
+  // Explicit auth alert is preserved across working live progress & structured meta until real messages arrive
+  esG2.emit("log", { text: "", alert: "auth" });
+  assert.equal(wdThread.innerHTML.includes("is-alert-auth"), true, "auth alert mounts");
+  esG2.emit("live", { status: "working", tail: "2/4 步 · Running command..." });
+  assert.equal(wdThread.innerHTML.includes("is-alert-auth"), true, "working live progress preserves explicit auth wall");
+  esG2.emit("meta", { kind: "antigravity", status: "working", structured: true });
+  assert.equal(wdThread.innerHTML.includes("is-alert-auth"), true, "structured meta preserves explicit auth wall until messages arrive");
+
+  // Legacy "messages" event clears startup state permanently and subsequent stale log cannot re-mount error card
+  esG2.emit("messages", [{ kind: "user", text: "Verify startup alert clearing" }, { kind: "assistant", text: "Working on it." }]);
+  assert.equal(wdThread.innerHTML.includes("is-alert-auth") || wdThread.innerHTML.includes("wd-startup-fallback"), false, "messages event clears startup alert card");
+  assert.equal(wdThread.innerHTML.includes("Working on it."), true, "messages event renders assistant reply");
+  esG2.emit("log", { text: "", alert: "error", detail: "bash: dircolors: command not found" });
+  assert.equal(wdThread.innerHTML.includes("is-alert-error"), false, "stale log after messages arrived cannot re-mount startup error card");
+  T.closeWorkerDrawer({ immediate: true });
+
+  // G3: Standalone #detail (#thread) clears stale error on live active working progress, meta.structured=true, and messages
+  T.resetChat();
+  T.setView("pane");
+  T.setCurrent("w1:p88");
+  T.openChat("w1:p88");
+  const esG3 = openedES[openedES.length - 1];
+  const detailTh = getEl("#thread");
+  esG3.emit("meta", { kind: "antigravity", status: "working", structured: false });
+  esG3.emit("log", { text: "", alert: "error", detail: "bash: dircolors: command not found" });
+  assert.equal(detailTh.innerHTML.includes("is-alert-error"), true, "detail view mounts stale error card");
+  esG3.emit("live", { status: "working", tail: "Thought for 3m 39s" });
+  assert.equal(detailTh.innerHTML.includes("is-alert-error"), false, "detail view clears stale error card on active live working progress");
+
+  esG3.emit("log", { text: "", alert: "error", detail: "bash: dircolors: command not found" });
+  assert.equal(detailTh.innerHTML.includes("is-alert-error"), true, "detail view re-mounts error before structured meta");
+  esG3.emit("meta", { kind: "antigravity", status: "working", structured: true });
+  assert.equal(detailTh.innerHTML.includes("is-alert-error"), false, "detail view clears stale error card on meta.structured=true");
+
+  esG3.emit("log", { text: "", alert: "error", detail: "bash: dircolors: command not found" });
+  esG3.emit("messages", [{ kind: "user", text: "Run checks" }, { kind: "assistant", text: "Checks running." }]);
+  assert.equal(detailTh.innerHTML.includes("is-alert-error"), false, "detail view clears stale error card on messages event");
+  assert.equal(detailTh.innerHTML.includes("Checks running."), true, "detail view renders messages event");
+  T.closeStream();
+  T.setView("collie");
+}
+
 console.log("ALL_WORKER_BOOT_AND_PROGRESS_TESTS_OK");
 `
 	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
@@ -1322,10 +1591,11 @@ func TestStreamChatKnownWorkerOmitsRawTerminalLogAndPreservesAgentMeta(t *testin
 	t.Parallel()
 
 	type mockState struct {
-		mu        sync.Mutex
-		agentKind *string
-		agentSt   string
-		screen    string
+		mu           sync.Mutex
+		agentKind    *string
+		agentSt      string
+		screen       string
+		detectScreen string
 	}
 	newMockServer := func(ms *mockState) *herdrConn {
 		return &herdrConn{
@@ -1347,6 +1617,7 @@ func TestStreamChatKnownWorkerOmitsRawTerminalLogAndPreservesAgentMeta(t *testin
 					ak := ms.agentKind
 					ast := ms.agentSt
 					scr := ms.screen
+					dscr := ms.detectScreen
 					ms.mu.Unlock()
 					var res any
 					switch req.Method {
@@ -1360,9 +1631,13 @@ func TestStreamChatKnownWorkerOmitsRawTerminalLogAndPreservesAgentMeta(t *testin
 							},
 						}
 					case "pane.read":
+						txt := scr
+						if src, _ := req.Params["source"].(string); src == "detection" && dscr != "" {
+							txt = dscr
+						}
 						res = map[string]any{
 							"read": map[string]any{
-								"text":     scr,
+								"text":     txt,
 								"revision": 1,
 							},
 						}
@@ -1786,6 +2061,214 @@ func TestStreamChatKnownWorkerOmitsRawTerminalLogAndPreservesAgentMeta(t *testin
 		if logEv == nil || !strings.Contains(logEv.Data["text"].(string), "tail -f app.log") {
 			t.Fatalf("plain shell must keep raw log text, got %+v", logEv)
 		}
+		cancel()
+		<-done
+	})
+
+	t.Run("working_agent_with_pre_launch_dircolors_and_active_tui_never_false_alerts", func(t *testing.T) {
+		t.Parallel()
+		agyKind := "antigravity"
+		ms := &mockState{
+			agentKind: &agyKind,
+			agentSt:   "working",
+			screen: strings.Join([]string{
+				`bash: dircolors: command not found`,
+				`○ Thought for 3m 39s`,
+				`● Ran commands`,
+				`2/4 steps Running command...`,
+			}, "\n"),
+			detectScreen: strings.Join([]string{
+				`○ Thought for 3m 39s`,
+				`● Ran commands`,
+				`2/4 steps Running command...`,
+			}, "\n"),
+		}
+		h := newHerdr(filepath.Join(t.TempDir(), "mock.sock"), "devbox", t.TempDir())
+		h.local.conn = newMockServer(ms)
+		srv := &Server{home: t.TempDir(), herdr: h}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		req := httptest.NewRequest(http.MethodGet, "/api/panes/w6:p1/chat", nil).WithContext(ctx)
+		req.SetPathValue("id", "w6:p1")
+		rec := newSSETestRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.streamChat(rec, req)
+		}()
+
+		evs := waitEvents(t, rec, func(es []parsedSSEEvent) bool {
+			hasLog, hasLive := false, false
+			for _, e := range es {
+				if e.Event == "log" {
+					hasLog = true
+				}
+				if e.Event == "live" && e.Data["status"] == "working" {
+					hasLive = true
+				}
+			}
+			return hasLog && hasLive
+		})
+		for _, e := range evs {
+			if e.Event == "log" {
+				if e.Data["alert"] != "" {
+					t.Fatalf("active working agent with pre-launch dircolors must emit alert=\"\", got %+v", e.Data)
+				}
+				if _, hasDetail := e.Data["detail"]; hasDetail {
+					t.Fatalf("active working agent must not emit error detail, got %+v", e.Data)
+				}
+				if e.Data["text"] != "" {
+					t.Fatalf("known worker must omit raw log text, got %+v", e.Data)
+				}
+			}
+		}
+		cancel()
+		<-done
+	})
+
+	t.Run("transient_startup_error_clears_when_agent_enters_active_working_state", func(t *testing.T) {
+		t.Parallel()
+		agyKind := "antigravity"
+		ms := &mockState{
+			agentKind: &agyKind,
+			agentSt:   "starting",
+			screen: strings.Join([]string{
+				`dev@box:~/repo$ agy --auto-approve`,
+				`✗ Connection reset by peer`,
+			}, "\n"),
+		}
+		h := newHerdr(filepath.Join(t.TempDir(), "mock.sock"), "devbox", t.TempDir())
+		h.local.conn = newMockServer(ms)
+		srv := &Server{home: t.TempDir(), herdr: h}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		req := httptest.NewRequest(http.MethodGet, "/api/panes/w6:p2/chat", nil).WithContext(ctx)
+		req.SetPathValue("id", "w6:p2")
+		rec := newSSETestRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.streamChat(rec, req)
+		}()
+
+		waitEvents(t, rec, func(es []parsedSSEEvent) bool {
+			for _, e := range es {
+				if e.Event == "log" && e.Data["alert"] == "error" && e.Data["detail"] == "Connection reset by peer" {
+					return true
+				}
+			}
+			return false
+		})
+
+		// Agent recovers into active working TUI while recent_unwrapped still retains the historical error line above.
+		ms.mu.Lock()
+		ms.agentSt = "working"
+		ms.detectScreen = "○ Thought for 12s\n● Ran commands\n2/4 steps Running command..."
+		ms.mu.Unlock()
+
+		evs2 := waitEvents(t, rec, func(es []parsedSSEEvent) bool {
+			sawErr := false
+			for _, e := range es {
+				if e.Event == "log" && e.Data["alert"] == "error" {
+					sawErr = true
+				} else if sawErr && e.Event == "log" && e.Data["alert"] == "" {
+					return true
+				}
+			}
+			return false
+		})
+		var clearEv *parsedSSEEvent
+		for i := len(evs2) - 1; i >= 0; i-- {
+			if evs2[i].Event == "log" {
+				clearEv = &evs2[i]
+				break
+			}
+		}
+		if clearEv == nil || clearEv.Data["alert"] != "" {
+			t.Fatalf("expected final log event to clear alert, got %+v", clearEv)
+		}
+		if _, hasDetail := clearEv.Data["detail"]; hasDetail {
+			t.Fatalf("cleared log event must omit detail, got %+v", clearEv.Data)
+		}
+		cancel()
+		<-done
+	})
+
+	t.Run("working_status_with_real_command_not_found_still_alerts", func(t *testing.T) {
+		t.Parallel()
+		claudeKind := "claude"
+		ms := &mockState{
+			agentKind: &claudeKind,
+			agentSt:   "working",
+			screen: strings.Join([]string{
+				`dev@box:~/repo$ claude --dangerously-skip-permissions`,
+				`bash: claude: command not found`,
+			}, "\n"),
+		}
+		h := newHerdr(filepath.Join(t.TempDir(), "mock.sock"), "devbox", t.TempDir())
+		h.local.conn = newMockServer(ms)
+		srv := &Server{home: t.TempDir(), herdr: h}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		req := httptest.NewRequest(http.MethodGet, "/api/panes/w6:p3/chat", nil).WithContext(ctx)
+		req.SetPathValue("id", "w6:p3")
+		rec := newSSETestRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.streamChat(rec, req)
+		}()
+
+		waitEvents(t, rec, func(es []parsedSSEEvent) bool {
+			for _, e := range es {
+				if e.Event == "log" && e.Data["alert"] == "error" && e.Data["detail"] == "bash: claude: command not found" {
+					return true
+				}
+			}
+			return false
+		})
+		cancel()
+		<-done
+	})
+
+	t.Run("working_active_tui_with_auth_wall_still_alerts_auth", func(t *testing.T) {
+		t.Parallel()
+		agyKind := "antigravity"
+		ms := &mockState{
+			agentKind: &agyKind,
+			agentSt:   "working",
+			screen: strings.Join([]string{
+				`○ Thought for 2s`,
+				`Welcome to the Antigravity CLI. You are currently not signed in.`,
+				`Select login method`,
+			}, "\n"),
+		}
+		h := newHerdr(filepath.Join(t.TempDir(), "mock.sock"), "devbox", t.TempDir())
+		h.local.conn = newMockServer(ms)
+		srv := &Server{home: t.TempDir(), herdr: h}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		req := httptest.NewRequest(http.MethodGet, "/api/panes/w6:p4/chat", nil).WithContext(ctx)
+		req.SetPathValue("id", "w6:p4")
+		rec := newSSETestRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.streamChat(rec, req)
+		}()
+
+		waitEvents(t, rec, func(es []parsedSSEEvent) bool {
+			for _, e := range es {
+				if e.Event == "log" && e.Data["alert"] == "auth" {
+					return true
+				}
+			}
+			return false
+		})
 		cancel()
 		<-done
 	})

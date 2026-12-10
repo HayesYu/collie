@@ -71,20 +71,22 @@ type acpUsageFields struct {
 	TotalC     int `json:"totalTokens"`
 	In         int `json:"input_tokens"`
 	InC        int `json:"inputTokens"`
-	CacheRead  int `json:"cache_read_input_tokens"`
-	CacheReadC int `json:"cachedReadTokens"`
-	CacheRdC2  int `json:"cacheReadInputTokens"`
-	CacheWr    int `json:"cache_creation_input_tokens"`
-	CacheWrC   int `json:"cachedWriteTokens"`
-	CacheWrC2  int `json:"cacheCreationInputTokens"`
+	CacheRead    int `json:"cache_read_input_tokens"`
+	CacheReadC   int `json:"cachedReadTokens"`
+	CacheRdC2    int `json:"cacheReadInputTokens"`
+	CacheRdShort int `json:"cacheRead"`
+	CacheWr      int `json:"cache_creation_input_tokens"`
+	CacheWrC     int `json:"cachedWriteTokens"`
+	CacheWrC2    int `json:"cacheCreationInputTokens"`
+	CacheWrShort int `json:"cacheWrite"`
 	Out        int `json:"output_tokens"`
 	OutC       int `json:"outputTokens"`
 }
 
 func (f acpUsageFields) extract() (used, window, inTok, outTok int) {
 	inTok = firstPositive(f.In, f.InC)
-	cacheRead := firstPositive(f.CacheRead, f.CacheReadC, f.CacheRdC2)
-	cacheWr := firstPositive(f.CacheWr, f.CacheWrC, f.CacheWrC2)
+	cacheRead := firstPositive(f.CacheRead, f.CacheReadC, f.CacheRdC2, f.CacheRdShort)
+	cacheWr := firstPositive(f.CacheWr, f.CacheWrC, f.CacheWrC2, f.CacheWrShort)
 	outTok = firstPositive(f.Out, f.OutC)
 	used = firstPositive(f.Used, f.Total, f.TotalC, inTok+cacheRead+cacheWr+outTok)
 	window = firstPositive(f.Window, f.Size, f.CtxWin, f.CtxWinC, f.ModelWin)

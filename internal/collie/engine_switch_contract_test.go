@@ -402,10 +402,46 @@ assert.match(engGo, /Force\s+bool\s+\x60json:"force,omitempty"\x60/, "switchRout
 assert.match(engGo, /Cancel\s+bool\s+\x60json:"cancel,omitempty"\x60/, "switchRouterEngineRequest must expose optional cancel field");
 assert.ok(engGo.includes("func (s *Server) superRouterEngines"), "engine_switch.go must implement superRouterEngines");
 assert.ok(engGo.includes("func (s *Server) superSwitchRouterEngine"), "engine_switch.go must implement superSwitchRouterEngine");
-assert.ok(engGo.includes('var routerEngineWebKinds = []string{"claude", "codex", "antigravity", "cursor"}'), "router engine web kinds must include claude/codex/antigravity/cursor");
-assert.ok(app.includes('cursor: "Cursor"'), "CHP_ENGINE_SHORT must include Cursor");
-assert.ok(app.includes('["cursor", "Cursor", "cursor"]'), "settingsRouterKindOptsHTML must include Cursor");
-assert.ok(app.includes('k === "claude" || k === "codex" || k === "antigravity" || k === "cursor"'), "onbWebKind must allow cursor");
+assert.ok(engGo.includes('var routerEngineWebKinds = []string{"claude", "codex", "antigravity", "cursor", "pi", "omp"}'), "router engine web kinds must include claude/codex/antigravity/cursor/pi/omp");
+assert.ok(app.includes('cursor: "Cursor", pi: "Pi", omp: "Oh My Pi"'), "CHP_ENGINE_SHORT must include Cursor, Pi, and Oh My Pi");
+assert.ok(app.includes('["cursor", "Cursor", "cursor"], ["pi", "Pi", "pi"], ["omp", "Oh My Pi", "omp"]'), "settingsRouterKindOptsHTML must include Cursor, Pi, and Oh My Pi");
+assert.ok(app.includes('k === "claude" || k === "codex" || k === "antigravity" || k === "cursor" || k === "pi" || k === "omp"'), "onbWebKind must allow cursor/pi/omp");
+assert.ok(demoApp.includes('cursor: "Cursor", pi: "Pi", omp: "Oh My Pi"') && demoApp.includes('["pi", "Pi", "pi"], ["omp", "Oh My Pi", "omp"]'), "docs/demo/app.js must stay synced with Pi and Oh My Pi router options");
+
+// Verify settings router kind options, oh-my-pi alias normalization, and fallback helpers at runtime.
+for (const [label, src] of [["web/app.js", app], ["docs/demo/app.js", demoApp]]) {
+  const fnStart = src.indexOf("function settingsRouterKindOptsHTML(");
+  assert.ok(fnStart >= 0, label + " missing settingsRouterKindOptsHTML");
+  const fnEnd = src.indexOf("function settingsWorkerKindOptsHTML(", fnStart);
+  assert.ok(fnEnd > fnStart, label + " missing settingsWorkerKindOptsHTML boundary");
+  const fbStart = src.indexOf("function normRouterFallbackKind(");
+  const fbEnd = src.indexOf("function formatRouterFallbackLabel(", fbStart);
+  assert.ok(fbStart >= 0 && fbEnd > fbStart, label + " missing router fallback helpers");
+  const sb = {
+    esc: (s) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"),
+    standalonePluginsFor: () => [],
+    pluginGlyphKey: () => "plugin",
+    pluginLabelOf: (k) => k,
+    chpEngines: [],
+    ROUTER_FALLBACK_SEP: "|",
+  };
+  vm.createContext(sb);
+  vm.runInContext(
+    src.slice(fnStart, fnEnd) + "\n" + src.slice(fbStart, fbEnd) +
+    "\n;this.__routerOpts = settingsRouterKindOptsHTML; this.__normFb = normRouterFallbackKind; this.__fbLabel = routerFallbackEngineLabel; this.__fbGlyph = routerFallbackGlyph;",
+    sb,
+  );
+  const piHtml = sb.__routerOpts("pi");
+  assert.ok(piHtml.includes('<option value="pi" data-glyph="pi" selected>Pi</option>'), label + " must render selected Pi router option");
+  assert.ok(piHtml.includes('<option value="omp" data-glyph="omp" >Oh My Pi</option>'), label + " must render Oh My Pi router option");
+  const aliasHtml = sb.__routerOpts("oh-my-pi");
+  assert.ok(aliasHtml.includes('<option value="omp" data-glyph="omp" selected>Oh My Pi</option>'), label + " must normalize oh-my-pi alias to selected omp option");
+  assert.strictEqual(sb.__normFb("oh-my-pi"), "omp", label + " normRouterFallbackKind must normalize oh-my-pi");
+  assert.strictEqual(sb.__fbLabel("pi"), "Pi", label + " routerFallbackEngineLabel(pi)");
+  assert.strictEqual(sb.__fbLabel("oh-my-pi"), "Oh My Pi", label + " routerFallbackEngineLabel(oh-my-pi)");
+  assert.strictEqual(sb.__fbGlyph("pi"), "pi", label + " routerFallbackGlyph(pi)");
+  assert.strictEqual(sb.__fbGlyph("oh-my-pi"), "omp", label + " routerFallbackGlyph(oh-my-pi)");
+}
 for (const code of ["invalid_engine", "confirm_required", "engine_not_installed", "handover_in_progress", "router_busy", "hub_updating", "router_down", "handover_failed"]) {
   assert.ok(engGo.includes('"' + code + '"'), "engine_switch.go must emit error code " + code);
 }

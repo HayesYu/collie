@@ -121,7 +121,7 @@
     }
   }
 
-  const CHP_ENGINE_SHORT = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", cursor: "Cursor" };
+  const CHP_ENGINE_SHORT = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", cursor: "Cursor", pi: "Pi", omp: "Oh My Pi" };
 
   const chpPopEl = () => $("#collie-head-pop");
   const chpBtnEl = () => $("#collie-head-btn");
@@ -144,7 +144,7 @@
   function supportsChpNativeAnchor() {
     return supportsNativeAnchorPositioning();
   }
-  const chpKindKey = (k) => (k === "antigravity" ? "agy" : k === "cursor-agent" ? "cursor" : (k || "claude"));
+  const chpKindKey = (k) => (k === "antigravity" ? "agy" : k === "cursor-agent" ? "cursor" : k === "oh-my-pi" ? "omp" : (k || "claude"));
   const chpRouterKindKey = (k) => (k ? chpKindKey(k) : "");
   const chpHasRouterSnap = (r) => !!(r && (r.kind || r.model || r.status || r.alive || r.pending));
   const chpRouterSyncKey = (r) => {
@@ -252,7 +252,7 @@
     const raw = (chpUseSettingsBase(r) && chpSettingsBase.router_kind) || r.kind || (chpSettingsBase && chpSettingsBase.router_kind) || "claude";
     return chpKindKey(raw);
   }
-  const chpWebKindOf = (k) => (k === "agy" ? "antigravity" : k === "cursor-agent" ? "cursor" : (k || "claude"));
+  const chpWebKindOf = (k) => (k === "agy" ? "antigravity" : k === "cursor-agent" ? "cursor" : k === "oh-my-pi" ? "omp" : (k || "claude"));
   function chpCurrentWebKind() {
     const r = sup.router || {};
     const fromSettings = chpUseSettingsBase(r) && chpSettingsBase.router_kind;
@@ -260,8 +260,9 @@
     return chpWebKindOf(r.kind || (chpSettingsBase && chpSettingsBase.router_kind) || "claude");
   }
   function chpEngineLabel(webKind) {
-    const e = (chpEngines || []).find((x) => x && x.kind === webKind);
-    return (e && e.label) || CHP_ENGINE_SHORT[webKind] || webKind;
+    const wk = webKind ? chpWebKindOf(webKind) : "";
+    const e = (chpEngines || []).find((x) => x && x.kind === wk);
+    return (e && e.label) || CHP_ENGINE_SHORT[wk] || webKind;
   }
 
   async function ensureChpEngines(force) {

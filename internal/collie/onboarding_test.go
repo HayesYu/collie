@@ -306,6 +306,17 @@ func TestBuildOnboardingViewCatalog(t *testing.T) {
 	if len(cursorOnly.Engines) != 1 || cursorOnly.Engines[0].Kind != "cursor" {
 		t.Fatalf("cursor-only engines = %+v, want [cursor]", cursorOnly.Engines)
 	}
+
+	// Pi/Omp-only machine exposes pi and omp as selectable router engines in
+	// fixed order while the install checklist stays on the 4 primary CLIs.
+	srv.engineLookup = engineTestLookup("pi", "omp")
+	piOmpOnly := buildOnboardingView(srv, false)
+	if len(piOmpOnly.Clis) != 4 {
+		t.Fatalf("pi/omp-only clis len = %d, want 4", len(piOmpOnly.Clis))
+	}
+	if len(piOmpOnly.Engines) != 2 || piOmpOnly.Engines[0].Kind != "pi" || piOmpOnly.Engines[1].Kind != "omp" {
+		t.Fatalf("pi/omp-only engines = %+v, want [pi omp]", piOmpOnly.Engines)
+	}
 }
 
 func TestSuperOnboardingEndpoints(t *testing.T) {

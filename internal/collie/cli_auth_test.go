@@ -119,6 +119,31 @@ func TestDetectCLIAuthWall(t *testing.T) {
 			screen:      "Not logged in. Run 'cursor-agent login' to continue.",
 			wantWaiting: false,
 		},
+		{
+			name:        "pi bridge no api key error",
+			screen:      "⚠ Error: No API key found for \"anthropic\"\n❯ ",
+			wantWaiting: false,
+		},
+		{
+			name:        "pi provider use /login error",
+			screen:      "⚠ Error: Use /login to log into a provider via OAuth or API key.\n❯ ",
+			wantWaiting: false,
+		},
+		{
+			name:        "pi auth login hint error",
+			screen:      "Error: Run 'pi auth login anthropic' to authenticate.",
+			wantWaiting: false,
+		},
+		{
+			name:        "omp bridge rpc no api key error",
+			screen:      "⚠ Error: rpc error -32000: No API key configured\n❯ ",
+			wantWaiting: false,
+		},
+		{
+			name:        "pi TUI sign-in selector",
+			screen:      "Sign in to Pi\n1. Use API key",
+			wantWaiting: false,
+		},
 	}
 	for _, tc := range positives {
 		tc := tc
@@ -177,6 +202,10 @@ Do you want to proceed?
 		{
 			name:   "json tool stdout",
 			screen: `{"error": "not signed in", "hint": "Select login method: Google OAuth"}`,
+		},
+		{
+			name:   "plain prose mentioning pi auth login without error prefix",
+			screen: "You can configure credentials later with pi auth login if no api key found locally.",
 		},
 		{
 			name:   "echoed user prompt mentioning /login and login time limit",
@@ -1868,11 +1897,15 @@ const zhAsk = T.superAskHTML(
 assert.ok(zhAsk.includes("Antigravity CLI") && zhAsk.includes("底层引擎待登录（非 Collie 本身）"), "superAskHTML must clarify router login card");
 assert.ok(zhAsk.includes("ask-login-hint") && zhAsk.includes('data-act="login-retry"'), "superAskHTML must include loginAuthHintHTML + retry button");
 
-// Verify claude & codex command mapping too.
+// Verify claude, codex, pi, omp, and oh-my-pi command mapping too.
 const claudeNotice = T.renderRouterAuthNotice({ alive: false, status: "asleep", kind: "claude", error: { code: "auth", reason: "not_signed_in", kind: "claude" } });
 assert.ok(claudeNotice.includes('<code class="ask-login-cmd">claude auth login</code>'), "claude notice uses claude auth login");
 const codexNotice = T.renderRouterAuthNotice({ alive: false, status: "asleep", kind: "codex", error: { code: "auth", reason: "not_signed_in", kind: "codex" } });
 assert.ok(codexNotice.includes('<code class="ask-login-cmd">codex login</code>'), "codex notice uses codex login");
+const piNotice = T.renderRouterAuthNotice({ alive: false, status: "asleep", kind: "pi", error: { code: "auth", reason: "not_signed_in", kind: "pi" } });
+assert.ok(piNotice.includes('data-router-auth-kind="pi"') && piNotice.includes("Pi CLI（pi）") && piNotice.includes('<code class="ask-login-cmd">pi</code>'), "pi notice uses Pi CLI + pi cmd");
+const ompNotice = T.renderRouterAuthNotice({ alive: false, status: "asleep", kind: "oh-my-pi", error: { code: "auth", reason: "not_signed_in", kind: "oh-my-pi" } });
+assert.ok(ompNotice.includes('data-router-auth-kind="omp"') && ompNotice.includes("Oh My Pi CLI（omp）") && ompNotice.includes('<code class="ask-login-cmd">omp</code>'), "oh-my-pi notice normalizes to omp + Oh My Pi CLI");
 
 // 2. EN parity + localizeEventText.
 I18N.setLang("en");
@@ -1896,5 +1929,49 @@ assert.ok(enOnb.includes("CLI not signed in") && enOnb.includes("Underlying Anti
 	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("node CLI auth matrix failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestCLIAuthPiAndOmpSpecClassificationAndBridgeAnchor(t *testing.T) {
+	t.Parallel()
+
+	piSpec := cliAuthSpecFor("pi")
+	if piSpec.WebKind != "pi" || piSpec.DisplayName != "Pi" || piSpec.Bin != "pi" || piSpec.LoginCmd != "pi" {
+		t.Fatalf("cliAuthSpecFor(pi) = %+v", piSpec)
+	}
+	for _, k := range []string{"omp", "oh-my-pi"} {
+		ompSpec := cliAuthSpecFor(k)
+		if ompSpec.WebKind != "omp" || ompSpec.DisplayName != "Oh My Pi" || ompSpec.Bin != "omp" || ompSpec.LoginCmd != "omp" {
+			t.Fatalf("cliAuthSpecFor(%q) = %+v", k, ompSpec)
+		}
+	}
+
+	piErr := classifyRouterError("pi", `No API key found for "anthropic"`, 0)
+	if piErr.Code != "auth" || piErr.Reason != "not_signed_in" || piErr.LoginCmd != "pi" {
+		t.Fatalf("classifyRouterError(pi) = %+v", piErr)
+	}
+	ompErr := classifyRouterError("oh-my-pi", "omp authentication or model error (check ~/.omp login state or provider API key): rpc error -32000: No API key configured", 0)
+	if ompErr.Code != "auth" || ompErr.Reason != "not_signed_in" || ompErr.LoginCmd != "omp" {
+		t.Fatalf("classifyRouterError(oh-my-pi) = %+v", ompErr)
+	}
+
+	// Bridge prompt anchor (`> [collie]`) excludes stale auth errors from prior turns
+	// while still catching fresh post-prompt errors.
+	staleThenClean := strings.Join([]string{
+		`⚠ Error: No API key found for "anthropic"`,
+		`> [collie] 1 new event · #t42`,
+		`All done.`,
+		`❯ `,
+	}, "\n")
+	if wall, ok := detectCLIAuthWallEx(staleThenClean, cliAuthDetectOptions{AnchorAfterRouterPrompt: true}); ok {
+		t.Fatalf("stale pre-prompt pi auth error false-positived after bridge anchor: %+v", wall)
+	}
+	freshAfterAnchor := strings.Join([]string{
+		`> [collie] 1 new event · #t43`,
+		`⚠ Error: No API key found for "anthropic"`,
+		`❯ `,
+	}, "\n")
+	if wall, ok := detectCLIAuthWallEx(freshAfterAnchor, cliAuthDetectOptions{AnchorAfterRouterPrompt: true}); !ok || wall.Rule != cliAuthRuleLoginBanner {
+		t.Fatalf("fresh post-prompt pi auth error missed: ok=%v wall=%+v", ok, wall)
 	}
 }

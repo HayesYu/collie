@@ -49,6 +49,20 @@ func cliAuthSpecFor(kind string) cliAuthSpec {
 			Bin:         "cursor-agent",
 			LoginCmd:    "cursor-agent login",
 		}
+	case "pi":
+		return cliAuthSpec{
+			WebKind:     "pi",
+			DisplayName: "Pi",
+			Bin:         "pi",
+			LoginCmd:    "pi",
+		}
+	case "omp", "oh-my-pi":
+		return cliAuthSpec{
+			WebKind:     "omp",
+			DisplayName: "Oh My Pi",
+			Bin:         "omp",
+			LoginCmd:    "omp",
+		}
 	default:
 		canon := kinds[k]
 		if canon == "" {
@@ -133,7 +147,8 @@ var (
 		`login\s+(?:reached\s+its\s+time\s+limit|timed?\s*out|expired)\b|` +
 		`(?:your\s+)?(?:login|session|oauth\s+token)\s+(?:has\s+)?(?:expired|timed?\s*out|reached\s+its\s+time\s+limit)\b|` +
 		`(?:please\s+)?(?:run|type|use)\s+/login\b|` +
-		`run\s+['"]?(?:claude\s+auth\s+login|codex\s+login|(?:cursor-)?agent\s+login)['"]?|` +
+		`run\s+['"]?(?:claude\s+auth\s+login|codex\s+login|(?:cursor-)?agent\s+login|pi\s+auth\s+login)['"]?|` +
+		`no\s+api\s+key(?:\s+(?:found|configured|for|set))\b|` +
 		`登录(?:超时|已?过期|已?失效|态已?(?:失效|过期)|状态已?(?:失效|过期))|请重新登录` +
 		`)`)
 
@@ -160,9 +175,9 @@ var (
 		`authentication\s+required\.?\s+please\s+visit\s+the\s+url\s+to\s+log\s*in` +
 		`)`)
 
-	// Paired cues for TUI login-method selectors (Antigravity, Claude Code, Codex, Gemini).
-	cliAuthSelectHeaderRe = regexp.MustCompile(`(?i)(?:select\s+(?:login|auth)\s+method|choose\s+(?:a\s+)?(?:login|auth)\s+method|choose\s+how\s+to\s+sign\s+in|how\s+would\s+you\s+like\s+to\s+sign\s+in|sign\s+in\s+to\s+(?:antigravity|claude|codex|cursor|gemini))`)
-	cliAuthSelectOptionRe = regexp.MustCompile(`(?i)(?:google\s+oauth|use\s+a\s+google\s+cloud\s+project|use\s+gemini\s+api\s+key|claude\s+account(?:\s+with\s+subscription)?|anthropic\s+console\s+account|sign\s+in\s+with\s+chatgpt|sign\s+in\s+with\s+api\s+key|device\s+code|login\s+with\s+google)`)
+	// Paired cues for TUI login-method selectors (Antigravity, Claude Code, Codex, Cursor, Gemini, Pi, Oh My Pi).
+	cliAuthSelectHeaderRe = regexp.MustCompile(`(?i)(?:select\s+(?:login|auth)\s+method|choose\s+(?:a\s+)?(?:login|auth)\s+method|choose\s+how\s+to\s+sign\s+in|how\s+would\s+you\s+like\s+to\s+sign\s+in|sign\s+in\s+to\s+(?:antigravity|claude|codex|cursor|gemini|pi|oh\s+my\s+pi|omp))`)
+	cliAuthSelectOptionRe = regexp.MustCompile(`(?i)(?:google\s+oauth|use\s+a\s+google\s+cloud\s+project|use\s+gemini\s+api\s+key|claude\s+account(?:\s+with\s+subscription)?|anthropic\s+console\s+account|sign\s+in\s+with\s+chatgpt|sign\s+in\s+with\s+api\s+key|use\s+(?:an?\s+)?api\s+key|device\s+code|login\s+with\s+google)`)
 
 	// Paired cues for Codex / Claude welcome sign-in screens without a "Select login method" title.
 	cliAuthWelcomeSignInRe = regexp.MustCompile(`(?i)(?:sign\s+in\s+with\s+chatgpt)`)
@@ -182,7 +197,7 @@ var (
 
 	// Used to classify whether an auth RouterErrorView specifically represents
 	// "underlying CLI not signed in yet" versus an expired token / 401.
-	cliAuthNotSignedInRe = regexp.MustCompile(`(?i)(?:not\s+signed\s+in|not\s+logged\s+in|select\s+login\s+method|signing\s+in\.\.\.|your\s+browser\s+should\s+open\s+automatically|launch\s+the\s+cli\s+without\s+arguments\s+to\s+sign\s+in|authentication\s+required\.?\s+please\s+visit|please\s+sign\s+in|(?:please\s+)?(?:run|type|use)\s+/login\b|login\s+(?:reached\s+its\s+time\s+limit|timed?\s*out|expired)\b|尚未登录|未登录|登录(?:超时|已?过期|已?失效)|请重新登录)`)
+	cliAuthNotSignedInRe = regexp.MustCompile(`(?i)(?:not\s+signed\s+in|not\s+logged\s+in|select\s+login\s+method|signing\s+in\.\.\.|your\s+browser\s+should\s+open\s+automatically|launch\s+the\s+cli\s+without\s+arguments\s+to\s+sign\s+in|authentication\s+required\.?\s+please\s+visit|please\s+sign\s+in|(?:please\s+)?(?:run|type|use)\s+/login\b|pi\s+auth\s+login\b|no\s+api\s+key(?:\s+(?:found|configured|for|set))\b|login\s+(?:reached\s+its\s+time\s+limit|timed?\s*out|expired)\b|尚未登录|未登录|登录(?:超时|已?过期|已?失效)|请重新登录)`)
 )
 
 var (
@@ -253,7 +268,8 @@ func isRouterPromptAnchorLine(s string) bool {
 	return cliAuthRouterFootRe.MatchString(t) ||
 		strings.Contains(t, routerRetryMark) ||
 		strings.Contains(t, "Reply with `collie reply`") ||
-		strings.Contains(t, "collie reply` only when")
+		strings.Contains(t, "collie reply` only when") ||
+		strings.HasPrefix(t, "> [collie]")
 }
 
 func isUserPromptInputLine(s string) bool {

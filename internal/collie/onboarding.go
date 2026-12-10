@@ -37,7 +37,7 @@ type OnbCliView struct {
 	Name        string `json:"name"`
 	Bin         string `json:"bin"`            // executable name probed on disk
 	WebKind     string `json:"kind,omitempty"` // web RouterKind for router-capable CLIs
-	Router      bool   `json:"router"`         // Router-capable (claude/codex/antigravity/cursor)
+	Router      bool   `json:"router"`         // Router-capable (claude/codex/antigravity/cursor/pi/omp)
 	Recommended bool   `json:"recommended"`
 	InstallCmd  string `json:"install_cmd"`
 	Installed   bool   `json:"installed"`
@@ -235,6 +235,7 @@ func buildOnboardingView(s *Server, full bool) OnboardingView {
 	if desktopProbe == nil {
 		desktopProbe = onbDesktopAppInstalled
 	}
+	seenEngines := make(map[string]bool, len(routerEngineWebKinds))
 	for _, row := range onbCLICatalog {
 		view := row // copy the catalog row
 		path := s.onbResolveBin(row.Bin, full)
@@ -254,6 +255,7 @@ func buildOnboardingView(s *Server, full bool) OnboardingView {
 		clis = append(clis, view)
 		if row.Router {
 			canon := kinds[row.WebKind]
+			seenEngines[row.WebKind] = true
 			engines = append(engines, RouterEngineView{
 				Kind:      row.WebKind,
 				Label:     agentNames[canon],
@@ -262,8 +264,26 @@ func buildOnboardingView(s *Server, full bool) OnboardingView {
 			})
 		}
 	}
-	// routerEngineWebKinds order is claude, codex, antigravity, cursor, which
-	// matches the catalog's router rows; re-order explicitly to keep the contract.
+	// Include any additional Router-capable built-in engines (such as pi/omp)
+	// that are installed on disk so onboarding can detect and launch them even
+	// though the install checklist remains focused on the 4 primary CLIs.
+	for _, webKind := range routerEngineWebKinds {
+		if seenEngines[webKind] {
+			continue
+		}
+		canon := kinds[webKind]
+		if canon == "" {
+			continue
+		}
+		path := s.onbResolveBin(binForKind(canon), full)
+		engines = append(engines, RouterEngineView{
+			Kind:      webKind,
+			Label:     agentNames[canon],
+			Bin:       path,
+			Installed: path != "",
+		})
+	}
+	// Re-order explicitly to match routerEngineWebKinds order.
 	ordered := make([]RouterEngineView, 0, len(routerEngineWebKinds))
 	for _, webKind := range routerEngineWebKinds {
 		for _, e := range engines {

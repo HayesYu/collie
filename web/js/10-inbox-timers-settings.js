@@ -1287,6 +1287,7 @@
     const s = String(k || "").trim();
     if (s === "agy") return "antigravity";
     if (s === "cursor-agent") return "cursor";
+    if (s === "oh-my-pi") return "omp";
     return s;
   }
   function encodeRouterFallback(kind, model) {
@@ -1305,7 +1306,7 @@
   }
   function routerFallbackEngineLabel(kind) {
     const k = normRouterFallbackKind(kind);
-    const map = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", cursor: "Cursor" };
+    const map = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", cursor: "Cursor", pi: "Pi", omp: "Oh My Pi" };
     if (map[k]) return map[k];
     const eng = (chpEngines || []).find((e) => e && normRouterFallbackKind(e.kind) === k);
     if (eng && eng.label) return eng.label;
@@ -1314,7 +1315,7 @@
   function routerFallbackGlyph(kind) {
     const k = normRouterFallbackKind(kind);
     if (k === "antigravity") return "agy";
-    if (k === "claude" || k === "codex" || k === "cursor") return k;
+    if (k === "claude" || k === "codex" || k === "cursor" || k === "pi" || k === "omp") return k;
     const p = standalonePluginsFor("").find((x) => x.id === k);
     return p ? pluginGlyphKey(p) : "plugin";
   }
@@ -1986,8 +1987,8 @@
   }
 
   function settingsRouterKindOptsHTML(v) {
-    const cur = v === "cursor-agent" ? "cursor" : v;
-    const builtins = [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"], ["cursor", "Cursor", "cursor"]];
+    const cur = v === "oh-my-pi" ? "omp" : v === "cursor-agent" ? "cursor" : v;
+    const builtins = [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"], ["cursor", "Cursor", "cursor"], ["pi", "Pi", "pi"], ["omp", "Oh My Pi", "omp"]];
     const plugins = standalonePluginsFor("").filter((p) => p.installed || p.id === cur);
     const out = builtins.map(([k, l, g]) => `<option value="${k}" data-glyph="${g}" ${cur === k ? "selected" : ""}>${l}</option>`);
     for (const p of plugins) {

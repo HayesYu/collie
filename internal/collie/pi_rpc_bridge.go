@@ -127,6 +127,44 @@ type piExtDialog struct {
 	Lines   int
 }
 
+type piUsagePayload struct {
+	Used                     int `json:"used"`
+	TotalTokens              int `json:"totalTokens"`
+	TotalTokensSnake         int `json:"total_tokens"`
+	Input                    int `json:"input"`
+	InputTokens              int `json:"input_tokens"`
+	InputTokensCamel         int `json:"inputTokens"`
+	Output                   int `json:"output"`
+	OutputTokens             int `json:"output_tokens"`
+	OutputTokensCamel        int `json:"outputTokens"`
+	CacheRead                int `json:"cacheRead"`
+	CacheReadSnake           int `json:"cache_read_input_tokens"`
+	CachedReadTokens         int `json:"cachedReadTokens"`
+	CacheReadInputTokens     int `json:"cacheReadInputTokens"`
+	CacheWrite               int `json:"cacheWrite"`
+	CacheWriteSnake          int `json:"cache_creation_input_tokens"`
+	CachedWriteTokens        int `json:"cachedWriteTokens"`
+	CacheCreationInputTokens int `json:"cacheCreationInputTokens"`
+	Window                   int `json:"window"`
+	Size                     int `json:"size"`
+	ContextWindow            int `json:"contextWindow"`
+	ContextWindowSnake       int `json:"context_window"`
+	ModelContextWindow       int `json:"model_context_window"`
+}
+
+func (u *piUsagePayload) extract(fallbackWindow int) (used, window, inTok, outTok int) {
+	if u == nil {
+		return 0, 0, 0, 0
+	}
+	inTok = firstPositive(u.Input, u.InputTokens, u.InputTokensCamel)
+	cacheRead := firstPositive(u.CacheRead, u.CacheReadSnake, u.CachedReadTokens, u.CacheReadInputTokens)
+	cacheWrite := firstPositive(u.CacheWrite, u.CacheWriteSnake, u.CachedWriteTokens, u.CacheCreationInputTokens)
+	outTok = firstPositive(u.Output, u.OutputTokens, u.OutputTokensCamel)
+	used = firstPositive(u.Used, u.TotalTokens, u.TotalTokensSnake, inTok+cacheRead+cacheWrite+outTok)
+	window = firstPositive(u.Window, u.Size, u.ContextWindow, u.ContextWindowSnake, u.ModelContextWindow, fallbackWindow)
+	return used, window, inTok, outTok
+}
+
 // ---------------------------------------------------------------- bridge runtime
 
 type piRPCBridge struct {
@@ -158,10 +196,11 @@ type piRPCBridge struct {
 	sessionID    string
 	sessionTitle string
 	logPath      string
-	logFile      *os.File
-	modelLabel   string
-	effortLabel  string
-	working      bool
+	logFile       *os.File
+	modelLabel    string
+	effortLabel   string
+	contextWindow int
+	working       bool
 	streamedText bool
 	msgSeq       int64
 	curMsgID     string
@@ -325,14 +364,18 @@ func (b *piRPCBridge) initSession(ctx context.Context) error {
 	}
 
 	var st struct {
-		SessionID     string `json:"sessionId"`
-		SessionFile   string `json:"sessionFile"`
-		SessionName   string `json:"sessionName"`
-		ThinkingLevel string `json:"thinkingLevel"`
-		Model         *struct {
-			ID       string `json:"id"`
-			Name     string `json:"name"`
-			Provider string `json:"provider"`
+		SessionID          string `json:"sessionId"`
+		SessionFile        string `json:"sessionFile"`
+		SessionName        string `json:"sessionName"`
+		ThinkingLevel      string `json:"thinkingLevel"`
+		ContextWindow      int    `json:"contextWindow"`
+		ContextWindowSnake int    `json:"context_window"`
+		Model              *struct {
+			ID                 string `json:"id"`
+			Name               string `json:"name"`
+			Provider           string `json:"provider"`
+			ContextWindow      int    `json:"contextWindow"`
+			ContextWindowSnake int    `json:"context_window"`
 		} `json:"model"`
 	}
 	_ = json.Unmarshal(resp.Data, &st)
@@ -353,8 +396,10 @@ func (b *piRPCBridge) initSession(ctx context.Context) error {
 	}
 
 	modelLabel := ""
+	ctxWin := firstPositive(st.ContextWindow, st.ContextWindowSnake)
 	if st.Model != nil {
 		modelLabel = orStr(strings.TrimSpace(st.Model.Name), strings.TrimSpace(st.Model.ID))
+		ctxWin = firstPositive(st.Model.ContextWindow, st.Model.ContextWindowSnake, ctxWin)
 	}
 	effortLabel := strings.TrimSpace(st.ThinkingLevel)
 
@@ -365,6 +410,9 @@ func (b *piRPCBridge) initSession(ctx context.Context) error {
 	b.logFile = f
 	b.modelLabel = modelLabel
 	b.effortLabel = effortLabel
+	if ctxWin > 0 {
+		b.contextWindow = ctxWin
+	}
 	b.stateMu.Unlock()
 
 	// If resuming without a local JSONL transcript, backfill history via get_messages.
@@ -387,15 +435,21 @@ func (b *piRPCBridge) backfillHistory(ctx context.Context) {
 	if json.Unmarshal(resp.Data, &data) != nil {
 		return
 	}
+	b.stateMu.Lock()
+	defaultCtxWin := b.contextWindow
+	b.stateMu.Unlock()
 	for i, raw := range data.Messages {
 		var m struct {
-			Role         string          `json:"role"`
-			Content      json.RawMessage `json:"content"`
-			ToolCallID   string          `json:"toolCallId"`
-			ToolName     string          `json:"toolName"`
-			IsError      bool            `json:"isError"`
-			StopReason   string          `json:"stopReason"`
-			ErrorMessage string          `json:"errorMessage"`
+			Role               string          `json:"role"`
+			Content            json.RawMessage `json:"content"`
+			ToolCallID         string          `json:"toolCallId"`
+			ToolName           string          `json:"toolName"`
+			IsError            bool            `json:"isError"`
+			StopReason         string          `json:"stopReason"`
+			ErrorMessage       string          `json:"errorMessage"`
+			ContextWindow      int             `json:"contextWindow"`
+			ContextWindowSnake int             `json:"context_window"`
+			Usage              *piUsagePayload `json:"usage"`
 		}
 		if json.Unmarshal(raw, &m) != nil {
 			continue
@@ -432,6 +486,18 @@ func (b *piRPCBridge) backfillHistory(ctx context.Context) {
 				}
 			} else if text := extractPiMessageText(m.Content); text != "" {
 				b.appendLog(acpLogEntry{Type: "assistant_chunk", ID: fmt.Sprintf("replay-a-%d", i), Text: text})
+			}
+			if m.StopReason != "error" && m.StopReason != "aborted" && m.Usage != nil {
+				winHint := firstPositive(m.ContextWindow, m.ContextWindowSnake, defaultCtxWin)
+				if used, win, inTok, outTok := m.Usage.extract(winHint); used > 0 {
+					b.appendLog(acpLogEntry{
+						Type:         "usage",
+						Used:         used,
+						Window:       win,
+						InputTokens:  inTok,
+						OutputTokens: outTok,
+					})
+				}
 			}
 			if m.StopReason == "error" && strings.TrimSpace(m.ErrorMessage) != "" {
 				b.appendLog(acpLogEntry{Type: "error", Text: strings.TrimSpace(m.ErrorMessage)})
@@ -682,24 +748,82 @@ func (b *piRPCBridge) handleEvent(evType string, raw []byte) {
 			b.printRaw(ev.AssistantMessageEvent.Delta)
 		}
 
+	case "model_select":
+		var ev struct {
+			Model *struct {
+				ID                 string `json:"id"`
+				Name               string `json:"name"`
+				ContextWindow      int    `json:"contextWindow"`
+				ContextWindowSnake int    `json:"context_window"`
+			} `json:"model"`
+			ContextWindow      int `json:"contextWindow"`
+			ContextWindowSnake int `json:"context_window"`
+		}
+		if json.Unmarshal(raw, &ev) == nil {
+			win := firstPositive(ev.ContextWindow, ev.ContextWindowSnake)
+			lbl := ""
+			if ev.Model != nil {
+				win = firstPositive(ev.Model.ContextWindow, ev.Model.ContextWindowSnake, win)
+				lbl = orStr(strings.TrimSpace(ev.Model.Name), strings.TrimSpace(ev.Model.ID))
+			}
+			if lbl != "" || win > 0 {
+				b.stateMu.Lock()
+				if lbl != "" {
+					b.modelLabel = lbl
+				}
+				if win > 0 {
+					b.contextWindow = win
+				}
+				b.stateMu.Unlock()
+			}
+		}
+
 	case "message_end":
 		var ev struct {
-			Message struct {
-				Role         string `json:"role"`
-				StopReason   string `json:"stopReason"`
-				ErrorMessage string `json:"errorMessage"`
+			ContextWindow      int `json:"contextWindow"`
+			ContextWindowSnake int `json:"context_window"`
+			Message            struct {
+				Role               string          `json:"role"`
+				StopReason         string          `json:"stopReason"`
+				ErrorMessage       string          `json:"errorMessage"`
+				ContextWindow      int             `json:"contextWindow"`
+				ContextWindowSnake int             `json:"context_window"`
+				Usage              *piUsagePayload `json:"usage"`
+				Model              *struct {
+					ContextWindow      int `json:"contextWindow"`
+					ContextWindowSnake int `json:"context_window"`
+				} `json:"model"`
 			} `json:"message"`
 		}
 		if json.Unmarshal(raw, &ev) != nil {
 			return
 		}
 		if ev.Message.Role == "assistant" {
+			evWin := firstPositive(ev.ContextWindow, ev.ContextWindowSnake, ev.Message.ContextWindow, ev.Message.ContextWindowSnake)
+			if ev.Message.Model != nil {
+				evWin = firstPositive(evWin, ev.Message.Model.ContextWindow, ev.Message.Model.ContextWindowSnake)
+			}
 			b.stateMu.Lock()
 			hadStream := b.streamedText
 			b.streamedText = false
 			b.msgSeq++
 			b.curMsgID = fmt.Sprintf("m-%d", b.msgSeq)
+			if evWin > 0 {
+				b.contextWindow = evWin
+			}
+			ctxWin := firstPositive(evWin, b.contextWindow)
 			b.stateMu.Unlock()
+			if ev.Message.StopReason != "error" && ev.Message.StopReason != "aborted" && ev.Message.Usage != nil {
+				if used, win, inTok, outTok := ev.Message.Usage.extract(ctxWin); used > 0 {
+					b.appendLog(acpLogEntry{
+						Type:         "usage",
+						Used:         used,
+						Window:       win,
+						InputTokens:  inTok,
+						OutputTokens: outTok,
+					})
+				}
+			}
 			if errMsg := strings.TrimSpace(ev.Message.ErrorMessage); ev.Message.StopReason == "error" && errMsg != "" {
 				if hadStream {
 					b.printRaw("\n")

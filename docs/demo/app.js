@@ -3082,7 +3082,7 @@
   function isAnyMobileSheetAnimating() {
     for (const id of ["#worker-drawer", "#thread-drawer", "#file-view"]) {
       const el = $(id);
-      if (el && (el.classList?.contains("is-sheet-opening") || el.classList?.contains("is-sheet-prep") || el.classList?.contains("is-sheet-closing") || (el._slideSettleAt && el._slideSettleAt > performance.now() + 16))) {
+      if (el && (el.classList?.contains("is-sheet-opening") || el.classList?.contains("is-sheet-prep") || el.classList?.contains("is-sheet-closing") || el.classList?.contains("is-drag-dismissing") || (el._slideSettleAt && el._slideSettleAt > performance.now() + 16))) {
         return true;
       }
     }
@@ -5728,7 +5728,22 @@
     if (liveSuperSynced && revision < previous) return sup;
     if (!opts?.hydrating && (liveSuperSynced || hydratedFromCache) && revision !== previous) {
       reconcileChatDeletion(s);
+      if (typeof pendingChatDelete !== "undefined" && pendingChatDelete && !pendingChatDelete.committed && Array.isArray(s.deleted_entries) && s.deleted_entries.length) {
+        const srvGone = new Set(s.deleted_entries);
+        if (pendingChatDelete.ids.every((eid) => srvGone.has(eid))) {
+          clearTimeout(pendingChatDelete.timer);
+          clearInterval(pendingChatDelete.tickTimer);
+          pendingChatDelete = null;
+          if (typeof hideChatUndoBar === "function") hideChatUndoBar();
+        }
+      }
       opts = { ...opts, skipSpill: true };
+    }
+    if (s.delegate_decision && typeof s.delegate_decision === "object" && typeof applyDelegateDecisionPref === "function") {
+      const delChanged = applyDelegateDecisionPref(s.delegate_decision, { persist: !opts?.hydrating, rerender: false });
+      if (delChanged && !opts?.hydrating && typeof view !== "undefined" && view === "prefs" && typeof renderPrefs === "function" && document.activeElement?.id !== "prefs-delegate-label") {
+        renderPrefs();
+      }
     }
     s.hasPending = Array.isArray(s.pending);
     const hasOwnPinned = (raw) => !!(raw && typeof raw === "object" && Object.prototype.hasOwnProperty.call(raw, "pinned_topics") && Array.isArray(raw.pinned_topics));
@@ -7811,6 +7826,8 @@
       (state.agents || []).filter(isAgentPendingAskVisible).map((a) => a.pane_id || a.id || "").join(","),
       clapLocalFingerprint(),
       downvoteLocalFingerprint(),
+      pendingChatDeleteSig(),
+      delegateDecisionPrefSig(),
       readCursorId || "",
       sessionUnreadMarkerId || "",
       olderShowRow ? 1 : 0,
@@ -10301,8 +10318,23 @@
     e && e.role === "event" && e.tone === "info" && !isPeerEventRef(e.ref) &&
     INTERNAL_MAINT_EVENT.test(String(e.text || ""))
   );
+  var pendingChatDelete = null;
+  var committingChatDeleteIds = new Set();
+  function isPendingChatDelete(id) {
+    if (!id) return false;
+    if (pendingChatDelete?.idSet?.has(id)) return true;
+    if (committingChatDeleteIds && committingChatDeleteIds.has(id)) return true;
+    return false;
+  }
+  function pendingChatDeleteSig() {
+    const a = pendingChatDelete?.ids?.length ? pendingChatDelete.ids.join(",") : "";
+    const b = committingChatDeleteIds?.size ? [...committingChatDeleteIds].sort().join(",") : "";
+    if (!a && !b) return "";
+    return `${a}|${b}`;
+  }
   const isHiddenSuperEntry = (e) => {
     if (!e) return true;
+    if (e.id && isPendingChatDelete(e.id)) return true;
     if (e.role === "user" && e.in_place && e.re?.entry) return true;
     if (e.ref === ROUTER && e.tone === "info" && e.role !== "user" && e.role !== "collie") return true;
     if (e.role === "event" && (workerChatter(e) || workerReportEvent(e) || internalMaintEvent(e))) return true;
@@ -12756,15 +12788,86 @@
     return { state: "dismissed", text: "", at: "", sending: false, inPlace: false };
   }
   const INLINE_PILL_FIXED_W = 340;
+  const DELEGATE_DECISION_MAX_RUNES = 24;
   const DELEGATE_DECISION_COPY = Object.freeze({
     key: "collie.delegateDecision",
     zh: "就决定交给你了",
     en: "Your call",
   });
   const DELEGATE_OPT_DUP_RE = /^(?:(?:(?:(?:都可以|都行|无所谓|随便|好的|好|行|可以)[，,\s]+)?(?:那|好|行|直接|还是|干脆|就){0,2}(?:就决定交给你了|决定交给你|全权交给你|交给你(?:了|吧|办|来定|决定|来决定|判断|来判断|处理|安排|拿主意|看着办|定)?|你来定|由你(?:来定|定|决定|来决定|判断|拿主意|做主|来做主)|你看着办|你看着定|看着办|你来判断|你判断|你来决定|你决定|你拿主意|你拍板|你来做主|你做主|都?听你的|听你安排|随你(?:定|决定|便)?)(?:吧|了|就行|就好|即可)?)|(?:(?:(?:ok|okay|sure|fine|either way|any is fine|all good)[,.\s]+)?(?:just\s+)?(?:you\s+(?:decide|choose|pick|handle\s+it|make\s+the\s+call)|your\s+(?:call|choice|judgment|discretion)|(?:it'?s\s+)?up\s+to\s+you|leave\s+it\s+to\s+you|dealer'?s\s+choice|whatever\s+you\s+(?:think|prefer|recommend))(?:\s*(?:is\s+fine|works))?))(?:\s*[（(\[【]?(?:推荐|recommended)[）)\]】]?)?$/i;
-  function delegateDecisionLabel() {
+  var _delegateDecisionPref = null;
+  function cleanDelegateDecisionRaw(raw) {
+    return String(raw ?? "")
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]+/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  function validateDelegateDecisionLabel(raw) {
+    const value = cleanDelegateDecisionRaw(raw);
+    const runes = Array.from(value).length;
+    return { ok: runes <= DELEGATE_DECISION_MAX_RUNES, value, runes };
+  }
+  function sanitizeDelegateDecisionLabel(raw) {
+    const clean = cleanDelegateDecisionRaw(raw);
+    if (!clean) return "";
+    const chars = Array.from(clean);
+    return chars.length <= DELEGATE_DECISION_MAX_RUNES
+      ? clean
+      : chars.slice(0, DELEGATE_DECISION_MAX_RUNES).join("").trim();
+  }
+  function getDelegateDecisionPref() {
+    if (!_delegateDecisionPref) {
+      const enabled = typeof store !== "undefined" ? store.get("delegateDecisionEnabled", true) !== false : true;
+      const label = typeof store !== "undefined" ? sanitizeDelegateDecisionLabel(store.get("delegateDecisionLabel", "")) : "";
+      _delegateDecisionPref = { enabled, label };
+    }
+    return _delegateDecisionPref;
+  }
+  function delegateDecisionEnabled() {
+    return getDelegateDecisionPref().enabled !== false;
+  }
+  function delegateDecisionCustomLabel() {
+    return getDelegateDecisionPref().label || "";
+  }
+  function delegateDecisionPrefSig() {
+    const p = getDelegateDecisionPref();
+    return `${p.enabled ? 1 : 0}:${p.label || ""}`;
+  }
+  function applyDelegateDecisionPref(next, opts = {}) {
+    if (!next || typeof next !== "object") return false;
+    const cur = getDelegateDecisionPref();
+    const enabled = Object.prototype.hasOwnProperty.call(next, "enabled")
+      ? next.enabled !== false
+      : cur.enabled;
+    const label = Object.prototype.hasOwnProperty.call(next, "label")
+      ? sanitizeDelegateDecisionLabel(next.label)
+      : cur.label;
+    const changed = cur.enabled !== enabled || cur.label !== label;
+    _delegateDecisionPref = { enabled, label };
+    if (opts.persist !== false && typeof store !== "undefined") {
+      store.set("delegateDecisionEnabled", enabled);
+      store.set("delegateDecisionLabel", label);
+    }
+    if (changed && opts.rerender) {
+      if (typeof renderSuper === "function" && typeof view !== "undefined" && view === "collie") {
+        renderSuper({ force: true, noEnterAnim: true });
+      }
+      if (typeof renderThreadDrawer === "function" && typeof activeThreadRoot !== "undefined" && activeThreadRoot) {
+        renderThreadDrawer();
+      }
+      if (typeof renderPrefs === "function" && typeof view !== "undefined" && view === "prefs" && document.activeElement?.id !== "prefs-delegate-label") {
+        renderPrefs();
+      }
+    }
+    return changed;
+  }
+  function delegateDecisionDefaultLabel() {
     const fallback = curLang() === "en" ? DELEGATE_DECISION_COPY.en : DELEGATE_DECISION_COPY.zh;
     return tx(DELEGATE_DECISION_COPY.key, fallback);
+  }
+  function delegateDecisionLabel() {
+    return delegateDecisionCustomLabel() || delegateDecisionDefaultLabel();
   }
   function normalizeDecisionOptionText(raw) {
     return String(raw || "")
@@ -12780,6 +12883,7 @@
     if (!norm) return false;
     if (norm === normalizeDecisionOptionText(DELEGATE_DECISION_COPY.zh)
       || norm === normalizeDecisionOptionText(DELEGATE_DECISION_COPY.en)
+      || norm === normalizeDecisionOptionText(delegateDecisionDefaultLabel())
       || norm === normalizeDecisionOptionText(delegateDecisionLabel())) {
       return true;
     }
@@ -12806,6 +12910,7 @@
     return false;
   }
   function shouldShowDelegateDecisionBtn(e, optList, allEntries = null) {
+    if (!delegateDecisionEnabled()) return false;
     if (!e || e.role !== "collie" || !e.id) return false;
     if (!Array.isArray(optList) || optList.length < 2) return false;
     if (Array.isArray(e.switch_options) && e.switch_options.length > 0) return false;
@@ -12845,7 +12950,7 @@
         const filesSig = savedFiles.length
           ? savedFiles.map((f) => `${f.id || ""}:${f.uploading ? 1 : 0}:${f.pct || 0}:${f.err || ""}:${f.thumb ? 1 : 0}`).join(",")
           : "";
-        return `dec|${curLang()}|${e.id}|sw:${isSwitchCard ? 1 : 0}|del:${showDelegate ? 1 : 0}|${optList.join("\x1e")}|${isPending ? 1 : 0}|${isReceded ? 1 : 0}|${inDrawer ? 1 : 0}|${isMobileTarget ? 1 : 0}|${inlineOpen ? 1 : 0}|${hasDraft ? 1 : 0}|${filesSig}`;
+        return `dec|${curLang()}|${e.id}|sw:${isSwitchCard ? 1 : 0}|del:${showDelegate ? 1 : 0}:${showDelegate ? delegateDecisionLabel() : ""}|${optList.join("\x1e")}|${isPending ? 1 : 0}|${isReceded ? 1 : 0}|${inDrawer ? 1 : 0}|${isMobileTarget ? 1 : 0}|${inlineOpen ? 1 : 0}|${hasDraft ? 1 : 0}|${filesSig}`;
       }
       const res = resolveDecisionInfo(e, idx, allEntries);
       if (res) {
@@ -15128,7 +15233,8 @@
   }
   function liveChatEntries() {
     const supArr = sup.entries || [];
-    if (!older.length && !pendingSays.length) return supArr;
+    const delSig = pendingChatDeleteSig();
+    if (!older.length && !pendingSays.length && !delSig) return supArr;
     if (pendingSays.length) {
       const have = new Set();
       const byClientId = new Map();
@@ -15182,7 +15288,7 @@
           }
         }
       }
-      if (!older.length && !pendingSays.length) return supArr;
+      if (!older.length && !pendingSays.length && !delSig) return supArr;
     }
     const oldArr = older;
     const pLen = pendingSays.length;
@@ -15190,27 +15296,33 @@
     if (_chatEntriesCache &&
       _chatEntriesCache.supArr === supArr && _chatEntriesCache.supLen === supArr.length &&
       _chatEntriesCache.oldArr === oldArr && _chatEntriesCache.oldLen === oldArr.length &&
-      _chatEntriesCache.pKey === pKey) {
+      _chatEntriesCache.pKey === pKey && _chatEntriesCache.delSig === delSig) {
       return _chatEntriesCache.out;
     }
     const have = new Set(supArr.map((e) => e.id));
     const old = oldArr.length ? oldArr.filter((e) => !have.has(e.id)) : [];
-    const out = old.length || pLen ? [...old, ...supArr, ...pendingSays] : supArr;
-    _chatEntriesCache = { supArr, supLen: supArr.length, oldArr, oldLen: oldArr.length, pKey, out };
+    const merged = old.length || pLen ? [...old, ...supArr, ...pendingSays] : supArr;
+    const out = delSig ? merged.filter((e) => !e?.id || !isPendingChatDelete(e.id)) : merged;
+    _chatEntriesCache = { supArr, supLen: supArr.length, oldArr, oldLen: oldArr.length, pKey, delSig, out };
     return out;
   }
   function chatEntries() {
-    return anchorWin ? anchorWin.entries : liveChatEntries();
+    if (!anchorWin) return liveChatEntries();
+    const delSig = pendingChatDeleteSig();
+    if (!delSig) return anchorWin.entries;
+    return (anchorWin.entries || []).filter((e) => !e?.id || !isPendingChatDelete(e.id));
   }
   function allKnownEntries() {
     const live = liveChatEntries();
     if (!anchorWin && !tdEntries.length) return live;
     const winArr = anchorWin?.entries || null;
     const tdArr = tdEntries;
+    const delSig = pendingChatDeleteSig();
     if (_knownEntriesCache &&
       _knownEntriesCache.live === live && _knownEntriesCache.liveLen === live.length &&
       _knownEntriesCache.winArr === winArr && _knownEntriesCache.winLen === (winArr?.length || 0) &&
-      _knownEntriesCache.tdArr === tdArr && _knownEntriesCache.tdLen === tdArr.length) {
+      _knownEntriesCache.tdArr === tdArr && _knownEntriesCache.tdLen === tdArr.length &&
+      _knownEntriesCache.delSig === delSig) {
       return _knownEntriesCache.out;
     }
     const byId = new Map();
@@ -15220,6 +15332,7 @@
       for (let i = 0; i < arr.length; i++) {
         const e = arr[i];
         if (!e) continue;
+        if (e.id && delSig && isPendingChatDelete(e.id)) continue;
         if (e.id) byId.set(e.id, e);
         else unsynced.push(e);
       }
@@ -15229,7 +15342,7 @@
     addList(live);
     const out = [...byId.values()].sort((a, b) => entryIdNum(a.id) - entryIdNum(b.id));
     if (unsynced.length) out.push(...unsynced);
-    _knownEntriesCache = { live, liveLen: live.length, winArr, winLen: winArr?.length || 0, tdArr, tdLen: tdArr.length, out };
+    _knownEntriesCache = { live, liveLen: live.length, winArr, winLen: winArr?.length || 0, tdArr, tdLen: tdArr.length, delSig, out };
     return out;
   }
   const canLoadOlder = () => (anchorWin ? !!anchorWin.hasOlder : (olderMore ?? !!sup.earlier));
@@ -20568,6 +20681,8 @@
       inlineDraftDotsFingerprint(),
       clapLocalFingerprint(),
       downvoteLocalFingerprint(),
+      pendingChatDeleteSig(),
+      delegateDecisionPrefSig(),
       superThreadWorkerFingerprint(),
       superAsksGen,
       onbActiveNow ? onbBodyPart() : "onb-off",
@@ -21992,7 +22107,7 @@
       drawerSideBySide, wasWorking, wasSilentAck, prevBusy, ensureLiveAnchor, onBeforeWorkingShow,
     });
     const wkMountedNow = wasWkHidden && !wk.hidden;
-    const isEmptyChat = !allEntries.length && !sup.entries.length && !pendingSays.length;
+    const isEmptyChat = !allEntries.length && !pendingSays.length && !sup.entries.some((e) => e && !isPendingChatDelete(e.id));
     const knownEntries = allKnownEntries();
     const onbHistoryFreeNow = onbHistoryFree(allEntries);
     const onbActiveNow = view === "collie" && !cachePreAuth && onbActive(onbHistoryFreeNow);
@@ -24929,8 +25044,9 @@
     const disKey = dismissedLocal.size ? [...dismissedLocal].join(",") : "";
     const pickKey = pickedReplyOpts.size ? [...pickedReplyOpts.keys()].join(",") : "";
     const sayKey = pendingSays.length ? `${pendingSays.length}:${pendingSays[pendingSays.length - 1]?._localId || ""}:${sup.entries?.length || 0}` : "";
+    const delKey = pendingChatDeleteSig();
     const c = _activePendingCache;
-    if (c.ref === list && c.len === list.length && c.disKey === disKey && c.pickKey === pickKey && c.sayKey === sayKey) {
+    if (c.ref === list && c.len === list.length && c.disKey === disKey && c.pickKey === pickKey && c.sayKey === sayKey && c.delKey === delKey) {
       return c.val;
     }
     const entries = pendingSays.length ? chatEntries() : sup.entries;
@@ -24938,6 +25054,7 @@
     for (let i = 0; i < list.length; i++) {
       const p = list[i];
       if (!p?.id || p.kind === "later") continue;
+      if (delKey && isPendingChatDelete(p.id)) continue;
       if (optimisticallyResolved(p, entries)) continue;
       out.push(p);
     }
@@ -24954,7 +25071,7 @@
         return String(b.id || "").localeCompare(String(a.id || ""));
       });
     }
-    _activePendingCache = { ref: list, len: list.length, disKey, pickKey, sayKey, val: out };
+    _activePendingCache = { ref: list, len: list.length, disKey, pickKey, sayKey, delKey, val: out };
     return out;
   }
 
@@ -25024,25 +25141,26 @@
     const list = sup.pinned || [];
     if (!list.length && !pinnedLocal.size) return [];
     const locKey = pinnedLocal.size ? [...pinnedLocal.entries()].map(([id, v]) => `${id}:${v.pinned ? 1 : 0}`).join(",") : "";
+    const delKey = pendingChatDeleteSig();
     const c = _activePinnedCache;
-    if (c.ref === list && c.len === list.length && c.locKey === locKey) return c.val;
+    if (c.ref === list && c.len === list.length && c.locKey === locKey && c.delKey === delKey) return c.val;
     const base = [];
     const have = new Set();
     for (let i = 0; i < list.length; i++) {
       const p = list[i];
-      if (!p?.id || pinnedLocal.get(p.id)?.pinned === false || have.has(p.id)) continue;
+      if (!p?.id || (delKey && isPendingChatDelete(p.id)) || pinnedLocal.get(p.id)?.pinned === false || have.has(p.id)) continue;
       have.add(p.id);
       base.push(p);
     }
     const added = [];
     for (const [id, loc] of pinnedLocal) {
-      if (loc.pinned && !have.has(id) && loc.item) {
+      if (loc.pinned && (!delKey || !isPendingChatDelete(id)) && !have.has(id) && loc.item) {
         have.add(id);
         added.unshift(loc.item);
       }
     }
     const out = added.length ? [...added, ...base] : base;
-    _activePinnedCache = { ref: list, len: list.length, locKey, val: out };
+    _activePinnedCache = { ref: list, len: list.length, locKey, delKey, val: out };
     return out;
   }
   function renderPinsUI() {
@@ -36828,7 +36946,7 @@
   // lands in another panel would then be silently written back by the next autosave of an
   // untouched field, so every successful settings write pushes the notification keys into
   // all live bases.
-  const NOTIFY_BASE_KEYS = ["notify_level", "notify_lark", "notify_webhook", "always_notify", "auto_update"];
+  const NOTIFY_BASE_KEYS = ["notify_level", "notify_lark", "notify_webhook", "always_notify", "auto_update", "delegate_decision_enabled", "delegate_decision_label"];
   const notifyBaseSync = new Set();
   function absorbNotifySettings(target, settings) {
     if (!target || !settings || typeof settings !== "object") return;
@@ -39817,6 +39935,8 @@
     notify: () => store.get("notify", true),
     fold: () => store.get("fold", true),
     devMode: () => !!store.get("devMode", false),
+    delegateDecisionEnabled: () => delegateDecisionEnabled(),
+    delegateDecisionLabel: () => delegateDecisionCustomLabel(),
   };
   const darkMQ = matchMedia("(prefers-color-scheme: dark)");
   function syncThemeColor(t, dark, coatId = prefs.coat()) {
@@ -39875,6 +39995,12 @@
     if (!ev.key || ev.key === "collie.devMode") {
       syncDevModeUI();
       if (view === "prefs") renderPrefs();
+    }
+    if (!ev.key || ev.key === "collie.delegateDecisionEnabled" || ev.key === "collie.delegateDecisionLabel") {
+      applyDelegateDecisionPref({
+        enabled: store.get("delegateDecisionEnabled", true) !== false,
+        label: store.get("delegateDecisionLabel", ""),
+      }, { persist: false, rerender: true });
     }
   });
   applyLook();
@@ -39966,6 +40092,12 @@
     }
     fetchSettingsCached().then((r) => {
       if (seq !== prefsSettingsSeq || view !== "prefs" || !r?.settings) return;
+      if (Object.prototype.hasOwnProperty.call(r.settings, "delegate_decision_enabled") || Object.prototype.hasOwnProperty.call(r.settings, "delegate_decision_label")) {
+        applyDelegateDecisionPref({
+          ...(Object.prototype.hasOwnProperty.call(r.settings, "delegate_decision_enabled") ? { enabled: r.settings.delegate_decision_enabled !== false } : {}),
+          ...(Object.prototype.hasOwnProperty.call(r.settings, "delegate_decision_label") ? { label: r.settings.delegate_decision_label || "" } : {}),
+        }, { persist: true, rerender: false });
+      }
       const wm = r.settings.worker_machine || "";
       if (wm && !pluginCatalogByMachine.has(wm)) {
         loadAgentPlugins(wm, false).then(() => {
@@ -39994,6 +40126,7 @@
     const machSig = machines.map((m) => `${m.id}:${m.alias || m.name}:${m.online ? 1 : 0}`).join(",");
     const sig = [
       curLang(), prefsTab, langPref, prefs.theme(), prefs.coat(), prefs.font(), prefs.text(), mode, prefs.sendKey(), prefs.fold(), devOn ? 1 : 0,
+      `del:${delegateDecisionPrefSig()}`,
       env.active ? 1 : 0, env.supported ? 1 : 0, env.warn ? 1 : 0, env.text, mac ? 1 : 0,
       `id:${identityProfile.rev}:${identityProfile.loaded ? 1 : 0}`,
       `set:${setSig}`, `m:${machSig}`,
@@ -40088,6 +40221,11 @@
     const devSummary = machines.length > 1
       ? tx("side.machinesOnline", "{online}/{total} 台电脑在线", { online: onlineCnt, total: machines.length })
       : (onlineCnt > 0 ? tx("side.localOnline", "本机在线") : tx("side.herdrUnavailable", "herdr 不可用"));
+    const delEnabled = delegateDecisionEnabled();
+    const delCustom = delegateDecisionCustomLabel();
+    const delDefault = delegateDecisionDefaultLabel();
+    const delPlaceholder = tx("prefs.delegateLabelPlaceholder", "{def}（如：从第一性原理出发）", { def: delDefault });
+    const delLabelRowHtml = delEnabled ? `<div class="pref pref-delegate-label"><div class="pl"><label for="prefs-delegate-label"><b>${esc(tx("prefs.delegateLabel", "委托键文案"))}</b></label><small>${esc(tx("prefs.delegateLabelSub", "留空自动回退默认「{def}」，跨设备同步，最多 {max} 字", { def: delDefault, max: DELEGATE_DECISION_MAX_RUNES }))}</small></div><div class="prefs-delegate-ctl"><div class="prefs-delegate-row"><input type="text" id="prefs-delegate-label" class="prefs-delegate-input" maxlength="48" autocomplete="off" placeholder="${esc(delPlaceholder)}" value="${esc(delCustom)}"><span class="prefs-delegate-cnt" id="prefs-delegate-cnt">${runeCount(delCustom)}/${DELEGATE_DECISION_MAX_RUNES}</span><button type="button" class="btn small primary prefs-delegate-save" data-delegate-act="save-label">${esc(tx("prefs.delegateLabelSave", "保存"))}</button></div><div class="prefs-delegate-err" id="prefs-delegate-err" role="alert"></div></div></div>` : "";
     const appearancePanelHtml = `<div class="prefs">
       ${identityCardHtml}
       <div class="card"><div class="card-h">${esc(tx("prefs.appearance", "外观"))}</div>
@@ -40100,6 +40238,8 @@
       <div class="card"><div class="card-h">${esc(tx("prefs.chat", "对话"))}</div>
         ${row(esc(tx("prefs.sendKey", "发送消息")), esc(tx("prefs.sendKeySub", "另一种按法用来换行；Shift+Enter 总是换行")), seg("sendKey", prefs.sendKey(), [["enter", "Enter"], ["mod", mac ? "⌘ Enter" : "Ctrl Enter"]]))}
         ${row(esc(tx("prefs.fold", "折叠连续的工具步骤")), esc(tx("prefs.foldSub", "超过 3 步时收成一行，只露出最后一步")), sw("fold", prefs.fold()))}
+        ${row(esc(tx("prefs.delegateDecision", "决策条委托键")), esc(tx("prefs.delegateDecisionSub", "在多选项决策条末尾显示 1 个快捷委托键，一键把决定权交回 Collie")), `<button type="button" class="switch" role="switch" aria-checked="${delEnabled}" data-delegate-pref="enabled" aria-label="${esc(tx("prefs.delegateDecision", "决策条委托键"))}"></button>`)}
+        ${delLabelRowHtml}
       </div>
       <div class="card"><div class="card-h">${esc(tx("dev.title", "设备"))}</div>
         ${row(esc(tx("side.devicesConn", "设备与连接")), esc(devSummary), `<a class="btn small" href="#/devices">${esc(tx("prefs.manageDevices", "管理设备与配对"))}</a>`)}
@@ -40212,6 +40352,112 @@
       if (key === "sendKey") syncThreadComposerHint();
     }
     renderPrefs();
+  });
+
+  let delegateLabelSaving = false;
+  let delegateLabelLastReq = null;
+  async function saveDelegateDecisionEnabled(nextEnabled) {
+    const on = !!nextEnabled;
+    applyDelegateDecisionPref({ enabled: on }, { persist: true, rerender: true });
+    renderPrefs();
+    try {
+      const res = await api("/api/super/settings", { body: { delegate_decision_enabled: on } });
+      if (res?.settings) {
+        cacheSettingsData(res, true);
+        noteSettingsSaved(res.settings);
+        applyDelegateDecisionPref({
+          enabled: res.settings.delegate_decision_enabled !== false,
+          ...(Object.prototype.hasOwnProperty.call(res.settings, "delegate_decision_label") ? { label: res.settings.delegate_decision_label || "" } : {}),
+        }, { persist: true, rerender: true });
+      }
+      toast(tx("common.saved", "已保存"));
+    } catch (err) {
+      toast(err?.status ? (err.message || tx("common.saveFailed", "保存失败")) : tx("prefs.delegateSavedLocal", "已在当前设备生效（网络恢复后可再次保存同步全端）"), "attn");
+    }
+  }
+  async function saveDelegateDecisionLabel(rawVal, opts = {}) {
+    const v = validateDelegateDecisionLabel(rawVal);
+    const errEl = $("#prefs-delegate-err");
+    if (!v.ok) {
+      if (errEl) errEl.textContent = tx("prefs.delegateLabelTooLong", "文案最多 {max} 个字符", { max: DELEGATE_DECISION_MAX_RUNES });
+      return false;
+    }
+    if (errEl) errEl.textContent = "";
+    const cur = delegateDecisionCustomLabel();
+    if (!opts.explicit && v.value === cur) return true;
+    if (delegateLabelSaving && delegateLabelLastReq === v.value) return true;
+    delegateLabelSaving = true;
+    delegateLabelLastReq = v.value;
+    const input = $("#prefs-delegate-label");
+    if (input && input.value !== v.value) input.value = v.value;
+    const cnt = $("#prefs-delegate-cnt");
+    if (cnt) {
+      cnt.textContent = `${v.runes}/${DELEGATE_DECISION_MAX_RUNES}`;
+      cnt.classList.remove("is-over");
+    }
+    applyDelegateDecisionPref({ enabled: delegateDecisionEnabled(), label: v.value }, { persist: true, rerender: true });
+    try {
+      const res = await api("/api/super/settings", { body: { delegate_decision_label: v.value } });
+      if (res?.settings) {
+        cacheSettingsData(res, true);
+        noteSettingsSaved(res.settings);
+        applyDelegateDecisionPref({
+          enabled: res.settings.delegate_decision_enabled !== false,
+          label: res.settings.delegate_decision_label || "",
+        }, { persist: true, rerender: true });
+      }
+      toast(v.value ? tx("common.saved", "已保存") : tx("prefs.delegateLabelResetToast", "已恢复默认委托文案"));
+      return true;
+    } catch (err) {
+      if (err?.status === 400) {
+        if (errEl) errEl.textContent = tx("prefs.delegateLabelTooLong", "文案最多 {max} 个字符", { max: DELEGATE_DECISION_MAX_RUNES });
+        return false;
+      }
+      toast(tx("prefs.delegateSavedLocal", "已在当前设备生效（网络恢复后可再次保存同步全端）"), "attn");
+      return false;
+    } finally {
+      delegateLabelSaving = false;
+      delegateLabelLastReq = null;
+    }
+  }
+  $("#prefs-body").addEventListener("click", (e) => {
+    const swDel = e.target.closest?.('button.switch[data-delegate-pref="enabled"]');
+    if (swDel && !swDel.disabled) {
+      const next = swDel.getAttribute("aria-checked") !== "true";
+      void saveDelegateDecisionEnabled(next);
+      return;
+    }
+    const saveDel = e.target.closest?.('button[data-delegate-act="save-label"]');
+    if (saveDel && !saveDel.disabled) {
+      const inp = $("#prefs-delegate-label");
+      void saveDelegateDecisionLabel(inp?.value || "", { explicit: true });
+    }
+  });
+  $("#prefs-body").addEventListener("input", (e) => {
+    const input = e.target;
+    if (!input || input.id !== "prefs-delegate-label") return;
+    const v = validateDelegateDecisionLabel(input.value);
+    const cnt = $("#prefs-delegate-cnt");
+    if (cnt) {
+      cnt.textContent = `${v.runes}/${DELEGATE_DECISION_MAX_RUNES}`;
+      cnt.classList.toggle("is-over", !v.ok);
+    }
+    const errEl = $("#prefs-delegate-err");
+    if (errEl && v.ok) errEl.textContent = "";
+  });
+  $("#prefs-body").addEventListener("keydown", (e) => {
+    if (e.target?.id !== "prefs-delegate-label") return;
+    if (e.key === "Enter" && !e.isComposing) {
+      e.preventDefault();
+      void saveDelegateDecisionLabel(e.target.value, { explicit: true });
+    }
+  });
+  $("#prefs-body").addEventListener("change", (e) => {
+    if (e.target?.id !== "prefs-delegate-label") return;
+    const v = validateDelegateDecisionLabel(e.target.value);
+    if (v.ok && v.value !== delegateDecisionCustomLabel()) {
+      void saveDelegateDecisionLabel(e.target.value, { explicit: false });
+    }
   });
 
   // ── #t17083 identity card: nickname save / avatar crop-upload / reset ──
@@ -52426,6 +52672,13 @@
     _lastRenderedSuperEntries = null;
     const contiguous = (sup.chat_revision || 0) + 1 === s.chat_revision && s.deleted_entries?.length;
     const gone = new Set(s.deleted_entries || []);
+    if (typeof committingChatDeleteIds !== "undefined" && committingChatDeleteIds?.size) {
+      if (contiguous) {
+        for (const id of gone) committingChatDeleteIds.delete(id);
+      } else {
+        committingChatDeleteIds.clear();
+      }
+    }
     if (!contiguous) {
       exitAnchorWindowToTail();
       olderMore = null;
@@ -52471,7 +52724,7 @@
     dialog.innerHTML = `<h2 id="chat-delete-title">${esc(tx("collie.deleteTitle", "从主对话删除"))}</h2>
       <label><input type="radio" name="scope" value="message" checked> ${esc(tx("collie.deleteMessage", "删除此消息"))}</label>
       <label hidden><input type="radio" name="scope" value="turn"> <span></span></label>
-      <ul></ul><p>${esc(tx("collie.deleteNote", "所有设备的主对话都会同步删除，无法撤销。尚未投递的消息将取消发送，已派发的任务会继续运行。文件、记忆和原始会话会保留。"))}</p>
+      <ul></ul><p>${esc(tx("collie.deleteNote", "确认后有 5 秒撤销期，超时后所有设备的主对话将永久删除。尚未投递的消息会暂缓并在超时后取消发送，已派发的任务会继续运行。文件、记忆和原始会话会保留。"))}</p>
       <footer><button type="button" autofocus>${esc(tx("common.cancel", "取消"))}</button>
       <button type="button" class="confirm" disabled>${esc(tx("collie.deleteConfirm", "确认删除"))}</button></footer>`;
     dialog.addEventListener("close", () => dialog.remove(), { once: true });
@@ -52483,8 +52736,9 @@
     const list = dialog.querySelector("ul");
     const remove = body => api("/api/chat/delete", { body });
     try {
-      const { ids, items } = await remove({ id, scope: "preview" });
+      const { ids, items, queued_ids } = await remove({ id, scope: "preview" });
       if (!dialog.open) return;
+      const queuedSet = new Set(Array.isArray(queued_ids) ? queued_ids : []);
       if (ids.length > 1) {
         turn.parentElement.hidden = false;
         turn.nextElementSibling.textContent = tx("collie.deleteTurn", "删除本轮对话（{n} 条）", { n: ids.length });
@@ -52503,21 +52757,246 @@
       preview();
       confirm.disabled = false;
       confirm.onclick = async () => {
-        for (const control of dialog.querySelectorAll("button, input")) control.disabled = true;
-        dialog.oncancel = ev => ev.preventDefault();
-        try {
-          await remove(turn.checked ? { id, scope: "turn", ids } : { id, scope: "message" });
-          dialog.close();
-          // SSE usually arrives first. Reconcile immediately on a quiet connection too.
-          try { applyLiveSuper(await api("/api/super")); } catch {}
-        } catch (err) {
-          dialog.close();
-          toast(chatDeleteError(err), "attn");
+        const scope = turn.checked ? "turn" : "message";
+        const targetIds = turn.checked ? ids.slice() : [id];
+        const hasQueued = targetIds.some((eid) => queuedSet.has(eid) || sup.msg_states?.[eid]?.state === "queued");
+        if (hasQueued) {
+          for (const control of dialog.querySelectorAll("button, input")) control.disabled = true;
+          dialog.oncancel = ev => ev.preventDefault();
+          try {
+            await remove({ id, scope: "hold", ids: targetIds });
+          } catch (err) {
+            dialog.close();
+            toast(chatDeleteError(err), "attn");
+            return;
+          }
         }
+        dialog.close();
+        schedulePendingChatDelete({ id, scope, ids: targetIds, held: hasQueued });
       };
     } catch (err) {
       if (dialog.open) { dialog.close(); toast(chatDeleteError(err), "attn"); }
     }
+  }
+  const CHAT_DELETE_UNDO_MS = 5000;
+  let chatDeleteUndoToken = 0;
+  function findChatEntryRowEl(id) {
+    const box = $("#super-thread");
+    if (!box || !id || typeof box.querySelector !== "function") return null;
+    const eid = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(id) : String(id).replace(/"/g, '\\"');
+    const el = box.querySelector(`.msg[data-id="${eid}"], .event[data-id="${eid}"]`);
+    if (!el) return null;
+    return el.closest?.(".say, .mine") || el;
+  }
+  function captureChatDeleteFoldStates(ids) {
+    const snap = new Map();
+    if (!Array.isArray(ids) || !ids.length) return snap;
+    for (const id of ids) {
+      const row = findChatEntryRowEl(id);
+      if (!row || typeof row.querySelectorAll !== "function") continue;
+      const detailsOpen = [...row.querySelectorAll("details")].map((d) => !!d.open);
+      const codeCollapsed = [...row.querySelectorAll(".md-code[data-foldable]")].map((b) => !!b.classList?.contains("is-collapsed"));
+      if (detailsOpen.length || codeCollapsed.length) {
+        snap.set(id, { detailsOpen, codeCollapsed });
+      }
+    }
+    return snap;
+  }
+  function restoreChatDeleteFoldStates(snap) {
+    if (!snap || !snap.size) return;
+    for (const [id, st] of snap.entries()) {
+      const row = findChatEntryRowEl(id);
+      if (!row || typeof row.querySelectorAll !== "function") continue;
+      if (st.detailsOpen?.length) {
+        const details = [...row.querySelectorAll("details")];
+        for (let i = 0; i < details.length && i < st.detailsOpen.length; i++) {
+          details[i].open = !!st.detailsOpen[i];
+          if (st.detailsOpen[i]) details[i].setAttribute?.("open", "");
+          else details[i].removeAttribute?.("open");
+        }
+      }
+      if (st.codeCollapsed?.length) {
+        const blocks = [...row.querySelectorAll(".md-code[data-foldable]")];
+        for (let i = 0; i < blocks.length && i < st.codeCollapsed.length; i++) {
+          const wantExpanded = !st.codeCollapsed[i];
+          if (typeof setCodeBlockExpanded === "function") setCodeBlockExpanded(blocks[i], wantExpanded, false);
+          else blocks[i].classList?.toggle("is-collapsed", !wantExpanded);
+        }
+      }
+    }
+  }
+  function renderChatUndoBar() {
+    const bar = $("#chat-undo-bar");
+    const msg = $("#chat-undo-msg");
+    const btn = $("#chat-undo-btn");
+    if (!bar) return;
+    const item = pendingChatDelete;
+    if (!item) {
+      bar.classList?.remove("is-open");
+      bar.setAttribute?.("aria-hidden", "true");
+      if (btn) btn.tabIndex = -1;
+      return;
+    }
+    const secs = Math.max(1, Math.ceil((item.deadline - Date.now()) / 1000));
+    const n = item.ids.length;
+    if (msg) {
+      msg.textContent = n > 1
+        ? tx("collie.deleteUndoCount", "已删除 {n} 条消息 · {s}s", { n, s: secs })
+        : tx("collie.deleteUndoSingle", "已删除此消息 · {s}s", { s: secs });
+    }
+    if (btn) {
+      btn.textContent = tx("collie.deleteUndo", "撤销");
+      btn.tabIndex = 0;
+    }
+    bar.setAttribute?.("aria-hidden", "false");
+    bar.classList?.add("is-open");
+  }
+  function hideChatUndoBar() {
+    const bar = $("#chat-undo-bar");
+    const btn = $("#chat-undo-btn");
+    if (!bar) return;
+    bar.classList?.remove("is-open");
+    bar.setAttribute?.("aria-hidden", "true");
+    if (btn) btn.tabIndex = -1;
+  }
+  function rerenderAfterPendingChatDelete(foldSnap = null) {
+    invalidateEntryCaches();
+    _lastRenderedSuperEntries = null;
+    renderSuper({ force: true, noEnterAnim: true });
+    renderPendingBar();
+    if (typeof renderPinsUI === "function") renderPinsUI();
+    if (activeThreadRoot) renderThreadDrawer();
+    if (foldSnap) restoreChatDeleteFoldStates(foldSnap);
+  }
+  function chatDeletePayload(item) {
+    return item.scope === "turn"
+      ? { id: item.id, scope: "turn", ids: item.ids }
+      : { id: item.id, scope: "message" };
+  }
+  function schedulePendingChatDelete({ id, scope, ids, held = false }) {
+    if (pendingChatDelete) {
+      void flushPendingChatDelete({ immediate: true });
+    }
+    const cleanIds = Array.isArray(ids) && ids.length ? ids.slice() : [id];
+    const idSet = new Set(cleanIds);
+    const foldSnap = captureChatDeleteFoldStates(cleanIds);
+    for (const eid of cleanIds) markSuperAnimatedKey(eid);
+    let prevReplyTo = null;
+    if (replyTo && idSet.has(replyTo.entry)) {
+      prevReplyTo = { ...replyTo };
+      setReply(null);
+    }
+    const token = ++chatDeleteUndoToken;
+    const item = {
+      token,
+      id,
+      scope: scope === "turn" ? "turn" : "message",
+      ids: cleanIds,
+      idSet,
+      held: !!held,
+      prevReplyTo,
+      foldSnap,
+      deadline: Date.now() + CHAT_DELETE_UNDO_MS,
+      timer: 0,
+      tickTimer: 0,
+      committed: false,
+    };
+    pendingChatDelete = item;
+    item.timer = setTimeout(() => {
+      void flushPendingChatDelete({ token });
+    }, CHAT_DELETE_UNDO_MS);
+    item.tickTimer = setInterval(() => {
+      if (pendingChatDelete !== item) {
+        clearInterval(item.tickTimer);
+        return;
+      }
+      renderChatUndoBar();
+    }, 500);
+    rerenderAfterPendingChatDelete();
+    renderChatUndoBar();
+    return item;
+  }
+  function undoPendingChatDelete() {
+    const item = pendingChatDelete;
+    if (!item || item.committed) return false;
+    clearTimeout(item.timer);
+    clearInterval(item.tickTimer);
+    pendingChatDelete = null;
+    hideChatUndoBar();
+    if (item.held) {
+      api("/api/chat/delete", { body: { id: item.id, scope: "release", ids: item.ids } }).catch(() => {});
+    }
+    if (item.prevReplyTo && !replyTo) {
+      setReply(item.prevReplyTo);
+    }
+    rerenderAfterPendingChatDelete(item.foldSnap);
+    return true;
+  }
+  async function commitChatDeleteItem(item, { keepalive = false } = {}) {
+    if (!item || item.committed) return;
+    item.committed = true;
+    const payload = chatDeletePayload(item);
+    if (keepalive) {
+      if (typeof fetch === "function") {
+        try {
+          const r = routeReq("/api/chat/delete", payload);
+          const headers = { "Content-Type": "application/json" };
+          if (r.hub) headers.Authorization = "Bearer " + r.hub.token;
+          fetch(r.url, {
+            method: "POST",
+            headers,
+            body: r.body,
+            credentials: r.hub ? "omit" : "same-origin",
+            keepalive: true,
+          }).catch(() => {});
+        } catch {}
+      }
+      return;
+    }
+    for (const eid of item.ids) committingChatDeleteIds.add(eid);
+    try {
+      await api("/api/chat/delete", { body: payload });
+      let refreshed = false;
+      try {
+        applyLiveSuper(await api("/api/super"));
+        refreshed = true;
+      } catch {}
+      if (refreshed) {
+        for (const eid of item.ids) committingChatDeleteIds.delete(eid);
+      } else {
+        setTimeout(() => {
+          let changed = false;
+          for (const eid of item.ids) {
+            if (committingChatDeleteIds.delete(eid)) changed = true;
+          }
+          if (changed) rerenderAfterPendingChatDelete();
+        }, 4000);
+      }
+    } catch (err) {
+      for (const eid of item.ids) committingChatDeleteIds.delete(eid);
+      if (err?.status === 404) {
+        try { applyLiveSuper(await api("/api/super")); } catch {}
+        return;
+      }
+      if (item.held) {
+        api("/api/chat/delete", { body: { id: item.id, scope: "release", ids: item.ids } }).catch(() => {});
+      }
+      if (item.prevReplyTo && !replyTo) {
+        setReply(item.prevReplyTo);
+      }
+      rerenderAfterPendingChatDelete(item.foldSnap);
+      toast(chatDeleteError(err), "attn");
+    }
+  }
+  function flushPendingChatDelete(opts = {}) {
+    const item = pendingChatDelete;
+    if (!item) return null;
+    if (opts.token && item.token !== opts.token) return null;
+    clearTimeout(item.timer);
+    clearInterval(item.tickTimer);
+    pendingChatDelete = null;
+    hideChatUndoBar();
+    return commitChatDeleteItem(item, { keepalive: !!opts.keepalive });
   }
   const msgActs = (e, at, pinned = false, focusRoot = "", claps = 0, copyOpenTarget = null, downvoted = false, dvNote = false, includeGrounding = false) => e.id ? `<div class="msg-acts">
       ${includeGrounding && typeof renderGroundingHintBtnHtml === "function" ? renderGroundingHintBtnHtml(e, "main") : ""}
@@ -52539,6 +53018,20 @@
       <button type="button" class="copy-btn" data-copy="${esc(e.id)}" title="${esc(tx("common.copy", "复制"))}" aria-label="${esc(tx("common.copy", "复制"))}">${ICON_COPY}${ICON_COPY_OK}</button>
       ${pinActBtn(e.id, pinned)}
       ${deleteChatBtn(e)}</div>` : "";
+  if (typeof $ === "function") {
+    $("#chat-undo-btn")?.addEventListener?.("click", (ev) => {
+      ev.preventDefault();
+      undoPendingChatDelete();
+    });
+  }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pagehide", () => {
+      flushPendingChatDelete({ keepalive: true });
+    });
+    window.addEventListener("collie:lang", () => {
+      if (pendingChatDelete) renderChatUndoBar();
+    });
+  }
   function copyTextSync(t) {
     // Sync textarea fallback (works on HTTP LAN & inside showModal dialogs).
     const ta = Object.assign(document.createElement("textarea"), { value: t });
@@ -56267,6 +56760,56 @@
     });
   }
 
+  function computeSheetDismissPhysics(releaseVel, currentOffset, totalDist) {
+    const MIN_MS = 90;
+    const MAX_MS = 210;
+    const BASE_MS = 200;
+    const total = Math.max(120, Number(totalDist) || 600);
+    const offset = Math.max(0, Math.min(total, Number(currentOffset) || 0));
+    const remainingPx = Math.max(0, total - offset);
+    const velocity = Math.max(0, Number(releaseVel) || 0);
+    // Uniform-acceleration exit kinematics: s(t) = v*t + 0.5*a*t^2 with a = 2*total / BASE_MS^2.
+    // Preserves ~200ms from rest over full travel, shortens naturally with remainingPx^0.5 when
+    // dragged past halfway, and shortens further for fast flicks, clamped safely to [90, 210]ms.
+    const accel = (2 * total) / (BASE_MS * BASE_MS);
+    const rawMs = remainingPx <= 1
+      ? MIN_MS
+      : (-velocity + Math.sqrt(velocity * velocity + 2 * accel * remainingPx)) / accel;
+    const durationMs = Math.round(Math.max(MIN_MS, Math.min(MAX_MS, rawMs)));
+    // Match CSS cubic-bezier initial slope y'(0) = alpha = v * T / remainingPx via degree-elevated
+    // quadratic Bezier y(t) = alpha*t + (1 - alpha)*t^2 (strictly monotonic with 0 overshoot on [0, 2]).
+    const alpha = remainingPx > 1
+      ? Math.max(0, Math.min(2, (velocity * durationMs) / remainingPx))
+      : (velocity > 0.2 ? 1 : 0);
+    const y1 = Math.max(0, Math.min(0.667, alpha / 3));
+    const y2 = Math.max(0.333, Math.min(1, (1 + alpha) / 3));
+    const fmt = (n) => String(Number(n.toFixed(3)));
+    const timingFn = `cubic-bezier(.33, ${fmt(y1)}, .67, ${fmt(y2)})`;
+    return { durationMs, remainingPx, velocity, alpha, timingFn };
+  }
+  function applySheetDismissMotion(el, scrimEl, motion) {
+    if (!motion || typeof motion.durationMs !== "number") return;
+    const durStr = `${motion.durationMs}ms`;
+    const ease = motion.timingFn || "cubic-bezier(.36, 0, .66, 1)";
+    for (const node of [el, scrimEl]) {
+      if (!node?.style) continue;
+      // .notepane.is-hidden transitions (transform, visibility 0ms linear dur); keep visibility at 0ms.
+      const isNotePane = !!node.classList?.contains("notepane");
+      node.style.transitionDuration = isNotePane ? `${durStr}, 0ms` : durStr;
+      node.style.transitionTimingFunction = isNotePane ? `${ease}, linear` : ease;
+      node.style.setProperty?.("--sheet-dismiss-dur", durStr);
+      node.style.setProperty?.("--sheet-dismiss-ease", ease);
+    }
+  }
+  function clearSheetDismissMotion(el, scrimEl = null) {
+    for (const node of [el, scrimEl]) {
+      if (!node?.style) continue;
+      node.style.transitionDuration = "";
+      node.style.transitionTimingFunction = "";
+      node.style.removeProperty?.("--sheet-dismiss-dur");
+      node.style.removeProperty?.("--sheet-dismiss-ease");
+    }
+  }
   function clearOverlaySheetClose(drawerEl, scrimEl = null) {
     if (drawerEl) {
       if (drawerEl._sdHideTimer) {
@@ -56278,16 +56821,20 @@
         drawerEl.removeEventListener?.("transitioncancel", drawerEl._sdCloseOnEnd);
         drawerEl._sdCloseOnEnd = null;
       }
-      const wasClosing = !!drawerEl.classList?.contains("is-sheet-closing");
-      drawerEl.classList?.remove("is-sheet-closing");
+      const wasClosing = !!drawerEl.classList?.contains("is-sheet-closing") || !!drawerEl.classList?.contains("is-drag-dismissing");
+      drawerEl.classList?.remove("is-sheet-closing", "is-drag-dismissing");
+      clearSheetDismissMotion(drawerEl);
       if (wasClosing && !isAnyMobileSheetAnimating()) {
         flushDeferredSheetUpdates();
         if (!isLayoutGliding()) flushPostGlideRichSync();
       }
     }
-    if (scrimEl) scrimEl.classList?.remove("is-scrim-closing");
+    if (scrimEl) {
+      scrimEl.classList?.remove("is-scrim-closing", "is-drag-dismissing");
+      clearSheetDismissMotion(scrimEl);
+    }
   }
-  function playOverlaySheetClose(drawerEl, scrimEl, onHide) {
+  function playOverlaySheetClose(drawerEl, scrimEl, onHide, motion = null) {
     if (!drawerEl) {
       if (onHide) onHide();
       return 0;
@@ -56301,8 +56848,18 @@
       drawerEl.removeEventListener?.("transitioncancel", drawerEl._sdCloseOnEnd);
       drawerEl._sdCloseOnEnd = null;
     }
+    clearSheetDismissMotion(drawerEl, scrimEl);
     drawerEl.classList?.add("is-sheet-closing");
     if (scrimEl) scrimEl.classList?.add("is-scrim-closing");
+    const hasMotion = !!(motion && typeof motion.durationMs === "number");
+    if (hasMotion) {
+      drawerEl.classList?.add("is-drag-dismissing");
+      if (scrimEl) scrimEl.classList?.add("is-drag-dismissing");
+      applySheetDismissMotion(drawerEl, scrimEl, motion);
+    } else {
+      drawerEl.classList?.remove("is-drag-dismissing");
+      if (scrimEl) scrimEl.classList?.remove("is-drag-dismissing");
+    }
     let settled = false;
     const done = (ev) => {
       if (settled) return;
@@ -56314,7 +56871,7 @@
     };
     drawerEl._sdCloseOnEnd = done;
     drawerEl.addEventListener?.("transitionend", done);
-    const fallbackMs = innerWidth <= 760 ? 310 : 300;
+    const fallbackMs = hasMotion ? motion.durationMs + 70 : (innerWidth <= 760 ? 270 : 265);
     drawerEl._sdHideTimer = setTimeout(done, fallbackMs);
     return drawerEl._sdHideTimer;
   }
@@ -56493,11 +57050,13 @@
     if (!opts.fromDragReset && typeof el._cancelSheetDrag === "function") el._cancelSheetDrag();
     clearTimeout(el._sdAnimTimer);
     el._sdAnimTimer = 0;
+    el._pendingDismissMotion = null;
     clearMobileSheetOpen(el);
     clearOverlaySheetClose(el);
     clearMobileSheetSwap(el);
     el.classList.remove("is-closing", "is-closing-wide", "is-sheet-closing", "is-entering", "is-switching", "is-dragging", "is-sheet-spring", "is-drag-dismissing", "is-drag-closed");
     el.style?.removeProperty?.("--drawer-close-w");
+    clearSheetDismissMotion(el);
     el.style.transform = "";
     el.style.opacity = "";
     if (!opts.keepWillChange) clearSheetWillChange(el);
@@ -56582,7 +57141,8 @@
     pane.setAttribute("aria-hidden", "false");
     if (fileScrim) {
       clearMobileSheetOpen(fileScrim);
-      fileScrim.classList.remove("is-dragging", "is-scrim-closing");
+      fileScrim.classList.remove("is-dragging", "is-scrim-closing", "is-drag-dismissing");
+      clearSheetDismissMotion(fileScrim);
       fileScrim.style.opacity = "";
       if (desktopMode) {
         fileScrim.hidden = true;
@@ -56671,6 +57231,8 @@
     clearTimeout(paneTimer);
     paneTimer = 0;
     if (pane) pane._sdHideTimer = 0;
+    const dragMotion = pane?._pendingDismissMotion || null;
+    if (pane) pane._pendingDismissMotion = null;
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     const desktopCloseAnim = !opts.immediate && !switching && !reduced && hadFile && desktopMode && pane && !pane.hidden;
     const overlayCloseAnim = !opts.immediate && !switching && !reduced && !desktopMode && wasOpen && pane && !pane.hidden;
@@ -56691,7 +57253,8 @@
     }
     if (fileScrim) {
       clearMobileSheetOpen(fileScrim);
-      fileScrim.classList.remove("is-dragging", "is-scrim-closing");
+      fileScrim.classList.remove("is-dragging", "is-scrim-closing", "is-drag-dismissing");
+      clearSheetDismissMotion(fileScrim);
       fileScrim.style.opacity = "";
       if (overlayCloseAnim) {
         fileScrim.classList.add("is-scrim-closing");
@@ -56729,7 +57292,8 @@
         if (pane.style) pane.style.width = "";
       }
       if (fileScrim) {
-        fileScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-closing", "is-scrim-hold");
+        fileScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-closing", "is-scrim-hold", "is-drag-dismissing");
+        clearSheetDismissMotion(fileScrim);
         clearSheetWillChange(fileScrim);
         fileScrim.style.opacity = "";
         fileScrim.hidden = true;
@@ -56754,7 +57318,7 @@
       });
       if (!glided) { paneTimer = setTimeout(hideNow, 170); if (pane) pane._sdHideTimer = paneTimer; }
     } else if (overlayCloseAnim) {
-      paneTimer = playOverlaySheetClose(pane, fileScrim, hideNow);
+      paneTimer = playOverlaySheetClose(pane, fileScrim, hideNow, dragMotion);
     } else {
       hideNow();
     }
@@ -56920,80 +57484,85 @@
       springTimer = setTimeout(done, 340);
     };
     let dismissing = false, dismissTimer = 0, dismissOnEnd = null, dragClosedTimer = 0;
-    const clearDismissState = () => {
+    const clearDismissState = (keepDragClosed = false) => {
       if (dismissTimer) { clearTimeout(dismissTimer); dismissTimer = 0; }
-      if (dragClosedTimer) { clearTimeout(dragClosedTimer); dragClosedTimer = 0; }
+      if (!keepDragClosed && dragClosedTimer) { clearTimeout(dragClosedTimer); dragClosedTimer = 0; }
       if (dismissOnEnd) {
         drawerEl.removeEventListener?.("transitionend", dismissOnEnd);
         drawerEl.removeEventListener?.("transitioncancel", dismissOnEnd);
         dismissOnEnd = null;
       }
       dismissing = false;
-      drawerEl.classList.remove("is-drag-dismissing", "is-drag-closed");
+      drawerEl._pendingDismissMotion = null;
+      if (keepDragClosed && isDialog) drawerEl.classList.add("is-drag-closed");
+      else drawerEl.classList.remove("is-drag-closed");
+      drawerEl.classList.remove("is-dragging", "is-sheet-spring", "is-drag-dismissing");
+      clearSheetDismissMotion(drawerEl, scrimEl);
       drawerEl.style.transform = "";
       if (isDialog) drawerEl.style?.removeProperty?.("--sheet-backdrop-opacity");
+      clearSheetWillChange(drawerEl);
       if (scrimEl) {
-        scrimEl.classList.remove("is-drag-dismissing");
+        scrimEl.classList.remove("is-dragging", "is-sheet-spring", "is-drag-dismissing");
         scrimEl.style.opacity = "";
+        clearSheetWillChange(scrimEl);
       }
     };
-    const dismissWithSlideOut = () => {
+    const dismissWithSlideOut = (releaseVel = 0, currentOffset = 0, totalDist = 0) => {
       clearSpringBack();
+      if (isReducedMotion()) {
+        clearDismissState();
+        closeFn();
+        return;
+      }
       if (dismissTimer) { clearTimeout(dismissTimer); dismissTimer = 0; }
       if (dismissOnEnd) {
         drawerEl.removeEventListener?.("transitionend", dismissOnEnd);
         drawerEl.removeEventListener?.("transitioncancel", dismissOnEnd);
         dismissOnEnd = null;
       }
-      if (isReducedMotion()) {
-        drawerEl.classList.remove("is-dragging", "is-sheet-spring");
-        drawerEl.style.transform = "";
-        if (isDialog) drawerEl.style?.removeProperty?.("--sheet-backdrop-opacity");
-        clearSheetWillChange(drawerEl);
+      const motion = computeSheetDismissPhysics(releaseVel, currentOffset, totalDist);
+      const armDismissEnd = (onDone) => {
+        let settled = false;
+        const onEnd = (ev) => {
+          if (settled || (ev && ev.target !== drawerEl) || (ev?.propertyName && ev.propertyName !== "transform")) return;
+          settled = true;
+          onDone();
+        };
+        dismissOnEnd = onEnd;
+        drawerEl.addEventListener?.("transitionend", onEnd);
+        drawerEl.addEventListener?.("transitioncancel", onEnd);
+        dismissTimer = setTimeout(onEnd, motion.durationMs + 70);
+      };
+      const startMotion = () => {
+        dismissing = true;
+        drawerEl.classList.add("is-drag-dismissing");
+        promoteSheetWillChange(drawerEl, "transform", 0);
         if (scrimEl) {
-          scrimEl.classList.remove("is-dragging", "is-sheet-spring");
-          scrimEl.style.opacity = "";
-          clearSheetWillChange(scrimEl);
+          scrimEl.classList.add("is-drag-dismissing");
+          promoteSheetWillChange(scrimEl, "opacity", 0);
         }
-        closeFn();
-        return;
-      }
-      dismissing = true;
+        applySheetDismissMotion(drawerEl, scrimEl, motion);
+      };
       drawerEl.classList.remove("is-dragging", "is-sheet-spring");
-      drawerEl.classList.add("is-drag-dismissing");
-      promoteSheetWillChange(drawerEl, "transform", 0);
       drawerEl.style.transform = "";
       if (scrimEl) {
         scrimEl.classList.remove("is-dragging", "is-sheet-spring");
-        scrimEl.classList.add("is-drag-dismissing");
-        promoteSheetWillChange(scrimEl, "opacity", 0);
         scrimEl.style.opacity = "";
-      } else if (isDialog) {
-        drawerEl.style?.setProperty?.("--sheet-backdrop-opacity", "0");
       }
-      let settled = false;
-      const finish = (ev) => {
-        if (settled) return;
-        if (ev && ev.target !== drawerEl) return;
-        if (ev && ev.propertyName && ev.propertyName !== "transform") return;
-        settled = true;
-        if (dismissTimer) { clearTimeout(dismissTimer); dismissTimer = 0; }
-        if (dismissOnEnd) {
-          drawerEl.removeEventListener?.("transitionend", dismissOnEnd);
-          drawerEl.removeEventListener?.("transitioncancel", dismissOnEnd);
-          dismissOnEnd = null;
+      if (!slideOutOnDismiss) {
+        drawerEl._pendingDismissMotion = motion;
+        closeFn();
+        if (drawerEl._pendingDismissMotion === motion) {
+          drawerEl._pendingDismissMotion = null;
+          startMotion();
+          armDismissEnd(() => clearDismissState());
         }
-        dismissing = false;
-        if (isDialog) drawerEl.classList.add("is-drag-closed");
-        drawerEl.classList.remove("is-drag-dismissing");
-        drawerEl.style.transform = "";
-        if (isDialog) drawerEl.style?.removeProperty?.("--sheet-backdrop-opacity");
-        clearSheetWillChange(drawerEl);
-        if (scrimEl) {
-          scrimEl.classList.remove("is-drag-dismissing");
-          scrimEl.style.opacity = "";
-          clearSheetWillChange(scrimEl);
-        }
+        return;
+      }
+      if (!scrimEl && isDialog) drawerEl.style?.setProperty?.("--sheet-backdrop-opacity", "0");
+      startMotion();
+      armDismissEnd(() => {
+        clearDismissState(true);
         closeFn();
         if (isDialog) {
           const releaseClosed = () => {
@@ -57003,11 +57572,7 @@
           if (typeof requestAnimationFrame === "function") requestAnimationFrame(releaseClosed);
           dragClosedTimer = setTimeout(releaseClosed, 48);
         }
-      };
-      dismissOnEnd = finish;
-      drawerEl.addEventListener?.("transitionend", finish);
-      drawerEl.addEventListener?.("transitioncancel", finish);
-      dismissTimer = setTimeout(finish, 240);
+      });
     };
     const applyDragStyles = (firstFrame, offset, fadeDist) => {
       if (firstFrame) {
@@ -57183,18 +57748,17 @@
         const vy = wasDragging ? vel.release(dy, startT, now) : 0;
         const shouldClose = wasDragging && !cancelled && (dy >= cachedThreshold || (dy > 40 && vy > 0.45));
         if (wasDragging) skipClickUntil = now + 80;
-        if (shouldClose && slideOutOnDismiss) {
+        if (shouldClose) {
           unbindWin();
           cancelFrame();
           pid = null;
           lastMoveEv = null;
           dragging = false;
           appliedDrag = false;
-          dismissWithSlideOut();
+          dismissWithSlideOut(vy, dy, cachedH);
           return;
         }
         resetDrag(wasDragging, wasDragging && !shouldClose);
-        if (wasDragging && shouldClose) closeFn();
       };
       cancelers.push(() => {
         if (pid !== null || dragging || appliedDrag || drawerEl.classList?.contains("is-dragging")) {
@@ -57259,7 +57823,7 @@
       let state = "idle"; // "idle" | "armed" | "dragging" | "rejected"
       let startX = 0, startY = 0, startT = 0, dragOriginY = 0, lastY = 0;
       let appliedDrag = false, pendingDy = 0, rafId = 0;
-      let cachedFadeDist = 300, cachedThreshold = 96;
+      let cachedH = 600, cachedFadeDist = 300, cachedThreshold = 96;
       let trackedScrollers = [];
       let winBound = false;
       const vel = createVel();
@@ -57357,6 +57921,7 @@
         const scrollers = collectScrollAncestors(tgt);
         if (!scrollers) return;
         const m = computeMetrics();
+        cachedH = m.h;
         cachedFadeDist = m.fadeDist;
         cachedThreshold = m.threshold;
         const t = e.touches[0];
@@ -57431,18 +57996,17 @@
         const vy = wasDragging ? vel.release(moved, startT, now) : 0;
         const shouldClose = wasDragging && !cancelled && (moved >= cachedThreshold || (moved > 36 && vy > 0.45));
         if (wasDragging) skipClickUntil = now + 140;
-        if (shouldClose && slideOutOnDismiss) {
+        if (shouldClose) {
           unbindTouchWin();
           cancelFrame();
           state = "idle";
           trackedScrollers = [];
           appliedDrag = false;
           pendingDy = 0;
-          dismissWithSlideOut();
+          dismissWithSlideOut(vy, moved, cachedH);
           return;
         }
         resetTouchDrag(wasDragging, wasDragging && !shouldClose);
-        if (wasDragging && shouldClose) closeFn();
       };
       area.addEventListener("touchend", () => finishTouch(false), { passive: true });
       area.addEventListener("touchcancel", () => finishTouch(true), { passive: true });
@@ -57455,7 +58019,7 @@
       let rState = "idle"; // "idle" | "armed" | "dragging" | "rejected"
       let rStartX = 0, rStartY = 0, rStartT = 0, rOriginX = 0, rLastX = 0;
       let rApplied = false, rPendingDx = 0, rRafId = 0;
-      let rFadeDist = 280, rThreshold = 96;
+      let rTotalW = 460, rFadeDist = 280, rThreshold = 96;
       let rTrackedHScrollers = [];
       let rWinBound = false;
       const rVel = createVel();
@@ -57559,6 +58123,7 @@
         const hScrollers = collectHScrollAncestors(tgt);
         if (!hScrollers) return;
         const w = drawerEl.offsetWidth || 460;
+        rTotalW = w;
         rFadeDist = Math.max(200, w * 0.6);
         rThreshold = Math.min(110, Math.max(72, w * 0.24));
         const t = e.touches[0];
@@ -57631,8 +58196,17 @@
         const vx = wasDragging ? rVel.release(moved, rStartT, now) : 0;
         const shouldClose = wasDragging && !cancelled && (moved >= rThreshold || (moved > 36 && vx > 0.45));
         if (wasDragging) skipClickUntil = now + 140;
+        if (shouldClose) {
+          unbindRWin();
+          cancelRFrame();
+          rState = "idle";
+          rTrackedHScrollers = [];
+          rApplied = false;
+          rPendingDx = 0;
+          dismissWithSlideOut(vx, moved, rTotalW);
+          return;
+        }
         resetRightDrag(wasDragging, wasDragging && !shouldClose);
-        if (wasDragging && shouldClose) closeFn();
       };
       drawerEl.addEventListener("touchend", () => finishRightTouch(false), { passive: true });
       drawerEl.addEventListener("touchcancel", () => finishRightTouch(true), { passive: true });
@@ -57737,14 +58311,16 @@
       if (!sc) continue;
       if (desktopMode) {
         if (!sc.hidden) sc.hidden = true;
-        sc.classList?.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-closing", "is-scrim-hold");
+        sc.classList?.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-closing", "is-scrim-hold", "is-drag-dismissing");
+        clearSheetDismissMotion(sc);
         if (sc.style?.opacity) sc.style.opacity = "";
       } else if (open) {
         if (sc.hidden) sc.hidden = false;
       } else if (!dr || dr.hidden || forceHeal) {
         clearMobileSheetOpen(sc);
         clearSheetWillChange(sc);
-        sc.classList?.remove("is-dragging", "is-scrim-closing", "is-scrim-hold");
+        sc.classList?.remove("is-dragging", "is-scrim-closing", "is-scrim-hold", "is-drag-dismissing");
+        clearSheetDismissMotion(sc);
         if (sc.style?.opacity) sc.style.opacity = "";
         if (!sc.hidden) sc.hidden = true;
       }
@@ -57753,13 +58329,15 @@
     const npEl = $("#notes-pane");
     const nsEl = $("#notes-scrim");
     if (npEl && !colEl?.classList?.contains("has-notes") && npEl.classList?.contains("is-hidden")) {
-      if (npEl.classList?.contains("is-dragging") || npEl.style?.transform) {
+      if (npEl.classList?.contains("is-dragging") || npEl.classList?.contains("is-drag-dismissing") || npEl.style?.transform) {
         npEl._cancelSheetDrag?.();
-        npEl.classList.remove("is-dragging");
+        npEl.classList.remove("is-dragging", "is-drag-dismissing");
+        clearSheetDismissMotion(npEl);
         npEl.style.transform = "";
       }
-      if (nsEl && (nsEl.classList?.contains("is-dragging") || nsEl.style?.opacity)) {
-        nsEl.classList.remove("is-dragging");
+      if (nsEl && (nsEl.classList?.contains("is-dragging") || nsEl.classList?.contains("is-drag-dismissing") || nsEl.style?.opacity)) {
+        nsEl.classList.remove("is-dragging", "is-drag-dismissing");
+        clearSheetDismissMotion(nsEl);
         nsEl.style.opacity = "";
       }
     }
@@ -59108,10 +59686,27 @@
     }
   }
 
-  let _noNotesAnimRAF = 0, _notesClosingTimer = 0;
+  let _noNotesAnimRAF = 0, _notesClosingTimer = 0, _notesCloseOnEnd = null;
   function clearNotesPendingTimers() {
     clearTimeout(_notesReturnAnimTimer); _notesReturnAnimTimer = 0;
     clearTimeout(_notesDeferredRenderTimer); _notesDeferredRenderTimer = 0;
+  }
+  function clearNotesDismissMotion(col = $("#v-collie")) {
+    if (_notesClosingTimer) { clearTimeout(_notesClosingTimer); _notesClosingTimer = 0; }
+    if (_notesCloseOnEnd && notesPane) {
+      notesPane.removeEventListener?.("transitionend", _notesCloseOnEnd);
+      notesPane.removeEventListener?.("transitioncancel", _notesCloseOnEnd);
+      _notesCloseOnEnd = null;
+    }
+    col?.classList?.remove("is-notes-closing");
+    if (notesPane) {
+      notesPane.classList?.remove("is-drag-dismissing");
+      clearSheetDismissMotion(notesPane);
+    }
+    if (notesScrim) {
+      notesScrim.classList?.remove("is-drag-dismissing");
+      clearSheetDismissMotion(notesScrim);
+    }
   }
   function syncNotebookVisibility(opts = {}) {
     const col = $("#v-collie");
@@ -59154,6 +59749,8 @@
     }
     if (drawerChanged) {
       clearNotesPendingTimers();
+      clearNotesDismissMotion(col);
+      notesPane._pendingDismissMotion = null;
       notesPane.classList.remove("is-handoff-in", "is-return-in", "is-dragging", "is-sheet-spring");
       if (notesPane.style) notesPane.style.transform = "";
       if (notesScrim?.style) notesScrim.style.opacity = "";
@@ -59166,15 +59763,32 @@
       : (view === "collie" && !blockedByDrawer && keepSlot && wideNotes
           ? (immediate ? (appEl?.classList?.contains("side-collapsed") ? SIDE_RAIL_W : expandedSideW()) : currentSideW())
           : -1);
+    const dragMotion = notesPane._pendingDismissMotion || null;
+    notesPane._pendingDismissMotion = null;
+    const reducedMotion = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     notesOpen = wantOpen;
     if (hadNotes !== keepSlot) col.classList.toggle("has-notes", keepSlot);
-    if (keepSlot || wideNotes || immediate) {
-      if (_notesClosingTimer) { clearTimeout(_notesClosingTimer); _notesClosingTimer = 0; }
-      col.classList.remove("is-notes-closing");
-    } else if (hadNotes && !keepSlot && !wideNotes) {
-      if (_notesClosingTimer) clearTimeout(_notesClosingTimer);
+    if (keepSlot || wideNotes || immediate || reducedMotion) {
+      clearNotesDismissMotion(col);
+    } else if ((hadNotes || !wasHidden) && !keepSlot && !wideNotes) {
+      clearNotesDismissMotion(col);
       col.classList.add("is-notes-closing");
-      _notesClosingTimer = setTimeout(() => { _notesClosingTimer = 0; col.classList.remove("is-notes-closing"); }, 270);
+      if (dragMotion) {
+        notesPane.classList.add("is-drag-dismissing");
+        if (notesScrim) notesScrim.classList.add("is-drag-dismissing");
+        applySheetDismissMotion(notesPane, notesScrim, dragMotion);
+      }
+      const closeMs = dragMotion ? dragMotion.durationMs : (innerWidth <= 760 ? 200 : 195);
+      const settleClose = (ev) => {
+        if (ev && ev.target !== notesPane) return;
+        if (ev && ev.propertyName && ev.propertyName !== "transform") return;
+        clearNotesDismissMotion(col);
+        clearSheetWillChange(notesPane);
+        if (notesScrim) clearSheetWillChange(notesScrim);
+      };
+      _notesCloseOnEnd = settleClose;
+      notesPane.addEventListener?.("transitionend", settleClose);
+      _notesClosingTimer = setTimeout(settleClose, closeMs + 60);
     }
     const wantBodyNotes = keepSlot && wideNotes;
     if (document.body?.classList?.contains("collie-has-notes") !== wantBodyNotes) {
@@ -59189,9 +59803,13 @@
     if (wasHidden !== !wantOpen) {
       const openSettleMs = opts.fromDrawerClose ? 330 : (wideNotes ? 280 : 290);
       notesPane._slideSettleAt = (!immediate && wantOpen) ? performance.now() + openSettleMs : 0;
-      if (innerWidth <= 760) {
-        if (immediate) { clearSheetWillChange(notesPane); if (notesScrim) clearSheetWillChange(notesScrim); }
-        else { promoteSheetWillChange(notesPane, "transform", 300); if (notesScrim) promoteSheetWillChange(notesScrim, "opacity", 300); }
+      if (innerWidth <= 760 || (!wantOpen && !wideNotes)) {
+        if (immediate || reducedMotion) { clearSheetWillChange(notesPane); if (notesScrim) clearSheetWillChange(notesScrim); }
+        else {
+          const wcMs = !wantOpen ? ((dragMotion ? dragMotion.durationMs : (innerWidth <= 760 ? 200 : 195)) + 60) : 300;
+          promoteSheetWillChange(notesPane, "transform", wcMs);
+          if (notesScrim) promoteSheetWillChange(notesScrim, "opacity", wcMs);
+        }
       }
       notesPane.classList.toggle("is-handoff-in", !!(wantOpen && opts.fromDrawerClose && !immediate));
       notesPane.classList.toggle("is-hidden", !wantOpen);
@@ -62758,7 +63376,8 @@
     if ("inert" in tdDrawer) tdDrawer.inert = false;
     if (tdScrim) {
       clearMobileSheetOpen(tdScrim);
-      tdScrim.classList.remove("is-dragging", "is-scrim-closing");
+      tdScrim.classList.remove("is-dragging", "is-scrim-closing", "is-drag-dismissing");
+      clearSheetDismissMotion(tdScrim);
       tdScrim.style.opacity = "";
       if (desktopMode) {
         tdScrim.hidden = true;
@@ -63028,6 +63647,8 @@
     const lockSnap = preM ? preM.lockSnap : (sc ? (collieLayoutLock?.snap || captureColliePos(sc)) : null);
     const startOffset = desktopMode && !switching && hadThread ? captureCollieVisualShift(true, closingW, preSideW, preGutter) : 0;
     if (switching) finishDrawerGlide(true);
+    const dragMotion = tdDrawer._pendingDismissMotion || null;
+    tdDrawer._pendingDismissMotion = null;
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     const desktopCloseAnim = !opts.immediate && !switching && !reduced && hadThread && desktopMode && !tdDrawer.hidden;
     const overlayCloseAnim = !opts.immediate && !switching && !reduced && !desktopMode && wasOpen && !tdDrawer.hidden;
@@ -63066,7 +63687,8 @@
     }
     if (tdScrim) {
       clearMobileSheetOpen(tdScrim);
-      tdScrim.classList.remove("is-dragging", "is-scrim-closing");
+      tdScrim.classList.remove("is-dragging", "is-scrim-closing", "is-drag-dismissing");
+      clearSheetDismissMotion(tdScrim);
       tdScrim.style.opacity = "";
       if (overlayCloseAnim) {
         tdScrim.classList.add("is-scrim-closing");
@@ -63095,7 +63717,8 @@
       tdDrawer.hidden = true;
       if ("inert" in tdDrawer) tdDrawer.inert = true;
       if (tdScrim) {
-        tdScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-closing", "is-scrim-hold");
+        tdScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-closing", "is-scrim-hold", "is-drag-dismissing");
+        clearSheetDismissMotion(tdScrim);
         clearSheetWillChange(tdScrim);
         tdScrim.style.opacity = "";
         tdScrim.hidden = true;
@@ -63127,7 +63750,7 @@
       });
       if (!glided) { tdHideTimer = setTimeout(hideNow, 170); if (tdDrawer) tdDrawer._sdHideTimer = tdHideTimer; }
     } else if (overlayCloseAnim) {
-      tdHideTimer = playOverlaySheetClose(tdDrawer, tdScrim, hideNow);
+      tdHideTimer = playOverlaySheetClose(tdDrawer, tdScrim, hideNow, dragMotion);
     } else {
       hideNow();
     }
@@ -66432,7 +67055,8 @@
     const handoffScrim = (wasAnyDrawer || closingNotesOverlay) && !desktopMode;
     if (wdScrim && !handoffScrim) {
       clearMobileSheetOpen(wdScrim);
-      wdScrim.classList.remove("is-dragging", "is-scrim-closing");
+      wdScrim.classList.remove("is-dragging", "is-scrim-closing", "is-drag-dismissing");
+      clearSheetDismissMotion(wdScrim);
       wdScrim.style.opacity = "";
       if (desktopMode) {
         wdScrim.hidden = true;
@@ -66546,6 +67170,8 @@
     const lockSnap = preM ? preM.lockSnap : (sc ? (collieLayoutLock?.snap || captureColliePos(sc)) : null);
     const startOffset = desktopMode && !switching && hadWorker ? captureCollieVisualShift(true, closingW, preSideW, preGutter) : 0;
     if (switching) finishDrawerGlide(true);
+    const dragMotion = wdDrawer._pendingDismissMotion || null;
+    wdDrawer._pendingDismissMotion = null;
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     const wasPreppingOffscreen = !desktopMode && !!wdDrawer.classList?.contains("is-sheet-prep");
     const desktopCloseAnim = !opts.immediate && !switching && !reduced && hadWorker && desktopMode && !wdDrawer.hidden;
@@ -66635,7 +67261,8 @@
     }
     if (wdScrim) {
       clearMobileSheetOpen(wdScrim);
-      wdScrim.classList.remove("is-dragging", "is-scrim-closing");
+      wdScrim.classList.remove("is-dragging", "is-scrim-closing", "is-drag-dismissing");
+      clearSheetDismissMotion(wdScrim);
       wdScrim.style.opacity = "";
       if (overlayCloseAnim) {
         wdScrim.classList.add("is-scrim-closing");
@@ -66673,7 +67300,8 @@
       wdDrawer.hidden = true;
       if ("inert" in wdDrawer) wdDrawer.inert = true;
       if (wdScrim) {
-        wdScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-closing", "is-scrim-hold");
+        wdScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-closing", "is-scrim-hold", "is-drag-dismissing");
+        clearSheetDismissMotion(wdScrim);
         clearSheetWillChange(wdScrim);
         wdScrim.style.opacity = "";
         wdScrim.hidden = true;
@@ -66696,7 +67324,7 @@
       });
       if (!glided && !wdDrawer.hidden) { wdHideTimer = setTimeout(hideNow, 170); if (wdDrawer) wdDrawer._sdHideTimer = wdHideTimer; }
     } else if (overlayCloseAnim) {
-      wdHideTimer = playOverlaySheetClose(wdDrawer, wdScrim, hideNow);
+      wdHideTimer = playOverlaySheetClose(wdDrawer, wdScrim, hideNow, dragMotion);
     } else {
       hideNow();
     }

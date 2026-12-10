@@ -5247,7 +5247,8 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   outline-offset: 2px;
 }
 #super-composer:has(.pending-wrap.open) .super-jump { display: none; transition: none; }
-#super-composer:has(.sel-quote-bar.is-open) .super-jump { opacity: 0; pointer-events: none; }
+#super-composer:has(.sel-quote-bar.is-open) .super-jump,
+#super-composer:has(.chat-undo-bar.is-open) .super-jump { opacity: 0; pointer-events: none; }
 #v-collie > .viewer:has(~ #super-composer > .super-jump:not([hidden]):not([data-closing])) > #super-thread:has(> :last-child :is(.decision-wrap, .reply-opts:not(.is-done):not(.reply-picked))) {
   padding-bottom: calc(var(--thread-pb, 24px) + 48px);
 }
@@ -5815,6 +5816,122 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
 .chat-delete .confirm { background: var(--danger-solid-bg); color: var(--danger-solid-fg); }
 .chat-delete .confirm:disabled { opacity: .5; cursor: wait; }
 
+/* Single-line 5-second undo bar for main-chat message deletion (opacity-only,
+   monochrome light/dark tokens, 1px hairline border, zero desktop shadow). */
+.chat-undo-bar {
+  position: absolute;
+  left: max(12px, env(safe-area-inset-left, 0px), var(--comp-pl, 0px));
+  right: max(12px, env(safe-area-inset-right, 0px), var(--comp-pr, 0px));
+  bottom: calc(100% + 8px);
+  z-index: var(--z-sel-quote);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: fit-content;
+  max-width: min(var(--col), calc(100% - 24px));
+  margin-inline: auto;
+  box-sizing: border-box;
+  min-block-size: 38px;
+  padding: 5px 6px 5px 13px;
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: none;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 150ms ease, visibility 0ms linear 150ms;
+}
+.chat-undo-bar.is-open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition: opacity 150ms ease, visibility 0ms linear 0ms;
+}
+.chat-undo-bar .cub-msg {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--fg-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-undo-bar .cub-undo {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: 28px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: 500 12.5px/1 var(--sans);
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: opacity 120ms ease;
+}
+.chat-undo-bar .cub-undo:hover { opacity: .88; }
+.chat-undo-bar .cub-undo:active { opacity: .76; }
+.chat-undo-bar .cub-undo:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
+:root[data-theme="dark"] .chat-undo-bar {
+  background: var(--bg-2);
+  border-color: var(--line-2);
+  color: var(--fg);
+  box-shadow: none;
+}
+:root[data-theme="dark"] .chat-undo-bar .cub-undo {
+  background: var(--fg);
+  color: var(--bg);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .chat-undo-bar {
+    background: var(--bg-2);
+    border-color: var(--line-2);
+    color: var(--fg);
+    box-shadow: none;
+  }
+  :root:not([data-theme="light"]) .chat-undo-bar .cub-undo {
+    background: var(--fg);
+    color: var(--bg);
+  }
+}
+@media (max-width: 760px) {
+  .chat-undo-bar {
+    max-width: calc(100% - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+  }
+}
+@media (pointer: coarse) {
+  .chat-undo-bar { min-block-size: 42px; }
+  .chat-undo-bar .cub-undo { min-block-size: 32px; padding: 0 13px; }
+  .chat-undo-bar .cub-undo::after { content: ""; position: absolute; inset: -6px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-undo-bar, .chat-undo-bar .cub-undo { transition: none; }
+}
+@media (forced-colors: active) {
+  .chat-undo-bar {
+    border: 1px solid CanvasText;
+    background: Canvas;
+    color: CanvasText;
+  }
+  .chat-undo-bar .cub-undo {
+    border: 1px solid ButtonBorder;
+    background: ButtonFace;
+    color: ButtonText;
+  }
+  .chat-undo-bar .cub-undo:focus-visible { outline-color: Highlight; }
+}
+
 /* Grounding Hint: restrained text-only warning for unverified Collie replies
    (no popover, no pill fill, opacity-only state transitions). Sits at .msg-acts
    left edge (0px shift) on regular messages, in .grounding-meta tightly above
@@ -6178,8 +6295,8 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
 dialog.sheet:not(.int-sheet):not(.tm-sheet):not(.mem-io-sheet) {
   opacity: 0;
   transition-property: opacity, transform, display, overlay;
-  transition-duration: .24s;
-  transition-timing-function: cubic-bezier(.32, .72, 0, 1);
+  transition-duration: 195ms;
+  transition-timing-function: cubic-bezier(.36, 0, .66, 1);
   transition-behavior: allow-discrete;
 }
 @media (prefers-reduced-motion: no-preference) {
@@ -6191,8 +6308,8 @@ dialog.sheet:not(.int-sheet):not(.tm-sheet):not(.mem-io-sheet)::backdrop {
   background-color: rgba(10, 10, 12, .34);
   opacity: 0;
   transition-property: opacity, display, overlay;
-  transition-duration: .24s;
-  transition-timing-function: cubic-bezier(.32, .72, 0, 1);
+  transition-duration: 185ms;
+  transition-timing-function: cubic-bezier(.36, 0, .66, 1);
   transition-behavior: allow-discrete;
 }
 :root[data-theme="dark"] dialog.sheet:not(.int-sheet):not(.tm-sheet):not(.mem-io-sheet)::backdrop { background-color: rgba(0, 0, 0, .58); }
@@ -6201,6 +6318,8 @@ dialog.sheet:not(.int-sheet):not(.tm-sheet):not(.mem-io-sheet)::backdrop {
 }
 dialog.sheet:not(.int-sheet):not(.tm-sheet):not(.mem-io-sheet)[open] {
   opacity: 1;
+  transition-duration: .24s;
+  transition-timing-function: cubic-bezier(.32, .72, 0, 1);
   @starting-style { opacity: 0; }
   @media (prefers-reduced-motion: no-preference) {
     transform: none;
@@ -6208,6 +6327,8 @@ dialog.sheet:not(.int-sheet):not(.tm-sheet):not(.mem-io-sheet)[open] {
   }
   &::backdrop {
     opacity: 1;
+    transition-duration: .24s;
+    transition-timing-function: cubic-bezier(.32, .72, 0, 1);
     @starting-style { opacity: 0; }
   }
 }
@@ -7283,7 +7404,9 @@ body.dragging { cursor: col-resize; user-select: none; }
   transform: translate3d(0, 100%, 0) !important;
   opacity: 0 !important;
   pointer-events: none;
-  transition: transform 200ms cubic-bezier(.32, .72, 0, 1), opacity 180ms ease-out !important;
+  transition-property: transform, opacity !important;
+  transition-duration: var(--sheet-dismiss-dur, 190ms) !important;
+  transition-timing-function: var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1)) !important;
   will-change: transform, opacity;
 }
 @media (prefers-reduced-motion: no-preference) {
@@ -7304,7 +7427,7 @@ body.dragging { cursor: col-resize; user-select: none; }
 }
 @media (prefers-reduced-motion: no-preference) {
   .wd-todo-sheet {
-    transition: transform 200ms var(--ease-out-expo), opacity 160ms ease, visibility 0s linear 200ms;
+    transition: transform 190ms cubic-bezier(.36, 0, .66, 1), opacity 170ms cubic-bezier(.36, 0, .66, 1), visibility 0s linear 190ms;
   }
   .wd-dock-wrap.is-todo-open .wd-todo-sheet {
     transition: transform 200ms var(--ease-out-expo), opacity 160ms ease, visibility 0s;
@@ -7773,14 +7896,15 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
   .app.has-thread { grid-template-columns: var(--side-w) minmax(0, 1fr); }
   .drawer-scrim, .file-scrim, .thread-scrim, .worker-scrim {
     display: block;
-    transition: opacity 220ms cubic-bezier(.32, .72, 0, 1);
+    transition: opacity 190ms cubic-bezier(.36, 0, .66, 1);
   }
   .app.has-file .file-scrim,
   .app.has-thread .thread-scrim,
   .app.has-worker .worker-scrim { opacity: 1; pointer-events: auto; }
   .drawer-scrim.is-scrim-prep { opacity: 0 !important; transition: none !important; animation: none !important; }
   .drawer-scrim.is-scrim-opening:not(.is-scrim-prep) { transition: opacity 250ms cubic-bezier(.22, 1, .36, 1); }
-  .drawer-scrim.is-scrim-closing { pointer-events: none; transition: opacity 220ms cubic-bezier(.32, .72, 0, 1); }
+  .drawer-scrim.is-scrim-closing { pointer-events: none; transition: opacity var(--sheet-dismiss-dur, 190ms) var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1)); }
+  .drawer-scrim.is-drag-dismissing { pointer-events: none; transition: opacity var(--sheet-dismiss-dur, 190ms) var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1)); }
   .side-drawer,
   .filepane,
   .threadpane,
@@ -7793,7 +7917,7 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
     pointer-events: none;
     transform: translate3d(100%, 0, 0);
     will-change: auto;
-    transition: transform 250ms cubic-bezier(.32, .72, 0, 1);
+    transition: transform 195ms cubic-bezier(.36, 0, .66, 1);
   }
   :root[data-theme="dark"] .side-drawer,
   :root[data-theme="dark"] .filepane,
@@ -7812,7 +7936,12 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
   .side-drawer.is-sheet-closing {
     backface-visibility: hidden;
     pointer-events: none;
-    transition: transform 250ms cubic-bezier(.32, .72, 0, 1);
+    transition: transform var(--sheet-dismiss-dur, 195ms) var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1));
+  }
+  .side-drawer.is-drag-dismissing {
+    backface-visibility: hidden;
+    pointer-events: none;
+    transition: transform var(--sheet-dismiss-dur, 195ms) var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1));
   }
   :is(.app.has-worker, .app.has-thread, .app.has-file) #v-collie .dot,
   :is(.app.has-worker, .app.has-thread, .app.has-file) #v-collie .dot::after,
@@ -7842,6 +7971,11 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
   .app.has-file .filepane,
   .app.has-thread .threadpane,
   .app.has-worker .workerpane { transform: translate3d(0, 0, 0); pointer-events: auto; }
+  .app.has-file .filepane:not(.is-sheet-opening):not(.is-sheet-closing):not(.is-drag-dismissing),
+  .app.has-thread .threadpane:not(.is-sheet-opening):not(.is-sheet-closing):not(.is-drag-dismissing),
+  .app.has-worker .workerpane:not(.is-sheet-opening):not(.is-sheet-closing):not(.is-drag-dismissing) {
+    transition: transform 270ms cubic-bezier(.22, 1, .36, 1);
+  }
   @starting-style {
     .app.has-file .filepane.is-sheet-opening:not(.is-sheet-prep),
     .app.has-thread .threadpane.is-sheet-opening:not(.is-sheet-prep),
@@ -7903,7 +8037,7 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
   .drawer-scrim, .file-scrim, .thread-scrim, .worker-scrim {
     display: block;
     background: rgba(10, 10, 12, .38);
-    transition: opacity 260ms cubic-bezier(.32, .72, 0, 1);
+    transition: opacity 190ms cubic-bezier(.36, 0, .66, 1);
   }
   .drawer-scrim.is-scrim-prep { opacity: 0 !important; transition: none !important; animation: none !important; }
   .drawer-scrim.is-scrim-opening:not(.is-scrim-prep) { transition: opacity 320ms cubic-bezier(.32, .72, 0, 1); }
@@ -7924,7 +8058,7 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
     pointer-events: none;
     transform: translate3d(0, 100%, 0);
     will-change: auto;
-    transition: transform 260ms cubic-bezier(.32, .72, 0, 1);
+    transition: transform 200ms cubic-bezier(.36, 0, .66, 1);
   }
   .threadpane {
     position: fixed; top: auto; left: 0; right: 0; bottom: 0; z-index: var(--z-sheet);
@@ -7937,7 +8071,7 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
     pointer-events: none;
     transform: translate3d(0, 100%, 0);
     will-change: auto;
-    transition: transform 260ms cubic-bezier(.32, .72, 0, 1);
+    transition: transform 200ms cubic-bezier(.36, 0, .66, 1);
   }
   .side-drawer.is-sheet-prep {
     transform: translate3d(0, 100%, 0) !important;
@@ -7952,11 +8086,17 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
   .side-drawer.is-sheet-closing {
     backface-visibility: hidden;
     pointer-events: none;
-    transition: transform 260ms cubic-bezier(.32, .72, 0, 1);
+    transition: transform var(--sheet-dismiss-dur, 200ms) var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1));
   }
-  .drawer-scrim.is-scrim-closing {
+  .side-drawer.is-drag-dismissing {
+    backface-visibility: hidden;
     pointer-events: none;
-    transition: opacity 240ms cubic-bezier(.32, .72, 0, 1);
+    transition: transform var(--sheet-dismiss-dur, 200ms) var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1));
+  }
+  .drawer-scrim.is-scrim-closing,
+  .drawer-scrim.is-drag-dismissing {
+    pointer-events: none;
+    transition: opacity var(--sheet-dismiss-dur, 190ms) var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1));
   }
   :is(.app.has-worker, .app.has-thread, .app.has-file) #v-collie .dot,
   :is(.app.has-worker, .app.has-thread, .app.has-file) #v-collie .dot::after,
@@ -7967,7 +8107,13 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
   .side-drawer.is-sheet-opening .dot::after,
   .side-drawer.is-sheet-opening .tl-node-live::after,
   .side-drawer.is-sheet-opening .tl-capsule.is-live .tl-cap-main::after,
-  .side-drawer.is-sheet-opening .tl-step.is-running .tl-line::after {
+  .side-drawer.is-sheet-opening .tl-step.is-running .tl-line::after,
+  .side-drawer.is-sheet-closing .thread-skel .sk,
+  .side-drawer.is-sheet-closing .dot,
+  .side-drawer.is-sheet-closing .dot::after,
+  .side-drawer.is-sheet-closing .tl-node-live::after,
+  .side-drawer.is-sheet-closing .tl-capsule.is-live .tl-cap-main::after,
+  .side-drawer.is-sheet-closing .tl-step.is-running .tl-line::after {
     animation-play-state: paused !important;
   }
   @supports (content-visibility: hidden) {
@@ -8040,12 +8186,16 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
     transform: translate3d(0, 100%, 0) !important;
     opacity: 1 !important;
     pointer-events: none;
-    transition: transform 220ms cubic-bezier(.32, .72, 0, 1) !important;
+    transition-property: transform !important;
+    transition-duration: var(--sheet-dismiss-dur, 195ms) !important;
+    transition-timing-function: var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1)) !important;
     will-change: transform;
   }
   dialog.sheet.is-drag-dismissing::backdrop {
     opacity: 0 !important;
-    transition: opacity 200ms cubic-bezier(.32, .72, 0, 1) !important;
+    transition-property: opacity !important;
+    transition-duration: var(--sheet-dismiss-dur, 195ms) !important;
+    transition-timing-function: var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1)) !important;
   }
   dialog.sheet.is-drag-closed,
   dialog.sheet.is-drag-closed::backdrop {
@@ -8066,6 +8216,11 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
   .app.has-file .filepane,
   .app.has-thread .threadpane,
   .app.has-worker .workerpane { transform: translate3d(0, 0, 0); pointer-events: auto; }
+  .app.has-file .filepane:not(.is-sheet-opening):not(.is-sheet-closing):not(.is-drag-dismissing),
+  .app.has-thread .threadpane:not(.is-sheet-opening):not(.is-sheet-closing):not(.is-drag-dismissing),
+  .app.has-worker .workerpane:not(.is-sheet-opening):not(.is-sheet-closing):not(.is-drag-dismissing) {
+    transition: transform 260ms cubic-bezier(.32, .72, 0, 1);
+  }
   @starting-style {
     .app.has-file .filepane.is-sheet-opening:not(.is-sheet-prep),
     .app.has-thread .threadpane.is-sheet-opening:not(.is-sheet-prep),
@@ -8210,12 +8365,14 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
   .td-cbar .td-attach::after { content: ""; position: absolute; inset: -5px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .app, .side-drawer, .side-drawer.is-closing, .side-drawer.is-sheet-prep, .side-drawer.is-sheet-opening, .side-drawer.is-sheet-closing,
+  .app, .side-drawer, .side-drawer.is-closing, .side-drawer.is-sheet-prep, .side-drawer.is-sheet-opening, .side-drawer.is-sheet-closing, .side-drawer.is-drag-dismissing,
   .side-drawer > .sd-inner,
   .filepane, .threadpane, .workerpane, .sd-inner, .td-inner,
   .sd-handle-pill, .fv-handle-pill, .td-handle-pill, .wd-handle-pill,
-  .drawer-scrim, .drawer-scrim.is-scrim-prep, .drawer-scrim.is-scrim-opening, .drawer-scrim.is-scrim-closing,
+  .drawer-scrim, .drawer-scrim.is-scrim-prep, .drawer-scrim.is-scrim-opening, .drawer-scrim.is-scrim-closing, .drawer-scrim.is-drag-dismissing,
   .file-scrim, .thread-scrim, .worker-scrim,
+  dialog.sheet.is-drag-dismissing, dialog.sheet.is-drag-dismissing::backdrop,
+  .wd-todo-sheet, .wd-todo-sheet.is-drag-dismissing,
   #wd-thread.is-content-reveal,
   #wd-thread.is-content-reveal > *,
   #wd-thread.is-content-reveal [data-wd-reveal],
@@ -8988,7 +9145,9 @@ dialog.lightbox.is-dragging .lb-svg { cursor: grabbing !important; }
   transform: translate3d(0, 100%, 0) !important;
   pointer-events: none;
   animation: none !important;
-  transition: transform 210ms cubic-bezier(.32, .72, 0, 1) !important;
+  transition-property: transform !important;
+  transition-duration: var(--sheet-dismiss-dur, 195ms) !important;
+  transition-timing-function: var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1)) !important;
   will-change: transform;
 }
 .dir-back.is-drag-dismissing,
@@ -8996,7 +9155,9 @@ dialog.lightbox.is-dragging .lb-svg { cursor: grabbing !important; }
   opacity: 0 !important;
   pointer-events: none;
   animation: none !important;
-  transition: opacity 190ms cubic-bezier(.32, .72, 0, 1) !important;
+  transition-property: opacity !important;
+  transition-duration: var(--sheet-dismiss-dur, 195ms) !important;
+  transition-timing-function: var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1)) !important;
   will-change: opacity;
 }
 .dp-head {
@@ -9310,7 +9471,14 @@ dialog.lightbox.is-dragging .lb-svg { cursor: grabbing !important; }
 @media (prefers-reduced-motion: reduce) {
   .inbox-routes-btn, .inbox-routes-ico, .inbox-route-id, .inbox-toggle, .inbox-toggle-ico { transition: none; }
 }
-@media (prefers-reduced-motion: reduce) { .dir-pop, .dir-back { animation: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .dir-pop, .dir-back,
+  .dir-pop.sheet.is-drag-dismissing, .pick-pop.sheet.is-drag-dismissing,
+  .dir-back.is-drag-dismissing, .pick-back.is-drag-dismissing {
+    transition: none !important;
+    animation: none !important;
+  }
+}
 .form-error { margin: 0; padding: 0 20px; color: var(--danger-fg); font-size: 13px; min-height: 1em; }
 .sheet-foot { display: flex; justify-content: flex-end; gap: 10px; padding: 14px 20px 20px; border-top: 1px solid var(--line); background: var(--bg); }
 
@@ -9418,11 +9586,22 @@ dialog.lightbox.is-dragging .lb-svg { cursor: grabbing !important; }
   @media (prefers-reduced-motion: no-preference) {
     dialog.sheet:not(.int-sheet):not(.tm-sheet):not(.mem-io-sheet) {
       transform: translate3d(0, 24px, 0);
-      transition-duration: .26s;
+      transition-duration: 195ms;
+      transition-timing-function: cubic-bezier(.36, 0, .66, 1);
+    }
+    dialog.sheet:not(.int-sheet):not(.tm-sheet):not(.mem-io-sheet)::backdrop {
+      transition-duration: 185ms;
+      transition-timing-function: cubic-bezier(.36, 0, .66, 1);
     }
     dialog.sheet:not(.int-sheet):not(.tm-sheet):not(.mem-io-sheet)[open] {
+      transition-duration: .26s;
+      transition-timing-function: cubic-bezier(.32, .72, 0, 1);
       transform: none;
       @starting-style { opacity: 0; transform: translate3d(0, 24px, 0); }
+      &::backdrop {
+        transition-duration: .24s;
+        transition-timing-function: cubic-bezier(.32, .72, 0, 1);
+      }
     }
   }
   .sheet-foot {
@@ -10372,6 +10551,25 @@ a.foot-status:focus-visible { outline: none; box-shadow: 0 0 0 2.5px color-mix(i
 .pref-test-btn { height: 28px; padding: 0 10px; font-size: 12px; color: var(--fg-2); border: 1px solid var(--line-2); }
 .pref-test-btn:hover { color: var(--fg); border-color: var(--fg-3); background: var(--bg-2); }
 .pref-hint-warn { color: var(--attn) !important; }
+.pref.pref-delegate-label { flex-direction: column; align-items: stretch; gap: 10px; }
+.prefs-delegate-ctl { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.prefs-delegate-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.prefs-delegate-input {
+  flex: 1 1 auto; min-width: 0; height: 36px; padding: 0 11px;
+  border: 1px solid var(--line-2); border-radius: 9px;
+  background: var(--bg-2); color: var(--fg); font: 400 13.5px/1 var(--sans);
+  transition: border-color .15s ease;
+}
+.prefs-delegate-input:focus { outline: none; border-color: var(--accent); }
+.prefs-delegate-cnt { flex: none; font-size: 11.5px; color: var(--fg-3); font-variant-numeric: tabular-nums; }
+.prefs-delegate-cnt.is-over { color: var(--danger); font-weight: 600; }
+.prefs-delegate-save { flex: none; }
+.prefs-delegate-err { font-size: 12px; line-height: 1.45; color: var(--danger); }
+.prefs-delegate-err:empty { display: none; }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .prefs-delegate-input { font-size: 16px; min-height: 40px; }
+  .prefs-delegate-save { min-height: 36px; }
+}
 @media (pointer: coarse) {
   .pref-test-btn { height: 34px; padding: 0 12px; font-size: 13px; }
 }
@@ -11502,12 +11700,22 @@ dialog.mem-io-sheet[open][data-closing] { display: flex; flex-direction: column;
   @media (prefers-reduced-motion: no-preference) {
     dialog.mem-io-sheet {
       transform: translate3d(0, 24px, 0);
-      transition-duration: .26s;
-      transition-timing-function: cubic-bezier(.32, .72, 0, 1);
+      transition-duration: 195ms;
+      transition-timing-function: cubic-bezier(.36, 0, .66, 1);
+    }
+    dialog.mem-io-sheet::backdrop {
+      transition-duration: 185ms;
+      transition-timing-function: cubic-bezier(.36, 0, .66, 1);
     }
     :is(dialog.mem-io-sheet[open]):where(:not([data-closing])) {
+      transition-duration: .26s;
+      transition-timing-function: cubic-bezier(.32, .72, 0, 1);
       transform: none;
       @starting-style { opacity: 0; transform: translate3d(0, 24px, 0); }
+      &::backdrop {
+        transition-duration: .24s;
+        transition-timing-function: cubic-bezier(.32, .72, 0, 1);
+      }
     }
   }
   .mem-io-head { padding: 15px max(14px, env(safe-area-inset-right, 0px)) 12px max(16px, env(safe-area-inset-left, 0px)); }
@@ -11712,12 +11920,22 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
   @media (prefers-reduced-motion: no-preference) {
     dialog.tm-sheet {
       transform: translate3d(0, 24px, 0);
-      transition-duration: .26s;
-      transition-timing-function: cubic-bezier(.32, .72, 0, 1);
+      transition-duration: 195ms;
+      transition-timing-function: cubic-bezier(.36, 0, .66, 1);
+    }
+    dialog.tm-sheet::backdrop {
+      transition-duration: 185ms;
+      transition-timing-function: cubic-bezier(.36, 0, .66, 1);
     }
     :is(dialog.tm-sheet[open]):where(:not([data-closing])) {
+      transition-duration: .26s;
+      transition-timing-function: cubic-bezier(.32, .72, 0, 1);
       transform: none;
       @starting-style { opacity: 0; transform: translate3d(0, 24px, 0); }
+      &::backdrop {
+        transition-duration: .24s;
+        transition-timing-function: cubic-bezier(.32, .72, 0, 1);
+      }
     }
   }
   .tm-sheet-head { padding: 15px max(14px, env(safe-area-inset-right, 0px)) 12px max(16px, env(safe-area-inset-left, 0px)); }
@@ -13493,12 +13711,22 @@ a.int-forge-title:hover { text-decoration: underline; text-underline-offset: 2px
   @media (prefers-reduced-motion: no-preference) {
     dialog.int-sheet {
       transform: translate3d(0, 24px, 0);
-      transition-duration: .26s;
-      transition-timing-function: cubic-bezier(.32, .72, 0, 1);
+      transition-duration: 195ms;
+      transition-timing-function: cubic-bezier(.36, 0, .66, 1);
+    }
+    dialog.int-sheet::backdrop {
+      transition-duration: 185ms;
+      transition-timing-function: cubic-bezier(.36, 0, .66, 1);
     }
     :is(dialog.int-sheet[open]):where(:not([data-closing])) {
+      transition-duration: .26s;
+      transition-timing-function: cubic-bezier(.32, .72, 0, 1);
       transform: none;
       @starting-style { opacity: 0; transform: translate3d(0, 24px, 0); }
+      &::backdrop {
+        transition-duration: .24s;
+        transition-timing-function: cubic-bezier(.32, .72, 0, 1);
+      }
     }
   }
   dialog.int-sheet input:where(:not([type=checkbox], [type=radio])),
@@ -16632,8 +16860,19 @@ html.is-idle .np-skel-bar { animation: none; }
     contain: style;
     z-index: var(--z-drawer-scrim);
   }
-  .notes-scrim { display: block; }
-  #v-collie.has-notes .notes-scrim { opacity: 1; pointer-events: auto; }
+  .notes-scrim {
+    display: block;
+    transition: opacity var(--sheet-dismiss-dur, 190ms) var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1));
+  }
+  #v-collie.has-notes .notes-scrim {
+    opacity: 1; pointer-events: auto;
+    transition: opacity 260ms var(--np-ease);
+  }
+  .notes-scrim.is-drag-dismissing {
+    pointer-events: none;
+    transition: opacity var(--sheet-dismiss-dur, 190ms) var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1));
+    will-change: opacity;
+  }
   .notepane,
   .notepane:not(.is-hidden),
   .notepane.is-expanded {
@@ -16665,7 +16904,11 @@ html.is-idle .np-skel-bar { animation: none; }
     opacity: 1; visibility: hidden;
     transform: translate3d(100%, 0, 0);
     pointer-events: none;
-    transition: transform 230ms var(--np-ease-close), visibility 0ms linear 230ms;
+    transition: transform var(--sheet-dismiss-dur, 195ms) var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1)), visibility 0ms linear var(--sheet-dismiss-dur, 195ms);
+  }
+  .notepane.is-drag-dismissing {
+    pointer-events: none;
+    will-change: transform;
   }
   .notepane.is-hidden .np-body { opacity: 0; transform: none; }
   .notepane .np-body { opacity: 1; transition: opacity 150ms var(--np-ease-close); }
@@ -16797,6 +17040,9 @@ html.is-idle .np-skel-bar { animation: none; }
   :root { --head-h: 54px; --strip-h: 36px; }
   .notes-scrim {
     background: rgba(10, 10, 12, .38);
+    transition: opacity var(--sheet-dismiss-dur, 190ms) var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1));
+  }
+  #v-collie.has-notes .notes-scrim {
     transition: opacity 260ms var(--np-ease);
   }
   :root[data-theme="dark"] .notes-scrim { background: rgba(0, 0, 0, .62); }
@@ -16831,7 +17077,11 @@ html.is-idle .np-skel-bar { animation: none; }
     opacity: 1; visibility: hidden;
     transform: translate3d(0, 100%, 0);
     pointer-events: none;
-    transition: transform 240ms var(--np-ease-close), visibility 0ms linear 240ms;
+    transition: transform var(--sheet-dismiss-dur, 200ms) var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1)), visibility 0ms linear var(--sheet-dismiss-dur, 200ms);
+  }
+  .notepane.is-drag-dismissing {
+    pointer-events: none;
+    will-change: transform;
   }
   .notepane.is-hidden .np-body { opacity: 0; }
   .notepane .np-body { opacity: 1; transition: opacity 150ms var(--np-ease-close); }
@@ -16898,12 +17148,12 @@ html.is-idle .np-skel-bar { animation: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .np-morph-cap { display: none !important; }
-  .notepane, .notepane:not(.is-hidden), .notepane.is-hidden, .notepane .np-body, .notepane:not(.is-hidden) .np-body,
+  .notepane, .notepane:not(.is-hidden), .notepane.is-hidden, .notepane.is-drag-dismissing, .notepane .np-body, .notepane:not(.is-hidden) .np-body,
   .np-handle-pill, .np-sec-panel.is-mode-entering, .is-np-reveal, .np-skel-bar, .np-slash-tab,
   #v-collie .thread, #v-collie .working-row, #v-collie .composer,
   .np-fold, .np-fold > .np-fold-inner, .np-task-exp > .np-task-exp-inner,
   .np-adhoc-body > .np-adhoc-body-inner, .np-task-foot-btn, .np-task-foot-ico, .np-adhoc-link, .np-adhoc-toggle,
-  .np-more-pill, .np-sec-chev, .notes-scrim,
+  .np-more-pill, .np-sec-chev, .notes-scrim, .notes-scrim.is-drag-dismissing,
   .np-plan-row, .np-okr-obj-btn, .np-plan-src-link, .np-pin-row, .np-pin-time, .np-pin-unpin,
   .np-timer-btn, .tm-row.is-timer-focus, .np-bm-ico, .np-slash-tab .np-tab-ico {
     transition: none !important;
@@ -24734,6 +24984,37 @@ dialog::backdrop {
       transition-property: opacity !important;
       transition-duration: 240ms !important;
       transition-timing-function: cubic-bezier(.32, .72, 0, 1) !important;
+    }
+    .side-drawer.is-drag-dismissing {
+      pointer-events: none;
+      backface-visibility: hidden;
+      will-change: transform;
+      transition-property: transform !important;
+      transition-duration: var(--sheet-dismiss-dur, 195ms) !important;
+      transition-timing-function: var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1)) !important;
+    }
+    .notepane.is-drag-dismissing {
+      pointer-events: none;
+      backface-visibility: hidden;
+      will-change: transform;
+      transition: transform var(--sheet-dismiss-dur, 195ms) var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1)), visibility 0ms linear var(--sheet-dismiss-dur, 195ms) !important;
+    }
+    .drawer-scrim.is-drag-dismissing,
+    .notes-scrim.is-drag-dismissing {
+      pointer-events: none;
+      will-change: opacity;
+      transition-property: opacity !important;
+      transition-duration: var(--sheet-dismiss-dur, 195ms) !important;
+      transition-timing-function: var(--sheet-dismiss-ease, cubic-bezier(.36, 0, .66, 1)) !important;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .side-drawer.is-drag-dismissing,
+    .notepane.is-drag-dismissing,
+    .drawer-scrim.is-drag-dismissing,
+    .notes-scrim.is-drag-dismissing {
+      transition: none !important;
+      animation: none !important;
     }
   }
 }

@@ -466,16 +466,15 @@ func (s *Server) cookieName() string {
 	return cookieNameForToken(master)
 }
 
-// Node credentials can use worker and sync APIs. Owner controls such as
-// pairing, engine configuration and plugin installation require independent
-// owner authentication, including when the node has an automatic UI session.
+// pairedDeviceAllowed lists the worker, CLI, and sync APIs available to bare
+// machine credentials. Owner controls such as pairing, Hub configuration,
+// plugin installation, and live terminals require the Hub owner token or a
+// browser session.
 func pairedDeviceAllowed(r *http.Request, d *Device) bool {
-	if d == nil || (d.Kind != "machine" && !d.isNodeLocalUI()) {
+	if d == nil || d.Kind != "machine" {
 		return false
 	}
 	switch r.Pattern {
-	case "GET /api/session", "GET /api/devices", "GET /api/identity", "GET /api/state", "GET /api/events", "GET /api/super":
-		return d.isNodeLocalUI()
 	case "GET /api/version", "GET /api/agent-plugins", "POST /api/update",
 		"GET /api/memory/export", "POST /api/memory/import",
 		"POST /api/super/report", "POST /api/super/reply", "POST /api/super/react",
@@ -503,7 +502,7 @@ func (s *Server) isOwnerInteraction(r *http.Request) bool {
 
 func writeOwnerInteractionRequired(w http.ResponseWriter) {
 	writeJSON(w, http.StatusForbidden, map[string]any{
-		"code": "owner_required", "error": "sign in with the Hub owner token or an independently paired browser",
+		"code": "owner_required", "error": "sign in with the Hub owner token or a paired browser",
 	})
 }
 
@@ -511,10 +510,6 @@ func (s *Server) auth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		master, d := s.identity(r)
 		if !isOwnerIdentity(master, d) && !pairedDeviceAllowed(r, d) {
-			if d.isNodeLocalUI() {
-				writeOwnerInteractionRequired(w)
-				return
-			}
 			w.Header().Set("X-Collie-Auth", "required")
 			writeJSON(w, 401, map[string]any{"error": "unauthorized"})
 			return

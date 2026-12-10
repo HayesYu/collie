@@ -28,29 +28,6 @@ func TestPairedNodeCannotActivateOrReadApprovalToken(t *testing.T) {
 	machineAuth := "Bearer " + machineToken
 	ownerAuth := "Bearer " + hub.token
 	ownerCookie := &http.Cookie{Name: hub.srv.cookieName(), Value: browserToken}
-	local := doJSONReq(t, h, http.MethodPost, "/api/node/local-session", nil, machineAuth)
-	var localSession struct{ Token string }
-	if err := json.Unmarshal(local.Body.Bytes(), &localSession); local.Code != http.StatusOK || err != nil || localSession.Token == "" {
-		t.Fatalf("node local session: HTTP %d %s", local.Code, local.Body)
-	}
-	localCookie := &http.Cookie{Name: hub.srv.cookieName(), Value: localSession.Token}
-	for _, path := range []string{"/api/pair/new", "/api/super/settings", "/api/super/plugins/install"} {
-		if r := doJSONReq(t, h, http.MethodPost, path, nil, "", localCookie); r.Code != http.StatusForbidden {
-			t.Fatalf("node UI POST %s: HTTP %d %s", path, r.Code, r.Body)
-		}
-	}
-	if r := doJSONReq(t, h, http.MethodGet, "/api/file", nil, "", localCookie); r.Code != http.StatusForbidden {
-		t.Fatalf("node UI file read: HTTP %d %s", r.Code, r.Body)
-	}
-	if r := doJSONReq(t, h, http.MethodPost, "/api/super/settings", nil, machineAuth); r.Code != http.StatusUnauthorized {
-		t.Fatalf("machine settings change: HTTP %d %s", r.Code, r.Body)
-	}
-
-	entry, pending := createReplyApprovalCard(t, hub, map[string]any{
-		"text": "Send the draft?", "options": []string{"Send", "Cancel"},
-		"reversible": true, "approval_action": "plugin:mail:send",
-	})
-	pick := map[string]any{"re": entry, "pick": true, "text": "Send"}
 	nodes := []struct {
 		name    string
 		bearer  string
@@ -58,8 +35,30 @@ func TestPairedNodeCannotActivateOrReadApprovalToken(t *testing.T) {
 	}{
 		{name: "machine bearer", bearer: machineAuth},
 		{name: "machine cookie", cookies: []*http.Cookie{{Name: hub.srv.cookieName(), Value: machineToken}}},
-		{name: "node UI cookie", cookies: []*http.Cookie{localCookie}},
 	}
+	for _, node := range nodes {
+		for _, tc := range []struct{ method, path string }{
+			{http.MethodPost, "/api/pair/new"},
+			{http.MethodGet, "/api/super/settings"},
+			{http.MethodPost, "/api/super/settings"},
+			{http.MethodPost, "/api/super/plugins/install"},
+			{http.MethodGet, "/api/file"},
+			{http.MethodGet, "/plugins/demo/"},
+		} {
+			if r := doJSONReq(t, h, tc.method, tc.path, nil, node.bearer, node.cookies...); r.Code != http.StatusUnauthorized {
+				t.Fatalf("%s %s %s: HTTP %d %s", node.name, tc.method, tc.path, r.Code, r.Body)
+			}
+		}
+		if r := doJSONReq(t, h, http.MethodGet, "/api/super/show/worker?screen=1", nil, node.bearer, node.cookies...); r.Code != http.StatusForbidden || !strings.Contains(r.Body.String(), `"code":"owner_required"`) {
+			t.Fatalf("%s GET live screen: HTTP %d %s", node.name, r.Code, r.Body)
+		}
+	}
+
+	entry, pending := createReplyApprovalCard(t, hub, map[string]any{
+		"text": "Send the draft?", "options": []string{"Send", "Cancel"},
+		"reversible": true, "approval_action": "plugin:mail:send",
+	})
+	pick := map[string]any{"re": entry, "pick": true, "text": "Send"}
 	for _, node := range nodes {
 		for path, body := range map[string]any{
 			"/api/super/say":               pick,
@@ -105,6 +104,122 @@ func TestPairedNodeCannotActivateOrReadApprovalToken(t *testing.T) {
 	}
 	if r := doJSONReq(t, h, http.MethodPost, "/api/super/approvals/consume", approvalConsumeRequest{Token: active.Token, Action: active.Action}, machineAuth); r.Code != http.StatusOK {
 		t.Fatalf("machine consume with supplied token: HTTP %d %s", r.Code, r.Body)
+	}
+}
+
+func TestNodeLocalUIRetainsFullOwnerAccess(t *testing.T) {
+	t.Parallel()
+	hub := newTestPeerHub(t, "local-ui-owner")
+	h := hub.srv.Routes()
+	code, _ := hub.srv.auths.newCode("machine")
+	_, machineToken, err := hub.srv.auths.redeem(code, "machine", "mac-node", "darwin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	machineAuth := "Bearer " + machineToken
+
+	// 1) Freshly minted node-local-ui session via /api/node/local-session.
+	local := doJSONReq(t, h, http.MethodPost, "/api/node/local-session", nil, machineAuth)
+	var localSession struct{ Token string }
+	if err := json.Unmarshal(local.Body.Bytes(), &localSession); local.Code != http.StatusOK || err != nil || localSession.Token == "" {
+		t.Fatalf("node local session: HTTP %d %s", local.Code, local.Body)
+	}
+
+	// 2) Pre-existing node-local-ui browser device persisted before upgrade.
+	legacyToken := randomToken()
+	now := hub.srv.auths.nowTime()
+	hub.srv.auths.mu.Lock()
+	hub.srv.auths.devices[hashToken(legacyToken)] = &Device{
+		ID:        "browser-local-ui-legacy",
+		Kind:      "browser",
+		Name:      "legacy-node · 本机界面",
+		OS:        nodeLocalUIOS,
+		Hash:      hashToken(legacyToken),
+		CreatedAt: now,
+		LastSeen:  now,
+	}
+	hub.srv.auths.mu.Unlock()
+
+	reuse := doJSONReq(t, h, http.MethodPost, "/api/node/local-session", map[string]any{"ui_token": legacyToken}, machineAuth)
+	var reused struct{ Token string }
+	if err := json.Unmarshal(reuse.Body.Bytes(), &reused); reuse.Code != http.StatusOK || err != nil || reused.Token != legacyToken {
+		t.Fatalf("legacy node-local-ui reuse: HTTP %d %s", reuse.Code, reuse.Body)
+	}
+
+	sessions := []struct {
+		name   string
+		cookie *http.Cookie
+	}{
+		{name: "fresh node-local-ui", cookie: &http.Cookie{Name: hub.srv.cookieName(), Value: localSession.Token}},
+		{name: "legacy node-local-ui", cookie: &http.Cookie{Name: hub.srv.cookieName(), Value: legacyToken}},
+	}
+	for _, sess := range sessions {
+		t.Run(sess.name, func(t *testing.T) {
+			// Owner settings, pairing, and plugin management routes succeed.
+			if r := doJSONReq(t, h, http.MethodGet, "/api/super/settings", nil, "", sess.cookie); r.Code != http.StatusOK {
+				t.Fatalf("GET /api/super/settings: HTTP %d %s", r.Code, r.Body)
+			}
+			if r := doJSONReq(t, h, http.MethodPost, "/api/super/settings", map[string]any{}, "", sess.cookie); r.Code != http.StatusOK {
+				t.Fatalf("POST /api/super/settings: HTTP %d %s", r.Code, r.Body)
+			}
+			if r := doJSONReq(t, h, http.MethodPost, "/api/pair/new", map[string]any{"kind": "browser"}, "", sess.cookie); r.Code != http.StatusOK {
+				t.Fatalf("POST /api/pair/new: HTTP %d %s", r.Code, r.Body)
+			}
+			if r := doJSONReq(t, h, http.MethodGet, "/api/super/plugins", nil, "", sess.cookie); r.Code != http.StatusOK {
+				t.Fatalf("GET /api/super/plugins: HTTP %d %s", r.Code, r.Body)
+			}
+			// Owner-only endpoints pass authentication (never 401 or 403 owner_required).
+			for _, tc := range []struct {
+				method, path string
+				body         any
+			}{
+				{http.MethodPost, "/api/super/plugins/install", map[string]any{}},
+				{http.MethodGet, "/api/file", nil},
+				{http.MethodGet, "/api/super/show/missing-worker?screen=1", nil},
+				{http.MethodGet, "/plugins/demo/", nil},
+			} {
+				r := doJSONReq(t, h, tc.method, tc.path, tc.body, "", sess.cookie)
+				if r.Code == http.StatusUnauthorized || r.Code == http.StatusForbidden || strings.Contains(r.Body.String(), `"code":"owner_required"`) {
+					t.Fatalf("%s %s rejected node-local-ui: HTTP %d %s", tc.method, tc.path, r.Code, r.Body)
+				}
+			}
+
+			// Single option pick activates approval and exposes token to owner session.
+			entry1, pending1 := createReplyApprovalCard(t, hub, map[string]any{
+				"text": "Send draft 1?", "options": []string{"Send", "Cancel"},
+				"approval_action": "plugin:mail:send",
+			})
+			if r := doJSONReq(t, h, http.MethodPost, "/api/super/say", map[string]any{
+				"re": entry1, "pick": true, "text": "Send",
+			}, "", sess.cookie); r.Code != http.StatusOK {
+				t.Fatalf("POST /api/super/say pick: HTTP %d %s", r.Code, r.Body)
+			}
+			active1, ok := hub.sup.approvalStatusForEntry(entry1)
+			if !ok || active1.Status != approvalStatusActive || active1.Token != pending1.Token || active1.TriggerID == "" {
+				t.Fatalf("node-local-ui pick did not activate approval: %+v", active1)
+			}
+			for _, path := range []string{"/api/super/triggers", "/api/super/show/" + active1.TriggerID} {
+				r := doJSONReq(t, h, http.MethodGet, path, nil, "", sess.cookie)
+				if r.Code != http.StatusOK || !strings.Contains(r.Body.String(), active1.Token) {
+					t.Fatalf("GET %s with node-local-ui: HTTP %d %s", path, r.Code, r.Body)
+				}
+			}
+
+			// Batch apply-recommended succeeds and activates reversible approval card.
+			entry2, pending2 := createReplyApprovalCard(t, hub, map[string]any{
+				"text": "Send draft 2?", "options": []string{"Send", "Cancel"},
+				"reversible": true, "approval_action": "plugin:mail:send",
+			})
+			if r := doJSONReq(t, h, http.MethodPost, "/api/super/apply-recommended", map[string]any{
+				"ids": []string{entry2},
+			}, "", sess.cookie); r.Code != http.StatusOK {
+				t.Fatalf("POST /api/super/apply-recommended: HTTP %d %s", r.Code, r.Body)
+			}
+			active2, ok := hub.sup.approvalStatusForEntry(entry2)
+			if !ok || active2.Status != approvalStatusActive || active2.Token != pending2.Token || active2.TriggerID == "" {
+				t.Fatalf("node-local-ui apply-recommended did not activate approval: %+v", active2)
+			}
+		})
 	}
 }
 

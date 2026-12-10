@@ -214,7 +214,7 @@ func (d *Device) isNodeLocalUI() bool {
 }
 
 func isOwnerIdentity(master bool, d *Device) bool {
-	return master || (d != nil && d.Kind == "browser" && !d.isNodeLocalUI())
+	return master || (d != nil && d.Kind == "browser")
 }
 
 const (
@@ -860,8 +860,9 @@ func (s *Server) pairStatus(w http.ResponseWriter, r *http.Request) {
 // seeds the cookie of the browser the installer auto-opens at
 // 127.0.0.1:17788, so that page lands in the main UI instead of asking for a
 // second pairing code. The route is self-authenticating: only a live machine
-// device token is accepted. The returned token retains machine privileges and
-// can load the node's browser dashboard. The node persists and reuses it.
+// device token is accepted. The returned token is an ordinary browser device
+// credential; the node persists and reuses it, so one node install keeps one
+// browser device.
 func (s *Server) nodeLocalSession(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	_, d := s.identity(r)

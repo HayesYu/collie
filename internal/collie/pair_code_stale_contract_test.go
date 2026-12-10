@@ -160,10 +160,15 @@ func TestWebPairCodeStaleContracts(t *testing.T) {
     'ID:        s.auths.uniqueID("browser", "local-ui-"+d.ID),',
     'Kind:      "browser",',
     'OS:        nodeLocalUIOS,',
+    'return master || (d != nil && d.Kind == "browser")',
     'writeJSON(w, http.StatusOK, map[string]any{"token": token, "id": dev.ID, "cookie_name": s.cookieName()})',
   ]) {
     assert.ok(hubGo.includes(s), "hub.go missing pair/SSO contract: " + s);
   }
+  assert.ok(!hubGo.includes("!d.isNodeLocalUI()"),
+    "hub.go must not strip owner permissions from node-local-ui browser sessions");
+  assert.ok(!srvGo.includes("isNodeLocalUI()"),
+    "server.go must not apply machine-only downgrade branches to node-local-ui sessions");
   // The SSO route is registered UNWRAPPED (like /api/pair and /api/node/
   // connect) and self-checks the machine identity.
   assert.ok(!srvGo.includes("local-session"),

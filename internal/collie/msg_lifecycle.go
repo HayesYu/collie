@@ -507,7 +507,7 @@ func (sp *Super) reconcileRestoredRouterTurnLocked(live map[string]liveAgent, lo
 	}
 	ra, alive := live[routerName]
 	if !alive {
-		if sp.routerLaunching || sp.handover != nil || sp.dream != nil || sp.hubUpdating {
+		if sp.routerLaunching || sp.handoverBusyLocked() || sp.dream != nil || sp.hubUpdating {
 			return
 		}
 		ids := triggerIDSlice(unanswered)
@@ -558,7 +558,7 @@ func (sp *Super) reconcileCrashedRouterTurnLocked(routerAlive, localOK bool, now
 	if sp == nil || !localOK || routerAlive || sp.routerRestoredTurn != nil {
 		return
 	}
-	if sp.routerLaunching || sp.handover != nil || sp.dream != nil || sp.hubUpdating {
+	if sp.routerLaunching || sp.handoverBusyLocked() || sp.dream != nil || sp.hubUpdating {
 		return
 	}
 	if sp.routerAskedAt.IsZero() && !sp.routerRetrying && len(sp.routerPendingAck) == 0 {
@@ -738,7 +738,7 @@ func (sp *Super) computeMsgStatesLocked(router routerView, retrying bool, now ti
 		queuedReason = "auth"
 	case sp.isHubUpdatingLocked():
 		queuedReason = "updating"
-	case sp.handover != nil || sp.dream != nil:
+	case sp.handoverBusyLocked() || sp.dream != nil:
 		queuedReason = "rotating"
 	}
 	for _, t := range sp.st.Triggers {

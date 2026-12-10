@@ -48,7 +48,7 @@ func (sp *Super) ensureRouterOpts(ctx context.Context, silent bool) {
 	sp.mu.Unlock()
 
 	go func() {
-		defer func() { sp.mu.Lock(); sp.routerLaunching = false; sp.mu.Unlock() }()
+		defer sp.finishRouterLaunch()
 		sp.closeStaleRouterWorkspaces(context.Background())
 		sp.s.herdr.ForgetName(routerName)
 		if err := sp.writeRouterFiles(); err != nil {
@@ -161,6 +161,13 @@ func (sp *Super) ensureRouterOpts(ctx context.Context, silent bool) {
 			log.Printf("router woken silently (%s, pane=%s)", kind, paneID)
 		}
 	}()
+}
+
+func (sp *Super) finishRouterLaunch() {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	sp.routerLaunching = false
+	sp.notifyPendingUpdateWakeLocked()
 }
 
 // recordRouterCLIAuthLocked records an underlying CLI sign-in block, posts a
@@ -757,6 +764,13 @@ func (sp *Super) restartRouter(ctx context.Context, silent bool) error {
 	}
 	sp.closeRouterWorkspaces(ctx, routerPane)
 	sp.mu.Lock()
+	sp.resetRouterForRestartLocked()
+	sp.mu.Unlock()
+	sp.ensureRouterOpts(ctx, silent)
+	return nil
+}
+
+func (sp *Super) resetRouterForRestartLocked() {
 	blocked := slices.Clone(sp.routerBlockedTriggersLocked())
 	blockedSet := make(map[string]bool, len(blocked))
 	for _, bid := range blocked {
@@ -794,9 +808,6 @@ func (sp *Super) restartRouter(ctx context.Context, silent bool) error {
 		sp.settleRunningTimerTriggersLocked(interruptedIDs, timerRunStatusFailed, "", now)
 	}
 	sp.changedLocked()
-	sp.mu.Unlock()
-	sp.ensureRouterOpts(ctx, silent)
-	return nil
 }
 
 // followLocked is the soonest one-off timer Collie set itself ("in 30m",
@@ -1908,11 +1919,7 @@ func (sp *Super) relaunchRouterWithFlagsResult(ctx context.Context, oldPane, can
 	runCfg := [2]string{eff.RouterModel, effectiveEffort(eff.RouterKind, eff.RouterModel, eff.RouterEffort)}
 	sp.mu.Unlock()
 
-	defer func() {
-		sp.mu.Lock()
-		sp.routerLaunching = false
-		sp.mu.Unlock()
-	}()
+	defer sp.finishRouterLaunch()
 
 	sessionID = strings.TrimSpace(sessionID)
 	if obsolete, reason, keep := sp.checkRouterSessionObsolete(ctx, oldPane, rkind, sessionID); obsolete {
@@ -2588,8 +2595,7 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 		kept = append(kept, cur)
 	}
 	if len(kept) == 0 {
-		sp.routerPendingAck = nil
-		sp.notifyPendingUpdateWakeLocked()
+		sp.clearRouterPendingAcksLocked()
 	} else {
 		sp.routerPendingAck = kept
 		if routerIdle {
@@ -2622,16 +2628,14 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 	if wall, ok := detectCLIAuthWallEx(rr.Text, sp.routerAuthDetectOptions(due.Prompt)); ok {
 		log.Printf("router delivery ack: auth wall on %s (rule=%s); hand off to router error path (triggers=%v)", checkPane, firstNonEmpty(wall.Rule, classifyCLIAuthRule(wall.Reason)), due.TriggerIDs)
 		sp.mu.Lock()
-		sp.routerPendingAck = nil
-		sp.notifyPendingUpdateWakeLocked()
+		sp.clearRouterPendingAcksLocked()
 		sp.mu.Unlock()
 		return true
 	}
 	if msg := routerScreenError(rr.Text); msg != "" {
 		log.Printf("router delivery ack: screen error on %s; hand off to router error path (triggers=%v)", checkPane, due.TriggerIDs)
 		sp.mu.Lock()
-		sp.routerPendingAck = nil
-		sp.notifyPendingUpdateWakeLocked()
+		sp.clearRouterPendingAcksLocked()
 		sp.mu.Unlock()
 		return true
 	}
@@ -2640,9 +2644,6 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 			due.TriggerIDs, checkPane, due.WasMidTurn, due.Attempts, now.Sub(due.DeliveredAt).Round(time.Millisecond))
 		sp.mu.Lock()
 		sp.removeRouterPendingAckLocked(due.Seq)
-		if len(sp.routerPendingAck) == 0 {
-			sp.notifyPendingUpdateWakeLocked()
-		}
 		sp.mu.Unlock()
 		return false
 	}
@@ -2772,7 +2773,15 @@ func (sp *Super) removeRouterPendingAckLocked(seq uint64) bool {
 	}
 	sp.routerPendingAck = append(sp.routerPendingAck[:idx], sp.routerPendingAck[idx+1:]...)
 	if len(sp.routerPendingAck) == 0 {
-		sp.routerPendingAck = nil
+		sp.clearRouterPendingAcksLocked()
 	}
 	return true
+}
+
+func (sp *Super) clearRouterPendingAcksLocked() {
+	sp.routerPendingAck = nil
+	if sp.routerRestoredTurn != nil && sp.routerRestoredTurn.hotRestart {
+		sp.routerRestoredTurn = nil
+	}
+	sp.notifyPendingUpdateWakeLocked()
 }

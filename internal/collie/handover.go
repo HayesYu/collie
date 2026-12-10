@@ -1026,9 +1026,6 @@ func (sp *Super) finishHandover(ctx context.Context, h *handover) {
 	if h != nil && h.pane != "" {
 		sp.closeRouterPaneOnly(ctx, h.pane, "")
 	}
-	if err := sp.RestartRouter(ctx); err != nil {
-		log.Printf("handover restart: %v", err)
-	}
 	msg := "Collie 换了一个新会话，记忆已交接，点此翻看之前的对话"
 	if audit.HasViolations() {
 		if warn := audit.handoverWarningZH(); warn != "" {
@@ -1036,6 +1033,15 @@ func (sp *Super) finishHandover(ctx context.Context, h *handover) {
 		}
 	}
 	sp.mu.Lock()
+	if sp.hasReadyPendingUpdateLocked() {
+		sp.resetRouterForRestartLocked()
+	} else {
+		sp.mu.Unlock()
+		if err := sp.RestartRouter(ctx); err != nil {
+			log.Printf("handover restart: %v", err)
+		}
+		sp.mu.Lock()
+	}
 	sp.clearActiveHandover()
 	sp.handover = nil
 	sp.routerUsage = ctxUsage{}

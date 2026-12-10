@@ -1101,7 +1101,7 @@
   function noteBuild(v) {
     if (!v) return;
     if (webBuild === null) { webBuild = v; return; }
-    if (v === webBuild || updateFlow.phase === "restarting" || updateFlow.phase === "queued" || document.getElementById("update-bar")) return;
+    if (v === webBuild || updateFlow.phase === "restarting" || document.getElementById("update-bar")) return;
     const bar = document.createElement("button");
     bar.id = "update-bar"; bar.type = "button";
     bar.textContent = tx("common.updateReload", "Collie 有新版本，点这里刷新");
@@ -2657,6 +2657,7 @@
   let liveEv = null;
   let liveEvRetryTimer = 0;
   let liveEvRetryAttempt = 0;
+  let liveEvOfflineTimer = 0;
   let sessionRecoverTimer = 0;
   let sessionRecoverAttempt = 0;
   let bootRetryTimer = 0;
@@ -3706,18 +3707,26 @@
       try { window.__collieQuota?.onEvent?.(JSON.parse(e.data)); } catch {}
     });
     ev.onopen = () => {
+      if (liveEv !== ev) return;
       liveEvRetryAttempt = 0;
       lastSSEActivityAt = Date.now();
+      clearTimeout(liveEvOfflineTimer);
+      liveEvOfflineTimer = 0;
       setConnDotState(true);
-      if (hubUpdatePhase() === "queued") void checkUpdates();
+      if (!window.__collieDemo) void checkUpdates();
     };
     ev.onerror = async () => {
       if (liveEv !== ev) return;
-      if (hubUpdatePhase() !== "restarting") setConnDotState(false);
+      if (!liveEvOfflineTimer) {
+        liveEvOfflineTimer = setTimeout(() => {
+          liveEvOfflineTimer = 0;
+          if (!isLoginVisible() && liveEv?.readyState !== esOpenState()) setConnDotState(false);
+        }, 2000);
+      }
       // Arm resume anchor even during CONNECTING auto-reconnect so unread arriving
       // across a brief hub restart/hot-swap re-anchors instead of sticking to bottom.
       if (!document.hidden) armResumeAnchor();
-      try { await api("/api/session"); } catch {}
+      try { await api("/api/session", { timeout: 1500 }); } catch {}
       if (isLoginVisible() || liveEv !== ev) return;
       // Reconnect permanently closed EventSource with backoff.
       if (ev.readyState === esClosedState() && liveEv === ev && !liveEvRetryTimer) {
@@ -41683,7 +41692,11 @@
     return tx("upd.background", "后台更新");
   }
   function canApplyQueuedAutoUpdate() {
-    return updateFlow.phase === "queued" && updateFlow.pending?.source === "auto" && !updateFlow.canceling;
+    const pu = updateFlow.pending;
+    // Older Hubs still hold automatic updates behind a normal Router turn.
+    return updateFlow.phase === "queued" && pu?.source === "auto" && !updateFlow.canceling &&
+      (pu.reason === "router_turn" || pu.reason === "router_blocked") &&
+      !sup.router?.handover && sup.router?.status !== "dreaming";
   }
   function updateQueuedSubLabel(pu) {
     if (pu?.download_state === "ready") return tx("upd.queuedSubReady", "已就绪");
@@ -41721,7 +41734,7 @@
     if (updateErr !== undefined) versionInfo.update_error = updateErr || null;
 
     if (pu && pu.version) {
-      if (updateFlow.phase === "restarting" && pu.state !== "restarting") return;
+      if (updateFlow.phase === "restarting" && pu.state !== "restarting" && !opts.allowRequeue) return;
       updateFlow.pending = { ...pu };
       if (pu.state === "restarting") {
         stopQueuedUpdatePoll();
@@ -41734,13 +41747,13 @@
         updateFlow.errors.delete("");
         renderUpdateEntry();
         if (!hubRestartWaitInFlight) {
-          void waitForHubRestartAndReload(updateFlow.targetVersion);
+          void waitForHubRestartAndReload(updateFlow.targetVersion, pu.source);
         }
         return;
       }
       // Do not clobber an active remote-node upgrade while a hub update is queued.
       const updatingRemote = updateFlow.busy && updateFlow.phase === "updating" && updateFlow.currentId && updateFlow.currentId !== "";
-      if (!updatingRemote && updateFlow.phase !== "restarting") {
+      if (!updatingRemote) {
         const hadRow = view === "devices" && !!$("#devices-body")?.querySelector?.('[data-update=""]');
         updateFlow.busy = true;
         updateFlow.phase = "queued";
@@ -41759,9 +41772,9 @@
 
     // Server reports no pending update.
     const wasQueued = updateFlow.phase === "queued";
-    if (wasQueued && !updateErr) {
+    if (wasQueued && (!updateErr || prev?.source === "auto")) {
       if (hubVersionReached(opts.version, updateFlow.targetVersion)) {
-        finishHubUpdate(opts.version);
+        finishHubUpdate(opts.version, opts.build, prev?.source);
         return;
       }
       if (opts.fromSSE) {
@@ -41775,7 +41788,7 @@
     updateFlow.canceling = false;
     stopQueuedUpdatePoll();
     if (wasQueued || (updateFlow.phase === "restarting" && updateErr?.version === updateFlow.targetVersion)) {
-      const errObj = updateErr || versionInfo.update_error;
+      const errObj = prev?.source === "auto" ? null : updateErr || versionInfo.update_error;
       if (errObj && errObj.error) {
         const msg = cleanUpdateError({ message: errObj.error });
         updateFlow.busy = false;
@@ -41837,7 +41850,7 @@
         versionInfo.pending_update = null;
         renderUpdateEntry();
       }
-      toast(saved ? tx("dev.autoUpdateOnToast", "已开启空闲自动更新") : tx("dev.autoUpdateOffToast", "已关闭空闲自动更新"));
+      toast(saved ? tx("dev.autoUpdateOnToast", "已开启自动更新") : tx("dev.autoUpdateOffToast", "已关闭自动更新"));
     } catch (err) {
       toast(err.message || tx("common.saveFailed", "保存失败"), "attn");
     } finally {
@@ -41852,7 +41865,7 @@
         return { cls: "queued", text: updateQueuedNoteText(updateFlow.pending, updateFlow.targetVersion), alert: false };
       }
       if (updateFlow.phase === "restarting") {
-        return { cls: "busy", text: tx("upd.restartingNote", "新版本已就绪，正在重启并等待页面自动刷新…"), alert: false };
+        return { cls: "busy", text: tx("upd.restartingNote", "正在切换到新版本…"), alert: false };
       }
       if (updateFlow.phase === "reconnecting") {
         return { cls: "busy", text: tx("upd.reconnectingNote", "节点已更新，正在等待重新上线…"), alert: false };
@@ -41955,8 +41968,8 @@
       cls = "busy";
     } else if (updateFlow.phase === "restarting") {
       html = `<span class="up-spin" aria-hidden="true"></span><span>${esc(tx("upd.restarting", "重启中…"))}</span>`;
-      tip = tx("upd.restartingTip", "正在重启 {name}，恢复后自动刷新", { name: updateFlow.currentName || "hub" });
-      aria = tx("upd.restartingAria", "重启中…，恢复后自动刷新");
+      tip = tx("upd.restartingTip", "正在切换 {name} 的版本", { name: updateFlow.currentName || "hub" });
+      aria = tx("upd.restartingAria", "正在切换版本");
       cls = "busy";
     } else if (updateFlow.phase === "reconnecting") {
       html = `<span class="up-spin" aria-hidden="true"></span><span>${esc(tx("upd.reconnecting", "重连中…"))}</span>`;
@@ -42026,20 +42039,21 @@
     return !!current && !!target && (current === target || isOld(target, current));
   }
   function hasUpdateDraft() {
-    return !!(replyTo || superLocalSend || inlineDecisionDrafts.size || inlineDecisionFiles.size) ||
+    return !!(replyTo || superLocalSend || inlineDecisionDrafts.size || inlineDecisionFiles.size || devRename.key || devHubAddOpen) ||
       ["#super-input", "#td-input", "#wd-input", "#input", "#x-input"].some((selector) => {
         const input = $(selector);
         return input && (input.value || input.form?._files?.length || input === document.activeElement);
       });
   }
-  function finishHubUpdate(currentVersion, build) {
-    if (!hasUpdateDraft()) {
+  function finishHubUpdate(currentVersion, build, source) {
+    const drawers = drawerShell();
+    if (source === "manual" && !hasUpdateDraft() && !document.querySelector("dialog[open]") &&
+        !drawers.isAnyRightOpen() && !drawers.notesOverlay && !drawers.sidebarOverlayOpen) {
       reloadForUpdate();
       return;
     }
-    // The live stream updates the existing page while the composer is in use.
-    // Keep the normal asset refresh action available after the draft is sent.
     versionInfo.version = currentVersion;
+    versionInfo.pending_update = null;
     for (const machine of versionInfo.machines) {
       if (machine.local) machine.version = currentVersion;
     }
@@ -42047,8 +42061,19 @@
     renderUpdateEntry();
     if (build) noteBuild(build);
   }
-  async function waitForHubRestartAndReload(targetVersion) {
+  async function readHubVersion(timeout) {
+    const t = timeoutSignal(timeout);
+    try {
+      const res = await authFetch("/api/version", { cache: "no-store", credentials: "same-origin", signal: t.signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { data: await res.json(), build: res.headers.get("X-Collie-Web") };
+    } finally {
+      t.clear();
+    }
+  }
+  async function waitForHubRestartAndReload(targetVersion, source, uncertainReceipt = false) {
     if (hubRestartWaitInFlight) return true;
+    if (!targetVersion && uncertainReceipt) return false;
     hubRestartWaitInFlight = true;
     stopQueuedUpdatePoll();
     updateFlow.busy = true;
@@ -42057,27 +42082,32 @@
     updateFlow.canceling = false;
     renderUpdateEntry();
     try {
-      for (let i = 0; i < 30; i++) {
-        await sleep(i < 6 ? 250 : 1000);
-        const t = timeoutSignal(1500);
-        try {
-          const res = await authFetch("/api/version", { cache: "no-store", credentials: "same-origin", signal: t.signal });
-          if (!res.ok) continue;
-          const data = await res.json();
+      for (let i = 0; i < (uncertainReceipt ? 8 : 30); i++) {
+        await sleep(i < 6 ? 250 : uncertainReceipt ? 500 : 1000);
+        if (updateFlow.phase !== "restarting") return true;
+        const probe = await readHubVersion(1500).catch(() => null);
+        if (probe) {
+          const { data, build } = probe;
           if (hubVersionReached(data.version, targetVersion)) {
-            finishHubUpdate(data.version, res.headers.get("X-Collie-Web"));
+            finishHubUpdate(data.version, build, source);
             return true;
           }
-          if (!data.pending_update && data.update_error?.version === targetVersion) {
-            syncPendingUpdateFromServer(null, data.update_error);
-            return false;
+          const pending = data.pending_update;
+          if (pending?.version === targetVersion && pending.state === "queued") {
+            syncPendingUpdateFromServer(pending, null, { allowRequeue: true });
+            return true;
           }
-        } catch {
-          // A short connection loss is expected while the new Hub opens.
-        } finally {
-          t.clear();
+          if (source === "manual" && !pending && data.update_error?.version === targetVersion) {
+            syncPendingUpdateFromServer(null, data.update_error);
+            return true;
+          }
         }
-        if (updateFlow.phase !== "restarting") return false;
+      }
+      if (uncertainReceipt) return false;
+      if (source !== "manual") {
+        resetUpdateFlow(true);
+        renderUpdateEntry();
+        return false;
       }
       updateFlow.busy = false;
       updateFlow.phase = "failed";
@@ -42091,6 +42121,28 @@
     } finally {
       hubRestartWaitInFlight = false;
     }
+  }
+  async function requestHubUpdate(targetVersion) {
+    const source = updateFlow.pending?.source === "auto" ? "auto" : "manual";
+    let r;
+    try {
+      r = await api("/api/update", UPDATE_REQ_OPTS);
+    } catch (err) {
+      // The connection may close after the Hub accepted the update.
+      if (err.status === 502 || err.transient || err.cause || err.name === "TypeError" || err.name === "AbortError") {
+        if (await waitForHubRestartAndReload(targetVersion, source, true)) return true;
+      }
+      throw err;
+    }
+    if (r.queued) {
+      syncPendingUpdateFromServer({
+        from: r.from || versionInfo.version, version: r.version || targetVersion,
+        state: "queued", source: "manual", reason: r.reason || "", download_state: r.download_state || "downloading",
+      }, null);
+    } else if (!r.latest) {
+      await waitForHubRestartAndReload(r.version || targetVersion, "manual");
+    }
+    return !r.latest;
   }
   async function waitForNodesReconnect(targetVersion) {
     updateFlow.phase = "reconnecting";
@@ -42134,7 +42186,6 @@
     updateFlow.failedMachine = "";
     updateFlow.error = "";
     renderUpdateEntry();
-    let restartedHub = false;
     let updatedAnyRemote = false;
     for (let i = 0; i < targets.length; i++) {
       const m = targets[i];
@@ -42144,27 +42195,11 @@
       updateFlow.errors.delete(m.id);
       renderUpdateEntry();
       try {
-        const qs = m.id ? "?" + new URLSearchParams({ machine: m.id }) : "";
-        const r = await api("/api/update" + qs, UPDATE_REQ_OPTS);
         if (m.local) {
-          if (r.queued) {
-            const pu = {
-              from: r.from || versionInfo.version,
-              version: r.version || targetVersion,
-              source: "manual",
-              state: "queued",
-              reason: r.reason || "",
-              download_state: r.download_state || "downloading",
-            };
-            syncPendingUpdateFromServer(pu, null);
-            return;
-          }
-          if (!r.latest) {
-            restartedHub = true;
-            await waitForHubRestartAndReload(r.version || targetVersion);
-            return;
-          }
+          if (await requestHubUpdate(targetVersion)) return;
         } else {
+          const qs = "?" + new URLSearchParams({ machine: m.id });
+          const r = await api("/api/update" + qs, UPDATE_REQ_OPTS);
           updatedAnyRemote = true;
           // Give the remote node's self-exec a moment before touching the hub.
           if (!r.latest && i + 1 < targets.length && targets[i + 1].local) {
@@ -42186,15 +42221,13 @@
         return;
       }
     }
-    if (!restartedHub) {
-      if (updatedAnyRemote) {
-        await waitForNodesReconnect(targetVersion);
-      } else {
-        resetUpdateFlow();
-        await checkUpdates();
-        if (view === "devices") loadDevices();
-        toast(tx("upd.alreadyLatest", "全端已是最新版本"));
-      }
+    if (updatedAnyRemote) {
+      await waitForNodesReconnect(targetVersion);
+    } else {
+      resetUpdateFlow();
+      await checkUpdates();
+      if (view === "devices") loadDevices();
+      toast(tx("upd.alreadyLatest", "全端已是最新版本"));
     }
   }
   for (const b of updatePillButtons()) b.addEventListener("click", runUpdateAll);
@@ -42209,7 +42242,7 @@
     clearTimeout(versionRetryT);
     if (isLoginVisible()) return;
     try {
-      const r = await api("/api/version", { timeout: 2500 });
+      const { data: r, build } = await readHubVersion(2500);
       if (typeof r.auto_update === "boolean") devAutoUpdate = r.auto_update;
       versionInfo = {
         version: r.version || "",
@@ -42226,7 +42259,8 @@
         versionRetries++;
         versionRetryT = setTimeout(checkUpdates, 5000);
       }
-      syncPendingUpdateFromServer(r.pending_update || null, r.update_error || null, { version: r.version });
+      syncPendingUpdateFromServer(r.pending_update || null, r.update_error || null, { version: r.version, build });
+      noteBuild(build);
       renderUpdateEntry();
     } catch {}
   }
@@ -42783,7 +42817,7 @@
         </div>
       </div>
 
-      <div class="card dev-computers-card"><div class="card-h dev-comp-card-h"><span>${esc(tx("dev.computersTitle", "电脑"))}</span><div class="dev-auto-upd" title="${esc(tx("dev.autoUpdateTip", "有新正式版时在空闲期静默更新（跳过开发版与跨大版本）"))}"><span class="dev-auto-upd-lbl" id="dev-auto-upd-lbl">${esc(tx("dev.autoUpdate", "空闲自动更新"))}</span><button type="button" class="switch dev-auto-upd-sw" role="switch" aria-checked="${devAutoUpdate ? "true" : "false"}" aria-labelledby="dev-auto-upd-lbl" data-act="toggle-auto-update"${devAutoUpdateSaving ? " disabled" : ""}></button></div></div><ul class="rows dev-comp-list" role="list">
+      <div class="card dev-computers-card"><div class="card-h dev-comp-card-h"><span>${esc(tx("dev.computersTitle", "电脑"))}</span><div class="dev-auto-upd" title="${esc(tx("dev.autoUpdateTip", "新正式版下载完成后自动安装（跳过开发版与跨大版本）"))}"><span class="dev-auto-upd-lbl" id="dev-auto-upd-lbl">${esc(tx("dev.autoUpdate", "自动更新"))}</span><button type="button" class="switch dev-auto-upd-sw" role="switch" aria-checked="${devAutoUpdate ? "true" : "false"}" aria-labelledby="dev-auto-upd-lbl" data-act="toggle-auto-update"${devAutoUpdateSaving ? " disabled" : ""}></button></div></div><ul class="rows dev-comp-list" role="list">
         <li class="dev-comp${r.hub.herdr ? "" : " is-offline"}">
           <span class="dev-comp-indicator" aria-hidden="true"><span class="dot ${r.hub.herdr ? "online" : "offline"}"></span></span>
           <div class="dev-comp-main">
@@ -42923,7 +42957,7 @@
         updateFlow.busy = true;
         updateFlow.phase = "updating";
         updateFlow.scope = "single";
-        updateFlow.targetVersion = versionInfo.latest;
+        updateFlow.targetVersion = versionInfo.latest || updateFlow.pending?.version;
         updateFlow.total = 1;
         updateFlow.index = 1;
         updateFlow.currentId = id;
@@ -42934,32 +42968,21 @@
         updateFlow.errors.delete(id);
         renderUpdateEntry();
         try {
-          const qs = id ? "?" + new URLSearchParams({ machine: id }) : "";
-          const r = await api("/api/update" + qs, UPDATE_REQ_OPTS);
-          if (!id && r.queued) {
-            const pu = {
-              from: r.from || versionInfo.version,
-              version: r.version || versionInfo.latest,
-              source: "manual",
-              state: "queued",
-              reason: r.reason || "",
-              download_state: r.download_state || "downloading",
-            };
-            syncPendingUpdateFromServer(pu, null);
-            return;
-          }
-          if (!id && !r.latest) {
-            await waitForHubRestartAndReload(r.version || versionInfo.latest);
-            return;
-          }
-          toast(r.latest ? tx("upd.alreadyLatestOne", "已经是最新版") : tx("upd.updatedRestarting", "已更新到 {ver}，正在重启", { ver: r.version }));
-          if (id && !r.latest) {
-            await waitForNodesReconnect(r.version || versionInfo.latest);
+          if (!id) {
+            if (await requestHubUpdate(updateFlow.targetVersion)) return;
           } else {
-            resetUpdateFlow();
-            await checkUpdates();
-            loadDevices();
+            const qs = "?" + new URLSearchParams({ machine: id });
+            const r = await api("/api/update" + qs, UPDATE_REQ_OPTS);
+            if (!r.latest) {
+              toast(tx("upd.updatedRestarting", "已更新到 {ver}，正在重启", { ver: r.version }));
+              await waitForNodesReconnect(r.version || versionInfo.latest);
+              return;
+            }
           }
+          toast(tx("upd.alreadyLatestOne", "已经是最新版"));
+          resetUpdateFlow();
+          await checkUpdates();
+          loadDevices();
         } catch (err) {
           if (!id && hubRestartWaitInFlight) return;
           const msg = cleanUpdateError(err);

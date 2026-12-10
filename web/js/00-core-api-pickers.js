@@ -1098,7 +1098,7 @@
   function noteBuild(v) {
     if (!v) return;
     if (webBuild === null) { webBuild = v; return; }
-    if (v === webBuild || updateFlow.phase === "restarting" || updateFlow.phase === "queued" || document.getElementById("update-bar")) return;
+    if (v === webBuild || updateFlow.phase === "restarting" || document.getElementById("update-bar")) return;
     const bar = document.createElement("button");
     bar.id = "update-bar"; bar.type = "button";
     bar.textContent = tx("common.updateReload", "Collie 有新版本，点这里刷新");

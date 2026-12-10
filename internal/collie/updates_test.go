@@ -2140,23 +2140,22 @@ func TestAutoUpdateGuardrailsBackoffAndToggle(t *testing.T) {
 		failDl.Store(false)
 		sp.mu.Lock()
 		sp.resetAutoUpdateBackoffLocked()
-		sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+		sp.dream = &dreamRun{at: time.Now()}
 		sp.mu.Unlock()
 
 		if !srv.maybeAutoUpdate(context.Background(), "v0.4.4") {
-			t.Fatal("auto-update should queue during active router turn")
+			t.Fatal("auto-update should queue during Dream")
 		}
-		waitUntil(t, 2*time.Second, "auto-update pre-downloaded while router active", func() bool {
+		waitUntil(t, 2*time.Second, "auto-update pre-downloaded during Dream", func() bool {
 			pu := sp.pendingUpdateView()
 			return pu != nil && pu.Source == "auto" && pu.DownloadState == "ready"
 		})
-		// Auto-update waiting for idle must NOT interrupt active turn or block new turns.
 		if sp.isHubUpdating() {
-			t.Fatal("auto-update waiting for idle should stay silent/non-blocking until cutover")
+			t.Fatal("auto-update reserved cutover during Dream")
 		}
 		select {
 		case p := <-restarted:
-			t.Fatalf("auto-update cut over while router turn still active: %s", p)
+			t.Fatalf("auto-update interrupted Dream: %s", p)
 		default:
 		}
 
@@ -2175,6 +2174,10 @@ func TestAutoUpdateGuardrailsBackoffAndToggle(t *testing.T) {
 		if srv.maybeAutoUpdate(context.Background(), "v0.4.4") {
 			t.Fatal("maybeAutoUpdate must not trigger while auto_update is disabled")
 		}
+		sp.mu.Lock()
+		sp.dream = nil
+		sp.handover = &handover{at: time.Now()}
+		sp.mu.Unlock()
 
 		// Part C: Re-enable auto-update, stage the binary and promote it with a manual request.
 		onRec := httptest.NewRecorder()
@@ -2189,13 +2192,17 @@ func TestAutoUpdateGuardrailsBackoffAndToggle(t *testing.T) {
 			pu := sp.pendingUpdateView()
 			return pu != nil && pu.DownloadState == "ready"
 		})
-		// A user click promotes the staged automatic update, even while
-		// the active turn that held the automatic upgrade continues.
+		// A user click promotes the staged automatic update while preserving
+		// the handover guard.
 		manual := httptest.NewRecorder()
 		srv.selfUpdate(manual, httptest.NewRequest(http.MethodPost, "/api/update", nil))
-		if manual.Code != http.StatusAccepted || strings.Contains(manual.Body.String(), "router_turn") {
+		if manual.Code != http.StatusAccepted || !strings.Contains(manual.Body.String(), `"reason":"handover"`) {
 			t.Fatalf("promoted update = %d %s", manual.Code, manual.Body.String())
 		}
+		sp.mu.Lock()
+		sp.handover = nil
+		sp.notifyPendingUpdateWakeLocked()
+		sp.mu.Unlock()
 
 		select {
 		case gotExe := <-restarted:
@@ -2203,7 +2210,7 @@ func TestAutoUpdateGuardrailsBackoffAndToggle(t *testing.T) {
 				t.Fatalf("auto cutover exe = %q, want %q", gotExe, exe)
 			}
 		case <-time.After(2 * time.Second):
-			t.Fatal("manual update did not apply the staged binary during the Router turn")
+			t.Fatal("promoted update did not apply the staged binary after handover")
 		}
 		if gotBin, _ := os.ReadFile(exe); string(gotBin) != newScript {
 			t.Fatalf("auto-update exe content mismatch: %q", string(gotBin))

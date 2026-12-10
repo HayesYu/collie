@@ -613,7 +613,7 @@ function createEnv(opts = {}) {
     "    syncTopicReadFromMainViewport: (o) => syncTopicReadFromMainViewport(o),",
     "    isMainChatObscuredForRead: (a) => isMainChatObscuredForRead(a),",
     "    noteBuild: (v) => noteBuild(v),",
-    "    waitForHubRestartAndReload: (v) => waitForHubRestartAndReload(v),",
+    "    waitForHubRestartAndReload: (v) => waitForHubRestartAndReload(v, \"manual\"),",
     "    getState: () => ({",
     "      view,",
     "      booted,",

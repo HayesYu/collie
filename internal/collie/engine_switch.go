@@ -186,13 +186,13 @@ type PendingEngineSwitchView struct {
 }
 
 type pendingEngineSwitch struct {
-	Kind           string
-	Label          string
-	Model          string
-	Effort         string
-	EffortExplicit bool
-	QueuedAt       time.Time
-	seq            uint64
+	Kind           string    `json:"kind"`
+	Label          string    `json:"label,omitempty"`
+	Model          string    `json:"model,omitempty"`
+	Effort         string    `json:"effort,omitempty"`
+	EffortExplicit bool      `json:"effort_explicit,omitempty"`
+	QueuedAt       time.Time `json:"queued_at"`
+	Seq            uint64    `json:"seq"`
 }
 
 func (p *pendingEngineSwitch) view() *PendingEngineSwitchView {
@@ -259,7 +259,7 @@ func (sp *Super) cancelPendingEngineSwitch() (bool, string, Settings) {
 	had := sp.pendingEngineSwitch != nil
 	sp.pendingEngineSwitch = nil
 	if had {
-		sp.broadcastSSELocked()
+		sp.changedLocked()
 	}
 	cur := sp.effectiveRouterSettingsLocked().RouterKind
 	return had, cur, sp.settingsSnapshotLocked()
@@ -295,7 +295,7 @@ func (sp *Super) queuePendingEngineSwitch(webKind, rawModel, rawEffort string, e
 		Effort:         effort,
 		EffortExplicit: explicit,
 		QueuedAt:       now,
-		seq:            sp.pendingEngineSwitchSeq,
+		Seq:            sp.pendingEngineSwitchSeq,
 	}
 	sp.pendingEngineSwitch = ps
 	sp.broadcastSSELocked()
@@ -522,7 +522,7 @@ func (sp *Super) maybeExecutePendingEngineSwitch(ctx context.Context, live map[s
 	a, alive := live[routerName]
 	sp.mu.Lock()
 	ps := sp.pendingEngineSwitch
-	if ps == nil || sp.handover != nil || sp.dream != nil || sp.isHubUpdatingLocked() ||
+	if ps == nil || sp.handoverBusyLocked() || sp.dream != nil || sp.isHubUpdatingLocked() || sp.hasReadyPendingUpdateLocked() ||
 		sp.routerLaunching || sp.routerRetrying || len(sp.routerPendingAck) > 0 || len(sp.routerDelivering) > 0 {
 		sp.mu.Unlock()
 		return false
@@ -535,6 +535,8 @@ func (sp *Super) maybeExecutePendingEngineSwitch(ctx context.Context, live map[s
 	}
 	snap := *ps
 	sp.pendingEngineSwitch = nil
+	sp.hubDeliveries++
+	defer sp.finishHubDelivery()
 	effPrev := sp.effectiveRouterSettingsLocked()
 	curKind := effPrev.RouterKind
 	wasFallback := sp.routerFallbackLocked() != nil && sp.routerFallbackLocked().Active
@@ -570,9 +572,8 @@ func (sp *Super) maybeExecutePendingEngineSwitch(ctx context.Context, live map[s
 	if !needDirectRestart {
 		if _, err := sp.RequestHandover(ctx); err != nil {
 			switch {
-			case errors.Is(err, ErrHandoverRouterBusy):
-				// A new turn raced in between liveAgents and RequestHandover;
-				// re-queue unless a newer user action already replaced it.
+			case errors.Is(err, ErrHandoverRouterBusy), errors.Is(err, ErrHandoverHubUpdating):
+				// A new turn or cutover raced with RequestHandover.
 				sp.mu.Lock()
 				if sp.pendingEngineSwitch == nil {
 					cp := snap

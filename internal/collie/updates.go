@@ -882,10 +882,9 @@ type PendingUpdateView struct {
 	Version       string    `json:"version"`
 	Source        string    `json:"source,omitempty"`         // "manual" | "auto"
 	State         string    `json:"state"`                    // "queued" | "restarting"
-	Reason        string    `json:"reason,omitempty"`         // "router_turn" | "router_blocked" | "dream" | "handover" | "restarting"
+	Reason        string    `json:"reason,omitempty"`         // "dream" | "handover" | "router_launching" | "delivery_drain" | "restarting"
 	DownloadState string    `json:"download_state,omitempty"` // "downloading" | "ready" | "failed"
 	DownloadError string    `json:"download_error,omitempty"`
-	RouterBlocked bool      `json:"router_blocked,omitempty"`
 	QueuedAt      time.Time `json:"queued_at,omitempty"`
 }
 
@@ -896,20 +895,19 @@ type UpdateErrorView struct {
 }
 
 type pendingUpdate struct {
-	from          string
-	version       string
-	source        string // "manual" | "auto"
-	exe           string
-	preferIPv4    bool
-	queuedAt      time.Time
-	state         string // "queued" | "restarting"
-	reason        string // "router_turn" | "router_blocked" | "dream" | "handover" | "restarting"
-	routerBlocked bool
-	dlState       string // "downloading" | "ready" | "failed"
-	stagedPath    string
-	cancelDl      context.CancelFunc
-	wakeCh        chan struct{}
-	cancelWait    context.CancelFunc
+	from       string
+	version    string
+	source     string // "manual" | "auto"
+	exe        string
+	preferIPv4 bool
+	queuedAt   time.Time
+	state      string // "queued" | "restarting"
+	reason     string
+	dlState    string // "downloading" | "ready" | "failed"
+	stagedPath string
+	cancelDl   context.CancelFunc
+	wakeCh     chan struct{}
+	cancelWait context.CancelFunc
 }
 
 func (pu *pendingUpdate) viewLocked() *PendingUpdateView {
@@ -923,7 +921,6 @@ func (pu *pendingUpdate) viewLocked() *PendingUpdateView {
 		State:         pu.state,
 		Reason:        pu.reason,
 		DownloadState: pu.dlState,
-		RouterBlocked: pu.routerBlocked,
 		QueuedAt:      pu.queuedAt,
 	}
 }
@@ -1075,7 +1072,7 @@ type hubUpdateBusyInfo struct {
 	humanMessage string
 }
 
-func (sp *Super) classifyHubUpdateBusyLocked(auto bool, routerStatus string) hubUpdateBusyInfo {
+func (sp *Super) classifyHubUpdateBusyLocked() hubUpdateBusyInfo {
 	switch {
 	case sp.hubUpdating:
 		return hubUpdateBusyInfo{"restarting", "Hub 正在切换版本，请稍候"}
@@ -1083,18 +1080,15 @@ func (sp *Super) classifyHubUpdateBusyLocked(auto bool, routerStatus string) hub
 		return hubUpdateBusyInfo{"dream", "记忆整理完成后自动更新"}
 	case sp.handoverBusyLocked():
 		return hubUpdateBusyInfo{"handover", "会话交接完成后自动更新"}
-	case auto && routerStatus == "blocked":
-		return hubUpdateBusyInfo{"router_blocked", ""}
-	case auto && (routerStatus != "" || sp.routerLaunching || !sp.routerAskedAt.IsZero() ||
-		sp.routerRetrying || len(sp.routerPendingAck) > 0 || sp.hubDeliveries > 0):
-		return hubUpdateBusyInfo{"router_turn", ""}
+	case sp.routerLaunching:
+		return hubUpdateBusyInfo{"router_launching", "Collie 启动完成后自动更新"}
 	default:
 		return hubUpdateBusyInfo{}
 	}
 }
 
-func (sp *Super) tryReserveHubRestartKindLocked(auto bool, routerStatus string) hubUpdateBusyInfo {
-	busy := sp.classifyHubUpdateBusyLocked(auto, routerStatus)
+func (sp *Super) tryReserveHubRestartLocked() hubUpdateBusyInfo {
+	busy := sp.classifyHubUpdateBusyLocked()
 	if busy.reason == "" {
 		sp.hubUpdating = true
 	}
@@ -1106,19 +1100,18 @@ func (sp *Super) tryReserveHubRestartKindLocked(auto bool, routerStatus string) 
 func (sp *Super) startPendingUpdateLocked(from, target, source, exe string, preferIPv4 bool, busy hubUpdateBusyInfo, staged string) *pendingUpdate {
 	waitCtx, cancelWait := context.WithCancel(context.Background())
 	pu := &pendingUpdate{
-		from:          from,
-		version:       target,
-		source:        source,
-		exe:           exe,
-		preferIPv4:    preferIPv4,
-		queuedAt:      sp.now(),
-		state:         "queued",
-		reason:        busy.reason,
-		routerBlocked: busy.reason == "router_blocked",
-		dlState:       "ready",
-		stagedPath:    staged,
-		wakeCh:        make(chan struct{}, 1),
-		cancelWait:    cancelWait,
+		from:       from,
+		version:    target,
+		source:     source,
+		exe:        exe,
+		preferIPv4: preferIPv4,
+		queuedAt:   sp.now(),
+		state:      "queued",
+		reason:     busy.reason,
+		dlState:    "ready",
+		stagedPath: staged,
+		wakeCh:     make(chan struct{}, 1),
+		cancelWait: cancelWait,
 	}
 	sp.pendingUpdate = pu
 	if source != "auto" {
@@ -1216,41 +1209,21 @@ func (s *Server) waitAndApplyPendingUpdate(ctx context.Context, pu *pendingUpdat
 	if poll <= 0 {
 		poll = 500 * time.Millisecond
 	}
-	ticker := time.NewTicker(poll)
-	defer ticker.Stop()
+	timer := time.NewTimer(poll)
+	defer timer.Stop()
 	for ctx.Err() == nil && !s.tryApplyPendingUpdate(ctx, pu) {
+		timer.Reset(poll)
 		select {
 		case <-ctx.Done():
 			return
 		case <-pu.wakeCh:
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
 }
 
 func (s *Server) tryApplyPendingUpdate(ctx context.Context, pu *pendingUpdate) bool {
 	sp := s.sup
-	sp.mu.Lock()
-	if sp.pendingUpdate != pu {
-		sp.mu.Unlock()
-		return true
-	}
-	probeRouter := pu.source == "auto" && pu.dlState == "ready" && s.herdr != nil
-	sp.mu.Unlock()
-
-	// Automatic updates retain their idle-only policy. A manual request can
-	// promote the staged binary without depending on this herdr probe.
-	routerStatus := ""
-	if probeRouter {
-		probeCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
-		live, ok := sp.liveAgents(probeCtx)
-		cancel()
-		if !ok {
-			routerStatus = "unknown"
-		} else if a, alive := live[routerName]; alive && a.Status != "idle" && a.Status != "done" {
-			routerStatus = firstNonEmpty(a.Status, "unknown")
-		}
-	}
 	if !selfUpdateMu.TryLock() {
 		return false
 	}
@@ -1265,39 +1238,40 @@ func (s *Server) tryApplyPendingUpdate(ctx context.Context, pu *pendingUpdate) b
 		sp.mu.Unlock()
 		return true
 	}
-	auto := pu.source == "auto"
-	if auto && sp.st != nil && !sp.st.Settings.autoUpdateEnabled() {
+	if pu.source == "auto" && sp.st != nil && !sp.st.Settings.autoUpdateEnabled() {
 		sp.mu.Unlock()
 		canceled, _, _ := sp.cancelPendingUpdate(true, false)
 		return canceled
 	}
-	busy := sp.classifyHubUpdateBusyLocked(auto, routerStatus)
+	busy := sp.classifyHubUpdateBusyLocked()
 	if busy.reason != "" || pu.dlState != "ready" {
 		if pu.reason != busy.reason {
 			pu.reason = busy.reason
-			pu.routerBlocked = busy.reason == "router_blocked"
 			sp.broadcastSSELocked()
 		}
 		sp.mu.Unlock()
 		return false
 	}
 
-	// A download can become ready after we decided whether to probe. Let the
-	// next pass check the live Router before applying an automatic update.
-	if auto && s.herdr != nil && !probeRouter {
-		sp.mu.Unlock()
-		return false
-	}
 	sp.hubUpdating = true
-	pu.state, pu.reason, pu.routerBlocked = "restarting", "restarting", false
+	pu.state, pu.reason = "restarting", "restarting"
 	staged := pu.stagedPath
 	pu.stagedPath = ""
 	sp.broadcastSSELocked()
 	sp.mu.Unlock()
 
 	if err := s.cutOverHub(staged, pu.exe, pu.version, nil); err != nil {
-		_ = os.Remove(staged)
 		sp.mu.Lock()
+		if errors.Is(err, errHubRestartDeliveriesBusy) {
+			pu.state, pu.reason, pu.stagedPath = "queued", "delivery_drain", staged
+			sp.releaseHubRestartLocked()
+			sp.broadcastSSELocked()
+			log.Printf("hub %s-update waiting for in-flight delivery (target=%s)", pu.source, pu.version)
+			sp.mu.Unlock()
+			sp.wakeRouterLoop()
+			return false
+		}
+		_ = os.Remove(staged)
 		sp.failPendingUpdateLocked(pu, err)
 		sp.mu.Unlock()
 		return true
@@ -1379,7 +1353,7 @@ func (s *Server) cancelUpdate(w http.ResponseWriter, r *http.Request) {
 // maybeAutoUpdate silently evaluates and queues an automatic Hub upgrade when
 // auto_update is enabled and latest passes all three safety guardrails:
 //  1. stable semver release only (never dev-*/unknown/prerelease, never major bump)
-//  2. idle-only silent cutover via the shared pre-download + pendingUpdate pipeline
+//  2. silent cutover via the shared pre-download + pendingUpdate pipeline
 //     with per-version exponential backoff & attempt cap
 //  3. zero chat noise; immediately stops when auto_update is turned off.
 func (s *Server) maybeAutoUpdate(_ context.Context, latest string) bool {
@@ -1410,7 +1384,7 @@ func (s *Server) maybeAutoUpdate(_ context.Context, latest string) bool {
 		log.Printf("hub auto-update skipped (exe lookup failed): %v", err)
 		return false
 	}
-	busy := sp.classifyHubUpdateBusyLocked(true, "")
+	busy := sp.classifyHubUpdateBusyLocked()
 	sp.startPendingUpdateLocked(version, latest, "auto", exe, false, busy, "")
 	return true
 }
@@ -1418,7 +1392,7 @@ func (s *Server) maybeAutoUpdate(_ context.Context, latest string) bool {
 func pendingHubUpdateResponse(pu *pendingUpdate) map[string]any {
 	return map[string]any{
 		"ok": true, "queued": true, "from": pu.from, "version": pu.version,
-		"reason": pu.reason, "download_state": pu.dlState, "router_blocked": pu.routerBlocked,
+		"reason": pu.reason, "download_state": pu.dlState, "router_blocked": false,
 	}
 }
 
@@ -1436,8 +1410,6 @@ func (sp *Super) replyToPendingHubUpdate(w http.ResponseWriter) bool {
 	}
 	if pu.source == "auto" {
 		pu.source = "manual"
-		pu.reason = sp.classifyHubUpdateBusyLocked(false, "").reason
-		pu.routerBlocked = false
 		sp.lastUpdateErr = nil
 		sp.broadcastSSELocked()
 		sp.notifyPendingUpdateWakeLocked()
@@ -1452,6 +1424,14 @@ func (sp *Super) replyToPendingHubUpdate(w http.ResponseWriter) bool {
 // continues to host the Router and workers while the browser reconnects.
 func (s *Server) selfUpdate(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+	if r.Body != nil {
+		_, err := io.Copy(io.Discard, r.Body)
+		_ = r.Body.Close()
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "无法读取更新请求"})
+			return
+		}
+	}
 	if parseVersion(version) == nil {
 		log.Printf("self-update rejected (current=%s): source build", version)
 		writeJSON(w, 400, map[string]any{"error": "这台的 collie 是从源码编译的（" + version + "），在源码里 git pull 后重新编译来更新"})
@@ -1535,16 +1515,26 @@ func (s *Server) selfUpdate(w http.ResponseWriter, r *http.Request) {
 	err = s.cutOverHub(staged, exe, latest, func() {
 		// Send a complete receipt before exec closes the connection.
 		receipt, _ := json.Marshal(map[string]any{"ok": true, "from": version, "version": latest})
+		w.Header().Set("Connection", "close")
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Length", strconv.Itoa(len(receipt)))
 		_, _ = w.Write(receipt)
 		_ = http.NewResponseController(w).Flush()
 	})
 	if err != nil {
-		_ = os.Remove(staged)
 		sp.mu.Lock()
 		sp.releaseHubRestartLocked()
+		if errors.Is(err, errHubRestartDeliveriesBusy) {
+			busy := hubUpdateBusyInfo{reason: "delivery_drain"}
+			pu := sp.startPendingUpdateLocked(version, latest, "manual", exe, usedIPv4, busy, staged)
+			resp := pendingHubUpdateResponse(pu)
+			sp.mu.Unlock()
+			sp.wakeRouterLoop()
+			writeJSON(w, http.StatusAccepted, resp)
+			return
+		}
 		sp.mu.Unlock()
+		_ = os.Remove(staged)
 		sp.wakeRouterLoop()
 		writeSelfUpdateFailure(w, latest, "cutover", start, err)
 		return
@@ -1558,9 +1548,9 @@ func (sp *Super) deferHubUpdate(w http.ResponseWriter, target, exe string, prefe
 	sp.mu.Lock()
 	var busy hubUpdateBusyInfo
 	if staged == "" {
-		busy = sp.classifyHubUpdateBusyLocked(false, "")
+		busy = sp.classifyHubUpdateBusyLocked()
 	} else {
-		busy = sp.tryReserveHubRestartKindLocked(false, "")
+		busy = sp.tryReserveHubRestartLocked()
 	}
 	if busy.reason == "" {
 		sp.lastUpdateErr = nil

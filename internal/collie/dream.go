@@ -278,7 +278,7 @@ func (sp *Super) detectRouterStaleWorking(ctx context.Context, live map[string]l
 		return false
 	}
 	sp.mu.Lock()
-	if sp.handover != nil || sp.dream != nil {
+	if sp.handoverBusyLocked() || sp.dream != nil {
 		sp.routerIdleScreen = screenMark{}
 		sp.routerStaleWorking = false
 		sp.mu.Unlock()
@@ -590,7 +590,7 @@ func (sp *Super) checkDream(ctx context.Context, live map[string]liveAgent, queu
 	}
 	routerBusy := alive && a.Status != "idle" && a.Status != "done" && !(a.Status == "working" && routerStale)
 	askedBusy := (!sp.routerAskedAt.IsZero() && !routerStale) || sp.routerRetrying
-	busy := sp.handover != nil || sp.isHubUpdatingLocked() || sp.st.Settings.Paused || queued || askedBusy || routerBusy
+	busy := sp.handoverBusyLocked() || sp.isHubUpdatingLocked() || sp.st.Settings.Paused || queued || askedBusy || routerBusy
 	happened := sp.somethingHappenedLocked(sp.lastDream())
 	sp.mu.Unlock()
 	if busy {

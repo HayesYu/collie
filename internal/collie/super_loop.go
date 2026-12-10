@@ -488,7 +488,7 @@ func (sp *Super) reconcileRouterHandoverAndDuplicates(ctx context.Context, live 
 
 	if alive && !launching {
 		sp.mu.Lock()
-		if !sp.routerLaunching && sp.handover == nil {
+		if !sp.routerLaunching && !sp.handoverBusyLocked() {
 			sp.observeCanonicalRouterLocked(ra, now)
 		}
 		sp.mu.Unlock()
@@ -1164,7 +1164,7 @@ func (sp *Super) updateRouterPresenceLocked(live map[string]liveAgent, localOK, 
 		}
 		if ra.Status == "working" && !sp.routerStaleWorking {
 			sp.routerIdleSince = time.Time{}
-		} else if (ra.Status == "idle" || ra.Status == "done") && sp.routerAskedAt.IsZero() && len(sp.routerPendingAck) == 0 && !sp.routerLaunching && !sp.routerRetrying && sp.handover == nil && sp.dream == nil {
+		} else if (ra.Status == "idle" || ra.Status == "done") && sp.routerAskedAt.IsZero() && len(sp.routerPendingAck) == 0 && !sp.routerLaunching && !sp.routerRetrying && !sp.handoverBusyLocked() && sp.dream == nil {
 			if sp.routerIdleSince.IsZero() {
 				sp.routerIdleSince = now
 			}

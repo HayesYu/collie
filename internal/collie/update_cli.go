@@ -513,8 +513,14 @@ func cliQueuedReasonLabel(reason string, blocked bool) string {
 		return "waiting for dream to finish"
 	case "handover":
 		return "waiting for handover to finish"
-	default:
+	case "router_turn":
 		return "waiting for current turn to finish"
+	case "router_launching":
+		return "waiting for the Router to start"
+	case "delivery_drain":
+		return "finishing in-flight deliveries"
+	default:
+		return "preparing the update in the background"
 	}
 }
 
@@ -764,7 +770,7 @@ func runUpdateAllCLI(checkOnly bool, out, errOut io.Writer) error {
 				to = vr.Latest
 			}
 			reason := cliQueuedReasonLabel(ur.Reason, ur.RouterBlocked)
-			detail := fmt.Sprintf("%s → %s (queued: %s; pre-downloading, will restart when idle)", from, to, reason)
+			detail := fmt.Sprintf("%s → %s (queued: %s; update continues in the background)", from, to, reason)
 			res := fleetUpdateResult{
 				name:   m.Name,
 				role:   role,

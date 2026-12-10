@@ -901,7 +901,8 @@ func (sp *Super) deliverWithLive(ctx context.Context, target string, list []*Tri
 		return
 	}
 	sp.mu.Lock()
-	if target == routerName && (sp.handover != nil || sp.dream != nil) {
+	if sp.hubUpdating || (target == routerName && (sp.handoverBusyLocked() || sp.dream != nil ||
+		(sp.routerRestoredTurn != nil && sp.routerRestoredTurn.hotRestart && len(sp.routerPendingAck) > 0))) {
 		sp.mu.Unlock()
 		return
 	}
@@ -938,6 +939,8 @@ func (sp *Super) deliverWithLive(ctx context.Context, target string, list []*Tri
 		sp.mu.Unlock()
 		return
 	}
+	sp.hubDeliveries++
+	defer sp.finishHubDelivery()
 	fresh := target == routerName && sp.routerFresh
 	words := sp.st.Settings.ReplyChars
 	promptList := list
@@ -1134,15 +1137,15 @@ func (sp *Super) deliverWithLive(ctx context.Context, target string, list []*Tri
 		sp.recordRouterPromptLocked(prompt)
 		sp.routerAckSeq++
 		sp.routerPendingAck = append(sp.routerPendingAck, pendingRouterDelivery{
-			seq:         sp.routerAckSeq,
-			deliveredAt: now,
-			paneID:      routerPane,
-			kind:        routerKind,
-			session:     routerSession,
-			prompt:      prompt,
-			triggerIDs:  append([]string(nil), deliveredIDs...),
-			preUserCnt:  preRouterUserCnt,
-			wasMidTurn:  wasMidTurn,
+			Seq:         sp.routerAckSeq,
+			DeliveredAt: now,
+			PaneID:      routerPane,
+			Kind:        routerKind,
+			Session:     routerSession,
+			Prompt:      prompt,
+			TriggerIDs:  append([]string(nil), deliveredIDs...),
+			PreUserCnt:  preRouterUserCnt,
+			WasMidTurn:  wasMidTurn,
 		})
 		log.Printf("router delivered: triggers=%v pane=%s mid_turn=%v pre_user=%d", deliveredIDs, routerPane, wasMidTurn, preRouterUserCnt)
 	}

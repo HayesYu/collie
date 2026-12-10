@@ -392,14 +392,14 @@ func TestTimerRunHistoryTerminalFailuresAndOrphanRecovery(t *testing.T) {
 	sp.routerTurnTriggers = []string{tid6}
 	sp.routerAskedAt = time.Now().Add(-5 * time.Second)
 	sp.routerPendingAck = []pendingRouterDelivery{{
-		seq:         99,
-		deliveredAt: time.Now().Add(-time.Minute),
-		paneID:      routerPaneID,
-		kind:        "claude",
-		prompt:      "[collie] 1 new event\n#" + tid6,
-		triggerIDs:  []string{tid6},
-		attempts:    maxRouterDeliveryRetries,
-		enterSent:   true,
+		Seq:         99,
+		DeliveredAt: time.Now().Add(-time.Minute),
+		PaneID:      routerPaneID,
+		Kind:        "claude",
+		Prompt:      "[collie] 1 new event\n#" + tid6,
+		TriggerIDs:  []string{tid6},
+		Attempts:    maxRouterDeliveryRetries,
+		EnterSent:   true,
 	}}
 	sp.mu.Unlock()
 	live := map[string]liveAgent{routerName: {Name: routerName, Pane: routerPaneID, Kind: "claude", Status: "idle", Ready: true}}

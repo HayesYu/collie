@@ -21,6 +21,9 @@ func (sp *Super) Run(ctx context.Context) {
 	}
 	sp.recoverActiveDream(ctx)
 	sp.recoverStartingWorkers(ctx)
+	sp.mu.Lock()
+	sp.resumeRouterRetryLocked()
+	sp.mu.Unlock()
 	if sp.integrations != nil {
 		sp.integrations.Start(ctx)
 	}
@@ -458,15 +461,15 @@ func (sp *Super) reconcileRouterHandoverAndDuplicates(ctx context.Context, live 
 			}
 			sp.mu.Lock()
 			if sp.handover != nil && sp.handover.matchesPaneOrSession(hCopy.pane, hCopy.kind, hCopy.session) {
+				sp.clearActiveHandover()
 				sp.handover = nil
 			}
 			sp.routerUsage = ctxUsage{}
 			sp.routerPrevUnflushed = nil
 			sp.resetRouterBaselineLocked(true)
 			sp.routerLaunchAt = time.Time{}
+			sp.notifyPendingUpdateWakeLocked()
 			sp.mu.Unlock()
-			sp.clearActiveHandover()
-			sp.notifyPendingUpdateWake()
 			log.Printf("handover: cleared orphaned handover for gone pane=%s session=%s", hCopy.pane, hCopy.session)
 		}
 		return
@@ -485,7 +488,7 @@ func (sp *Super) reconcileRouterHandoverAndDuplicates(ctx context.Context, live 
 
 	if alive && !launching {
 		sp.mu.Lock()
-		if !sp.routerLaunching && sp.handover == nil {
+		if !sp.routerLaunching && !sp.handoverBusyLocked() {
 			sp.observeCanonicalRouterLocked(ra, now)
 		}
 		sp.mu.Unlock()
@@ -1161,7 +1164,7 @@ func (sp *Super) updateRouterPresenceLocked(live map[string]liveAgent, localOK, 
 		}
 		if ra.Status == "working" && !sp.routerStaleWorking {
 			sp.routerIdleSince = time.Time{}
-		} else if (ra.Status == "idle" || ra.Status == "done") && sp.routerAskedAt.IsZero() && len(sp.routerPendingAck) == 0 && !sp.routerLaunching && !sp.routerRetrying && sp.handover == nil && sp.dream == nil {
+		} else if (ra.Status == "idle" || ra.Status == "done") && sp.routerAskedAt.IsZero() && len(sp.routerPendingAck) == 0 && !sp.routerLaunching && !sp.routerRetrying && !sp.handoverBusyLocked() && sp.dream == nil {
 			if sp.routerIdleSince.IsZero() {
 				sp.routerIdleSince = now
 			}

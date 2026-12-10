@@ -2,6 +2,7 @@
   let liveEv = null;
   let liveEvRetryTimer = 0;
   let liveEvRetryAttempt = 0;
+  let liveEvOfflineTimer = 0;
   let sessionRecoverTimer = 0;
   let sessionRecoverAttempt = 0;
   let bootRetryTimer = 0;
@@ -1051,21 +1052,32 @@
       try { window.__collieQuota?.onEvent?.(JSON.parse(e.data)); } catch {}
     });
     ev.onopen = () => {
+      if (liveEv !== ev) return;
       liveEvRetryAttempt = 0;
       lastSSEActivityAt = Date.now();
+      clearTimeout(liveEvOfflineTimer);
+      liveEvOfflineTimer = 0;
       setConnDotState(true);
+      if (!window.__collieDemo) void checkUpdates();
     };
     ev.onerror = async () => {
       if (liveEv !== ev) return;
-      setConnDotState(false);
+      if (!liveEvOfflineTimer) {
+        liveEvOfflineTimer = setTimeout(() => {
+          liveEvOfflineTimer = 0;
+          if (!isLoginVisible() && liveEv?.readyState !== esOpenState()) setConnDotState(false);
+        }, 2000);
+      }
       // Arm resume anchor even during CONNECTING auto-reconnect so unread arriving
       // across a brief hub restart/hot-swap re-anchors instead of sticking to bottom.
       if (!document.hidden) armResumeAnchor();
-      try { await api("/api/session"); } catch {}
+      try { await api("/api/session", { timeout: 1500 }); } catch {}
       if (isLoginVisible() || liveEv !== ev) return;
       // Reconnect permanently closed EventSource with backoff.
       if (ev.readyState === esClosedState() && liveEv === ev && !liveEvRetryTimer) {
-        const delay = Math.min(15000, 2000 * Math.pow(2, Math.min(liveEvRetryAttempt, 3)));
+        const phase = hubUpdatePhase();
+        const base = phase === "restarting" || phase === "queued" ? 500 : 2000;
+        const delay = Math.min(15000, base * Math.pow(2, Math.min(liveEvRetryAttempt, 3)));
         liveEvRetryAttempt++;
         liveEvRetryTimer = setTimeout(() => {
           liveEvRetryTimer = 0;

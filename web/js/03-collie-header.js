@@ -934,9 +934,7 @@
     const updQueued = typeof updateFlow !== "undefined" && updateFlow.phase === "queued";
     const updPending = updQueued ? (updateFlow.pending || null) : null;
     const queuedBannerHtml = updQueued ? (() => {
-      const qLabel = typeof updateQueuedLabel === "function"
-        ? updateQueuedLabel(updPending)
-        : tx("upd.waitingTurn", "等待本轮结束…");
+      const qLabel = updateQueuedLabel();
       const qSub = typeof updateQueuedSubLabel === "function" ? updateQueuedSubLabel(updPending) : "";
       const qVer = (updPending && updPending.version) || updateFlow.targetVersion || (typeof versionInfo !== "undefined" && versionInfo.latest) || "";
       const qMeta = [qVer, qSub].filter(Boolean).join(" · ");
@@ -946,14 +944,16 @@
         <div class="chp-maint-update-queued">
           <div class="chp-maint-update-txt">
             <span class="chp-maint-update-lbl">${esc(qLabel)}</span>
-            ${qMeta ? `<span class="chp-maint-sub${updPending && (updPending.router_blocked || updPending.reason === "router_blocked") ? " is-low" : ""}">${esc(qMeta)}</span>` : ""}
+            ${qMeta ? `<span class="chp-maint-sub">${esc(qMeta)}</span>` : ""}
           </div>
           <button type="button" class="chp-maint-cancel" data-chp-maint="update-cancel"${canceling ? " disabled" : ""}>${esc(canceling ? tx("upd.canceling", "取消中…") : tx("common.cancel", "取消"))}</button>
         </div>
       </div>`;
     })() : "";
-    const showMaintUpdate = !updQueued && !!(typeof updateFlow !== "undefined" && (updateFlow.busy || updateFlow.phase === "failed" || outdatedList.length > 0));
-    const maintUpdateLabel = typeof updateFlow !== "undefined" && updateFlow.phase === "updating"
+    const applyAutoUpdate = updQueued && canApplyQueuedAutoUpdate();
+    const showMaintUpdate = applyAutoUpdate || (!updQueued && !!(typeof updateFlow !== "undefined" && (updateFlow.busy || updateFlow.phase === "failed" || outdatedList.length > 0)));
+    const maintUpdateLabel = applyAutoUpdate ? tx("upd.applyNow", "立即更新")
+      : typeof updateFlow !== "undefined" && updateFlow.phase === "updating"
       ? tx("upd.updatingStep", "更新中{step}…", { step: updateFlow.total > 1 ? ` ${updateFlow.index}/${updateFlow.total}` : "" })
       : typeof updateFlow !== "undefined" && updateFlow.phase === "restarting"
         ? tx("upd.restarting", "重启中…")
@@ -963,7 +963,7 @@
             ? tx("upd.retry", "重试更新")
             : tx("upd.toVer", "更新到 {ver}", { ver: (typeof updateFlow !== "undefined" && updateFlow.targetVersion) || (typeof versionInfo !== "undefined" && versionInfo.latest) || "" });
     const maintUpdateBtnHtml = showMaintUpdate
-      ? `<button type="button" class="chp-maint-btn is-update" data-chp-maint="update"${typeof updateFlow !== "undefined" && updateFlow.busy ? " disabled" : ""}><span>${esc(maintUpdateLabel)}</span></button>`
+      ? `<button type="button" class="chp-maint-btn is-update" data-chp-maint="update"${!applyAutoUpdate && updateFlow.busy ? " disabled" : ""}><span>${esc(maintUpdateLabel)}</span></button>`
       : "";
     const maintFoldHtml = `
       <details class="pop-sec chp-maint-fold"${chpMaintOpen ? " open" : ""}>
@@ -1077,7 +1077,7 @@
       chpEngineSaving ? 1 : 0, chpEngineCanceling ? 1 : 0, chpEngineErr, chpEngineBusyForce ? 1 : 0,
       chpQueuedSwitchSig(chpQueuedSwitch(r)),
       sup.paused ? 1 : 0, chpMaintOpen ? 1 : 0,
-      typeof updateFlow !== "undefined" ? `${updateFlow.phase}:${updateFlow.index}/${updateFlow.total}:${updateFlow.canceling ? 1 : 0}:${updateFlow.pending?.version || ""}:${updateFlow.pending?.reason || ""}:${updateFlow.pending?.download_state || ""}:${updateFlow.pending?.router_blocked ? 1 : 0}` : "",
+      typeof updateFlow !== "undefined" ? `${updateFlow.phase}:${updateFlow.index}/${updateFlow.total}:${updateFlow.canceling ? 1 : 0}:${updateFlow.pending?.version || ""}:${updateFlow.pending?.reason || ""}:${updateFlow.pending?.download_state || ""}:${updateFlow.pending?.source || ""}` : "",
       typeof outdatedOnlineMachines === "function" ? outdatedOnlineMachines().length : 0,
     ].join("|");
     if (sig === chpPopSig && pop.innerHTML) return;

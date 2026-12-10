@@ -8,6 +8,13 @@
   var NP_SWAP_STAGGER_STEP = 12;
   var NP_SWAP_STAGGER_MAX = 56;
   var NP_FOLD_FADE_DUR = 140;
+  var NP_SHADOW_COMPACT_OP = 0.76;
+  function clearNotebookShadowStyles(msTop, msMid, msMidBox, msBtm) {
+    if (msTop?.style) msTop.style.height = msTop.style.clipPath = "";
+    if (msMid?.style) msMid.style.top = msMid.style.height = "";
+    if (msMidBox?.style) msMidBox.style.top = msMidBox.style.height = msMidBox.style.clipPath = "";
+    if (msBtm?.style) msBtm.style.height = msBtm.style.clipPath = "";
+  }
   function stopNotebookMorph() {
     const m = _npMorph;
     if (!m) return;
@@ -21,8 +28,10 @@
     m.holdEl?.classList?.remove("is-np-folding", "is-np-folding-open");
     m.targetEl?.classList?.remove("is-np-target");
     if (m.capEl) m.capEl.hidden = true;
+    if (m.shadowEl) m.shadowEl.hidden = true;
+    clearNotebookShadowStyles(m.msTop, m.msMid, m.msMidBox, m.msBtm);
     if (notesPane) {
-      notesPane.classList?.remove("is-np-morph", "is-np-flip", "is-np-swap");
+      notesPane.classList?.remove("is-np-morph", "is-np-flip", "is-np-swap", "is-np-shadow-exp");
       if (notesPane.style) notesPane.style.height = notesPane.style.maxHeight = "";
     }
   }
@@ -62,6 +71,15 @@
       const t = (typeof p === "number" && Number.isFinite(p)) ? p : Math.min(1, Math.max(0, (performance.now() - m.t0) / Math.max(1, m.dur)));
       return m.fromH + (m.toH - m.fromH) * t;
     };
+    const liveShadowOp = () => {
+      const m = _npMorph;
+      if (!m || !m.morphCard || !m.shadowExp) return null;
+      const p = m.shadowOpAnim?.effect?.getComputedTiming?.()?.progress;
+      const t = (typeof p === "number" && Number.isFinite(p)) ? p : Math.min(1, Math.max(0, (performance.now() - m.t0) / Math.max(1, m.dur)));
+      return m.fromShadowOp + (m.toShadowOp - m.fromShadowOp) * t;
+    };
+    const wasExpanded = notesPane.classList.contains("is-expanded");
+    const prevShadowOp = liveShadowOp();
     const fromH = (wide && canWAAPI) ? (liveH() || (notesPane.getBoundingClientRect?.()?.height || 0)) : 0;
     const bodyRectBefore = (swapTab || swapBody) ? (npBodyEl?.getBoundingClientRect?.() || null) : null;
     const refSecs = [npSecPlansEl, $("#np-sec-files"), $("#np-sec-timers")].filter(Boolean);
@@ -259,7 +277,8 @@
     const clip = (b) => `inset(0px 0px ${Math.max(0, b).toFixed(2)}px 0px round 14px)`;
     const trY = (y) => `translate3d(0px, ${y.toFixed(2)}px, 0px)`;
     const anims = [];
-    let cardAnim = null, capEl = null, lead = null, maxEnd = 0;
+    let cardAnim = null, capEl = null, shadowEl = null, shadowOpAnim = null, msTop = null, msMid = null, msMidBox = null, msBtm = null, lead = null, maxEnd = 0;
+    let shadowExp = false, fromShadowOp = 1, toShadowOp = 1;
     const track = (a, endMs) => {
       if (!a) return;
       anims.push(a);
@@ -272,11 +291,72 @@
       activeTarget?.classList?.add("is-np-target");
     }
     if (morphCard) {
+      const innerEl = notesPane.querySelector?.(".np-inner");
+      const clipTarget = (innerEl && typeof innerEl.animate === "function") ? innerEl : notesPane;
+      const nowExpanded = notesPane.classList.contains("is-expanded");
       notesPane.classList.add("is-np-morph");
       notesPane.style.height = boxH.toFixed(2) + "px";
       notesPane.style.maxHeight = "none";
-      cardAnim = startNotebookWAAPI(notesPane, [{ clipPath: clip(boxH - fromH) }, { clipPath: clip(boxH - toH) }], timing);
+      cardAnim = startNotebookWAAPI(clipTarget, [{ clipPath: clip(boxH - fromH) }, { clipPath: clip(boxH - toH) }], timing);
       track(cardAnim, dur);
+      shadowEl = $("#np-morph-shadow") || notesPane.querySelector?.(".np-morph-shadow") || null;
+      if (shadowEl) {
+        msTop = shadowEl.querySelector?.(".np-ms-top") || null;
+        msMid = shadowEl.querySelector?.(".np-ms-mid") || null;
+        msMidBox = shadowEl.querySelector?.(".np-ms-mid-box") || null;
+        msBtm = shadowEl.querySelector?.(".np-ms-btm") || null;
+        if (msTop && msMid && msMidBox && msBtm) {
+          const minH = Math.min(fromH, toH);
+          const topKeep = Math.min(72, Math.max(1, Math.floor(minH * 0.45)));
+          const btmKeep = Math.min(48, Math.max(1, Math.floor(minH * 0.30)));
+          const capH = Math.min(boxH, Math.max(160, topKeep + btmKeep + 40));
+          const refMidH = Math.max(1, boxH - topKeep - btmKeep);
+          const midFrom = Math.max(0.5, fromH - topKeep - btmKeep);
+          const midTo = Math.max(0.5, toH - topKeep - btmKeep);
+          shadowExp = wasExpanded !== nowExpanded || prevShadowOp !== null;
+          if (shadowExp) {
+            notesPane.classList.add("is-np-shadow-exp");
+            fromShadowOp = prevShadowOp !== null ? prevShadowOp : (wasExpanded ? 1 : NP_SHADOW_COMPACT_OP);
+            toShadowOp = nowExpanded ? 1 : NP_SHADOW_COMPACT_OP;
+          }
+          if (msTop.style) {
+            msTop.style.height = capH.toFixed(2) + "px";
+            msTop.style.clipPath = `inset(-64px -64px ${Math.max(0, capH - topKeep).toFixed(2)}px -64px)`;
+          }
+          if (msMid.style) {
+            msMid.style.top = topKeep + "px";
+            msMid.style.height = refMidH.toFixed(2) + "px";
+          }
+          if (msMidBox.style) {
+            msMidBox.style.top = (-topKeep) + "px";
+            msMidBox.style.height = boxH.toFixed(2) + "px";
+            msMidBox.style.clipPath = `inset(${topKeep}px -64px ${btmKeep}px -64px)`;
+          }
+          if (msBtm.style) {
+            msBtm.style.height = capH.toFixed(2) + "px";
+            msBtm.style.clipPath = `inset(${Math.max(0, capH - btmKeep).toFixed(2)}px -64px -64px -64px)`;
+          }
+          shadowEl.hidden = false;
+          const midAnim = startNotebookWAAPI(msMid, [
+            { transform: `translate3d(0px, 0px, 0px) scaleY(${(midFrom / refMidH).toFixed(5)})` },
+            { transform: `translate3d(0px, 0px, 0px) scaleY(${(midTo / refMidH).toFixed(5)})` },
+          ], timing);
+          const btmAnim = startNotebookWAAPI(msBtm, [
+            { transform: trY(fromH - capH) },
+            { transform: trY(toH - capH) },
+          ], timing);
+          if (midAnim) track(midAnim, dur);
+          if (btmAnim) track(btmAnim, dur);
+          if (shadowExp && Math.abs(toShadowOp - fromShadowOp) >= 0.005) {
+            shadowOpAnim = startNotebookWAAPI(shadowEl, [{ opacity: fromShadowOp }, { opacity: toShadowOp }], timing);
+            if (shadowOpAnim) track(shadowOpAnim, dur);
+          }
+          if (!midAnim && !btmAnim) {
+            shadowEl.hidden = true;
+            clearNotebookShadowStyles(msTop, msMid, msMidBox, msBtm);
+          }
+        }
+      }
       capEl = $("#np-morph-cap") || notesPane.querySelector?.(".np-morph-cap") || null;
       if (capEl) {
         capEl.hidden = false;
@@ -299,11 +379,13 @@
       holdEl?.classList?.remove("is-np-folding", "is-np-folding-open");
       activeTarget?.classList?.remove("is-np-target");
       if (capEl) capEl.hidden = true;
-      notesPane.classList.remove("is-np-morph", "is-np-flip", "is-np-swap");
+      if (shadowEl) shadowEl.hidden = true;
+      clearNotebookShadowStyles(msTop, msMid, msMidBox, msBtm);
+      notesPane.classList.remove("is-np-morph", "is-np-flip", "is-np-swap", "is-np-shadow-exp");
       notesPane.style.height = notesPane.style.maxHeight = "";
       return;
     }
-    const stObj = { anims, cardAnim, capEl, holdEl, targetEl: activeTarget, morphCard, fromH, toH, boxH, dur, t0: performance.now(), timer: 0 };
+    const stObj = { anims, cardAnim, capEl, shadowEl, shadowOpAnim, shadowExp, fromShadowOp, toShadowOp, msTop, msMid, msMidBox, msBtm, holdEl, targetEl: activeTarget, morphCard, fromH, toH, boxH, dur, t0: performance.now(), timer: 0 };
     _npMorph = stObj;
     const finish = () => { if (_npMorph === stObj) stopNotebookMorph(); };
     if (lead) lead.onfinish = finish;

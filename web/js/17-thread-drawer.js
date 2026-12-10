@@ -927,7 +927,7 @@
       syncNotebookExpanded();
       return;
     }
-    const done = thPopSig && sidePaneActiveMode === "threads" && gmNotes("#collie-threads-list");
+    const done = thPopSig && sidePaneActiveMode === "threads" && gmNotes();
     thPopSig = sig;
     if (!allRows.length) {
       _npHasExtraThreads = false;

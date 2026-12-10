@@ -61,6 +61,10 @@ for (const [label, html] of htmlTargets) {
     html.includes('<div class="np-morph-cap" id="np-morph-cap" aria-hidden="true" hidden></div>'),
     label + ": includes lightweight hidden .np-morph-cap child inside #notes-pane",
   );
+  assert.ok(
+    html.includes('<div class="np-morph-shadow" id="np-morph-shadow" aria-hidden="true" hidden>'),
+    label + ": includes lightweight hidden .np-morph-shadow 3-slice shadow shell inside #notes-pane",
+  );
 }
 if (testMode === "web") {
   assert.ok(!/transition:[^;]*max-height/.test(nbCssSrc), "05-notebook-sidecard.css must keep zero max-height transitions");
@@ -98,8 +102,10 @@ for (const [label, src] of cssTargets) {
     label + ": active .notepane.is-np-morph keeps contain: layout style during WAAPI clip-path morph",
   );
   assert.ok(
-    src.includes(".np-morph-cap {") && src.includes(".notepane.is-np-morph > .np-morph-cap:not([hidden])"),
-    label + ": styles .np-morph-cap hidden at rest and visible only during active card morph",
+    src.includes(".np-morph-cap {") && src.includes(".notepane.is-np-morph > .np-morph-cap:not([hidden])")
+      && src.includes(".np-morph-shadow {") && src.includes(".notepane.is-np-morph > .np-morph-shadow:not([hidden])")
+      && src.includes(".notepane.is-np-morph > .np-inner {"),
+    label + ": styles .np-morph-cap/.np-morph-shadow hidden at rest and moves clip-path surface to .np-inner during morph",
   );
   assert.ok(
     !src.includes(".notepane.is-np-folding .np-sec-primary .np-fold")
@@ -139,7 +145,7 @@ for (const [label, src] of cssTargets) {
   assert.ok(skelKf && !/transform|translate|background-position/i.test(skelKf[1]), label + ": @keyframes np-skel-pulse must be pure opacity with zero transform/reflow");
   assert.ok(src.includes(".is-np-reveal { animation: np-reveal 200ms var(--np-ease)"), label + ": uses crisp pure-opacity .is-np-reveal");
   assert.ok(src.includes(".np-more-pill:not([hidden])") && src.includes("@starting-style"), label + ": keeps @starting-style soft opacity entrance on reappearing +N pill");
-  assert.ok(src.includes(".np-morph-cap { display: none !important; }") && src.includes(".np-th-chev, .np-th-inactive-body-inner { transition: none; }"), label + ": disables motion and hides .np-morph-cap under prefers-reduced-motion: reduce");
+  assert.ok(src.includes(".np-morph-cap { display: none !important; }") && src.includes(".np-morph-shadow { display: none !important; }") && src.includes(".np-th-chev, .np-th-inactive-body-inner { transition: none; }"), label + ": disables motion and hides .np-morph-cap/.np-morph-shadow under prefers-reduced-motion: reduce");
 }
 
 // Guard 16b-notebook-morph.js: MUST use WAAPI clipPath + transform, MUST NOT use per-frame rAF or --np-cap-y
@@ -332,6 +338,19 @@ async function runSuite(label, src) {
   const colEl = getEl("#v-collie");
   const superThread = getEl("#super-thread");
   const notesPane = getEl("#notes-pane");
+  const npInner = makeEl("np-inner");
+  notesPane._qs[".np-inner"] = npInner;
+  const npMorphShadow = getEl("#np-morph-shadow");
+  const npMsTop = makeEl("np-ms-top");
+  const npMsMid = makeEl("np-ms-mid");
+  const npMsMidBox = makeEl("np-ms-mid-box");
+  const npMsBtm = makeEl("np-ms-btm");
+  npMorphShadow.hidden = true;
+  npMorphShadow._qs[".np-ms-top"] = npMsTop;
+  npMorphShadow._qs[".np-ms-mid"] = npMsMid;
+  npMorphShadow._qs[".np-ms-mid-box"] = npMsMidBox;
+  npMorphShadow._qs[".np-ms-btm"] = npMsBtm;
+  notesPane._qs[".np-morph-shadow"] = npMorphShadow;
   const npMorphCap = getEl("#np-morph-cap");
   npMorphCap.hidden = true;
   notesPane._qs[".np-morph-cap"] = npMorphCap;
@@ -529,7 +548,12 @@ async function runSuite(label, src) {
   assert.equal(notesPane.style.clipPath, "", label + ": WAAPI drives clipPath without inline style writes");
   assert.equal(notesPane.style.getPropertyValue("--np-cap-y"), "", label + ": never writes --np-cap-y");
   assert.equal(npMorphCap.hidden, false, label + ": reveals .np-morph-cap during active height morph");
-  const expandCardAnim = animLog.find((a) => a.el === notesPane);
+  assert.equal(npMorphShadow.hidden, false, label + ": reveals 3-slice .np-morph-shadow during active height morph");
+  assert.equal(animLog.some((a) => a.el === notesPane && a.keyframes.some((k) => "clipPath" in k)), false, label + ": outer #notes-pane must NEVER receive clipPath so floating shadow is never clipped");
+  const expandCardAnim = animLog.find((a) => a.el === npInner);
+  const expandMidShadowAnim = animLog.find((a) => a.el === npMsMid);
+  const expandBtmShadowAnim = animLog.find((a) => a.el === npMsBtm);
+  const expandShadowOpAnim = animLog.find((a) => a.el === npMorphShadow);
   const expandCapAnim = animLog.find((a) => a.el === npMorphCap);
   const expandRow1Anim = animLog.find((a) => a.el === taskCard);
   const expandRow2Anim = animLog.find((a) => a.el === taskCard2);
@@ -538,13 +562,23 @@ async function runSuite(label, src) {
   const expandPlansTreeAnim = animLog.find((a) => a.el === npPlansTree);
   const expandRefAnim = animLog.find((a) => a.el === npRef);
   const eqKF = (actual, expected, msg) => assert.deepEqual(JSON.parse(JSON.stringify(actual)), expected, msg);
-  assert.ok(expandCardAnim, label + ": #notes-pane starts WAAPI clipPath animation");
+  assert.ok(expandCardAnim, label + ": .np-inner starts WAAPI clipPath animation");
   eqKF(expandCardAnim.keyframes, [
     { clipPath: "inset(0px 0px 384.00px 0px round 14px)" },
     { clipPath: "inset(0px 0px 0.00px 0px round 14px)" },
-  ], label + ": #notes-pane clipPath keyframes use uniform px units");
+  ], label + ": .np-inner clipPath keyframes use uniform px units");
   assert.equal(expandCardAnim.timing.duration, 290);
   assert.equal(expandCardAnim.timing.easing, "cubic-bezier(0.24, 0.82, 0.30, 1)");
+  assert.ok(expandMidShadowAnim && expandBtmShadowAnim && expandShadowOpAnim, label + ": 3-slice shadow shell animates middle scaleY, bottom translate3d, and smooth elevation opacity");
+  eqKF(expandMidShadowAnim.keyframes, [
+    { transform: "translate3d(0px, 0px, 0px) scaleY(0.40000)" },
+    { transform: "translate3d(0px, 0px, 0px) scaleY(1.00000)" },
+  ]);
+  eqKF(expandBtmShadowAnim.keyframes, [
+    { transform: "translate3d(0px, 216.00px, 0px)" },
+    { transform: "translate3d(0px, 600.00px, 0px)" },
+  ]);
+  eqKF(expandShadowOpAnim.keyframes, [{ opacity: 0.76 }, { opacity: 1 }]);
   assert.ok(expandCapAnim, label + ": .np-morph-cap starts synchronized WAAPI translate3d animation");
   eqKF(expandCapAnim.keyframes, [
     { transform: "translate3d(0px, 360.00px, 0px)" },
@@ -580,6 +614,8 @@ async function runSuite(label, src) {
   assert.equal(notesPane.style.height, "");
   assert.equal(notesPane.style.maxHeight, "");
   assert.equal(npMorphCap.hidden, true, label + ": onfinish re-hides .np-morph-cap");
+  assert.equal(npMorphShadow.hidden, true, label + ": onfinish re-hides .np-morph-shadow");
+  assert.equal(notesPane.classList.contains("is-np-shadow-exp"), false, label + ": onfinish clears .is-np-shadow-exp");
   assert.equal(expandCardAnim.cancelled, true, label + ": onfinish cancels WAAPI handles cleanly");
   assert.equal(expandCapAnim.cancelled, true);
   assert.equal(expandTaskInnerAnim.cancelled, true);
@@ -599,10 +635,13 @@ async function runSuite(label, src) {
   assert.equal(notesPane.classList.contains("is-np-swap"), true, label + ": whole-card collapse keeps .is-np-swap");
   assert.equal(notesPane.classList.contains("is-np-morph"), true);
   assert.equal(npMorphCap.hidden, false);
-  const collapseCardAnim = animLog.find((a) => a.el === notesPane);
+  assert.equal(npMorphShadow.hidden, false);
+  assert.equal(notesPane.classList.contains("is-np-shadow-exp"), true, label + ": collapse retains expanded shadow token for continuous fade down");
+  const collapseCardAnim = animLog.find((a) => a.el === npInner);
   const collapseCapAnim = animLog.find((a) => a.el === npMorphCap);
   const collapseRefAnim = animLog.find((a) => a.el === npRef);
-  assert.ok(collapseCardAnim && collapseCapAnim && collapseRefAnim, label + ": collapse launches WAAPI on card, cap, and #np-ref");
+  const collapseShadowOpAnim = animLog.find((a) => a.el === npMorphShadow);
+  assert.ok(collapseCardAnim && collapseCapAnim && collapseRefAnim && collapseShadowOpAnim, label + ": collapse launches WAAPI on .np-inner, cap, shadow shell, and #np-ref");
   eqKF(collapseCardAnim.keyframes, [
     { clipPath: "inset(0px 0px 0.00px 0px round 14px)" },
     { clipPath: "inset(0px 0px 384.00px 0px round 14px)" },
@@ -617,12 +656,15 @@ async function runSuite(label, src) {
     { transform: "translate3d(0px, 220.00px, 0px)" },
     { transform: "translate3d(0px, 0.00px, 0px)" },
   ]);
-  assert.equal(animLog.some((a) => a.keyframes.some((k) => "opacity" in k)), false, label + ": whole-card collapse must NEVER flash any element opacity 0->1");
+  eqKF(collapseShadowOpAnim.keyframes, [{ opacity: 1 }, { opacity: 0.76 }]);
+  assert.equal(animLog.some((a) => a.el !== npMorphShadow && a.keyframes.some((k) => "opacity" in k)), false, label + ": whole-card collapse must NEVER flash any content element opacity 0->1");
   assert.equal(animLog.some((a) => a.el === taskCard || a.el === taskCard2 || a.el === npPanelThreads), false, label + ": whole-card collapse keeps visible top rows & active panel rock-solid");
   collapseCardAnim.finish();
   assert.equal(notesPane.classList.contains("is-np-swap"), false);
   assert.equal(notesPane.classList.contains("is-np-morph"), false);
+  assert.equal(notesPane.classList.contains("is-np-shadow-exp"), false);
   assert.equal(npMorphCap.hidden, true);
+  assert.equal(npMorphShadow.hidden, true);
   assert.equal(T.getMorph(), null);
   advanceTimers(260);
 
@@ -635,9 +677,10 @@ async function runSuite(label, src) {
   animLog = [];
   T.setNotesExpanded(false);
   for (const a of firstAnims) assert.equal(a.cancelled, true, label + ": mid-flight reversal cancels prior WAAPI handles");
-  const revCardAnim = animLog.find((a) => a.el === notesPane);
+  const revCardAnim = animLog.find((a) => a.el === npInner);
   const revCapAnim = animLog.find((a) => a.el === npMorphCap);
-  assert.ok(revCardAnim && revCapAnim, label + ": reversal launches smooth collapse from live mid-flight height");
+  const revShadowOpAnim = animLog.find((a) => a.el === npMorphShadow);
+  assert.ok(revCardAnim && revCapAnim && revShadowOpAnim, label + ": reversal launches smooth collapse from live mid-flight height and shadow opacity");
   assert.equal(notesPane.style.height, "568.00px", label + ": reversal boxH matches live mid-flight height");
   eqKF(revCardAnim.keyframes, [
     { clipPath: "inset(0px 0px 0.00px 0px round 14px)" },
@@ -647,35 +690,38 @@ async function runSuite(label, src) {
     { transform: "translate3d(0px, 552.00px, 0px)" },
     { transform: "translate3d(0px, 360.00px, 0px)" },
   ]);
+  assert.ok(Math.abs(revShadowOpAnim.keyframes[0].opacity - 0.88) < 0.01 && revShadowOpAnim.keyframes[1].opacity === 0.76, label + ": reversal continues shadow opacity seamlessly from mid-flight value");
   // Safety timeout cleans up even if onfinish doesn't fire
   advanceTimers(420);
   assert.equal(T.getMorph(), null, label + ": safety timer prevents stuck intermediate morph state");
   assert.equal(notesPane.classList.contains("is-np-swap"), false);
   assert.equal(notesPane.classList.contains("is-np-morph"), false);
   assert.equal(npMorphCap.hidden, true);
+  assert.equal(npMorphShadow.hidden, true);
 
-  // 2d) Lower section fold/unfold & task expand/collapse: WAAPI clipPath + FLIP + .is-np-folding, 0 rAFs, pure-opacity reveal
+  // 2d) Lower section fold/unfold & task expand/collapse: WAAPI clipPath on .np-inner + synced shadow + FLIP + .is-np-folding, 0 rAFs, pure-opacity reveal
   animLog = [];
   const rafsBeforeFold = rafSeq;
   T.toggleNotebookRefFold("plans");
   assert.equal(npPlans.classList.contains("is-folded"), true);
   assert.equal(npPlans.classList.contains("is-np-folding"), true, label + ": ref fold holds .is-np-folding while shrinking");
   assert.equal(rafSeq, rafsBeforeFold, label + ": ref fold must schedule 0 rAF frames");
-  assert.ok(animLog.some((a) => a.el === notesPane && a.keyframes[1].clipPath === "inset(0px 0px 90.00px 0px round 14px)"), label + ": ref fold smoothly shrinks card height");
+  assert.ok(animLog.some((a) => a.el === npInner && a.keyframes[1].clipPath === "inset(0px 0px 90.00px 0px round 14px)"), label + ": ref fold smoothly shrinks card height via .np-inner clipPath");
+  assert.equal(animLog.some((a) => a.el === npMorphShadow), false, label + ": ref fold within same expand tier keeps shadow opacity steady at 1");
   assert.ok(animLog.some((a) => a.el === npFiles && a.keyframes[1].transform === "translate3d(0px, -90.00px, 0px)"), label + ": ref fold FLIPs #np-sec-files upward");
   assert.ok(animLog.some((a) => a.el === npBodyPlans && a.keyframes[0].opacity === 1 && a.keyframes[1].opacity === 0), label + ": ref fold fades out #np-body-plans");
-  animLog.find((a) => a.el === notesPane).finish();
+  animLog.find((a) => a.el === npInner).finish();
   assert.equal(npPlans.classList.contains("is-np-folding"), false);
 
   animLog = [];
   T.toggleNotebookRefFold("plans");
   assert.equal(npPlans.classList.contains("is-folded"), false);
   assert.equal(rafSeq, rafsBeforeFold, label + ": ref unfold must schedule 0 rAF frames");
-  assert.ok(animLog.some((a) => a.el === notesPane && a.keyframes[0].clipPath === "inset(0px 0px 90.00px 0px round 14px)"), label + ": ref unfold smoothly expands card height");
+  assert.ok(animLog.some((a) => a.el === npInner && a.keyframes[0].clipPath === "inset(0px 0px 90.00px 0px round 14px)"), label + ": ref unfold smoothly expands card height via .np-inner clipPath");
   assert.ok(animLog.some((a) => a.el === npFiles && a.keyframes[0].transform === "translate3d(0px, -90.00px, 0px)"), label + ": ref unfold FLIPs #np-sec-files downward");
   assert.equal(npBodyPlans.classList.contains("is-np-reveal"), true, label + ": ref unfold uses pure-opacity is-np-reveal");
   assert.equal(npBodyPlans.classList.contains("is-gm-item-in"), false, label + ": ref unfold must not use vertical-slide is-gm-item-in");
-  animLog.find((a) => a.el === notesPane).finish();
+  animLog.find((a) => a.el === npInner).finish();
   advanceTimers(260);
 
   // Task card expand/collapse
@@ -685,11 +731,11 @@ async function runSuite(label, src) {
   assert.equal(taskCard.classList.contains("is-open"), true);
   assert.equal(taskCard.classList.contains("is-np-target"), true, label + ": toggling card marks .is-np-target (z-index:0)");
   assert.equal(rafSeq, rafsBeforeTask, label + ": task expand schedules 0 rAFs");
-  assert.ok(animLog.some((a) => a.el === notesPane), label + ": task expand animates card clipPath");
+  assert.ok(animLog.some((a) => a.el === npInner), label + ": task expand animates .np-inner clipPath");
   assert.ok(animLog.some((a) => a.el === taskCard2 && a.keyframes[0].transform === "translate3d(0px, -72.00px, 0px)"), label + ": task expand FLIPs sibling card strictly below target downward");
   assert.equal(animLog.some((a) => a.el === taskCard), false, label + ": task expand never FLIPs the target card itself");
   assert.equal(taskExpInner.classList.contains("is-np-reveal"), true);
-  animLog.find((a) => a.el === notesPane).finish();
+  animLog.find((a) => a.el === npInner).finish();
   assert.equal(taskCard.classList.contains("is-np-target"), false);
   animLog = [];
   T.toggleNotebookTaskExpand("t1");
@@ -698,7 +744,7 @@ async function runSuite(label, src) {
   assert.equal(taskCard.classList.contains("is-np-target"), true);
   assert.ok(animLog.some((a) => a.el === taskCard2 && a.keyframes[1].transform === "translate3d(0px, -72.00px, 0px)"), label + ": task collapse FLIPs sibling card upward");
   assert.ok(animLog.some((a) => a.el === taskExpInner && a.keyframes[0].opacity === 1 && a.keyframes[1].opacity === 0 && a.timing.duration === 140), label + ": task collapse fades inner out crisply (140ms)");
-  animLog.find((a) => a.el === notesPane).finish();
+  animLog.find((a) => a.el === npInner).finish();
   assert.equal(taskCard.classList.contains("is-np-folding"), false);
   assert.equal(taskCard.classList.contains("is-np-target"), false);
   advanceTimers(260);
@@ -837,6 +883,7 @@ async function runSuite(label, src) {
     }
     return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
   };
+  animLog = [];
   await T.loadNotebook(true);
   await flushMicrotasks();
   assert.equal(npFilesList._htmlSets, countsBeforePartial.files + 1, label + ": changed artifacts updates #np-files-list once");
@@ -845,7 +892,8 @@ async function runSuite(label, src) {
   assert.equal(npPlansGroups._htmlSets, countsBeforePartial.groups, label + ": unchanged plans groups skipped during partial update");
   assert.equal(npTimersList._htmlSets, countsBeforePartial.timers, label + ": unchanged timers section skipped during partial update");
   assert.equal(thPopList._htmlSets, countsBeforePartial.threads, label + ": unchanged threads section skipped during partial update");
-  assert.equal(npFilesList.classList.contains("is-gm-swap"), true, label + ": partial live update fades changed section gently via pure opacity");
+  assert.equal(npFilesList.classList.contains("is-gm-swap"), false, label + ": silent live update updates in-place with zero opacity 0.5 is-gm-swap flash");
+  assert.equal(animLog.length, 0, label + ": silent live update never triggers unsolicited whole-card WAAPI morph");
   advanceTimers(450);
 
   // 2g-4) Cold open (notebookData === null): NEVER flashes fake empty copy while fetching; reveals cleanly with pure opacity once loaded
@@ -997,7 +1045,8 @@ async function runSuite(label, src) {
   assert.equal(rafSeq, rafsBeforeMobile, label + ": mobile tab switch & ref fold must schedule 0 rAF frames");
   assert.equal(notesPane.classList.contains("is-np-morph"), false);
   assert.equal(npMorphCap.hidden, true);
-  assert.equal(animLog.some((a) => a.el === notesPane || a.el === npMorphCap), false, label + ": mobile drawer never animates card clipPath or .np-morph-cap");
+  assert.equal(npMorphShadow.hidden, true);
+  assert.equal(animLog.some((a) => a.el === notesPane || a.el === npInner || a.el === npMorphCap || a.el === npMorphShadow), false, label + ": mobile drawer never animates card clipPath, shadow shell, or .np-morph-cap");
   // Returning to wide desktop restores desktop compact pref cleanly
   ctx.innerWidth = 1440;
   T.syncNotebookVisibility({ immediate: true });

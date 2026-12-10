@@ -14,6 +14,8 @@
   --np-border: var(--line);
   --np-shadow: 0 1px 2px rgba(0, 0, 0, .03), 0 8px 24px rgba(0, 0, 0, .06);
   --np-shadow-exp: 0 2px 6px rgba(0, 0, 0, .04), 0 12px 32px rgba(0, 0, 0, .085);
+  --np-inset-hl: none;
+  --np-inset-hl-exp: none;
   --np-ease: cubic-bezier(.24, .82, .30, 1);
   --np-ease-close: cubic-bezier(.28, .76, .28, 1);
   position: absolute;
@@ -41,6 +43,8 @@
   --np-bg: color-mix(in srgb, var(--fg) 4.5%, var(--bg));
   --np-shadow: inset 0 1px 0 rgba(255, 255, 255, .045), 0 2px 6px rgba(0, 0, 0, .28), 0 12px 28px rgba(0, 0, 0, .36);
   --np-shadow-exp: inset 0 1px 0 rgba(255, 255, 255, .055), 0 4px 10px rgba(0, 0, 0, .34), 0 16px 36px rgba(0, 0, 0, .44);
+  --np-inset-hl: inset 0 1px 0 rgba(255, 255, 255, .045);
+  --np-inset-hl-exp: inset 0 1px 0 rgba(255, 255, 255, .055);
   --bg-2: color-mix(in srgb, var(--fg) 5.5%, var(--np-bg));
   --bg-3: color-mix(in srgb, var(--fg) 9%, var(--np-bg));
 }
@@ -49,6 +53,8 @@
     --np-bg: color-mix(in srgb, var(--fg) 4.5%, var(--bg));
     --np-shadow: inset 0 1px 0 rgba(255, 255, 255, .045), 0 2px 6px rgba(0, 0, 0, .28), 0 12px 28px rgba(0, 0, 0, .36);
     --np-shadow-exp: inset 0 1px 0 rgba(255, 255, 255, .055), 0 4px 10px rgba(0, 0, 0, .34), 0 16px 36px rgba(0, 0, 0, .44);
+    --np-inset-hl: inset 0 1px 0 rgba(255, 255, 255, .045);
+    --np-inset-hl-exp: inset 0 1px 0 rgba(255, 255, 255, .055);
     --bg-2: color-mix(in srgb, var(--fg) 5.5%, var(--np-bg));
     --bg-3: color-mix(in srgb, var(--fg) 9%, var(--np-bg));
   }
@@ -63,6 +69,29 @@
   width: var(--notes-w);
   max-height: min(calc(100% - var(--collie-top-h, var(--head-h, 60px)) - 16px), 760px);
   box-shadow: var(--np-shadow-exp);
+}
+.np-morph-shadow {
+  display: none;
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  z-index: 0;
+}
+.np-ms-top,
+.np-ms-mid-box,
+.np-ms-btm {
+  position: absolute;
+  left: 0; right: 0; top: 0;
+  border-radius: 14px;
+  background: transparent;
+  box-shadow: var(--np-shadow);
+  pointer-events: none;
+}
+.np-ms-mid {
+  position: absolute;
+  left: 0; right: 0; top: 0;
+  transform-origin: 0 0;
+  pointer-events: none;
 }
 .np-morph-cap {
   display: none;
@@ -825,11 +854,40 @@ html.is-idle .np-skel-bar { animation: none; }
   #v-collie.has-notes:not(.is-collie-gliding) .composer {
     transform: translateX(var(--notes-shift));
   }
-  /* Native WAAPI card-height clip + synced 1px rounded bottom cap during wide-card expand/collapse */
+  /* Native WAAPI card-height clip on .np-inner + synced 3-slice floating shadow + 1px rounded bottom cap during wide-card expand/collapse */
   .notepane.is-np-morph {
     contain: layout style;
     overflow: visible;
-    will-change: clip-path, transform, opacity;
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+    will-change: transform, opacity;
+  }
+  .notepane.is-np-morph > .np-inner {
+    position: relative;
+    z-index: 1;
+    margin: -1px;
+    width: calc(100% + 2px);
+    border-radius: 14px;
+    border: 1px solid var(--np-border);
+    background: var(--np-bg);
+    box-shadow: var(--np-inset-hl, none);
+    overflow: hidden;
+    will-change: clip-path, transform;
+  }
+  .notepane.is-np-morph.is-expanded > .np-inner {
+    box-shadow: var(--np-inset-hl-exp, none);
+  }
+  .notepane.is-np-morph > .np-morph-shadow:not([hidden]) {
+    display: block;
+    will-change: opacity;
+  }
+  .notepane.is-np-morph > .np-morph-shadow :is(.np-ms-mid, .np-ms-btm) {
+    will-change: transform;
+  }
+  .notepane.is-np-morph.is-expanded > .np-morph-shadow :is(.np-ms-top, .np-ms-mid-box, .np-ms-btm),
+  .notepane.is-np-morph.is-np-shadow-exp > .np-morph-shadow :is(.np-ms-top, .np-ms-mid-box, .np-ms-btm) {
+    box-shadow: var(--np-shadow-exp);
   }
   .notepane.is-np-morph > .np-morph-cap:not([hidden]) {
     display: block;
@@ -1177,6 +1235,7 @@ html.is-idle .np-skel-bar { animation: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .np-morph-cap { display: none !important; }
+  .np-morph-shadow { display: none !important; }
   .notepane, .notepane:not(.is-hidden), .notepane.is-hidden, .notepane .np-body, .notepane:not(.is-hidden) .np-body,
   .np-handle-pill, .np-sec-panel.is-mode-entering, .is-np-reveal, .np-skel-bar, .np-slash-tab,
   #v-collie .thread, #v-collie .working-row, #v-collie .composer,

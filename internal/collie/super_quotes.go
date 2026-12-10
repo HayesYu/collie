@@ -1074,6 +1074,28 @@ func clipQuoteRunes(s string, maxRunes int) string {
 	return clipRunesPreserveLines(strings.TrimSpace(s), maxRunes)
 }
 
+// formatReplyQuoteContext builds the bracketed reply context header prepended to
+// a human chat trigger sent to the Router, distinguishing user-selected excerpts
+// from whole-message replies while preserving legacy formatting verbatim.
+func formatReplyQuoteContext(re *Quote) string {
+	if re == nil {
+		return ""
+	}
+	if re.Excerpt {
+		excerpt := cleanQuoteExcerpt(re.Text)
+		if excerpt != "" {
+			if re.Who == "你" {
+				return "[In reply to an excerpt from what the human said earlier: \"" + excerpt + "\"]"
+			}
+			return "[In reply to an excerpt from what you said earlier: \"" + excerpt + "\"]"
+		}
+	}
+	if re.Who == "你" {
+		return "[In reply to what the human said earlier: \"" + clipQuoteRunes(re.Text, replyToQuoteClipRunes) + "\"]"
+	}
+	return "[In reply to what you said earlier: \"" + clipQuoteRunes(re.Text, replyToQuoteClipRunes) + "\"]"
+}
+
 // collieQuoteLocked is a message of Collie's you answer, as a Quote.
 func (sp *Super) collieQuoteLocked(id string) *Quote {
 	if id == "" {

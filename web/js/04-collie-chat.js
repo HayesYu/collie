@@ -91,6 +91,23 @@
   let activeThreadRoot = null;
   let activeThreadAnchor = "";
   let drawerReplyTarget = null;
+  let drawerReplyExcerpt = "";
+  const SEL_QUOTE_MAX_RUNES = 300;
+  function cleanSelectionQuoteText(raw) {
+    const s = String(raw ?? "")
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/[\u0000-\u001F\u007F]+/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!s) return "";
+    const chars = Array.from(s);
+    if (chars.length <= SEL_QUOTE_MAX_RUNES) return s;
+    return chars.slice(0, SEL_QUOTE_MAX_RUNES - 1).join("").trimEnd() + "…";
+  }
+  function formatExcerptQuotes(text) {
+    const s = String(text || "").trim();
+    return s ? `“${s}”` : "";
+  }
   let pendingOpenThread = null;
   let pendingOpenWorker = null;
   let tdLastSig = "";

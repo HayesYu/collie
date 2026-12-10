@@ -3875,5 +3875,406 @@
       _armScrolling(el);
     }, { capture: true, passive: true });
   }
+  function initSelectionQuoteReply() {
+    if (typeof document === "undefined" || typeof window === "undefined" || typeof document.addEventListener !== "function") return;
+    const pop = $("#sel-quote-pop");
+    const popBtn = $("#sel-quote-btn");
+    const mainBar = $("#sel-quote-bar");
+    const mainBarText = $("#sel-quote-bar-text");
+    const mainBarBtn = $("#sel-quote-bar-btn");
+    const tdBar = $("#td-sel-quote-bar");
+    const tdBarText = $("#td-sel-quote-bar-text");
+    const tdBarBtn = $("#td-sel-quote-bar-btn");
+    if (!pop && !mainBar && !tdBar) return;
+
+    const SEL_EXCLUDE_SEL = [
+      "input", "textarea", "select", "button", "[contenteditable]",
+      ".xterm", "#screen", "#log",
+      ".composer", ".td-foot", ".super-search", "dialog",
+      ".sel-quote-pop", ".sel-quote-bar",
+      ".msg-acts", ".re", ".re-draft", ".src-badge", ".pin-ind",
+      ".msg-workers", ".msg-artifacts", ".grounding-meta", ".grounding-btn", ".td-grounding-btn",
+      ".decision-wrap", ".reply-opts", ".reply-receipt", ".reply-receipt-wrap", ".reply-inline",
+      ".inplace-receipts", ".mine-state-bar", ".mine-reply-row", ".silent-ack-slot",
+      ".td-node-top", ".td-node-acts", ".td-branch-ref", ".td-branch-break", ".td-rail", ".td-older",
+      ".md-code-bar", ".md-code-fold-btn", ".md-float-acts", ".md-table-acts", ".rv-head", ".rv-foot", ".uf-toggle",
+      ".att", ".thumbs", ".mine-media", ".mine-videos",
+    ].join(", ");
+
+    let activeTarget = null;
+    let dismissedKey = "";
+    let isPointerDown = false;
+    let touchTimer = 0;
+    let evalRAF = 0;
+
+    const isTouchMode = () => {
+      if (typeof window.matchMedia !== "function") return false;
+      if (window.matchMedia("(pointer: coarse)").matches) return true;
+      if (window.matchMedia("(hover: none)").matches) {
+        if (!window.matchMedia("(pointer: none)").matches) return true;
+        if ((typeof navigator !== "undefined" && (navigator.maxTouchPoints || 0) > 0)) return true;
+      }
+      return false;
+    };
+    const setOpenState = (container, btn, open) => {
+      if (!container) return;
+      container.classList?.toggle?.("is-open", !!open);
+      container.setAttribute?.("aria-hidden", open ? "false" : "true");
+      if ("inert" in container) container.inert = !open;
+      if (btn) btn.setAttribute?.("tabindex", open ? "0" : "-1");
+    };
+    const isAnyOpen = () => !!(
+      pop?.classList?.contains("is-open")
+      || mainBar?.classList?.contains("is-open")
+      || tdBar?.classList?.contains("is-open")
+    );
+    const hideDesktopPop = () => {
+      setOpenState(pop, popBtn, false);
+    };
+    const hideTouchBars = () => {
+      setOpenState(mainBar, mainBarBtn, false);
+      setOpenState(tdBar, tdBarBtn, false);
+    };
+    const hideAll = () => {
+      activeTarget = null;
+      hideDesktopPop();
+      hideTouchBars();
+    };
+    // Ensure closed controls stay non-focusable on boot.
+    hideAll();
+
+    const nodeToElement = (node) => {
+      if (!node) return null;
+      return node.nodeType === 1 ? node : (node.parentElement || null);
+    };
+    const effectiveRangeBoundaryNode = (range, isEnd) => {
+      let node = isEnd ? range.endContainer : range.startContainer;
+      const offset = isEnd ? range.endOffset : range.startOffset;
+      if (!node) return null;
+      if (!isEnd) {
+        if (node.nodeType === 1 && offset < (node.childNodes?.length || 0)) {
+          return node.childNodes[offset];
+        }
+        return node;
+      }
+      if (offset === 0) {
+        let cur = node;
+        while (cur && cur !== range.commonAncestorContainer) {
+          if (cur.previousSibling) {
+            cur = cur.previousSibling;
+            while (cur.lastChild) cur = cur.lastChild;
+            return cur;
+          }
+          cur = cur.parentNode;
+        }
+        return node;
+      }
+      if (node.nodeType === 1 && offset > 0 && offset <= (node.childNodes?.length || 0)) {
+        let cur = node.childNodes[offset - 1];
+        while (cur && cur.lastChild) cur = cur.lastChild;
+        return cur || node;
+      }
+      return node;
+    };
+    const getSelectionRect = (range) => {
+      const r = range.getBoundingClientRect?.();
+      if (r && (r.width > 0 || r.height > 0)) return r;
+      const rects = range.getClientRects?.();
+      if (rects && rects.length) {
+        for (let i = 0; i < rects.length; i++) {
+          if (rects[i].width > 0 || rects[i].height > 0) return rects[i];
+        }
+      }
+      return null;
+    };
+    const lookupEntryById = (entryId) => {
+      if (!entryId) return null;
+      if (typeof findChatEntryById === "function") {
+        const hit = findChatEntryById(entryId);
+        if (hit && hit.id) return hit;
+      }
+      if (typeof allKnownEntries === "function") {
+        const all = allKnownEntries();
+        for (let i = all.length - 1; i >= 0; i--) {
+          if (all[i]?.id === entryId) return all[i];
+        }
+      }
+      return null;
+    };
+    const resolveSelectionTarget = () => {
+      if (typeof window.getSelection !== "function") return null;
+      if (typeof isLoginVisible === "function" && isLoginVisible()) return null;
+      if (superSearchOpen || document.querySelector?.("dialog[open]")) return null;
+      const ae = document.activeElement;
+      if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA")) {
+        if (typeof ae.selectionStart === "number" && typeof ae.selectionEnd === "number" && ae.selectionStart !== ae.selectionEnd) {
+          return null;
+        }
+      } else if (ae && ae.isContentEditable) {
+        const curSel = window.getSelection();
+        if (curSel?.anchorNode && ae.contains?.(curSel.anchorNode)) return null;
+      }
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
+      const excerpt = cleanSelectionQuoteText(sel.toString());
+      if (Array.from(excerpt).length < 2) return null;
+      let range = null;
+      try { range = sel.getRangeAt(0); } catch { return null; }
+      if (!range) return null;
+      const startEl = nodeToElement(effectiveRangeBoundaryNode(range, false));
+      const endEl = nodeToElement(effectiveRangeBoundaryNode(range, true));
+      if (!startEl || !endEl) return null;
+      if (startEl.closest?.(SEL_EXCLUDE_SEL) || endEl.closest?.(SEL_EXCLUDE_SEL)) return null;
+      if (range.startOffset > 0 && nodeToElement(range.startContainer)?.closest?.(SEL_EXCLUDE_SEL)) return null;
+      if (range.endOffset > 0 && nodeToElement(range.endContainer)?.closest?.(SEL_EXCLUDE_SEL)) return null;
+
+      // 1) Main chat messages inside #super-thread
+      const sMsg = startEl.closest?.("#super-thread .msg[data-id]");
+      const eMsg = endEl.closest?.("#super-thread .msg[data-id]");
+      if (sMsg || eMsg) {
+        if (!sMsg || !eMsg || sMsg !== eMsg) return null;
+        if (sMsg.classList?.contains("is-media-only")) return null;
+        const collieView = $("#v-collie");
+        if (view !== "collie" || collieView?.hidden) return null;
+        const mobileOverlayOpen = typeof isDesktopDrawerViewport === "function" && !isDesktopDrawerViewport()
+          && !!(activeThreadRoot || activeWorkerKey || $("#app")?.classList?.contains("has-file"));
+        if (mobileOverlayOpen) return null;
+        const entryId = String(sMsg.dataset?.id || "").trim();
+        const entry = lookupEntryById(entryId);
+        if (!entry || !entry.id || (entry.role !== "user" && entry.role !== "collie")) return null;
+        const topic = typeof resolveQuoteEntryTopic === "function" ? resolveQuoteEntryTopic(entry) : "";
+        return {
+          scope: "main",
+          entryId: entry.id,
+          entry,
+          excerpt,
+          topic,
+          range,
+          scrollEl: sMsg.closest?.(".viewer.chatbg") || $("#v-collie .viewer.chatbg"),
+          key: `main|${entry.id}|${excerpt}`,
+        };
+      }
+
+      // 2) Thread drawer messages inside #td-list
+      const sTd = startEl.closest?.("#td-list .td-node[data-entry-id] .td-text");
+      const eTd = endEl.closest?.("#td-list .td-node[data-entry-id] .td-text");
+      if (sTd || eTd) {
+        if (!sTd || !eTd || sTd !== eTd) return null;
+        if (!activeThreadRoot || !tdDrawer || tdDrawer.hidden) return null;
+        const node = sTd.closest?.(".td-node[data-entry-id]");
+        const entryId = String(node?.dataset?.entryId || "").trim();
+        const entry = lookupEntryById(entryId);
+        if (!entry || !entry.id || (entry.role !== "user" && entry.role !== "collie")) return null;
+        const topic = typeof resolveQuoteEntryTopic === "function" ? resolveQuoteEntryTopic(entry) : "";
+        return {
+          scope: "drawer",
+          entryId: entry.id,
+          entry,
+          excerpt,
+          topic,
+          range,
+          scrollEl: $("#td-body"),
+          key: `drawer|${entry.id}|${excerpt}`,
+        };
+      }
+
+      return null;
+    };
+
+    const showForTarget = (target) => {
+      if (!target) {
+        hideAll();
+        return;
+      }
+      if (dismissedKey && dismissedKey === target.key) {
+        hideAll();
+        return;
+      }
+      activeTarget = target;
+      if (isTouchMode()) {
+        hideDesktopPop();
+        if (target.scope === "drawer" && tdBar) {
+          setOpenState(mainBar, mainBarBtn, false);
+          if (tdBarText) tdBarText.textContent = formatExcerptQuotes(target.excerpt);
+          setOpenState(tdBar, tdBarBtn, true);
+        } else if (mainBar) {
+          setOpenState(tdBar, tdBarBtn, false);
+          if (mainBarText) mainBarText.textContent = formatExcerptQuotes(target.excerpt);
+          setOpenState(mainBar, mainBarBtn, true);
+        }
+        return;
+      }
+      hideTouchBars();
+      if (!pop) return;
+      const rect = getSelectionRect(target.range);
+      if (!rect) {
+        hideAll();
+        return;
+      }
+      const scRect = target.scrollEl?.getBoundingClientRect?.() || null;
+      if (scRect && (rect.bottom < scRect.top + 2 || rect.top > scRect.bottom - 2)) {
+        hideAll();
+        return;
+      }
+      const vw = window.innerWidth || document.documentElement?.clientWidth || 1280;
+      const vh = window.innerHeight || document.documentElement?.clientHeight || 800;
+      const popW = pop.offsetWidth || 104;
+      const popH = pop.offsetHeight || 34;
+      const pad = 12;
+      const gap = 8;
+      const minTop = Math.max(pad, scRect ? Math.round(scRect.top) + 6 : pad);
+      const maxTop = Math.max(pad, vh - popH - pad);
+      let top = rect.top - popH - gap;
+      let placement = "top";
+      if (top < minTop) {
+        top = rect.bottom + gap;
+        placement = "bottom";
+      }
+      top = Math.max(pad, Math.min(top, maxTop));
+      let left = rect.left + rect.width / 2 - popW / 2;
+      left = Math.max(pad, Math.min(left, vw - popW - pad));
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+      if (pop.dataset) pop.dataset.placement = placement;
+      setOpenState(pop, popBtn, true);
+    };
+
+    const evaluateNow = () => {
+      const target = resolveSelectionTarget();
+      if (!target) {
+        if (dismissedKey) {
+          const sel = window.getSelection?.();
+          if (!sel || sel.isCollapsed) dismissedKey = "";
+        }
+        hideAll();
+        return;
+      }
+      if (dismissedKey && dismissedKey !== target.key) dismissedKey = "";
+      showForTarget(target);
+    };
+    const scheduleEval = () => {
+      if (evalRAF && typeof cancelAnimationFrame === "function") cancelAnimationFrame(evalRAF);
+      if (typeof requestAnimationFrame === "function") {
+        evalRAF = requestAnimationFrame(() => {
+          evalRAF = 0;
+          evaluateNow();
+        });
+      } else {
+        evaluateNow();
+      }
+    };
+
+    const applySelectionQuote = (target) => {
+      const t = target || activeTarget || resolveSelectionTarget();
+      dismissedKey = "";
+      hideAll();
+      try { window.getSelection?.()?.removeAllRanges?.(); } catch {}
+      if (!t || !t.entry) return;
+      if (t.scope === "drawer" && activeThreadRoot && tdDrawer && !tdDrawer.hidden) {
+        drawerReplyTarget = t.entry.id;
+        drawerReplyExcerpt = t.excerpt;
+        const info = computeReplyThreads(allKnownEntries());
+        const th = resolveThread(info, activeThreadRoot, activeThreadAnchor);
+        if (th) updateThreadTargetBanner(th, info.byId);
+        $("#td-input")?.focus?.({ preventScroll: true });
+        return;
+      }
+      if (replyTo?.mode === "supplement" && replyTo.entry !== t.entry.id) {
+        const inp = $("#super-input");
+        if (inp) {
+          setInlineDraft(replyTo.entry, inp.value);
+          inp.value = "";
+          grow(inp);
+        }
+      }
+      setReply(t.entry, { mode: "quote", excerptText: t.excerpt, topic: t.topic, focus: true });
+    };
+
+    const bindActionBtn = (btn) => {
+      if (!btn) return;
+      const keepSelection = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+      };
+      btn.addEventListener("pointerdown", keepSelection);
+      btn.addEventListener("mousedown", keepSelection);
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        applySelectionQuote(activeTarget);
+      });
+    };
+    bindActionBtn(popBtn);
+    bindActionBtn(mainBarBtn);
+    bindActionBtn(tdBarBtn);
+
+    document.addEventListener("pointerdown", (ev) => {
+      if (ev.target?.closest?.(".sel-quote-pop, .sel-quote-bar")) return;
+      isPointerDown = true;
+      dismissedKey = "";
+      if (!isTouchMode()) hideDesktopPop();
+    }, { capture: true });
+    document.addEventListener("pointerup", (ev) => {
+      if (ev.target?.closest?.(".sel-quote-pop, .sel-quote-bar")) return;
+      isPointerDown = false;
+      if (!isTouchMode()) scheduleEval();
+    }, { capture: true });
+    document.addEventListener("pointercancel", () => {
+      isPointerDown = false;
+    }, { capture: true });
+    document.addEventListener("mouseup", (ev) => {
+      if (ev.target?.closest?.(".sel-quote-pop, .sel-quote-bar")) return;
+      isPointerDown = false;
+      if (!isTouchMode()) scheduleEval();
+    }, { capture: true });
+    document.addEventListener("keyup", (ev) => {
+      if (isTouchMode()) return;
+      if (!ev || ev.key === "Escape") return;
+      if (ev.key === "Shift" || ev.key.startsWith("Arrow") || ev.key === "Home" || ev.key === "End" || ((ev.metaKey || ev.ctrlKey) && String(ev.key).toLowerCase() === "a")) {
+        scheduleEval();
+      }
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (!ev || ev.key !== "Escape" || ev.isComposing || ev.keyCode === 229) return;
+      if (!isAnyOpen()) return;
+      dismissedKey = activeTarget?.key || "";
+      hideAll();
+      ev.preventDefault();
+    });
+    document.addEventListener("selectionchange", () => {
+      if (isTouchMode()) {
+        clearTimeout(touchTimer);
+        const sel = window.getSelection?.();
+        if (!sel || sel.isCollapsed) {
+          dismissedKey = "";
+          hideTouchBars();
+          activeTarget = null;
+          return;
+        }
+        touchTimer = setTimeout(() => {
+          touchTimer = 0;
+          evaluateNow();
+        }, 110);
+        return;
+      }
+      if (isPointerDown) return;
+      scheduleEval();
+    });
+    document.addEventListener("scroll", () => {
+      if (pop?.classList?.contains("is-open")) {
+        hideDesktopPop();
+        activeTarget = null;
+      }
+    }, { capture: true, passive: true });
+    window.addEventListener("resize", () => {
+      if (pop?.classList?.contains("is-open")) {
+        hideDesktopPop();
+        activeTarget = null;
+      }
+    }, { passive: true });
+    window.addEventListener("hashchange", () => hideAll());
+  }
+
+  initSelectionQuoteReply();
   window.CollieI18n?.onChange?.(() => refreshAllForLang());
   boot();

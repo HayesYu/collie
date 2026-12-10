@@ -237,7 +237,7 @@
     if (intWarmPromise) return intWarmPromise;
     intWarmPromise = Promise.all([
       api("/api/super/integrations", { etagKey: "integrations" }).catch(() => null),
-      api("/api/super/peers", { etagKey: "peers" }).catch(() => null),
+      fetchSuperPeers({ maxAgeMs: 5000 }).catch(() => null),
     ]).then(([r, pr]) => {
       const nextInt = r && !r._notModified ? r : intPayload;
       const nextPeers = pr && !pr._notModified ? pr : peersPayload;
@@ -867,7 +867,7 @@
   function ensureInboxPeersLoaded(triggers, threads) {
     if (peersPayload || autoCache.integrations?.peersData || inboxPeersPromise) return;
     if (!hasPeerInboxRef(triggers, threads)) return;
-    inboxPeersPromise = api("/api/super/peers", { etagKey: "peers" }).then((pr) => {
+    inboxPeersPromise = fetchSuperPeers({ maxAgeMs: 5000 }).then((pr) => {
       if (pr && !pr._notModified) {
         peersPayload = pr;
         if (autoCache.integrations) autoCache.integrations.peersData = pr;
@@ -1140,7 +1140,7 @@
           ? await intWarmPromise.then((c) => [c?.intData || API_NOT_MODIFIED, c?.peersData || API_NOT_MODIFIED])
           : await Promise.all([
               api("/api/super/integrations", { etagKey: "integrations" }),
-              api("/api/super/peers", { etagKey: "peers" }).catch(() => null),
+              fetchSuperPeers().catch(() => null),
             ]);
         if (seq !== autoLoadSeq || view !== "auto" || autoTab !== "integrations") return;
         const nextInt = r?._notModified ? (autoCache.integrations?.intData || intPayload) : r;

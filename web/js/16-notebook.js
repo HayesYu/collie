@@ -394,8 +394,19 @@
     const k = String(spec || "").trim().split(/\s+/)[0];
     return k === "daily" ? tx("timer.modeDaily", "每天") : k === "weekdays" ? tx("timer.modeWeekdays", "工作日") : k === "weekly" ? tx("timer.modeWeekly", "每周") : k === "every" ? tx("timer.badgeEvery", "循环") : (k === "in" || k === "at") ? tx("timer.badgeOnce", "单次") : "";
   }
+  var _inNotebookColdReveal = false;
+  var _nbColdHydrateTimer = 0;
+  function clearNotebookColdHydrating(reveal = true) {
+    if (_nbColdHydrateTimer) { clearTimeout(_nbColdHydrateTimer); _nbColdHydrateTimer = 0; }
+    if (!notesPane?.classList?.contains("is-np-cold-hydrating")) return;
+    notesPane.classList.remove("is-np-cold-hydrating");
+    if (reveal && notesOpen && !notesPane.classList.contains("is-hidden") && gmLive()) {
+      gmIn(notesPane, "is-np-reveal");
+    }
+  }
   const gmNotes = (sel) => {
     if ((typeof _inNotebookMorph !== "undefined" && _inNotebookMorph)
+      || _inNotebookColdReveal
       || (notesPane?._slideSettleAt && notesPane._slideSettleAt > performance.now() + 16)) return null;
     const b = notesOpen && gmSnap([npSecPlansEl, $("#np-sec-files"), $("#np-sec-timers")]);
     const w = b && sel && [...(npBodyEl?.querySelectorAll?.(sel) || [])].map((e) => [e, e.innerHTML]);
@@ -664,6 +675,7 @@
     if (!forceAll && renderKey === _lastNotebookRenderKey && !opts.forceTasksRender) {
       notesPane.classList.toggle("is-np-loading", coldLoading);
       if (npRefEl) npRefEl.setAttribute("aria-busy", coldLoading ? "true" : "false");
+      if (!coldLoading) clearNotebookColdHydrating(true);
       if (!opts.skipSyncExpanded) syncNotebookExpanded();
       return;
     }
@@ -690,7 +702,9 @@
     const slideSettled = !notesPane._slideSettleAt || performance.now() >= notesPane._slideSettleAt - 16;
     const wantSmooth = !!opts.smooth && !opts.noMorph && !forceAll && notesOpen
       && !notesPane.classList.contains("is-hidden") && slideSettled && gmLive();
-    const fadeCls = prevColdLoading && !coldLoading ? "is-np-reveal" : "is-gm-swap";
+    const isColdReveal = prevColdLoading && !coldLoading;
+    const wantMorph = wantSmooth && !isColdReveal;
+    const fadeCls = isColdReveal ? "is-np-reveal" : "is-gm-swap";
     const changedEls = [];
     const skelRowHTML = (wPct) => `<li class="np-skel-row" aria-hidden="true"><span class="np-skel-bar" style="--skel-w:${wPct}%"></span></li>`;
 
@@ -828,11 +842,13 @@
       else syncNotebookRefSections();
     };
 
-    if (wantSmooth && typeof runNotebookMorph === "function") {
+    if (wantMorph && typeof runNotebookMorph === "function") {
       runNotebookMorph(applyDom, { skipRowFlip: true });
       for (const el of changedEls) if (el && !el.hidden) gmIn(el, fadeCls);
     } else {
-      applyDom();
+      _inNotebookColdReveal = isColdReveal;
+      try { applyDom(); } finally { _inNotebookColdReveal = false; }
+      if (!coldLoading) clearNotebookColdHydrating(true);
       if (wantSmooth) for (const el of changedEls) if (el && !el.hidden) gmIn(el, fadeCls);
     }
   }
@@ -890,7 +906,11 @@
     }
     const mode = normalizeNotesTab(sidePaneActiveMode);
     sidePaneActiveMode = mode;
-    const preSideW = (typeof opts.sideW === "number" && opts.sideW >= 0) ? opts.sideW : (view === "collie" && !blockedByDrawer && keepSlot && wideNotes ? currentSideW() : -1);
+    const preSideW = (typeof opts.sideW === "number" && opts.sideW >= 0)
+      ? opts.sideW
+      : (view === "collie" && !blockedByDrawer && keepSlot && wideNotes
+          ? (immediate ? (appEl?.classList?.contains("side-collapsed") ? SIDE_RAIL_W : expandedSideW()) : currentSideW())
+          : -1);
     notesOpen = wantOpen;
     if (hadNotes !== keepSlot) col.classList.toggle("has-notes", keepSlot);
     if (keepSlot || wideNotes || immediate) {
@@ -920,9 +940,9 @@
       }
       notesPane.classList.toggle("is-handoff-in", !!(wantOpen && opts.fromDrawerClose && !immediate));
       notesPane.classList.toggle("is-hidden", !wantOpen);
-      if (!wantOpen) { clearNotesPendingTimers(); notesPane.classList.remove("is-return-in"); }
+      if (!wantOpen) { clearNotesPendingTimers(); clearNotebookColdHydrating(false); notesPane.classList.remove("is-return-in"); }
     } else if (!wantOpen) {
-      notesPane._slideSettleAt = 0; clearNotesPendingTimers(); notesPane.classList.remove("is-handoff-in", "is-return-in");
+      notesPane._slideSettleAt = 0; clearNotesPendingTimers(); clearNotebookColdHydrating(false); notesPane.classList.remove("is-handoff-in", "is-return-in");
     }
     notesPane.setAttribute("data-side-mode", mode);
     notesPane.setAttribute("aria-label", mode === "pins" ? tx("notes.titlePins", "小本本 · 书签") : tx("notes.titleThreads", "小本本 · 话题"));
@@ -957,7 +977,14 @@
       if (wantOpen && document.activeElement === notesBtn && typeof notesBtn.blur === "function") notesBtn.blur();
     }
     if (wantOpen) {
-      if (wideNotes && !col.hidden && !col.classList.contains("is-parked") && (_lastCollieTopH <= 0 || drawerChanged)) syncCollieTopHeight();
+      if (immediate && wideNotes && isNotebookColdLoading()) {
+        notesPane.classList.add("is-np-cold-hydrating");
+        if (_nbColdHydrateTimer) clearTimeout(_nbColdHydrateTimer);
+        _nbColdHydrateTimer = setTimeout(() => clearNotebookColdHydrating(true), 450);
+      } else if (!immediate) {
+        clearNotebookColdHydrating(false);
+      }
+      if (wideNotes && !col.hidden && !col.classList.contains("is-parked") && (_lastCollieTopH <= 0 || drawerChanged)) scheduleCollieLayoutBatch({ topHeight: true });
       renderNotebook({ noMorph: true, skipSyncExpanded: true });
       if (mode === "threads") renderCollieThreadsMenu();
       if (typeof renderNotebookPins === "function") renderNotebookPins();

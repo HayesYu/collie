@@ -31,22 +31,26 @@
       if (collieResizeAnchorTimer) { clearTimeout(collieResizeAnchorTimer); collieResizeAnchorTimer = 0; }
       captureCollieResizeMidAnchor();
     };
-    syncCollieContentAnchor = (scrollerEl = sc, snap = null) => {
+    syncCollieContentAnchor = (scrollerEl = sc, snap = null, preRead = null) => {
       if (!sc || (scrollerEl && scrollerEl !== sc)) return;
-      if (collieResizeW === 0 && collieResizeH === 0 && sc.clientWidth > 0 && sc.clientHeight > 0) {
-        collieResizeW = sc.clientWidth;
-        collieResizeH = sc.clientHeight;
-        if (typeof sc.getBoundingClientRect === "function") collieResizeTop = sc.getBoundingClientRect().top;
+      const cw = preRead ? preRead.clientWidth : sc.clientWidth;
+      const ch = preRead ? preRead.clientHeight : sc.clientHeight;
+      if (collieResizeW === 0 && collieResizeH === 0 && cw > 0 && ch > 0) {
+        collieResizeW = cw;
+        collieResizeH = ch;
+        if (preRead?.scRect) collieResizeTop = preRead.scRect.top;
+        else if (typeof sc.getBoundingClientRect === "function") collieResizeTop = sc.getBoundingClientRect().top;
       }
-      const h = measureCollieContentH();
+      const h = preRead ? preRead.contentH : measureCollieContentH();
       if (h > 0) collieContentH = h;
-      if (view !== "collie" || sc.clientHeight <= 0) return;
-      if (snap === null && !anchorWin && isCollieNearBottom(sc) && collieStickBottom) {
+      if (view !== "collie" || ch <= 0) return;
+      const nearBot = preRead && typeof preRead.atBottom === "boolean" ? preRead.atBottom : isCollieNearBottom(sc);
+      if (snap === null && !anchorWin && nearBot && collieStickBottom) {
         collieResizeWasBottom = true;
         collieResizeAnchor = null;
       } else if (snap && !snap.atBottom && snap.anchorId) {
         collieResizeWasBottom = false;
-        collieResizeAnchor = { ...snap, scrollTop: sc.scrollTop };
+        collieResizeAnchor = { ...snap, scrollTop: preRead ? preRead.scrollTop : sc.scrollTop };
       } else if (!collieStickBottom && !collieScrolling && !collieTouchActive) {
         collieResizeWasBottom = false;
         collieResizeAnchor = captureCollieAnchor(sc);

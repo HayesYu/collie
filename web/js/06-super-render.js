@@ -194,7 +194,7 @@
     renderRouterModel(r);
     renderCollieHead(r);
     const topBarChanged = renderRouterPendingBars(ctx.ensureLiveAnchor);
-    if (topBarChanged) syncCollieTopHeight();
+    if (topBarChanged) scheduleCollieLayoutBatch({ topHeight: true });
     const pauseLabel = sup.paused ? tx("collie.menuResume", "恢复投递") : tx("collie.menuPause", "暂停投递");
     $$('[data-act="pause"]').forEach((b) => setText(b, pauseLabel));
     if (view === "collie" && !cachePreAuth) renderTarget();
@@ -1338,25 +1338,27 @@
     return { newTailCollieEl, pendingOptFlips, patchFullRebuild, added: patchAdded, earlyReturn: false };
   }
 
-  function applySuperUnreadAnchorScroll(scroller, box, allEntries, forceBottom) {
-    if (scroller.clientHeight <= 0) {
+  function applySuperUnreadAnchorScrollNow(scroller, box, allEntries, forceBottom, preRead = null) {
+    const ch = preRead ? preRead.clientHeight : scroller.clientHeight;
+    if (ch <= 0) {
       updateSuperJump();
       return;
     }
     clearScrollReadTimer();
     const hasEntries = chatEntries().length > 0;
     if (hasEntries) unreadAnchorApplied = true;
-    const sepEl = sessionUnreadMarkerId ? $("#unread-sep", box) : null;
-    const firstEl = sessionUnreadMarkerId ? findUnreadRowEl(box, sessionUnreadMarkerId) : null;
+    const sepEl = preRead ? preRead.sepEl : (sessionUnreadMarkerId ? $("#unread-sep", box) : null);
+    const firstEl = preRead ? preRead.firstEl : (sessionUnreadMarkerId ? findUnreadRowEl(box, sessionUnreadMarkerId) : null);
     if (isMainOverlayBlocked() && !forceBottom && (sessionUnreadMarkerId || computeUnreadInfo(allEntries, readCursorId).count > 0)) {
       pendingUnreadAnchorOnVisible = true;
-      if (sepEl && firstEl) placeUnreadAnchor(scroller, sepEl);
+      if (sepEl && firstEl) placeUnreadAnchor(scroller, sepEl, preRead);
       updateSuperJump();
       return;
     }
     pendingUnreadAnchorOnVisible = false;
     if (sepEl && firstEl) {
-      const placed = placeUnreadAnchor(scroller, sepEl);
+      const placed = placeUnreadAnchor(scroller, sepEl, preRead);
+      const dist = preRead ? Math.max(0, preRead.scrollHeight - placed.wantTop - ch) : undefined;
       if (placed.fitsAtBottom) {
         beginInitialAnchor("unread-auto", { atBottom: true });
         ScrollController.cancelPendingRAFs();
@@ -1386,15 +1388,17 @@
           captureViewScroll("collie", null, navCur);
         }
       }
-      updateSuperJump();
+      updateSuperJump(placed.fitsAtBottom ? { dist: 0 } : (dist !== undefined ? { dist } : undefined));
       return;
     }
     ScrollController.clearRestore();
     ScrollController.setBottomStick(true);
     beginInitialAnchor("bottom");
-    ScrollController.snapToBottom(scroller);
-    syncCollieContentAnchor(scroller, null);
-    const set = scroller.scrollTop;
+    const sh = preRead ? preRead.scrollHeight : scroller.scrollHeight;
+    const expectedTop = Math.max(0, sh - ch);
+    ScrollController.snapToBottom(scroller, 90, preRead ? sh : -1, preRead ? ch : -1);
+    syncCollieContentAnchor(scroller, null, preRead ? { ...preRead, scrollTop: expectedTop, atBottom: true } : null);
+    const set = preRead ? expectedTop : scroller.scrollTop;
     if (!ScrollController.scheduleSuperRAF(() => {
       if (ScrollController.initialAnchor?.mode === "bottom" || scroller.scrollTop === set) {
         ScrollController.snapToBottom(scroller);
@@ -1407,7 +1411,10 @@
       captureViewScroll("collie", null, navCur);
       maybeScheduleReadAtBottom();
     }
-    updateSuperJump();
+    updateSuperJump({ dist: 0 });
+  }
+  function applySuperUnreadAnchorScroll(scroller, box, allEntries, forceBottom) {
+    scheduleCollieLayoutBatch({ unreadAnchor: { scroller, box, allEntries, forceBottom } });
   }
 
   function applySuperHoldRestoreScroll(scroller, holdRestore, opts) {
@@ -1588,9 +1595,11 @@
       && ScrollController.isBottomInitialAnchor();
     const stickBottomLock = !forceBottom && !holdRestore && !activeThreadRoot && !anchorWin
       && ScrollController.isForceBottomActive();
-    const needDistRead = !forceBottom && !drawerFreezeMain && !anchorWin && !holdRestore && !initialBottomLock && !stickBottomLock;
+    const activeJumping = !!activeJump;
+    const shouldApplyUnreadAnchor = (wantUnreadAnchor || !unreadAnchorApplied) && !forceBottom && !holdRestore && !activeThreadRoot && !activeJumping && !anchorWin && view === "collie";
+    const needDistRead = !forceBottom && !drawerFreezeMain && !anchorWin && !holdRestore && !initialBottomLock && !stickBottomLock && !shouldApplyUnreadAnchor;
     const distBefore = needDistRead ? (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight) : 0;
-    const atBottom = forceBottom ? true : (drawerFreezeMain || anchorWin) ? false : holdRestore ? !!holdRestore.atBottom : (initialBottomLock || stickBottomLock || distBefore <= AT_BOTTOM_PX);
+    const atBottom = forceBottom ? true : (drawerFreezeMain || anchorWin) ? false : holdRestore ? !!holdRestore.atBottom : (initialBottomLock || stickBottomLock || shouldApplyUnreadAnchor || distBefore <= AT_BOTTOM_PX);
     if (forceBottom) {
       ScrollController.armBottomStick({ forceMs: 4000 });
     } else if (drawerFreezeMain || anchorWin) {
@@ -1598,10 +1607,8 @@
     } else if (holdRestore && !holdRestore.atBottom) {
       ScrollController.releaseBottomStick();
     }
-    const activeJumping = !!activeJump;
     const flashHighlighting = flashEntry.until > Date.now();
     const suppressAutoBottom = activeJumping || flashHighlighting;
-    const shouldApplyUnreadAnchor = (wantUnreadAnchor || !unreadAnchorApplied) && !forceBottom && !holdRestore && !activeThreadRoot && !activeJumping && !anchorWin && view === "collie";
     const needLiveAnchor = (!atBottom || flashHighlighting) && !forceBottom && !holdRestore && !activeJumping && !shouldApplyUnreadAnchor && !ScrollController.isUnreadInitialAnchor();
     let liveAnchor = null;
     let liveAnchorCaptured = false;
@@ -1661,7 +1668,7 @@
     const openFilePathNow = !$("#file-view")?.hidden ? (fvCur?.reqPath || "") : "";
     const routerAuthErr = !onbActiveNow ? routerAuthNoticeError(r) : null;
     const routerRegionErr = !onbActiveNow && !routerAuthErr ? routerRegionNoticeError(r) : null;
-    const mainAtBottomForMsg = !anchorWin && (forceBottom || (scroller ? isCollieNearBottom(scroller) : true));
+    const mainAtBottomForMsg = !anchorWin && (forceBottom || shouldApplyUnreadAnchor || initialBottomLock || stickBottomLock || (scroller ? isCollieNearBottom(scroller) : true));
     lastMsgNearBottom = mainAtBottomForMsg;
     const retryingInBanner = !!(busy && isSuperWorkingRetrying(r) && !drawerSideBySide && !anchorWin);
     const msgCtx = computeMsgStateContext(allEntries, {

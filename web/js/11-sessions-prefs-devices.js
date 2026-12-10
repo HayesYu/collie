@@ -1150,10 +1150,11 @@
       for (let i = 0; i < specs.length; i++) if (!m.has(specs[i].key)) return true;
       return false;
     };
-    const liveWillFlip = liveChanged && !!liveBox._kR && !liveBox.hidden;
-    const recentStructWillFlip = recentChanged && !!recentBox._kR && (recentGroupOpen || recentFindOpen) && listKeysChanged(recentBox, recentSpecs);
+    const sideScrollHydrating = !!$(".side-scroll")?.classList?.contains("is-side-hydrating");
+    const liveWillFlip = !sideScrollHydrating && liveChanged && !!liveBox._kR && !liveBox.hidden;
+    const recentStructWillFlip = !sideScrollHydrating && recentChanged && !!recentBox._kR && (recentGroupOpen || recentFindOpen) && listKeysChanged(recentBox, recentSpecs);
     if (shouldOpenLiveGroup) liveGroup.open = true;
-    const grpB = (liveWillFlip || wasHid)
+    const grpB = (!sideScrollHydrating && (liveWillFlip || wasHid))
       ? gmSnap([recGrp, $("#shell-group")])
       : recentStructWillFlip
         ? gmSnap([$("#shell-group")])
@@ -1236,7 +1237,7 @@
       if (recentSpecs.some((it) => it.key?.[0] !== "_")) recentBox._kR = 1;
     }
     const lf = liveBox?._kF, rf = recentBox?._kF;
-    if (lf || rf || (grpB.size && wasHid !== !!recGrp?.hidden)) {
+    if (!sideScrollHydrating && (lf || rf || (grpB.size && wasHid !== !!recGrp?.hidden))) {
       const fl = [...grpB, ...(lf || [])];
       if (rf) for (const [e, t] of rf) fl.push([e, t, recGrp]);
       gmFlip(fl, $(".side-scroll"));
@@ -2339,9 +2340,19 @@
     } else {
       loadDevices(restore);
     }
-    devTimer = setInterval(() => loadDevices(), 5000);
+    if (!document.hidden) devTimer = setInterval(() => loadDevices(), 5000);
     triggerDeviceVersionCheck({ force: false });
   }
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (devTimer) { clearInterval(devTimer); devTimer = 0; }
+      return;
+    }
+    if (view === "devices" && booted && !isLoginVisible()) {
+      if (!devTimer) devTimer = setInterval(() => loadDevices(), 5000);
+      loadDevices();
+    }
+  });
 
   async function newCode(kind) {
     const r = await api("/api/pair/new", { body: { kind } });
@@ -3387,7 +3398,7 @@
   };
 
   async function loadDevices(restore = null) {
-    if (isLoginVisible()) return;
+    if (isLoginVisible() || document.hidden) return;
     const body = $("#devices-body");
     const keepTop = !restore && body.clientHeight > 0 ? { scrollTop: body.scrollTop, atBottom: body.scrollHeight - body.scrollTop - body.clientHeight <= AT_BOTTOM_PX } : null;
     let r;

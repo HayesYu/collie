@@ -549,11 +549,14 @@
     }
     return false;
   }
-  function placeUnreadAnchor(scroller, sepEl) {
-    const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-    const sr = scroller.getBoundingClientRect();
-    const sepRect = sepEl.getBoundingClientRect();
-    const sepTop = scroller.scrollTop + (sepRect.top - sr.top);
+  function placeUnreadAnchor(scroller, sepEl, preRead = null) {
+    const sh = preRead ? preRead.scrollHeight : scroller.scrollHeight;
+    const ch = preRead ? preRead.clientHeight : scroller.clientHeight;
+    const curST = preRead ? preRead.scrollTop : scroller.scrollTop;
+    const maxTop = Math.max(0, sh - ch);
+    const sr = preRead?.scRect || scroller.getBoundingClientRect();
+    const sepRect = preRead?.sepRect || sepEl.getBoundingClientRect();
+    const sepTop = curST + (sepRect.top - sr.top);
     const wantTop = Math.max(0, Math.min(maxTop, sepTop - UNREAD_TOP_PAD));
     // Whenever scrolling all the way to bottom already keeps #unread-sep
     // completely inside the viewport, all unread messages fit in one screen.
@@ -561,13 +564,13 @@
     if (fitsAtBottom) {
       ScrollController.clearRestore();
       ScrollController.setBottomStick(true);
-      ScrollController.snapToBottom(scroller, 120);
+      ScrollController.snapToBottom(scroller, 120, preRead ? sh : -1, preRead ? ch : -1);
       return { fitsAtBottom: true, wantTop: maxTop };
     }
     ScrollController.markProgrammatic(240);
     ScrollController.setBottomStick(false);
     scroller.scrollTop = wantTop;
-    ScrollController.noteProgPos(scroller, false);
+    ScrollController.noteProgPos(scroller, false, preRead ? wantTop : null);
     return { fitsAtBottom: false, wantTop };
   }
   function applyInitialAnchor(fromResize = false) {

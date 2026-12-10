@@ -40,8 +40,6 @@ func TestShareCardEmbeddedAndDemoSynced(t *testing.T) {
 	}
 	html := string(htmlBytes)
 	for _, needle := range []string{
-		`href="/share-card.css?v=`,
-		`src="/share-card.js?v=`,
 		`id="share-card-modal"`,
 		`closedby="any"`,
 	} {
@@ -49,11 +47,23 @@ func TestShareCardEmbeddedAndDemoSynced(t *testing.T) {
 			t.Fatalf("served index.html missing %q", needle)
 		}
 	}
-	if strings.Index(html, `href="/share-card.css`) >= strings.Index(html, `href="/custom.css"`) {
-		t.Fatalf("index.html must mount /share-card.css before /custom.css")
+	for _, eager := range []string{
+		`share-card.css`,
+		`share-card.js`,
+	} {
+		if strings.Contains(html, eager) {
+			t.Fatalf("served index.html must lazy-load %s instead of mounting it synchronously on first screen", eager)
+		}
 	}
-	if strings.Index(html, `src="/share-card.js`) >= strings.Index(html, `src="/app.js`) {
-		t.Fatalf("index.html must mount /share-card.js before /app.js")
+	appJS := string(AppJS())
+	for _, needle := range []string{
+		`function ensureShareCardLoaded()`,
+		`function openShareCardForEntry(entryId)`,
+		`customLink.parentNode.insertBefore(link, customLink)`,
+	} {
+		if !strings.Contains(appJS, needle) {
+			t.Fatalf("assembled app.js missing lazy share-card loader contract %q", needle)
+		}
 	}
 }
 

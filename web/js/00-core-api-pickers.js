@@ -49,7 +49,6 @@
   let peerHubAvatarSrc = "";
   // Compact peer-avatar fingerprint for render sigs.
   let peerAvatarVersion = 0;
-  let peerAvatarFingerprint = "";
   function peerAvatarFingerprintOf() {
     let h = 0x811c9dc5;
     const mix = (s) => {
@@ -60,9 +59,13 @@
     };
     mix(peerHubAvatarSrc || "");
     const ids = Array.from(peerAvatarMap.keys()).sort();
-    for (const id of ids) mix(id + ":" + (peerAvatarMap.get(id) || ""));
+    for (const id of ids) {
+      const av = peerAvatarMap.get(id) || "";
+      if (av) mix(id + ":" + av);
+    }
     return (h >>> 0).toString(16);
   }
+  let peerAvatarFingerprint = peerAvatarFingerprintOf();
 
   function isSafeIdentityAvatar(src) {
     const s = String(src || "");
@@ -148,11 +151,33 @@
       } catch {}
     } catch {}
   }
-  async function loadPeerAvatarMap() {
+  var superPeersInflight = null;
+  var superPeersCache = null;
+  var superPeersFetchedAt = 0;
+  function fetchSuperPeers(opts = {}) {
+    const force = !!opts.force;
+    const maxAgeMs = typeof opts.maxAgeMs === "number" ? opts.maxAgeMs : 0;
+    if (!force && superPeersInflight) return superPeersInflight;
+    if (!force && maxAgeMs > 0 && superPeersCache && (Date.now() - superPeersFetchedAt) < maxAgeMs) {
+      return Promise.resolve(superPeersCache);
+    }
+    const p = api("/api/super/peers", opts.etagKey === false ? undefined : { etagKey: "peers" }).then((pr) => {
+      if (pr && !pr._notModified) {
+        superPeersCache = pr;
+        superPeersFetchedAt = Date.now();
+        if (seedPeerAvatarData(pr)) repaintPeerAvatarSurfaces();
+      }
+      return pr;
+    }).finally(() => {
+      if (superPeersInflight === p) superPeersInflight = null;
+    });
+    superPeersInflight = p;
+    return p;
+  }
+  async function loadPeerAvatarMap(opts = {}) {
     try {
-      const pr = await api("/api/super/peers", { etagKey: "peer-avatars" });
+      const pr = await fetchSuperPeers({ force: !!opts.force, maxAgeMs: opts.force ? 0 : 5000 });
       if (!pr || pr._notModified) return null;
-      if (seedPeerAvatarData(pr)) repaintPeerAvatarSurfaces();
       return pr;
     } catch { return null; }
   }
@@ -171,9 +196,13 @@
     if (identityLoadPromise && !force) return identityLoadPromise;
     identityLoadPromise = (async () => {
       try {
+        const prevName = identityDisplayName();
+        const prevAvatar = collieAvatarSrc();
         const v = await api("/api/identity");
         applyIdentityView(v);
-        applyIdentityToChrome();
+        if (force || identityDisplayName() !== prevName || collieAvatarSrc() !== prevAvatar) {
+          applyIdentityToChrome();
+        }
       } catch {
         // Old hub / offline / demo mock gap: built-in defaults keep the UI usable.
         identityProfile.loaded = true;
@@ -187,7 +216,7 @@
     const v = await api("/api/identity", { method: "POST", body: patch });
     applyIdentityView(v);
     applyIdentityToChrome();
-    loadPeerAvatarMap().catch(() => {});
+    loadPeerAvatarMap({ force: true }).catch(() => {});
     return v;
   }
   function identityErrorText(err) {

@@ -143,7 +143,7 @@ func pairNode(hub, code, name string) (nodeConfig, error) {
 	body, _ := json.Marshal(map[string]string{"code": code, "kind": "machine", "name": name, "os": runtime.GOOS + "/" + runtime.GOARCH})
 	// Dial the hub directly, as nodeSession does: a sandbox's http_proxy
 	// usually can't reach a hub on the private network and answers 502.
-	direct := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	direct := newHubHTTPClient(30 * time.Second)
 	resp, err := direct.Post(hub+"/api/pair", "application/json", bytes.NewReader(body))
 	if err != nil {
 		return nodeConfig{}, fmt.Errorf("连不上 hub %s：%v", hub, err)

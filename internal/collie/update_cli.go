@@ -513,8 +513,10 @@ func cliQueuedReasonLabel(reason string, blocked bool) string {
 		return "waiting for dream to finish"
 	case "handover":
 		return "waiting for handover to finish"
-	default:
+	case "router_turn":
 		return "waiting for current turn to finish"
+	default:
+		return "preparing the update in the background"
 	}
 }
 

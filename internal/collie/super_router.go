@@ -28,7 +28,7 @@ func (sp *Super) ensureRouterOpts(ctx context.Context, silent bool) {
 		return
 	}
 	sp.mu.Lock()
-	if sp.routerLaunching || sp.hubUpdating || sp.hubRestartWaiters > 0 || time.Since(sp.routerLaunchAt) < 45*time.Second {
+	if sp.routerLaunching || sp.hubUpdating || time.Since(sp.routerLaunchAt) < 45*time.Second {
 		sp.mu.Unlock()
 		return
 	}
@@ -182,7 +182,7 @@ func (sp *Super) recordRouterCLIAuthLocked(kind, detail string) {
 	var authFailedIDs []string
 	authFailedIDs = append(authFailedIDs, sp.routerTurnTriggers...)
 	for _, ack := range sp.routerPendingAck {
-		authFailedIDs = append(authFailedIDs, ack.triggerIDs...)
+		authFailedIDs = append(authFailedIDs, ack.TriggerIDs...)
 	}
 	if len(authFailedIDs) > 0 {
 		sp.settleRunningTimerTriggersLocked(authFailedIDs, timerRunStatusFailed, firstLine(detail), sp.now())
@@ -770,7 +770,7 @@ func (sp *Super) restartRouter(ctx context.Context, silent bool) error {
 			}
 		}
 		for _, ack := range sp.routerPendingAck {
-			for _, id := range ack.triggerIDs {
+			for _, id := range ack.TriggerIDs {
 				if id != "" && !blockedSet[id] {
 					interruptedIDs = append(interruptedIDs, id)
 				}
@@ -1280,10 +1280,12 @@ func routerScreenError(screen string) string {
 func (sp *Super) routerSettled(ctx context.Context, pane string) {
 	sp.mu.Lock()
 	asked := sp.routerAskedAt
-	if asked.IsZero() || time.Since(asked) < 4*time.Second || len(sp.routerPendingAck) > 0 {
+	if asked.IsZero() || time.Since(asked) < 4*time.Second || len(sp.routerPendingAck) > 0 || sp.hubUpdating {
 		sp.mu.Unlock()
 		return
 	}
+	sp.hubDeliveries++
+	defer sp.finishHubDelivery()
 	wasChat := sp.routerAskedChat
 	turnTriggers := append([]string(nil), sp.routerTurnTriggers...)
 	deliverAfter := cloneDeliverAfter(sp.routerTurnDeliverAfter)
@@ -1753,8 +1755,12 @@ func (sp *Super) runRouterRetry(gen uint64, wasChat bool) {
 		return
 	}
 	sp.routerRetryTimer = nil
+	if sp.hubUpdating {
+		sp.mu.Unlock()
+		return // cutover snapshots this retry, or re-arms it if cutover fails
+	}
 	sp.routerRetryNextAt = time.Time{}
-	busy := !sp.routerAskedAt.IsZero() || sp.routerLaunching || sp.hubUpdating || sp.hasQueuedRouterChatLocked()
+	busy := !sp.routerAskedAt.IsZero() || sp.routerLaunching || sp.hasQueuedRouterChatLocked()
 	if busy {
 		sp.routerRetrying = false
 		sp.routerRetryWasChat = false
@@ -1764,7 +1770,9 @@ func (sp *Super) runRouterRetry(gen uint64, wasChat bool) {
 		return
 	}
 	srv := sp.s
+	sp.hubDeliveries++
 	sp.mu.Unlock()
+	defer sp.finishHubDelivery()
 
 	if srv == nil || srv.herdr == nil {
 		sp.mu.Lock()
@@ -2287,19 +2295,19 @@ func (sp *Super) hasQueuedRouterChatLocked() bool {
 }
 
 type pendingRouterDelivery struct {
-	seq             uint64
-	deliveredAt     time.Time
-	paneID          string
-	kind            string
-	session         string
-	prompt          string
-	triggerIDs      []string
-	preUserCnt      int
-	wasMidTurn      bool
-	midTurnSettled  bool
-	observedWorking bool
-	enterSent       bool
-	attempts        int
+	Seq             uint64    `json:"seq"`
+	DeliveredAt     time.Time `json:"delivered_at"`
+	PaneID          string    `json:"pane_id"`
+	Kind            string    `json:"kind"`
+	Session         string    `json:"session"`
+	Prompt          string    `json:"prompt"`
+	TriggerIDs      []string  `json:"trigger_ids"`
+	PreUserCnt      int       `json:"pre_user_cnt"`
+	WasMidTurn      bool      `json:"was_mid_turn"`
+	MidTurnSettled  bool      `json:"mid_turn_settled"`
+	ObservedWorking bool      `json:"observed_working"`
+	EnterSent       bool      `json:"enter_sent"`
+	Attempts        int       `json:"attempts"`
 }
 
 const (
@@ -2461,7 +2469,7 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 		return false
 	}
 	sp.mu.Lock()
-	if len(sp.routerPendingAck) == 0 || sp.st.Settings.Paused || sp.handover != nil || sp.dream != nil || sp.hubUpdating {
+	if len(sp.routerPendingAck) == 0 || sp.st.Settings.Paused || sp.handoverBusyLocked() || sp.dream != nil || sp.hubUpdating {
 		sp.mu.Unlock()
 		return false
 	}
@@ -2473,11 +2481,14 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 	pending := append([]pendingRouterDelivery(nil), sp.routerPendingAck...)
 	routerDir := sp.routerDir()
 	effKind := sp.effectiveRouterSettingsLocked().RouterKind
+	restoring := sp.routerRestoredTurn != nil && sp.routerRestoredTurn.hotRestart
+	sp.hubDeliveries++
 	sp.mu.Unlock()
+	defer sp.finishHubDelivery()
 
-	pane := firstNonEmpty(a.Pane, pending[0].paneID)
-	kind := normalizeRouterLiveKind(firstNonEmpty(a.Kind, pending[0].kind, effKind))
-	sess := firstNonEmpty(a.Session, pending[0].session)
+	pane := firstNonEmpty(a.Pane, pending[0].PaneID)
+	kind := normalizeRouterLiveKind(firstNonEmpty(a.Kind, pending[0].Kind, effKind))
+	sess := firstNonEmpty(a.Session, pending[0].Session)
 	snap := sp.readRouterTranscriptSnapBounded(ctx, sp.s, kind, sess, pane, routerDir)
 
 	confirmed := make([]string, len(pending))
@@ -2485,15 +2496,15 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 	maxClaimedSeq := 0
 	if snap.hasTranscript {
 		for i, ack := range pending {
-			if len(ack.triggerIDs) == 0 {
+			if len(ack.TriggerIDs) == 0 {
 				continue
 			}
-			minMs := ack.deliveredAt.Add(-5 * time.Second).UnixMilli()
+			minMs := ack.DeliveredAt.Add(-5 * time.Second).UnixMilli()
 			for _, u := range snap.recentUsers {
-				if u.seq <= ack.preUserCnt && (u.startedAt == 0 || u.startedAt < minMs) {
+				if u.seq <= ack.PreUserCnt && (u.startedAt == 0 || u.startedAt < minMs) {
 					continue
 				}
-				if userMsgMatchesAnyTrigger(u.text, ack.triggerIDs) {
+				if userMsgMatchesAnyTrigger(u.text, ack.TriggerIDs) {
 					confirmed[i] = "transcript-id"
 					claimedSeq[u.seq] = true
 					if u.seq > maxClaimedSeq {
@@ -2504,15 +2515,15 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 			}
 		}
 		for i, ack := range pending {
-			if confirmed[i] != "" || snap.userCount <= ack.preUserCnt {
+			if confirmed[i] != "" || snap.userCount <= ack.PreUserCnt {
 				continue
 			}
 			matched := false
 			for _, u := range snap.recentUsers {
-				if u.seq <= ack.preUserCnt || claimedSeq[u.seq] {
+				if u.seq <= ack.PreUserCnt || claimedSeq[u.seq] {
 					continue
 				}
-				if len(ack.triggerIDs) > 0 && looksLikeOtherCollieBatch(u.text, ack.triggerIDs) {
+				if len(ack.TriggerIDs) > 0 && looksLikeOtherCollieBatch(u.text, ack.TriggerIDs) {
 					continue
 				}
 				claimedSeq[u.seq] = true
@@ -2543,36 +2554,36 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 	for i, ack := range pending {
 		reason := confirmed[i]
 		if reason == "" {
-			if (!ack.wasMidTurn || !snap.hasTranscript) && sp.routerHasCollieReplySinceLocked(ack.deliveredAt) {
+			if (!ack.WasMidTurn || !snap.hasTranscript) && sp.routerHasCollieReplySinceLocked(ack.DeliveredAt) {
 				reason = "collie-reply"
-			} else if !snap.hasTranscript && routerWorking && (!ack.wasMidTurn || ack.midTurnSettled) {
+			} else if !snap.hasTranscript && routerWorking && (!ack.WasMidTurn || ack.MidTurnSettled) {
 				reason = "working"
 			}
 		}
 		if reason != "" {
-			confirmedBySeq[ack.seq] = reason
+			confirmedBySeq[ack.Seq] = reason
 			log.Printf("router delivery acked (%s): triggers=%v pane=%s mid_turn=%v attempt=%d elapsed=%s",
-				reason, ack.triggerIDs, firstNonEmpty(pane, ack.paneID), ack.wasMidTurn, ack.attempts, now.Sub(ack.deliveredAt).Round(time.Millisecond))
+				reason, ack.TriggerIDs, firstNonEmpty(pane, ack.PaneID), ack.WasMidTurn, ack.Attempts, now.Sub(ack.DeliveredAt).Round(time.Millisecond))
 		}
 	}
 	kept := sp.routerPendingAck[:0]
 	for _, cur := range sp.routerPendingAck {
-		if _, ok := confirmedBySeq[cur.seq]; ok {
+		if _, ok := confirmedBySeq[cur.Seq]; ok {
 			continue
 		}
-		if maxClaimedSeq > 0 && cur.preUserCnt < maxClaimedSeq {
-			cur.preUserCnt = maxClaimedSeq
+		if maxClaimedSeq > 0 && cur.PreUserCnt < maxClaimedSeq {
+			cur.PreUserCnt = maxClaimedSeq
 		}
 		if routerWorking {
-			if !cur.wasMidTurn || cur.midTurnSettled {
-				cur.observedWorking = true
+			if !cur.WasMidTurn || cur.MidTurnSettled {
+				cur.ObservedWorking = true
 			} else {
 				// Still finishing the turn that was already active on mid-turn send;
 				// defer the idle ack timer until that turn completes.
-				cur.deliveredAt = now
+				cur.DeliveredAt = now
 			}
-		} else if routerIdle && cur.wasMidTurn {
-			cur.midTurnSettled = true
+		} else if routerIdle && cur.WasMidTurn {
+			cur.MidTurnSettled = true
 		}
 		kept = append(kept, cur)
 	}
@@ -2584,10 +2595,13 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 		if routerIdle {
 			wait := sp.routerAckWait()
 			for i := range sp.routerPendingAck {
-				if now.Sub(sp.routerPendingAck[i].deliveredAt) >= wait {
+				if now.Sub(sp.routerPendingAck[i].DeliveredAt) >= wait {
 					cp := sp.routerPendingAck[i]
 					due = &cp
 					break
+				}
+				if restoring {
+					break // let the oldest unfinished delivery settle first
 				}
 			}
 		}
@@ -2597,7 +2611,7 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 	if due == nil {
 		return false
 	}
-	checkPane := firstNonEmpty(pane, due.paneID)
+	checkPane := firstNonEmpty(pane, due.PaneID)
 	if checkPane == "" {
 		return false
 	}
@@ -2605,8 +2619,8 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 	if err != nil {
 		return false
 	}
-	if wall, ok := detectCLIAuthWallEx(rr.Text, sp.routerAuthDetectOptions(due.prompt)); ok {
-		log.Printf("router delivery ack: auth wall on %s (rule=%s); hand off to router error path (triggers=%v)", checkPane, firstNonEmpty(wall.Rule, classifyCLIAuthRule(wall.Reason)), due.triggerIDs)
+	if wall, ok := detectCLIAuthWallEx(rr.Text, sp.routerAuthDetectOptions(due.Prompt)); ok {
+		log.Printf("router delivery ack: auth wall on %s (rule=%s); hand off to router error path (triggers=%v)", checkPane, firstNonEmpty(wall.Rule, classifyCLIAuthRule(wall.Reason)), due.TriggerIDs)
 		sp.mu.Lock()
 		sp.routerPendingAck = nil
 		sp.notifyPendingUpdateWakeLocked()
@@ -2614,7 +2628,7 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 		return true
 	}
 	if msg := routerScreenError(rr.Text); msg != "" {
-		log.Printf("router delivery ack: screen error on %s; hand off to router error path (triggers=%v)", checkPane, due.triggerIDs)
+		log.Printf("router delivery ack: screen error on %s; hand off to router error path (triggers=%v)", checkPane, due.TriggerIDs)
 		sp.mu.Lock()
 		sp.routerPendingAck = nil
 		sp.notifyPendingUpdateWakeLocked()
@@ -2623,53 +2637,53 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 	}
 	if screenLooksActivelyWorking(rr.Text) || screenAsks(rr.Text) {
 		log.Printf("router delivery acked (screen-active): triggers=%v pane=%s mid_turn=%v attempt=%d elapsed=%s",
-			due.triggerIDs, checkPane, due.wasMidTurn, due.attempts, now.Sub(due.deliveredAt).Round(time.Millisecond))
+			due.TriggerIDs, checkPane, due.WasMidTurn, due.Attempts, now.Sub(due.DeliveredAt).Round(time.Millisecond))
 		sp.mu.Lock()
-		sp.removeRouterPendingAckLocked(due.seq)
+		sp.removeRouterPendingAckLocked(due.Seq)
 		if len(sp.routerPendingAck) == 0 {
 			sp.notifyPendingUpdateWakeLocked()
 		}
 		sp.mu.Unlock()
 		return false
 	}
-	if screenHasUnsentPrompt(rr.Text, due.prompt) && !due.enterSent {
+	if screenHasUnsentPrompt(rr.Text, due.Prompt) && !due.EnterSent {
 		if e := sp.s.herdr.Call(ctx, "pane.send_keys", map[string]any{"pane_id": checkPane, "keys": []string{"enter"}}, nil); e == nil {
 			sentAt := time.Now()
 			log.Printf("router delivery send-enter: triggers=%v pane=%s mid_turn=%v attempt=%d elapsed=%s",
-				due.triggerIDs, checkPane, due.wasMidTurn, due.attempts, now.Sub(due.deliveredAt).Round(time.Millisecond))
+				due.TriggerIDs, checkPane, due.WasMidTurn, due.Attempts, now.Sub(due.DeliveredAt).Round(time.Millisecond))
 			sp.mu.Lock()
-			if idx := sp.findRouterPendingAckLocked(due.seq); idx >= 0 {
-				sp.routerPendingAck[idx].enterSent = true
-				sp.routerPendingAck[idx].deliveredAt = sentAt
-				sp.routerPendingAck[idx].midTurnSettled = true
+			if idx := sp.findRouterPendingAckLocked(due.Seq); idx >= 0 {
+				sp.routerPendingAck[idx].EnterSent = true
+				sp.routerPendingAck[idx].DeliveredAt = sentAt
+				sp.routerPendingAck[idx].MidTurnSettled = true
 			}
 			sp.mu.Unlock()
 			return true
 		}
 	}
-	if due.attempts < maxRouterDeliveryRetries {
-		e := sp.s.herdr.Prompt(ctx, routerName, due.prompt)
+	if due.Attempts < maxRouterDeliveryRetries {
+		e := sp.s.herdr.Prompt(ctx, routerName, due.Prompt)
 		if e != nil && routerStale && isAgentBlockedWorkingErr(e) {
-			e = sp.s.herdr.PromptPaneDirect(ctx, checkPane, due.prompt)
+			e = sp.s.herdr.PromptPaneDirect(ctx, checkPane, due.Prompt)
 		}
 		if e == nil {
 			retryAt := time.Now()
 			log.Printf("router delivery retry: triggers=%v pane=%s mid_turn=%v attempt=%d/%d elapsed=%s",
-				due.triggerIDs, checkPane, due.wasMidTurn, due.attempts+1, maxRouterDeliveryRetries, now.Sub(due.deliveredAt).Round(time.Millisecond))
+				due.TriggerIDs, checkPane, due.WasMidTurn, due.Attempts+1, maxRouterDeliveryRetries, now.Sub(due.DeliveredAt).Round(time.Millisecond))
 			sp.mu.Lock()
-			if idx := sp.findRouterPendingAckLocked(due.seq); idx >= 0 {
+			if idx := sp.findRouterPendingAckLocked(due.Seq); idx >= 0 {
 				cur := &sp.routerPendingAck[idx]
-				cur.attempts++
-				cur.enterSent = false
-				cur.deliveredAt = retryAt
-				cur.midTurnSettled = true
-				cur.observedWorking = false
-				cur.paneID = checkPane
-				if cur.kind == "" {
-					cur.kind = kind
+				cur.Attempts++
+				cur.EnterSent = false
+				cur.DeliveredAt = retryAt
+				cur.MidTurnSettled = true
+				cur.ObservedWorking = false
+				cur.PaneID = checkPane
+				if cur.Kind == "" {
+					cur.Kind = kind
 				}
-				if cur.session == "" {
-					cur.session = sess
+				if cur.Session == "" {
+					cur.Session = sess
 				}
 			}
 			sp.routerStaleWorking = false
@@ -2679,15 +2693,15 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 		}
 		var he *HerdrError
 		if errors.As(e, &he) && (he.Code == "agent_blocked" || he.Code == "agent_not_ready") {
-			log.Printf("router delivery retry deferred (%s): triggers=%v pane=%s attempt=%d/%d", he.Code, due.triggerIDs, checkPane, due.attempts+1, maxRouterDeliveryRetries)
+			log.Printf("router delivery retry deferred (%s): triggers=%v pane=%s attempt=%d/%d", he.Code, due.TriggerIDs, checkPane, due.Attempts+1, maxRouterDeliveryRetries)
 			return false
 		}
-		log.Printf("router delivery retry failed: triggers=%v pane=%s attempt=%d/%d err=%v", due.triggerIDs, checkPane, due.attempts+1, maxRouterDeliveryRetries, e)
+		log.Printf("router delivery retry failed: triggers=%v pane=%s attempt=%d/%d err=%v", due.TriggerIDs, checkPane, due.Attempts+1, maxRouterDeliveryRetries, e)
 		sp.mu.Lock()
-		if idx := sp.findRouterPendingAckLocked(due.seq); idx >= 0 {
-			sp.routerPendingAck[idx].attempts++
-			sp.routerPendingAck[idx].enterSent = false
-			sp.routerPendingAck[idx].deliveredAt = time.Now()
+		if idx := sp.findRouterPendingAckLocked(due.Seq); idx >= 0 {
+			sp.routerPendingAck[idx].Attempts++
+			sp.routerPendingAck[idx].EnterSent = false
+			sp.routerPendingAck[idx].DeliveredAt = time.Now()
 		}
 		sp.mu.Unlock()
 		return true
@@ -2695,15 +2709,15 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 
 	// Retries exhausted: restore queued triggers and surface an explicit alert in chat:main.
 	sp.mu.Lock()
-	if !sp.removeRouterPendingAckLocked(due.seq) {
+	if !sp.removeRouterPendingAckLocked(due.Seq) {
 		sp.mu.Unlock()
 		return false
 	}
-	requeued := sp.requeueTriggersForRouterLocked(due.triggerIDs)
-	sp.settleRunningTimerTriggersLocked(due.triggerIDs, timerRunStatusFailed, "", now)
-	if len(due.triggerIDs) > 0 && len(sp.routerTurnTriggers) > 0 {
+	requeued := sp.requeueTriggersForRouterLocked(due.TriggerIDs)
+	sp.settleRunningTimerTriggersLocked(due.TriggerIDs, timerRunStatusFailed, "", now)
+	if len(due.TriggerIDs) > 0 && len(sp.routerTurnTriggers) > 0 {
 		dropSet := map[string]bool{}
-		for _, id := range due.triggerIDs {
+		for _, id := range due.TriggerIDs {
 			dropSet[id] = true
 			delete(sp.routerTurnDeliverAfter, id)
 		}
@@ -2726,8 +2740,8 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 		sp.clearActiveTurnCheckpointLocked()
 	}
 	log.Printf("router delivery requeued: triggers=%v requeued=%d pane=%s mid_turn=%v attempts=%d elapsed=%s",
-		due.triggerIDs, requeued, checkPane, due.wasMidTurn, due.attempts, now.Sub(due.deliveredAt).Round(time.Millisecond))
-	text := fmt.Sprintf("Collie 投递消息后连续 %d 次未被终端消费，已将消息放回队列等待重投；可以在终端里检查 Collie 会话，或在 自动化 → 设置 里重启/切换引擎", due.attempts)
+		due.TriggerIDs, requeued, checkPane, due.WasMidTurn, due.Attempts, now.Sub(due.DeliveredAt).Round(time.Millisecond))
+	text := fmt.Sprintf("Collie 投递消息后连续 %d 次未被终端消费，已将消息放回队列等待重投；可以在终端里检查 Collie 会话，或在 自动化 → 设置 里重启/切换引擎", due.Attempts)
 	dup := false
 	for i := len(sp.st.Entries) - 1; i >= 0 && i >= len(sp.st.Entries)-6; i-- {
 		if e := sp.st.Entries[i]; e.Role == "event" && e.Ref == routerName && e.Tone == "error" && e.Text == text && time.Since(e.At) < 10*time.Minute {
@@ -2744,7 +2758,7 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 
 func (sp *Super) findRouterPendingAckLocked(seq uint64) int {
 	for i := range sp.routerPendingAck {
-		if sp.routerPendingAck[i].seq == seq {
+		if sp.routerPendingAck[i].Seq == seq {
 			return i
 		}
 	}

@@ -269,7 +269,7 @@ func (sp *Super) queuePendingEngineSwitch(webKind, rawModel, rawEffort string, e
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	switch {
-	case sp.handover != nil, sp.dream != nil:
+	case sp.handoverBusyLocked(), sp.dream != nil:
 		return nil, "", false, Settings{}, ErrHandoverInProgress
 	case sp.isHubUpdatingLocked():
 		return nil, "", false, Settings{}, ErrHandoverHubUpdating
@@ -717,7 +717,7 @@ func (sp *Super) handoverPreflight(ctx context.Context) error {
 	a, alive := live[routerName]
 	sp.mu.Lock()
 	switch {
-	case sp.handover != nil, sp.dream != nil:
+	case sp.handoverBusyLocked(), sp.dream != nil:
 		sp.mu.Unlock()
 		return ErrHandoverInProgress
 	case sp.isHubUpdatingLocked():

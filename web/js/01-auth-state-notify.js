@@ -1054,10 +1054,11 @@
       liveEvRetryAttempt = 0;
       lastSSEActivityAt = Date.now();
       setConnDotState(true);
+      if (hubUpdatePhase() === "queued") void checkUpdates();
     };
     ev.onerror = async () => {
       if (liveEv !== ev) return;
-      setConnDotState(false);
+      if (hubUpdatePhase() !== "restarting") setConnDotState(false);
       // Arm resume anchor even during CONNECTING auto-reconnect so unread arriving
       // across a brief hub restart/hot-swap re-anchors instead of sticking to bottom.
       if (!document.hidden) armResumeAnchor();
@@ -1065,7 +1066,9 @@
       if (isLoginVisible() || liveEv !== ev) return;
       // Reconnect permanently closed EventSource with backoff.
       if (ev.readyState === esClosedState() && liveEv === ev && !liveEvRetryTimer) {
-        const delay = Math.min(15000, 2000 * Math.pow(2, Math.min(liveEvRetryAttempt, 3)));
+        const phase = hubUpdatePhase();
+        const base = phase === "restarting" || phase === "queued" ? 500 : 2000;
+        const delay = Math.min(15000, base * Math.pow(2, Math.min(liveEvRetryAttempt, 3)));
         liveEvRetryAttempt++;
         liveEvRetryTimer = setTimeout(() => {
           liveEvRetryTimer = 0;

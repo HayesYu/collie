@@ -399,7 +399,7 @@ func TestAllThreeUpdatePathsPreserveDarwinCodeSign(t *testing.T) {
 		}
 	})
 
-	t.Run("path2_pendingUpdate_cutover_resigns_and_aborts_cleanly_on_failure", func(t *testing.T) {
+	t.Run("path2_deferred_update_stages_signature_and_aborts_cleanly_on_failure", func(t *testing.T) {
 		for _, shouldFail := range []bool{true, false} {
 			name := "succeeds"
 			if shouldFail {
@@ -468,7 +468,7 @@ func TestAllThreeUpdatePathsPreserveDarwinCodeSign(t *testing.T) {
 
 				// Keep Hub busy initially so POST /api/update queues a pendingUpdate.
 				sp.mu.Lock()
-				sp.routerAskedAt = time.Now()
+				sp.handover = &handover{at: time.Now()}
 				sp.mu.Unlock()
 
 				rec := httptest.NewRecorder()
@@ -476,17 +476,6 @@ func TestAllThreeUpdatePathsPreserveDarwinCodeSign(t *testing.T) {
 				if rec.Code != http.StatusAccepted {
 					t.Fatalf("POST /api/update = %d, want 202: %s", rec.Code, rec.Body.String())
 				}
-				waitUntil(t, 2*time.Second, "pendingUpdate pre-download ready", func() bool {
-					pu := sp.pendingUpdateView()
-					return pu != nil && pu.DownloadState == "ready"
-				})
-
-				// Release router turn to trigger pendingUpdate cutover.
-				sp.mu.Lock()
-				sp.routerAskedAt = time.Time{}
-				sp.notifyPendingUpdateWakeLocked()
-				sp.mu.Unlock()
-
 				if shouldFail {
 					waitUntil(t, 2*time.Second, "pendingUpdate records codesign failure", func() bool {
 						return sp.pendingUpdateView() == nil && sp.lastUpdateErrorView() != nil
@@ -507,6 +496,19 @@ func TestAllThreeUpdatePathsPreserveDarwinCodeSign(t *testing.T) {
 						t.Fatalf("staged temp file leaked: %v", leftovers)
 					}
 				} else {
+					waitUntil(t, 2*time.Second, "signed binary staged during handover", func() bool {
+						pu := sp.pendingUpdateView()
+						return pu != nil && pu.DownloadState == "ready"
+					})
+					select {
+					case <-restarted:
+						t.Fatal("update ran before the handover finished")
+					default:
+					}
+					sp.mu.Lock()
+					sp.handover = nil
+					sp.notifyPendingUpdateWakeLocked()
+					sp.mu.Unlock()
 					select {
 					case <-restarted:
 					case <-time.After(2 * time.Second):

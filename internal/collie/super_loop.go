@@ -21,6 +21,9 @@ func (sp *Super) Run(ctx context.Context) {
 	}
 	sp.recoverActiveDream(ctx)
 	sp.recoverStartingWorkers(ctx)
+	sp.mu.Lock()
+	sp.resumeRouterRetryLocked()
+	sp.mu.Unlock()
 	if sp.integrations != nil {
 		sp.integrations.Start(ctx)
 	}
@@ -458,15 +461,15 @@ func (sp *Super) reconcileRouterHandoverAndDuplicates(ctx context.Context, live 
 			}
 			sp.mu.Lock()
 			if sp.handover != nil && sp.handover.matchesPaneOrSession(hCopy.pane, hCopy.kind, hCopy.session) {
+				sp.clearActiveHandover()
 				sp.handover = nil
 			}
 			sp.routerUsage = ctxUsage{}
 			sp.routerPrevUnflushed = nil
 			sp.resetRouterBaselineLocked(true)
 			sp.routerLaunchAt = time.Time{}
+			sp.notifyPendingUpdateWakeLocked()
 			sp.mu.Unlock()
-			sp.clearActiveHandover()
-			sp.notifyPendingUpdateWake()
 			log.Printf("handover: cleared orphaned handover for gone pane=%s session=%s", hCopy.pane, hCopy.session)
 		}
 		return

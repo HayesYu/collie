@@ -1424,6 +1424,9 @@ func saveStateWithChatDelete(db *sql.DB, st *State, deletedTimers []string, cach
 		putKV("chat_revision", strconv.Itoa(st.ChatRevision))
 	}
 	putKV("seq", strconv.Itoa(st.Seq))
+	if st.hubRestart != nil {
+		putKV(kvHubRestartCheckpoint, js(st.hubRestart))
+	}
 	putKV("settings", js(st.Settings))
 	putKV("policies", js(st.Policies))
 	dismissed := make([]string, 0, len(st.Dismissed))

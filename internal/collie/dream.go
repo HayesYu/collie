@@ -390,27 +390,6 @@ func (sp *Super) dreaming() bool {
 	return sp.dream != nil
 }
 
-// dreamInProgress reports whether a live dream session is currently running
-// (in-memory sp.dream, or an active_dream SQLite marker that is not merely an
-// orphan left over from a prior Hub crash awaiting startup recovery).
-func (sp *Super) dreamInProgress() bool {
-	if sp == nil {
-		return false
-	}
-	sp.mu.Lock()
-	inMem := sp.dream != nil
-	pendingRecovery := sp.activeDreamPending
-	sp.mu.Unlock()
-	if inMem {
-		return true
-	}
-	if pendingRecovery {
-		return false
-	}
-	_, active := sp.loadActiveDream()
-	return active
-}
-
 func (sp *Super) lastDream() time.Time {
 	if sp.db == nil {
 		return time.Time{}
@@ -635,7 +614,7 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 		sp.mu.Unlock()
 		return errors.New("Hub 正在更新重启，请稍后再整理记忆")
 	}
-	if sp.dream != nil || sp.handover != nil {
+	if sp.dream != nil || sp.handoverBusyLocked() {
 		sp.mu.Unlock()
 		return errors.New("Collie 正在整理记忆")
 	}

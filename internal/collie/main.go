@@ -83,7 +83,7 @@ func serve() {
 	if *token == "" {
 		*token = loadOrCreateToken(filepath.Join(dir, "token"), filepath.Join(home, ".config/collie/token"))
 	} else {
-		os.WriteFile(filepath.Join(dir, "token"), []byte(*token+"\n"), 0o600)
+		_ = writeFileAtomic(filepath.Join(dir, "token"), []byte(*token+"\n"), 0o600)
 	}
 
 	host, _ := os.Hostname()
@@ -112,7 +112,7 @@ func serve() {
 	srv.listenIP = tcp.IP
 	srv.localAddr = localDialAddr(tcp, hasIPv4Loopback)
 	// The CLI (used by router and worker sessions) finds the server here.
-	os.WriteFile(filepath.Join(dir, "addr"), []byte(srv.localAddr+"\n"), 0o600)
+	_ = writeFileAtomic(filepath.Join(dir, "addr"), []byte(srv.localAddr+"\n"), 0o600)
 	printBanner(srv, tcp, *token)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

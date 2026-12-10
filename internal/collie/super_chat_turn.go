@@ -325,7 +325,7 @@ func (sp *Super) routerChatTurnStateLocked(status string, retrying, hasQueuedCha
 	if (status == "idle" || status == "done") && len(sp.routerPendingAck) > 0 {
 		var ackIDs []string
 		for _, ack := range sp.routerPendingAck {
-			ackIDs = append(ackIDs, ack.triggerIDs...)
+			ackIDs = append(ackIDs, ack.TriggerIDs...)
 		}
 		ackChatTrigs, ackChatEntries := collectDeliveredChatTrigs(ackIDs)
 		for _, t := range ackChatTrigs {

@@ -867,6 +867,12 @@ func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Reconnect quickly across Hub self-exec, including once the listener
+	// has reopened after a refused connection.
+	if _, err := fmt.Fprint(sse.w, "retry: 500\n\n"); err != nil {
+		return
+	}
+	sse.f.Flush()
 	bc := s.broadcaster()
 	ch, unsub := bc.subscribe(s)
 	defer unsub()

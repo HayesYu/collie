@@ -7,12 +7,16 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -50,30 +54,18 @@ func cliCall(method, path string, body any) ([]byte, error) {
 }
 
 func cliCallWithTimeout(method, path string, body any, timeout time.Duration) ([]byte, error) {
-	base, tok, err := cliTarget()
-	if err != nil {
-		return nil, err
-	}
-	var rd io.Reader
-	if body != nil {
-		b, _ := json.Marshal(body)
-		rd = bytes.NewReader(b)
-	}
-	req, err := http.NewRequest(method, base+path, rd)
-	if err != nil {
-		return nil, fmt.Errorf("invalid collie server address %q: %w", base, err)
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Content-Type", "application/json")
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	resp, err := (&http.Client{Timeout: timeout}).Do(req)
+	resp, err := cliRequest(&http.Client{Timeout: timeout}, method, path, body)
 	if err != nil {
-		return nil, fmt.Errorf("collie server unreachable: %w", err)
+		return nil, err
 	}
 	defer resp.Body.Close()
-	out, _ := io.ReadAll(resp.Body)
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read Hub response: %w", err)
+	}
 	if resp.StatusCode >= 300 {
 		var e struct{ Error string }
 		if json.Unmarshal(out, &e) == nil && e.Error != "" {
@@ -84,14 +76,17 @@ func cliCallWithTimeout(method, path string, body any, timeout time.Duration) ([
 	return out, nil
 }
 
-func cliCallWithErrorCode(method, path string, body any) ([]byte, error) {
+func cliRequest(client *http.Client, method, path string, body any) (*http.Response, error) {
 	base, tok, err := cliTarget()
 	if err != nil {
 		return nil, err
 	}
 	var rd io.Reader
 	if body != nil {
-		b, _ := json.Marshal(body)
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
 		rd = bytes.NewReader(b)
 	}
 	req, err := http.NewRequest(method, base+path, rd)
@@ -100,15 +95,70 @@ func cliCallWithErrorCode(method, path string, body any) ([]byte, error) {
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/json")
+	resp, err := doCLIRequest(client, req)
+	if err != nil {
+		return nil, fmt.Errorf("collie server unreachable: %w", err)
+	}
+	return resp, nil
+}
+
+// A connection failure before the transport acquires a connection is safe
+// for writes. Once it has a connection, even an EOF before response headers
+// can mean the handler already committed the mutation.
+func doCLIRequest(client *http.Client, req *http.Request) (*http.Response, error) {
+	deadline := time.Now().Add(3500 * time.Millisecond)
+	ctx := req.Context()
+	readOnly := req.Method == http.MethodGet || req.Method == http.MethodHead
+	for delay := 100 * time.Millisecond; ; delay = min(2*delay, 800*time.Millisecond) {
+		var gotConn, gotResponse atomic.Bool
+		trace := &httptrace.ClientTrace{
+			GotConn:              func(httptrace.GotConnInfo) { gotConn.Store(true) },
+			GotFirstResponseByte: func() { gotResponse.Store(true) },
+		}
+		resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
+		if err == nil || resp != nil || gotResponse.Load() || (gotConn.Load() && !readOnly) ||
+			!cliReconnectError(err) || delay >= time.Until(deadline) {
+			return resp, err
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		if req.Body != nil {
+			if req.GetBody == nil {
+				return nil, err
+			}
+			req = req.Clone(ctx)
+			req.Body, err = req.GetBody()
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+}
+
+func cliReconnectError(err error) bool {
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial" && op.Net == "unix" && errors.Is(err, syscall.ENOENT)
+}
+
+func cliCallWithErrorCode(method, path string, body any) ([]byte, error) {
 	client := &http.Client{
 		Timeout: 30 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	resp, err := client.Do(req)
+	resp, err := cliRequest(client, method, path, body)
 	if err != nil {
-		return nil, fmt.Errorf("collie server unreachable: %w", err)
+		return nil, err
 	}
 	defer resp.Body.Close()
 	out, err := io.ReadAll(resp.Body)

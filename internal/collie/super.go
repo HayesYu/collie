@@ -258,6 +258,7 @@ func (sp *Super) isWorkerSpawningLocked(w *Worker) bool {
 // scheduled routines, and hub self-update restart window gates. Guarded by Super.mu.
 type dreamHandover struct {
 	handover                  *handover                // set while the router writes its memory before a fresh session
+	handoverStarting          bool                     // the handover prompt and marker are being committed
 	pendingHandoverRetryAfter time.Time                // backoff gate before retrying auto-handover for pending router config
 	pendingEngineSwitch       *pendingEngineSwitch     // queued cross-engine switch waiting for active router turn to finish
 	pendingEngineSwitchSeq    uint64                   // monotonic sequence for queued cross-engine switch instances
@@ -269,10 +270,10 @@ type dreamHandover struct {
 	routineDates              map[string]string        // official routine kind → last evaluated local YYYY-MM-DD
 	routineStates             map[string]*routineState // official routine kind → cached routineState (incl. recent runs)
 	proactiveState            *routineState            // cached multi-run daytime state for proactive_checkin
-	hubUpdating               bool                     // set while Hub self-update has reserved an idle restart window
-	hubRestartWaiters         int                      // count of Hub self-update restart paths currently waiting for an active dream to finish
+	hubUpdating               bool                     // set during the guarded Hub cutover
+	hubDeliveries             int                      // delivery and acknowledgement work admitted before cutover
+	hubDeliveriesDrained      chan struct{}            // closed when those operations finish
 	pendingUpdate             *pendingUpdate           // active queued/pre-downloading/cutting-over Hub self-update
-	pendingUpdateSeq          uint64                   // monotonic sequence for pendingUpdate instances
 	pendingUpdWG              sync.WaitGroup           // tracks active pendingUpdate background goroutines (clean shutdown / tests)
 	lastUpdateErr             *UpdateErrorView         // ephemeral manual queued-update failure surfaced to UI
 	autoUpdTag                string                   // release tag tracked for auto-update failure backoff / explicit cancel skip
@@ -437,8 +438,8 @@ func (sp *Super) routerAuthDetectOptions(extraSpans ...string) cliAuthDetectOpti
 	spans := make([]string, 0, len(sp.routerLastPrompts)+len(sp.routerPendingAck)+len(extraSpans))
 	spans = append(spans, sp.routerLastPrompts...)
 	for _, p := range sp.routerPendingAck {
-		if strings.TrimSpace(p.prompt) != "" {
-			spans = append(spans, p.prompt)
+		if strings.TrimSpace(p.Prompt) != "" {
+			spans = append(spans, p.Prompt)
 		}
 	}
 	sp.mu.Unlock()
@@ -714,7 +715,9 @@ func newSuper(s *Server, dir string) (*Super, error) {
 	// state (stacks accumulated before this feature or cards written through
 	// direct entry paths) so the first snapshot after upgrade is clean.
 	sp.mu.Lock()
-	sp.loadActiveTurnCheckpointLocked()
+	if !sp.loadHubRestartCheckpointLocked() {
+		sp.loadActiveTurnCheckpointLocked()
+	}
 	reconciledIDs := sp.reconcileDuplicateOptionsLocked(time.Now())
 	sp.mu.Unlock()
 	if len(reconciledIDs) > 0 {

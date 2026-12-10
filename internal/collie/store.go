@@ -904,6 +904,8 @@ func (s Settings) delegateDecisionLabel() string {
 }
 
 type State struct {
+	hubRestart *hubRestartCheckpoint // set only on the final SQLite snapshot before self-exec
+
 	ChatRevision    int                `json:"chat_revision,omitempty"`
 	Seq             int                `json:"seq"`
 	Triggers        []*Trigger         `json:"triggers"`

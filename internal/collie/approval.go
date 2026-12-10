@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -25,6 +26,12 @@ const (
 	approvalActionFeishuReply  = "feishu_reply"
 	approvalActionForgeComment = "forge_comment"
 	approvalActionPeerSend     = "peer_send"
+
+	// Opt-in server-side unattended external-send allowlists. Read solely from
+	// Hub startup environment variables; empty by default (strict interactive
+	// one-time approval tokens for every external send).
+	autoApproveFeishuChatsEnv = "COLLIE_AUTO_APPROVE_FEISHU_CHATS"
+	autoApprovePeersEnv       = "COLLIE_AUTO_APPROVE_PEERS"
 
 	approvalPendingTTL   = 24 * time.Hour
 	approvalActiveTTL    = 2 * time.Hour
@@ -664,4 +671,104 @@ func (sp *Super) approvalStatusForEntry(entryID string) (approvalToken, bool) {
 	cp.Options = append([]string(nil), rec.Options...)
 	cp.ApproveOpts = append([]string(nil), rec.ApproveOpts...)
 	return cp, true
+}
+
+// unattendedApprovalAllowlist holds opt-in server-side allowlists loaded solely
+// from Hub startup environment variables. When empty (the default), every
+// external send strictly requires an interactive one-time approval token.
+type unattendedApprovalAllowlist struct {
+	feishuChats map[string]struct{}
+	peers       []string
+}
+
+func parseAutoApproveList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	seen := map[string]struct{}{}
+	for _, part := range strings.Split(raw, ",") {
+		v := strings.TrimSpace(part)
+		if v == "" {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}
+
+func loadAutoApproveAllowlistFromEnv() *unattendedApprovalAllowlist {
+	al := &unattendedApprovalAllowlist{}
+	if chats := parseAutoApproveList(os.Getenv(autoApproveFeishuChatsEnv)); len(chats) > 0 {
+		al.feishuChats = make(map[string]struct{}, len(chats))
+		for _, c := range chats {
+			al.feishuChats[c] = struct{}{}
+		}
+	}
+	al.peers = parseAutoApproveList(os.Getenv(autoApprovePeersEnv))
+	return al
+}
+
+func (a *unattendedApprovalAllowlist) matchFeishuChat(chatID string) bool {
+	if a == nil || len(a.feishuChats) == 0 {
+		return false
+	}
+	id := strings.TrimSpace(chatID)
+	if id == "" {
+		return false
+	}
+	_, ok := a.feishuChats[id]
+	return ok
+}
+
+func (a *unattendedApprovalAllowlist) matchPeer(id string, p *Peer) bool {
+	if a == nil || len(a.peers) == 0 {
+		return false
+	}
+	var candidates [3]string
+	n := 0
+	if v := strings.TrimSpace(id); v != "" {
+		candidates[n] = v
+		n++
+	}
+	if p != nil {
+		if v := strings.TrimSpace(p.ID); v != "" {
+			candidates[n] = v
+			n++
+		}
+		if v := strings.TrimSpace(p.Name); v != "" {
+			candidates[n] = v
+			n++
+		}
+	}
+	if n == 0 {
+		return false
+	}
+	for _, allow := range a.peers {
+		for i := 0; i < n; i++ {
+			if strings.EqualFold(allow, candidates[i]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (sp *Super) autoApproveAllowlist() *unattendedApprovalAllowlist {
+	if sp != nil && sp.autoApprove != nil {
+		return sp.autoApprove
+	}
+	return loadAutoApproveAllowlistFromEnv()
+}
+
+func (sp *Super) isFeishuChatAutoApproved(chatID string) bool {
+	return sp.autoApproveAllowlist().matchFeishuChat(chatID)
+}
+
+func (sp *Super) isPeerAutoApproved(id string, p *Peer) bool {
+	return sp.autoApproveAllowlist().matchPeer(id, p)
 }

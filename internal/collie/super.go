@@ -64,6 +64,7 @@ type Super struct {
 	feishuOnboard *feishuOnboarder
 	peers         *PeerManager
 	plugins       *LocalPluginManager
+	autoApprove   *unattendedApprovalAllowlist
 }
 
 // routerRuntime holds the resident router's in-memory session lifecycle,
@@ -659,6 +660,10 @@ func newSuper(s *Server, dir string) (*Super, error) {
 		searchSync: searchSync{
 			searchStop: make(chan struct{}),
 		},
+		autoApprove: loadAutoApproveAllowlistFromEnv(),
+	}
+	if len(sp.autoApprove.feishuChats) > 0 || len(sp.autoApprove.peers) > 0 {
+		log.Printf("collie: unattended approval allowlist enabled (feishu_chats=%d, peers=%d)", len(sp.autoApprove.feishuChats), len(sp.autoApprove.peers))
 	}
 	db, err := openDB(filepath.Join(dir, "herd.db")) // ~/.collie/collie.db belongs to another app
 	if err != nil {

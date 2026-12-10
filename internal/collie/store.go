@@ -282,7 +282,8 @@ type Entry struct {
 	Reversible bool `json:"reversible,omitempty"`
 	// ApprovalAction records an explicit external-write approval scope bound via
 	// --approval-action / SetApprovalScope ("feishu_reply", "forge_comment",
-	// "peer_send", or "external" when target/options were explicitly scoped).
+	// "peer_send", "plugin:<id>:<verb>", or "external" when target/payload/options
+	// were explicitly scoped).
 	ApprovalAction string `json:"approval_action,omitempty"`
 	// External chat channel that originated this entry (e.g. "feishu"), empty for Web UI.
 	Channel string `json:"channel,omitempty"`

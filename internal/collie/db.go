@@ -140,6 +140,7 @@ CREATE TABLE IF NOT EXISTS approval_tokens (
     thread          TEXT NOT NULL DEFAULT '',
     action          TEXT NOT NULL DEFAULT '',
     target          TEXT NOT NULL DEFAULT '',
+    payload_sha256  TEXT NOT NULL DEFAULT '',
     options_json    TEXT NOT NULL DEFAULT '[]',
     approve_opts    TEXT NOT NULL DEFAULT '[]',
     status          TEXT NOT NULL,
@@ -326,6 +327,15 @@ func migrateDB(db *sql.DB) error {
 	}
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS peer_messages_entry ON peer_messages(peer_id, entry_id) WHERE entry_id != ''`); err != nil {
 		return err
+	}
+	hasApprovalPayloadSHA, err := tableHasColumn(db, "approval_tokens", "payload_sha256")
+	if err != nil {
+		return err
+	}
+	if !hasApprovalPayloadSHA {
+		if _, err := db.Exec(`ALTER TABLE approval_tokens ADD COLUMN payload_sha256 TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
 	}
 	if err := migrateSearchDocsRowID(db); err != nil {
 		return err

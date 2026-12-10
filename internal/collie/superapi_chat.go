@@ -423,22 +423,23 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Text            string   `json:"text"`
-		Thread          string   `json:"thread"`
-		Re              string   `json:"re"`
-		Worker          string   `json:"worker"`
-		Topic           string   `json:"topic"`
-		Options         []string `json:"options"`
-		Files           []string `json:"files"`
-		Check           bool     `json:"check"`
-		Reversible      bool     `json:"reversible"`
-		SourceLabel     string   `json:"source_label"`
-		SourceURL       string   `json:"source_url"`
-		SourceHandoff   bool     `json:"source_handoff"`
-		NoCopyOpen      bool     `json:"no_copy_open"`
-		ApprovalAction  string   `json:"approval_action"`
-		ApprovalTarget  string   `json:"approval_target"`
-		ApprovalOptions []string `json:"approval_options"`
+		Text                  string   `json:"text"`
+		Thread                string   `json:"thread"`
+		Re                    string   `json:"re"`
+		Worker                string   `json:"worker"`
+		Topic                 string   `json:"topic"`
+		Options               []string `json:"options"`
+		Files                 []string `json:"files"`
+		Check                 bool     `json:"check"`
+		Reversible            bool     `json:"reversible"`
+		SourceLabel           string   `json:"source_label"`
+		SourceURL             string   `json:"source_url"`
+		SourceHandoff         bool     `json:"source_handoff"`
+		NoCopyOpen            bool     `json:"no_copy_open"`
+		ApprovalAction        string   `json:"approval_action"`
+		ApprovalTarget        string   `json:"approval_target"`
+		ApprovalPayloadSHA256 string   `json:"approval_payload_sha256"`
+		ApprovalOptions       []string `json:"approval_options"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -458,9 +459,13 @@ func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(body.ApprovalAction) != "" {
 		if _, ok := normalizeApprovalAction(body.ApprovalAction); !ok {
-			writeJSON(w, 400, map[string]any{"error": fmt.Sprintf("invalid approval_action %q (supported: feishu_reply | forge_comment | peer_send)", body.ApprovalAction)})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("invalid approval_action %q (supported: %s)", body.ApprovalAction, supportedApprovalActionsDesc)})
 			return
 		}
+	}
+	if _, ok := normalizeApprovalPayloadSHA256(body.ApprovalPayloadSHA256); !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid approval_payload_sha256 (must be 64 lowercase hex characters)"})
+		return
 	}
 	if s.sup.dreaming() {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "dream session is offline and silent; write findings to dreams/ instead of messaging the human"})
@@ -472,8 +477,8 @@ func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 		URL:     body.SourceURL,
 		Handoff: body.SourceHandoff,
 	}, body.NoCopyOpen, topic, body.Reversible, scan)
-	if len(e.Options) > 0 && (strings.TrimSpace(body.ApprovalAction) != "" || strings.TrimSpace(body.ApprovalTarget) != "" || len(body.ApprovalOptions) > 0) {
-		_ = s.sup.SetApprovalScope(e.ID, body.ApprovalAction, body.ApprovalTarget, body.ApprovalOptions)
+	if len(e.Options) > 0 && (strings.TrimSpace(body.ApprovalAction) != "" || strings.TrimSpace(body.ApprovalTarget) != "" || strings.TrimSpace(body.ApprovalPayloadSHA256) != "" || len(body.ApprovalOptions) > 0) {
+		_ = s.sup.SetApprovalScopeWithPayload(e.ID, body.ApprovalAction, body.ApprovalTarget, body.ApprovalPayloadSHA256, body.ApprovalOptions)
 	}
 	res := map[string]any{"ok": true, "entry": e.ID}
 	if len(e.Options) > 0 {

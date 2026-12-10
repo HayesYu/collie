@@ -3,10 +3,13 @@
   var _inNotebookMorph = false;
   var NP_MORPH_EASE_OPEN = "cubic-bezier(0.24, 0.82, 0.30, 1)";
   var NP_MORPH_EASE_CLOSE = "cubic-bezier(0.28, 0.76, 0.28, 1)";
-  var NP_SWAP_FADE_OPEN_DUR = 180;
+  var NP_FADE_EASE_OPEN = "cubic-bezier(0.22, 0.61, 0.36, 1)";
+  var NP_FADE_EASE_CLOSE = "cubic-bezier(0.32, 0.72, 0.36, 1)";
+  var NP_SWAP_FADE_OPEN_DELAY = 36;
+  var NP_SWAP_FADE_OPEN_DUR = 210;
   var NP_SWAP_FADE_CLOSE_DUR = 160;
   var NP_SWAP_STAGGER_STEP = 12;
-  var NP_SWAP_STAGGER_MAX = 56;
+  var NP_SWAP_STAGGER_MAX = 44;
   var NP_FOLD_FADE_DUR = 140;
   var NP_SHADOW_COMPACT_OP = 0.76;
   function clearNotebookShadowStyles(msTop, msMid, msMidBox, msBtm) {
@@ -111,10 +114,12 @@
       }
     }
 
+    let refOffscreenBefore = false;
     if (!skipFlip) {
       if (swapBody && refBefore !== null && bodyRectBefore && bodyRectBefore.height > 0) {
         if (!opts.isCollapse && refBefore >= bodyRectBefore.bottom - 4) {
           refBefore = null;
+          refOffscreenBefore = true;
         } else if (opts.isCollapse && refBefore > bodyRectBefore.bottom) {
           refBefore = bodyRectBefore.bottom;
         }
@@ -200,15 +205,30 @@
       : Math.round(Math.min(290, Math.max(240, 220 + maxD * 0.19)));
     const ease = closing ? NP_MORPH_EASE_CLOSE : NP_MORPH_EASE_OPEN;
 
-    // Collect ONLY newly revealed folded elements on whole-card expand.
-    // Already-visible top rows and #np-ref stay steady at opacity: 1 (zero blank flash).
+    // Collect ONLY newly revealed folded elements on whole-card expand (zero item cap).
+    // Already-visible top rows and visible #np-ref stay steady at opacity: 1 (zero blank flash).
     const collectExpandRevealEls = () => {
       const out = [];
       const seen = new Set();
       const push = (el) => {
-        if (!el || el.hidden || seen.has(el) || out.length >= 10) return;
+        if (!el || el.hidden || seen.has(el)) return;
         seen.add(el);
         out.push(el);
+      };
+      const directFoldInner = (foldEl) => {
+        for (const c of foldEl?.children || []) {
+          if (c?.classList?.contains("np-fold-inner")) return c;
+        }
+        return null;
+      };
+      const isNestedInFoldMore = (inner) => {
+        const fold = inner?.parentElement;
+        let cur = fold?.parentElement || null;
+        while (cur) {
+          if (cur.classList?.contains("np-fold-more")) return true;
+          cur = cur.parentElement || null;
+        }
+        return false;
       };
       if (sidePaneActiveMode === "pins") {
         for (const el of $("#np-pins-list")?.children || []) {
@@ -220,35 +240,39 @@
         for (const ch of thPopList.children || []) {
           if (ch.hidden) continue;
           if (ch.classList?.contains("np-fold-more")) {
-            if (ch.classList.contains("np-th-inactive-fold")) {
-              push(ch);
-            } else {
-              const sub = ch.querySelector?.(".np-th-sublist");
-              if (sub?.children?.length) {
-                for (const sc of sub.children) push(sc);
-              } else {
-                push(ch);
-              }
-            }
+            push(directFoldInner(ch) || ch);
           } else {
             if (ch.classList?.contains("is-open") && !preOpenTasks.has(ch) && ch.dataset?.npHasExp !== "0") {
               const expInner = ch.querySelector?.(".np-task-exp-inner");
               if (expInner) push(expInner);
             }
-            for (const foldPreview of ch.querySelectorAll?.(".th-pop-item > .np-fold > .np-fold-inner") || []) {
-              push(foldPreview);
+            const folds = ch.querySelectorAll?.(".np-fold > .np-fold-inner");
+            if (folds?.length) {
+              for (const inner of folds) {
+                if (!isNestedInFoldMore(inner)) push(inner);
+              }
+            } else {
+              for (const c of ch.children || []) {
+                if (c?.classList?.contains("np-fold")) push(directFoldInner(c) || c);
+              }
             }
           }
         }
       }
       if (npRefEl && !npRefEl.hidden) {
-        if (npSecPlansEl && !npSecPlansEl.hidden && !npSecPlansEl.classList?.contains("is-folded")
-          && prePlansTreeHidden && npPlansTreeEl && !npPlansTreeEl.hidden) {
-          push(npPlansTreeEl);
-        }
-        for (const sec of [$("#np-sec-files"), $("#np-sec-timers")]) {
-          if (!sec || sec.hidden || sec.classList?.contains("is-folded") || preOpenRefSecs.has(sec)) continue;
-          for (const inner of sec.querySelectorAll?.(".np-fold > .np-fold-inner") || []) push(inner);
+        if (refOffscreenBefore) {
+          push(npRefEl);
+        } else {
+          if (npSecPlansEl && !npSecPlansEl.hidden && !npSecPlansEl.classList?.contains("is-folded")
+            && prePlansTreeHidden && npPlansTreeEl && !npPlansTreeEl.hidden) {
+            push(npPlansTreeEl);
+          }
+          for (const sec of [$("#np-sec-files"), $("#np-sec-timers")]) {
+            if (!sec || sec.hidden || sec.classList?.contains("is-folded") || preOpenRefSecs.has(sec)) continue;
+            for (const inner of sec.querySelectorAll?.(".np-fold > .np-fold-inner") || []) {
+              if (!isNestedInFoldMore(inner)) push(inner);
+            }
+          }
         }
       }
       return out;
@@ -261,12 +285,18 @@
       for (let i = 0; i < els.length; i++) {
         fadeInPlans.push({
           el: els[i],
-          delay: Math.min(NP_SWAP_STAGGER_MAX, i * NP_SWAP_STAGGER_STEP),
+          delay: NP_SWAP_FADE_OPEN_DELAY + Math.min(NP_SWAP_STAGGER_MAX, i * NP_SWAP_STAGGER_STEP),
           dur: NP_SWAP_FADE_OPEN_DUR,
+          easing: NP_FADE_EASE_OPEN,
         });
       }
     } else if (!swapBody && fadeRefOnTab && npRefEl && !npRefEl.hidden) {
-      fadeInPlans.push({ el: npRefEl, delay: 0, dur: closing ? NP_SWAP_FADE_CLOSE_DUR : NP_SWAP_FADE_OPEN_DUR });
+      fadeInPlans.push({
+        el: npRefEl,
+        delay: 0,
+        dur: closing ? NP_SWAP_FADE_CLOSE_DUR : NP_SWAP_FADE_OPEN_DUR,
+        easing: closing ? NP_FADE_EASE_CLOSE : NP_FADE_EASE_OPEN,
+      });
     }
     if (!morphCard && !items.length && !fadeOutEl && !fadeInPlans.length) {
       holdEl?.classList?.remove("is-np-folding", "is-np-folding-open");
@@ -365,10 +395,10 @@
       }
     }
     if (fadeOutEl) {
-      track(startNotebookWAAPI(fadeOutEl, [{ opacity: 1 }, { opacity: 0 }], { duration: NP_FOLD_FADE_DUR, easing: NP_MORPH_EASE_CLOSE, fill: "both" }), NP_FOLD_FADE_DUR);
+      track(startNotebookWAAPI(fadeOutEl, [{ opacity: 1 }, { opacity: 0 }], { duration: NP_FOLD_FADE_DUR, easing: NP_FADE_EASE_CLOSE, fill: "both" }), NP_FOLD_FADE_DUR);
     }
     for (const f of fadeInPlans) {
-      const fOpt = { duration: f.dur, easing: ease, fill: "both" };
+      const fOpt = { duration: f.dur, easing: f.easing || NP_FADE_EASE_OPEN, fill: "both" };
       if (f.delay > 0) fOpt.delay = f.delay;
       track(startNotebookWAAPI(f.el, [{ opacity: 0 }, { opacity: 1 }], fOpt), f.delay + f.dur);
     }

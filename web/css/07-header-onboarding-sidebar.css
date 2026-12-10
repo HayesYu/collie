@@ -47,7 +47,7 @@
 .chp-pop {
   box-sizing: border-box;
   width: min(336px, calc(100vw - 24px));
-  max-height: min(540px, calc(var(--vh, 100dvh) - 32px));
+  max-height: min(540px, calc(var(--vh, 100dvh) - var(--head-h, 54px) - env(safe-area-inset-top, 0px) - 16px));
   padding: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -462,7 +462,7 @@
 
 /* Phone: keep the pop within the viewport and give the action full width. */
 @media (max-width: 430px) {
-  .chp-pop { width: calc(100vw - 24px); max-height: min(520px, calc(var(--vh, 100dvh) - 24px)); }
+  .chp-pop { width: calc(100vw - 24px); max-height: min(520px, calc(var(--vh, 100dvh) - var(--head-h, 54px) - env(safe-area-inset-top, 0px) - 16px)); }
 }
 
 /* Monochrome opacity-only thinking pulse for the header dot (avoids iPadOS
@@ -1764,6 +1764,9 @@ img.av-bitmap { object-fit: cover; }
 .id-field-err { min-height: 0; margin-top: 6px; font-size: 12px; line-height: 1.45; color: var(--danger); }
 .id-avatar-col .id-field-err { text-align: center; }
 .id-field-err:empty { display: none; }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .id-name-input { font-size: 16px; }
+}
 @media (max-width: 560px) {
   .id-card { flex-direction: column; gap: 14px; }
   .id-avatar-col { width: 100%; }

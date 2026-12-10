@@ -1545,7 +1545,7 @@
     if (anchorJob && view === "collie" && typeof applySuperUnreadAnchorScrollNow === "function") {
       applySuperUnreadAnchorScrollNow(anchorJob.scroller, anchorJob.box, anchorJob.allEntries, anchorJob.forceBottom, preRead);
     }
-    if (needFocus && view === "collie" && !narrow()
+    if (needFocus && view === "collie" && shouldAutoFocusInput()
       && ($("#super-search")?.hidden ?? true)
       && !activeThreadRoot && !activeWorkerKey && !openInlineDecisionId
       && (!document.activeElement || document.activeElement === document.body)) {
@@ -1806,7 +1806,7 @@
           immediate: true,
         });
       }
-      if (!narrow() && ($("#super-search")?.hidden ?? true) && !activeThreadRoot && !activeWorkerKey && !openInlineDecisionId && !wantEntry) {
+      if (shouldAutoFocusInput() && ($("#super-search")?.hidden ?? true) && !activeThreadRoot && !activeWorkerKey && !openInlineDecisionId && !wantEntry) {
         scheduleCollieLayoutBatch({ focusInput: true });
       }
     }
@@ -1841,7 +1841,7 @@
         };
         if (typeof requestAnimationFrame === "function") requestAnimationFrame(startPane);
         else startPane();
-        if (!narrow()) $("#input").focus({ preventScroll: true });
+        if (shouldAutoFocusInput()) $("#input").focus({ preventScroll: true });
       }
     }
     syncQuotaContext();

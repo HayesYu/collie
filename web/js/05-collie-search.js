@@ -253,7 +253,7 @@
       input.removeAttribute("aria-activedescendant");
       syncNotebookVisibility();
       if (refocus && view === "collie") {
-        if (!narrow()) $("#super-input")?.focus({ preventScroll: true });
+        if (shouldAutoFocusInput()) $("#super-input")?.focus({ preventScroll: true });
         else btn.focus({ preventScroll: true });
       } else if (document.activeElement === input) {
         input.blur();

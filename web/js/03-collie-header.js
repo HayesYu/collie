@@ -1119,6 +1119,39 @@
     if (activeSel) chpFocusEl(pop.querySelector(activeSel));
   }
 
+  let chpLastReposW = 0;
+  function resetChpPopPos(pop) {
+    if (!pop) return;
+    pop.classList?.remove?.("is-js-pos");
+    const st = pop.style;
+    if (!st) return;
+    for (const prop of ["position", "top", "left", "right", "bottom", "width", "min-width", "max-width", "height", "max-height", "transform-origin"]) {
+      st.removeProperty?.(prop);
+    }
+    st.position = "";
+    st.top = "";
+    st.left = "";
+    st.right = "";
+    st.bottom = "";
+    st.width = "";
+    st.minWidth = "";
+    st.maxWidth = "";
+    st.height = "";
+    st.maxHeight = "";
+    st.transformOrigin = "";
+  }
+  function clampChpPopBottom(pop) {
+    if (!pop || typeof pop.getBoundingClientRect !== "function") return;
+    const vh = window.innerHeight || document.documentElement?.clientHeight || 0;
+    if (vh <= 0) return;
+    const rc = pop.getBoundingClientRect();
+    if (!rc || (!rc.width && !rc.height)) return;
+    const avail = Math.max(120, Math.floor(vh - Math.max(8, rc.top) - 12));
+    if (rc.bottom > vh - 8 || rc.height > avail) {
+      if (pop.style?.setProperty) pop.style.setProperty("max-height", `${avail}px`);
+      else if (pop.style) pop.style.maxHeight = `${avail}px`;
+    }
+  }
   function positionChpPopJS() {
     const pop = chpPopEl(), btn = chpBtnEl();
     if (!pop || !btn || !btn.getBoundingClientRect) return;
@@ -1137,6 +1170,32 @@
       clampTop: false,
       transformOrigin: true,
     });
+    clampChpPopBottom(pop);
+  }
+  function clipClampIfNeeded() {
+    const pop = chpPopEl();
+    if (!chpOpen || !pop) return;
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    if (pop.classList.contains("chp-fallback-open") || !supportsChpNativeAnchor() || (vw > 0 && vw <= 430)) {
+      positionChpPopJS();
+      return;
+    }
+    if (!pop.getBoundingClientRect) return;
+    const rc = pop.getBoundingClientRect();
+    if (!rc || (!rc.width && !rc.height)) return;
+    const minLeft = (vw > 760 && vw <= 1000) ? 58 : 8;
+    if (rc.left < minLeft || (vw > 0 && rc.right > vw - 8) || rc.top < 8) {
+      positionChpPopJS();
+      return;
+    }
+    if (vh > 0 && rc.bottom > vh - 8) {
+      clampChpPopBottom(pop);
+      const rc2 = pop.getBoundingClientRect();
+      if (rc2 && (rc2.bottom > vh - 8 || rc2.top < 8)) {
+        positionChpPopJS();
+      }
+    }
   }
   function queueChpReposition() {
     if (chpReposRaf) return;
@@ -1144,9 +1203,14 @@
       chpReposRaf = 0;
       const pop = chpPopEl();
       if (!chpOpen || !pop) return;
-      if (pop.classList.contains("chp-fallback-open") || !supportsChpNativeAnchor() || pop.classList.contains("is-js-pos")) {
-        positionChpPopJS();
+      const w = window.innerWidth || 0;
+      const prevW = chpLastReposW || w;
+      chpLastReposW = w;
+      const crossedBreakpoint = (prevW <= 430) !== (w <= 430) || (prevW <= 760) !== (w <= 760) || (prevW <= 1000) !== (w <= 1000);
+      if (crossedBreakpoint || pop.classList.contains("is-js-pos")) {
+        resetChpPopPos(pop);
       }
+      clipClampIfNeeded();
     });
   }
 
@@ -1160,6 +1224,7 @@
     const btn = chpBtnEl(), pop = chpPopEl();
     if (btn) btn.setAttribute("aria-expanded", "false");
     if (pop) {
+      resetChpPopPos(pop);
       pop.classList.remove("chp-fallback-open");
       if (hasNativePopover && typeof pop.hidePopover === "function") {
         try { if (isPopoverShown(pop)) pop.hidePopover(); } catch {}
@@ -1809,6 +1874,8 @@
 
     const openPop = () => {
       chpOpen = true;
+      chpLastReposW = window.innerWidth || 0;
+      resetChpPopPos(pop);
       btn.setAttribute("aria-expanded", "true");
       try { closeCollieMenus(); } catch {}
       try { if (superSearchOpen && typeof closeSuperSearchFn === "function") closeSuperSearchFn(false); } catch {}
@@ -1821,19 +1888,8 @@
       ensureChpEngines().then(() => {
         if (chpOpen) { chpPopSig = ""; renderCollieHeadPop(); }
       }).catch(() => {});
-      if (!supportsChpNativeAnchor() || window.innerWidth <= 430) {
-        requestAnimationFrame(() => { if (chpOpen) positionChpPopJS(); });
-      } else {
-        const clipClampIfNeeded = () => {
-          if (!chpOpen || !pop.getBoundingClientRect || pop.classList.contains("is-js-pos")) return;
-          const rc = pop.getBoundingClientRect();
-          if (rc.left < 8 || rc.right > window.innerWidth - 8 || rc.top < 8 || rc.bottom > window.innerHeight - 8) {
-            positionChpPopJS();
-          }
-        };
-        requestAnimationFrame(clipClampIfNeeded);
-        setTimeout(clipClampIfNeeded, 260);
-      }
+      requestAnimationFrame(clipClampIfNeeded);
+      setTimeout(clipClampIfNeeded, 260);
     };
 
     pop.addEventListener("beforetoggle", (e) => {
@@ -1846,6 +1902,7 @@
       chpOpen = open;
       btn.setAttribute("aria-expanded", open ? "true" : "false");
       if (!open) {
+        resetChpPopPos(pop);
         pop.classList.remove("chp-fallback-open");
         chpEngineMenuOpen = false;
         if (chpMaintOpen) {

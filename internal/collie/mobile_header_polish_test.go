@@ -115,7 +115,7 @@ assert.match(
 );
 assert.ok(appSrc.includes('class="pop-sec pop-sec-models"') && appSrc.includes('class="pop-sec pop-sec-ctx"'), "pop template must tag model/context sections");
 assert.ok(
-  appSrc.includes("if (!supportsChpNativeAnchor() || window.innerWidth <= 430)"),
+  appSrc.includes("if (pop.classList.contains(\"chp-fallback-open\") || !supportsChpNativeAnchor() || (vw > 0 && vw <= 430))"),
   "phones (<=430px) must always use the JS clamp path on open",
 );
 assert.ok(appSrc.includes("setTimeout(clipClampIfNeeded, 260)"), "anchor path must re-check clipping after the entrance animation settles");

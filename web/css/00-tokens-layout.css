@@ -1476,7 +1476,8 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
 }
 @media (pointer: coarse) {
   .brand-toggle::after { content: ""; position: absolute; inset: -5px; }
-  .sr-btn::after { content: ""; position: absolute; inset: -2px -5px; }
+  .sr-btn::after { content: ""; position: absolute; inset: -5px; }
+  .sr-agent::after { content: ""; position: absolute; inset: -5px; }
 }
 @media (min-width: 761px) {
   .brand-toggle:focus-visible { background: var(--bg-3); color: var(--fg); }
@@ -1636,8 +1637,11 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
 }
 @media (min-width: 761px) and (max-width: 1000px) {
   .app, .app.side-collapsed, .app.is-side-opening {
-    --side-w: 54px;
+    --side-w: calc(54px + env(safe-area-inset-left, 0px));
     --side-overlay-w: clamp(276px, calc(108px + 16vw), 300px);
+  }
+  .app > .side .side-rail {
+    padding-left: env(safe-area-inset-left, 0px);
   }
   .app > .side { grid-column: 1; grid-row: 1; position: relative; z-index: auto; overflow: visible; box-shadow: none; }
   .app > .main { grid-column: 2; grid-row: 1; }
@@ -1946,10 +1950,10 @@ html.is-idle .working-row .wk-t {
   padding-right: var(--thread-top-pr, 0px);
   container-type: inline-size; container-name: collie-top;
 }
-.d-head { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--line); min-height: 61px; background: var(--bg); }
+.d-head { display: flex; align-items: center; gap: 12px; padding: 12px max(16px, env(safe-area-inset-right, 0px)) 12px 16px; border-bottom: 1px solid var(--line); min-height: 61px; background: var(--bg); }
 #v-collie .d-head {
   height: var(--head-h); min-height: var(--head-h);
-  padding: 0 16px; border-bottom: 0; background: var(--bg);
+  padding: 0 max(16px, env(safe-area-inset-right, 0px)) 0 16px; border-bottom: 0; background: var(--bg);
 }
 .back { display: none; margin-left: -6px; }
 #detail .back, #v-ext .back { display: inline-grid; }
@@ -1995,7 +1999,10 @@ html.is-idle .working-row .wk-t {
   #v-collie .d-meta:has(#router-queue:not(:empty)) > #router-model { display: none; }
 }
 @media (max-width: 760px) {
-  #v-collie .d-head { padding: 0 12px; gap: 6px; }
+  #v-collie .d-head {
+    padding: 0 max(12px, env(safe-area-inset-right, 0px)) 0 max(12px, env(safe-area-inset-left, 0px));
+    gap: 6px;
+  }
   #v-collie .d-name > .kind { display: none; }
   #v-collie .d-meta { gap: 4px; }
   #v-collie #router-model { display: none; }

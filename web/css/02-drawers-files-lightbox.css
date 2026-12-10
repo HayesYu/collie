@@ -3,12 +3,12 @@
 #v-auto .d-head .d-name { font-size: 13.5px; font-weight: 500; }
 #v-prefs .d-head { min-height: 52px; flex: none; }
 #v-prefs .d-head .d-name { font-size: 13.5px; font-weight: 500; }
-.tabs { display: flex; flex: none; gap: 4px; padding: 9px 16px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
+.tabs { display: flex; flex: none; gap: 4px; padding: 9px max(16px, env(safe-area-inset-right, 0px)) 9px 16px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
 .tabs::-webkit-scrollbar { display: none; }
 .tabs button { flex: none; border: 0; background: transparent; padding: 6px 12px; border-radius: 8px; color: var(--fg-2); font-size: 13px; white-space: nowrap; }
 .tabs button:hover { background: var(--st-tint); color: var(--fg); }
 .tabs button.on { background: var(--st-tint-strong); color: var(--fg); font-weight: 550; }
-.auto-body { flex: 1; overflow: auto; padding: 20px max(16px, calc((100% - 820px) / 2)) 40px; }
+.auto-body { flex: 1; overflow: auto; padding: 20px max(16px, calc((100% - 820px) / 2), env(safe-area-inset-right, 0px)) 40px max(16px, calc((100% - 820px) / 2)); }
 .panel-intro { margin: 0 0 16px; color: var(--fg-3); font-size: 13px; line-height: 1.7; }
 .card { border: 1px solid var(--line); border-radius: 14px; background: var(--bg); overflow: hidden; margin-bottom: 16px; }
 .card-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--line); font-weight: 500; font-size: 13px; }
@@ -1697,7 +1697,9 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
   .side-drawer.is-sheet-closing .tl-step.is-running .tl-line::after {
     animation-play-state: paused !important;
   }
-  .wd-head { padding-right: max(12px, env(safe-area-inset-right, 0px)); }
+  .sd-head, .fv-head, .td-head, .wd-head { padding-right: max(12px, env(safe-area-inset-right, 0px)); }
+  .td-foot, .wd-foot { padding-right: max(14px, env(safe-area-inset-right, 0px)); }
+  .thread.wd-thread { padding-right: max(16px, env(safe-area-inset-right, 0px)); }
   .wd-peek-foot {
     padding-right: max(14px, env(safe-area-inset-right, 0px));
     padding-bottom: max(10px, env(safe-area-inset-bottom, 0px));
@@ -1736,10 +1738,19 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
   :root:not([data-theme="light"]) .threadpane,
   :root:not([data-theme="light"]) .workerpane { box-shadow: -2px 0 14px rgba(0, 0, 0, .34); }
 }
+/* Unfolded foldable landscape (900-1023px): comfortable reading width without crowding the rail */
+@media (min-width: 900px) and (max-width: 1023px) {
+  .side-drawer,
+  .filepane,
+  .threadpane,
+  .workerpane {
+    width: min(560px, 62vw);
+  }
+}
 /* Landscape iPad & wide narrow-desktop overlay drawers: generous comfortable reading width */
-@media (min-width: 960px) and (max-width: 1280px),
-       (min-width: 960px) and (hover: none),
-       (min-width: 960px) and (pointer: coarse) {
+@media (min-width: 1024px) and (max-width: 1280px),
+       (min-width: 1024px) and (hover: none),
+       (min-width: 1024px) and (pointer: coarse) {
   .side-drawer,
   .filepane,
   .threadpane,

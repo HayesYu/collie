@@ -46,12 +46,7 @@ func (s *Server) superConsumeApproval(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	var req struct {
-		Token         string `json:"token"`
-		Action        string `json:"action"`
-		Target        string `json:"target"`
-		PayloadSHA256 string `json:"payload_sha256"`
-	}
+	var req approvalConsumeRequest
 	if !decode(w, r, &req) {
 		return
 	}

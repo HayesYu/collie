@@ -236,6 +236,7 @@ func TestCustomCodexPluginFirstMessageAutoDelivery(t *testing.T) {
 		sp.workerAckDelay = 20 * time.Millisecond
 
 		sp.mu.Lock()
+		disableRoutinesForTest(&sp.st.Settings)
 		sp.st.Settings.AskPermissions = false
 		sp.st.Workers["wk-custom-codex"] = &Worker{
 			Name:        "wk-custom-codex",

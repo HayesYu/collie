@@ -3,6 +3,7 @@ package collie
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -99,31 +100,41 @@ func cliCallWithErrorCode(method, path string, body any) ([]byte, error) {
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("collie server unreachable: %w", err)
 	}
 	defer resp.Body.Close()
-	out, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 300 {
-		var e struct {
-			Code  string `json:"code"`
-			Error string `json:"error"`
-		}
-		if json.Unmarshal(out, &e) == nil {
-			if e.Code != "" && e.Error != "" {
-				return nil, fmt.Errorf("%s: %s", e.Code, e.Error)
-			}
-			if e.Error != "" {
-				return nil, fmt.Errorf("%s", e.Error)
-			}
-			if e.Code != "" {
-				return nil, fmt.Errorf("%s", e.Code)
-			}
-		}
-		return nil, fmt.Errorf("%s", strings.TrimSpace(string(out)))
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read Hub response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, approvalConsumeResponseError(out, fmt.Sprintf("unexpected HTTP status %d from Hub", resp.StatusCode))
 	}
 	return out, nil
+}
+
+func approvalConsumeResponseError(body []byte, fallback string) error {
+	var response struct {
+		Code  string `json:"code"`
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &response) == nil {
+		if response.Code != "" && response.Error != "" {
+			return fmt.Errorf("%s: %s", response.Code, response.Error)
+		}
+		if message := orStr(response.Code, response.Error); message != "" {
+			return errors.New(message)
+		}
+	}
+	return errors.New(fallback)
 }
 
 // cliTarget finds the hub: on a computer joined with `collie node`, its hub
@@ -2020,7 +2031,7 @@ Commands:
 
 const approvalConsumeUsageLine = "usage: collie approval consume --token <token> --action <action> [--target <target>] [--payload-sha256 <64-hex>]"
 
-func parseApprovalConsume(args []string, helpOut io.Writer) (map[string]any, error) {
+func parseApprovalConsume(args []string, helpOut io.Writer) (approvalConsumeRequest, error) {
 	fs := flag.NewFlagSet("approval consume", flag.ContinueOnError)
 	if helpOut != nil {
 		fs.SetOutput(helpOut)
@@ -2043,34 +2054,24 @@ func parseApprovalConsume(args []string, helpOut io.Writer) (map[string]any, err
 		map[string]bool{"h": true, "help": true},
 	)
 	if err := fs.Parse(reordered); err != nil {
-		return nil, err
+		return approvalConsumeRequest{}, err
 	}
 	if fs.NArg() > 0 {
-		return nil, fmt.Errorf("unexpected arguments: %s\n%s", strings.Join(fs.Args(), " "), approvalConsumeUsageLine)
+		return approvalConsumeRequest{}, fmt.Errorf("unexpected arguments: %s\n%s", strings.Join(fs.Args(), " "), approvalConsumeUsageLine)
 	}
 	tok := strings.TrimSpace(*token)
 	if tok == "" {
-		return nil, fmt.Errorf("--token is required\n%s", approvalConsumeUsageLine)
+		return approvalConsumeRequest{}, fmt.Errorf("--token is required\n%s", approvalConsumeUsageLine)
 	}
 	act := strings.TrimSpace(*action)
 	if act == "" {
-		return nil, fmt.Errorf("--action is required\n%s", approvalConsumeUsageLine)
+		return approvalConsumeRequest{}, fmt.Errorf("--action is required\n%s", approvalConsumeUsageLine)
 	}
 	psha, ok := normalizeApprovalPayloadSHA256(*payloadSHA256)
 	if !ok {
-		return nil, fmt.Errorf("invalid --payload-sha256: must be 64 lowercase hex characters")
+		return approvalConsumeRequest{}, errors.New("invalid --payload-sha256: must be 64 lowercase hex characters")
 	}
-	body := map[string]any{
-		"token":  tok,
-		"action": act,
-	}
-	if tgt := strings.TrimSpace(*target); tgt != "" {
-		body["target"] = tgt
-	}
-	if psha != "" {
-		body["payload_sha256"] = psha
-	}
-	return body, nil
+	return approvalConsumeRequest{Token: tok, Action: act, Target: strings.TrimSpace(*target), PayloadSHA256: psha}, nil
 }
 
 func runApprovalCLI(args []string, call func(method, path string, body any) ([]byte, error), out io.Writer) error {
@@ -2096,14 +2097,27 @@ func runApprovalCLI(args []string, call func(method, path string, body any) ([]b
 		if err != nil {
 			return err
 		}
-		var m map[string]any
-		if json.Unmarshal(b, &m) == nil {
-			enc, _ := json.Marshal(m)
-			fmt.Fprintln(out, string(enc))
-			return nil
+		var receipt struct {
+			OK bool `json:"ok"`
+			approvalConsumeRequest
 		}
-		_, _ = out.Write(b)
-		return nil
+		if err := json.Unmarshal(b, &receipt); err != nil {
+			return approvalConsumeResponseError(b, "invalid JSON approval consume receipt")
+		}
+		if !receipt.OK {
+			return approvalConsumeResponseError(b, "approval consume receipt did not confirm success")
+		}
+		if receipt.Token != body.Token || receipt.Action != body.Action ||
+			(body.Target != "" && receipt.Target != body.Target) ||
+			(body.PayloadSHA256 != "" && receipt.PayloadSHA256 != body.PayloadSHA256) {
+			return approvalConsumeResponseError(b, "approval consume receipt does not match the request")
+		}
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, b); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(out, compact.String())
+		return err
 	default:
 		return fmt.Errorf("unknown approval command %q (supported: consume)", args[0])
 	}

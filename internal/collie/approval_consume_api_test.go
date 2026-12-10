@@ -10,7 +10,9 @@ import (
 	"flag"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -432,12 +434,17 @@ func TestApprovalsConsumeLifecycleBindingsAndReplay(t *testing.T) {
 		"approval_action": "feishu_reply",
 	})
 	actionOnlyAct := activateReplyApprovalCard(t, hub, actionOnlyEntry, "Confirm")
-	if r, b := hub.doOwner("POST", "/api/super/approvals/consume", map[string]any{
-		"token":          actionOnlyAct.Token,
-		"action":         "feishu_reply",
-		"payload_sha256": "invalid-hex",
-	}); r.StatusCode != http.StatusBadRequest || !strings.Contains(string(b), `"code":"invalid_request"`) {
-		t.Fatalf("malformed payload_sha256 on unbound token expected 400 invalid_request, got %d %s", r.StatusCode, b)
+	for _, tc := range []struct{ field, value, code string }{
+		{"target", "channel:42", "target_mismatch"},
+		{"payload_sha256", digest, "payload_mismatch"},
+		{"payload_sha256", "invalid-hex", "payload_mismatch"},
+	} {
+		r, body := hub.doOwner("POST", "/api/super/approvals/consume", map[string]any{
+			"token": actionOnlyAct.Token, "action": actionOnlyAct.Action, tc.field: tc.value,
+		})
+		if r.StatusCode != http.StatusForbidden || !strings.Contains(string(body), `"code":"`+tc.code+`"`) {
+			t.Fatalf("unbound token with %s expected 403 %s, got %d %s", tc.field, tc.code, r.StatusCode, body)
+		}
 	}
 	rAO, bAO := hub.doOwner("POST", "/api/super/approvals/consume", map[string]any{
 		"token":  actionOnlyAct.Token,
@@ -792,5 +799,66 @@ func TestApprovalCLIEndToEndWithHubConfig(t *testing.T) {
 	}, cliCallWithErrorCode, &out)
 	if err == nil || !strings.Contains(err.Error(), "already_used:") {
 		t.Fatalf("second E2E CLI consume expected already_used error, got: %v", err)
+	}
+}
+
+func TestApprovalCLIRejectsInvalidReceipts(t *testing.T) {
+	const childEnv = "COLLIE_TEST_APPROVAL_CLI"
+	if os.Getenv(childEnv) == "1" {
+		runCLI("approval", flag.Args())
+		return
+	}
+	t.Parallel()
+	const token = "apv_receipt"
+	const action = "plugin:mail:send"
+	const target = "inbox"
+	digest := testSHA256Hex("draft")
+	valid := `{"ok":true,"token":"` + token + `","action":"` + action + `","target":"` + target + `","payload_sha256":"` + digest + `"}`
+	for _, tc := range []struct {
+		name       string
+		status     int
+		body, want string
+	}{
+		{"html", http.StatusOK, "<html>Sign in</html>", "invalid JSON"},
+		{"empty", http.StatusNoContent, "", "HTTP status 204"},
+		{"created", http.StatusCreated, valid, "HTTP status 201"},
+		{"redirect", http.StatusTemporaryRedirect, "", "HTTP status 307"},
+		{"false", http.StatusOK, strings.Replace(valid, `"ok":true`, `"ok":false`, 1), "did not confirm success"},
+		{"false_with_code", http.StatusOK, `{"ok":false,"code":"pending","error":"approval is pending"}`, "pending: approval is pending"},
+		{"token", http.StatusOK, strings.Replace(valid, token, "apv_other", 1), "does not match the request"},
+		{"action", http.StatusOK, strings.Replace(valid, action, "plugin:mail:delete", 1), "does not match the request"},
+		{"target", http.StatusOK, strings.Replace(valid, target, "archive", 1), "does not match the request"},
+		{"digest", http.StatusOK, strings.Replace(valid, digest, "", 1), "does not match the request"},
+		{"hub_error", http.StatusForbidden, `{"code":"payload_mismatch","error":"digest differs"}`, "payload_mismatch: digest differs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/receipt" {
+					io.WriteString(w, valid)
+					return
+				}
+				if tc.status == http.StatusTemporaryRedirect {
+					w.Header().Set("Location", "/receipt")
+				}
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.body)
+			}))
+			defer hub.Close()
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "addr"), []byte(hub.URL), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "token"), []byte("owner-token"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestApprovalCLIRejectsInvalidReceipts$", "--",
+				"consume", "--token", token, "--action", action, "--target", target, "--payload-sha256", digest)
+			cmd.Env = append(os.Environ(), childEnv+"=1", "COLLIE_HOME="+dir)
+			out, err := cmd.CombinedOutput()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(string(out), tc.want) {
+				t.Fatalf("consume exit: %v, output %q, want exit 1 and %q", err, out, tc.want)
+			}
+		})
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -58,6 +59,13 @@ type approvalToken struct {
 	UsedAt        time.Time `json:"used_at,omitempty"`
 	UsedAction    string    `json:"used_action,omitempty"`
 	UsedTarget    string    `json:"used_target,omitempty"`
+}
+
+type approvalConsumeRequest struct {
+	Token         string `json:"token"`
+	Action        string `json:"action"`
+	Target        string `json:"target,omitempty"`
+	PayloadSHA256 string `json:"payload_sha256,omitempty"`
 }
 
 // approvalConsumeResult carries the verified, atomically consumed approval
@@ -295,9 +303,9 @@ func scanApprovalTokenRow(s approvalScanner) *approvalToken {
 	return rec
 }
 
-func (sp *Super) persistApprovalTokenLocked(rec *approvalToken) {
+func (sp *Super) persistApprovalTokenLocked(rec *approvalToken) error {
 	if sp.db == nil || rec == nil || rec.Token == "" {
-		return
+		return nil
 	}
 	optsJSON, _ := json.Marshal(rec.Options)
 	approveJSON, _ := json.Marshal(rec.ApproveOpts)
@@ -308,7 +316,7 @@ func (sp *Super) persistApprovalTokenLocked(rec *approvalToken) {
 	if !rec.UsedAt.IsZero() {
 		usedUnix = rec.UsedAt.Unix()
 	}
-	_, _ = sp.db.Exec(`
+	_, err := sp.db.Exec(`
 		INSERT INTO approval_tokens(
 			token, entry_id, thread, action, target, payload_sha256, options_json, approve_opts,
 			status, picked_option, trigger_id, created_at, activated_at, expires_at,
@@ -333,6 +341,7 @@ func (sp *Super) persistApprovalTokenLocked(rec *approvalToken) {
 	`, rec.Token, rec.EntryID, rec.Thread, rec.Action, rec.Target, rec.PayloadSHA256, string(optsJSON), string(approveJSON),
 		rec.Status, rec.PickedOption, rec.TriggerID, rec.CreatedAt.Unix(), activatedUnix, rec.ExpiresAt.Unix(),
 		usedUnix, rec.UsedAction, rec.UsedTarget)
+	return err
 }
 
 func (sp *Super) pruneApprovalTokensLocked(now time.Time) {
@@ -387,97 +396,64 @@ func (sp *Super) findApprovalByEntryLocked(entryID string) *approvalToken {
 	return rec
 }
 
-// issueApprovalTokenLocked mints a pending (non-usable) approval token bound to
-// a Collie --opt entry. The token cannot be used until the human picks an
-// approving option button on that card. Caller holds sp.mu.
-func (sp *Super) issueApprovalTokenLocked(e *Entry, now time.Time) *approvalToken {
-	if e == nil || e.ID == "" || len(e.Options) == 0 || len(e.SwitchOptions) > 0 {
-		return nil
-	}
-	sp.ensureApprovalTokensLoadedLocked()
-	if now.IsZero() {
-		now = sp.now()
-	}
-	rec := &approvalToken{
-		Token:     newApprovalTokenString(),
-		EntryID:   e.ID,
-		Thread:    normalizeThreadID(e.Thread),
-		Options:   append([]string(nil), e.Options...),
-		Status:    approvalStatusPending,
-		CreatedAt: now,
-		ExpiresAt: now.Add(approvalPendingTTL),
-	}
-	sp.approvalTokens[rec.Token] = rec
-	sp.persistApprovalTokenLocked(rec)
-	if len(sp.approvalTokens) > 512 {
-		sp.pruneApprovalTokensLocked(now)
-	}
-	return rec
+type approvalScope struct {
+	action, target, payloadSHA256 string
+	approveOpts                   []string
+	label                         string
 }
 
-// SetApprovalScope optionally binds an issued pending --opt card token to a
-// specific action (feishu_reply | forge_comment | peer_send | plugin:<id>:<verb>),
-// target, and/or explicit subset of option labels (or 1-based option indices)
-// that activate it.
-func (sp *Super) SetApprovalScope(entryID, action, target string, approveOpts []string) error {
-	return sp.SetApprovalScopeWithPayload(entryID, action, target, "", approveOpts)
-}
-
-// SetApprovalScopeWithPayload extends SetApprovalScope with an optional
-// 64-char lowercase hex SHA-256 payload digest bound to the pending token.
-func (sp *Super) SetApprovalScopeWithPayload(entryID, action, target, payloadSHA256 string, approveOpts []string) error {
-	if sp == nil || strings.TrimSpace(entryID) == "" {
-		return nil
-	}
+func normalizeApprovalScope(action, target, payloadSHA256 string, approveOpts, options []string) (approvalScope, error) {
 	normAction, ok := normalizeApprovalAction(action)
 	if !ok {
-		return fmt.Errorf("invalid approval_action %q (supported: %s)", action, supportedApprovalActionsDesc)
+		return approvalScope{}, fmt.Errorf("invalid approval_action %q (supported: %s)", action, supportedApprovalActionsDesc)
 	}
 	normPayload, ok := normalizeApprovalPayloadSHA256(payloadSHA256)
 	if !ok {
-		return fmt.Errorf("invalid approval_payload_sha256: must be 64 lowercase hex characters")
+		return approvalScope{}, errors.New("invalid approval_payload_sha256: must be 64 lowercase hex characters")
 	}
-	sp.mu.Lock()
-	rec := sp.findApprovalByEntryLocked(strings.TrimSpace(entryID))
-	if rec == nil || rec.Status != approvalStatusPending {
-		sp.mu.Unlock()
-		return nil
+	scope := approvalScope{action: normAction, target: strings.TrimSpace(target), payloadSHA256: normPayload, label: normAction}
+	if scope.label == "" && (strings.TrimSpace(action) != "" || scope.target != "" || normPayload != "" || len(approveOpts) > 0) {
+		scope.label = "external"
 	}
-	rec.Action = normAction
-	rec.Target = strings.TrimSpace(target)
-	rec.PayloadSHA256 = normPayload
-	if len(approveOpts) > 0 {
-		cleaned := make([]string, 0, len(approveOpts))
-		for _, raw := range approveOpts {
-			v := strings.TrimSpace(raw)
-			if v == "" {
-				continue
-			}
-			if idx, err := strconv.Atoi(v); err == nil && idx >= 1 && idx <= len(rec.Options) {
-				v = rec.Options[idx-1]
-			}
-			cleaned = append(cleaned, v)
+	if scope.label != "" && len(options) == 0 {
+		return approvalScope{}, errors.New("approval scope requires reply options")
+	}
+	for _, raw := range approveOpts {
+		label := strings.TrimSpace(raw)
+		if idx, err := strconv.Atoi(label); err == nil && idx >= 1 && idx <= len(options) {
+			label = options[idx-1]
 		}
-		rec.ApproveOpts = cleaned
-	}
-	sp.persistApprovalTokenLocked(rec)
-	scopeLabel := normAction
-	if scopeLabel == "" && (strings.TrimSpace(action) != "" || rec.Target != "" || rec.PayloadSHA256 != "" || len(rec.ApproveOpts) > 0) {
-		scopeLabel = "external"
-	}
-	entryMutated := false
-	if scopeLabel != "" {
-		if e := sp.entryByIDCachedLocked(rec.EntryID); e != nil && e.ApprovalAction != scopeLabel {
-			e.ApprovalAction = scopeLabel
-			sp.persistEntryMutationLocked(e)
-			sp.changedLocked()
-			entryMutated = true
+		if !containsApprovalOption(options, label) {
+			return approvalScope{}, fmt.Errorf("approval option %q does not match a reply option", raw)
 		}
+		scope.approveOpts = append(scope.approveOpts, label)
 	}
-	hasDB := sp.db != nil
-	sp.mu.Unlock()
-	if entryMutated && hasDB {
-		sp.flush()
+	return scope, nil
+}
+
+// issueApprovalTokenLocked saves the entire pending scope before its card can
+// be published. Caller holds sp.mu.
+func (sp *Super) issueApprovalTokenLocked(e *Entry, scope approvalScope, now time.Time) error {
+	sp.ensureApprovalTokensLoadedLocked()
+	rec := &approvalToken{
+		Token:         newApprovalTokenString(),
+		EntryID:       e.ID,
+		Thread:        normalizeThreadID(e.Thread),
+		Action:        scope.action,
+		Target:        scope.target,
+		PayloadSHA256: scope.payloadSHA256,
+		Options:       slices.Clone(e.Options),
+		ApproveOpts:   scope.approveOpts,
+		Status:        approvalStatusPending,
+		CreatedAt:     now,
+		ExpiresAt:     now.Add(approvalPendingTTL),
+	}
+	if err := sp.persistApprovalTokenLocked(rec); err != nil {
+		return fmt.Errorf("persist pending approval: %w", err)
+	}
+	sp.approvalTokens[rec.Token] = rec
+	if len(sp.approvalTokens) > 512 {
+		sp.pruneApprovalTokensLocked(now)
 	}
 	return nil
 }
@@ -558,26 +534,11 @@ func isDeclineApprovalOption(label string) bool {
 	return false
 }
 
-func optionMatchesApprovalList(pickedLabel string, allOpts, approveOpts []string) bool {
-	picked := strings.TrimSpace(pickedLabel)
-	if picked == "" {
-		return false
-	}
-	for _, allowed := range approveOpts {
-		a := strings.TrimSpace(allowed)
-		if a == "" {
-			continue
-		}
-		if strings.EqualFold(picked, a) {
-			return true
-		}
-		if idx, err := strconv.Atoi(a); err == nil && idx >= 1 && idx <= len(allOpts) {
-			if strings.EqualFold(picked, strings.TrimSpace(allOpts[idx-1])) {
-				return true
-			}
-		}
-	}
-	return false
+func containsApprovalOption(options []string, label string) bool {
+	label = strings.TrimSpace(label)
+	return label != "" && slices.ContainsFunc(options, func(opt string) bool {
+		return strings.EqualFold(label, strings.TrimSpace(opt))
+	})
 }
 
 // activateApprovalOnPickLocked activates the pending approval token bound to
@@ -602,9 +563,9 @@ func (sp *Super) activateApprovalOnPickLocked(entryID, pickedLabel, triggerID st
 	approved := false
 	if !isDelegateDecisionOption(pickedLabel) && !sp.isCustomDelegateDecisionOptionLocked(pickedLabel) {
 		if len(rec.ApproveOpts) > 0 {
-			approved = optionMatchesApprovalList(pickedLabel, rec.Options, rec.ApproveOpts)
+			approved = containsApprovalOption(rec.ApproveOpts, pickedLabel)
 		} else {
-			inDeclaredOpts := len(rec.Options) == 0 || optionMatchesApprovalList(pickedLabel, rec.Options, rec.Options)
+			inDeclaredOpts := len(rec.Options) == 0 || containsApprovalOption(rec.Options, pickedLabel)
 			approved = inDeclaredOpts && !isDeclineApprovalOption(pickedLabel)
 		}
 	}
@@ -832,26 +793,18 @@ func validateStrictApprovalRecord(rec *approvalToken, action, target, payloadSHA
 			Message: fmt.Sprintf("approval token action %q does not match requested action %q", rec.Action, action),
 		}
 	}
-	if rec.Target != "" && target != rec.Target {
+	if target != rec.Target {
 		return &ApprovalError{
 			Code:    "target_mismatch",
 			Status:  http.StatusForbidden,
 			Message: "approval token target does not match requested target",
 		}
 	}
-	if rec.PayloadSHA256 != "" {
-		if payloadSHA == "" || subtle.ConstantTimeCompare([]byte(rec.PayloadSHA256), []byte(payloadSHA)) != 1 {
-			return &ApprovalError{
-				Code:    "payload_mismatch",
-				Status:  http.StatusForbidden,
-				Message: "approval token payload_sha256 does not match requested payload_sha256",
-			}
-		}
-	} else if payloadSHA != "" && !isValidApprovalPayloadSHA256(payloadSHA) {
+	if subtle.ConstantTimeCompare([]byte(rec.PayloadSHA256), []byte(payloadSHA)) != 1 {
 		return &ApprovalError{
-			Code:    "invalid_request",
-			Status:  http.StatusBadRequest,
-			Message: "invalid payload_sha256: must be 64 lowercase hex characters",
+			Code:    "payload_mismatch",
+			Status:  http.StatusForbidden,
+			Message: "approval token payload_sha256 does not match requested payload_sha256",
 		}
 	}
 	return nil

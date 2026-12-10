@@ -2020,14 +2020,15 @@ function createShareEnv({ lang = "zh", theme = "light", coat = "border-collie", 
     assert.equal(Math.abs(leftMargin - 14) < 1e-6 && Math.abs(rightMargin - 14) < 1e-6, true, "short bubble has exact symmetric 14px left/right margins (got L=" + leftMargin + ", R=" + rightMargin + ")");
     assert.equal(Math.abs(txtCall.y - (bubY + 10 + 15.5)) < 1e-6, true, "short bubble text baseline aligns at bubY + padY + 15.5 (not high legacy +14)");
 
-    // Above-bubble meta ("我 · 13:41") uses monospace time flush-right + exact 5px dot spacing (no legacy double-space string)
+    // Above-bubble meta uses local time flush-right in monospace with 5px dot spacing.
     assert.equal(sPaint.texts.some((t) => t.includes("  ·  ")), false, "user meta no longer uses double-space proportional string");
-    const timeCall = sPaint.textCalls.find((tc) => tc.text === "13:41" && tc.y === metaY);
+    const expectedTime = new Date(shortUser.at).toTimeString().slice(0, 5);
+    const timeCall = sPaint.textCalls.find((tc) => tc.text === expectedTime && tc.y === metaY);
     const dotCall = sPaint.textCalls.find((tc) => tc.text === "·" && tc.y === metaY);
     const whoCall = sPaint.textCalls.find((tc) => tc.text === "我" && tc.y === metaY);
-    assert.equal(Boolean(timeCall && dotCall && whoCall), true, "Canvas draws user meta as separate right-aligned segments (我 · 13:41)");
+    assert.equal(Boolean(timeCall && dotCall && whoCall), true, "Canvas draws user meta as separate right-aligned segments with local time");
     assert.equal(timeCall.font.includes("monospace") && timeCall.align === "right" && Math.abs(timeCall.x - bubRightX) < 1e-6, true, "user meta time renders in monospace flush-right with bubble edge");
-    assert.equal(Math.abs((timeCall.x - mCtx.measureText("13:41").width - 5) - dotCall.x) < 1e-6, true, "meta dot sits exactly 5px left of timestamp");
+    assert.equal(Math.abs((timeCall.x - mCtx.measureText(expectedTime).width - 5) - dotCall.x) < 1e-6, true, "meta dot sits exactly 5px left of timestamp");
     assert.equal(Math.abs((dotCall.x - mCtx.measureText("·").width - 5) - whoCall.x) < 1e-6, true, "meta label sits exactly 5px left of dot");
 
     // 3) Dark theme draws crisp 0.5px-inset asymmetric border [15.5, 3.5, 15.5, 15.5]

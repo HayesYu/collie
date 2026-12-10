@@ -2,7 +2,6 @@ package collie
 
 import (
 	"context"
-	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -167,6 +166,10 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(body.Text) == "" {
 			writeJSON(w, 400, map[string]any{"error": "empty message"})
 		}
+		return
+	}
+	if body.Pick && !s.isOwnerInteraction(r) {
+		writeOwnerInteractionRequired(w)
 		return
 	}
 	reRef := strings.TrimSpace(body.Re)
@@ -457,14 +460,10 @@ func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	if strings.TrimSpace(body.ApprovalAction) != "" {
-		if _, ok := normalizeApprovalAction(body.ApprovalAction); !ok {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("invalid approval_action %q (supported: %s)", body.ApprovalAction, supportedApprovalActionsDesc)})
-			return
-		}
-	}
-	if _, ok := normalizeApprovalPayloadSHA256(body.ApprovalPayloadSHA256); !ok {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid approval_payload_sha256 (must be 64 lowercase hex characters)"})
+	opts := cleanOptions(body.Options)
+	scope, err := normalizeApprovalScope(body.ApprovalAction, body.ApprovalTarget, body.ApprovalPayloadSHA256, body.ApprovalOptions, opts)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
 	if s.sup.dreaming() {
@@ -472,13 +471,17 @@ func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scan := s.sup.scanRouterTurnGrounding(r.Context())
-	e, warn := s.sup.replyWithTopicWorkerGrounding(body.Thread, body.Text, body.Re, body.Worker, body.Options, body.Check, body.Files, SourceMeta{
+	e, warn, err := s.sup.postReplyWithGrounding(body.Thread, body.Text, body.Re, body.Worker, opts, body.Check, body.Files, SourceMeta{
 		Label:   body.SourceLabel,
 		URL:     body.SourceURL,
 		Handoff: body.SourceHandoff,
-	}, body.NoCopyOpen, topic, body.Reversible, scan)
-	if len(e.Options) > 0 && (strings.TrimSpace(body.ApprovalAction) != "" || strings.TrimSpace(body.ApprovalTarget) != "" || strings.TrimSpace(body.ApprovalPayloadSHA256) != "" || len(body.ApprovalOptions) > 0) {
-		_ = s.sup.SetApprovalScopeWithPayload(e.ID, body.ApprovalAction, body.ApprovalTarget, body.ApprovalPayloadSHA256, body.ApprovalOptions)
+	}, body.NoCopyOpen, topic, body.Reversible, scan, scope)
+	if err != nil {
+		log.Printf("super reply: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"code": "approval_binding_failed", "error": "could not save approval scope",
+		})
+		return
 	}
 	res := map[string]any{"ok": true, "entry": e.ID}
 	if len(e.Options) > 0 {

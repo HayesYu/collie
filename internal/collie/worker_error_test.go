@@ -222,6 +222,14 @@ func (m *workerErrMockHerdr) sentKeyLog() []workerErrSentKey {
 	return append([]workerErrSentKey(nil), m.sentKeys...)
 }
 
+// Worker fixtures drive ticks without scheduling work from the wall clock.
+func disableRoutinesForTest(settings *Settings) {
+	settings.MorningBrief = nil
+	settings.WeeklyReview = nil
+	settings.StaleFollow = nil
+	settings.ProactiveCheckin = nil
+}
+
 func newWorkerErrTestEnv(t *testing.T, panes []workerErrMockPane) (*Server, *Super, *workerErrMockHerdr) {
 	t.Helper()
 	home := t.TempDir()
@@ -237,6 +245,7 @@ func newWorkerErrTestEnv(t *testing.T, panes []workerErrMockPane) (*Server, *Sup
 	st := defaultState(home)
 	st.Settings.WorkerIdleGCMinutes = -1
 	st.Settings.StallMinutes = 0
+	disableRoutinesForTest(&st.Settings)
 	sp := &Super{
 		s:    s,
 		db:   db,

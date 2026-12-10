@@ -395,8 +395,12 @@
           <div class="pending-list" id="pending-list" hidden></div>
           <div class="pending-bar" id="pending-bar"></div>
         </div>
+        <div class="sel-quote-bar" id="sel-quote-bar" role="region" data-i18n-aria="collie.selQuoteBarAria" aria-label="选区引用操作" aria-hidden="true">
+          <span class="sqb-preview"><span class="sqb-lbl" data-i18n="collie.selQuoteSelected">引用所选：</span><span class="sqb-text" id="sel-quote-bar-text"></span></span>
+          <button type="button" class="sqb-act" id="sel-quote-bar-btn" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/></svg><span data-i18n="collie.quoteReply">引用回复</span></button>
+        </div>
         <div class="cbox">
-          <div class="re-draft" id="re-draft" hidden><span class="re-who">Collie</span><span class="re-t"></span><button type="button" data-i18n-title="collie.unquote" title="不引用了">×</button></div>
+          <div class="re-draft" id="re-draft" hidden><span class="re-who">Collie</span><span class="re-topic" hidden></span><span class="re-t"></span><button type="button" data-i18n-title="collie.unquote" title="不引用了">×</button></div>
           <div class="files" hidden></div>
           <textarea id="super-input" rows="1" data-i18n-placeholder="collie.inputPlaceholder" placeholder="告诉 Collie 你要做什么…" enterkeyhint="send"></textarea>
           <div class="cbar">
@@ -688,6 +692,10 @@
         <div class="td-list" id="td-list"></div>
       </div>
       <form class="td-foot" id="td-composer">
+        <div class="sel-quote-bar" id="td-sel-quote-bar" role="region" data-i18n-aria="collie.selQuoteBarAria" aria-label="选区引用操作" aria-hidden="true">
+          <span class="sqb-preview"><span class="sqb-lbl" data-i18n="collie.selQuoteSelected">引用所选：</span><span class="sqb-text" id="td-sel-quote-bar-text"></span></span>
+          <button type="button" class="sqb-act" id="td-sel-quote-bar-btn" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/></svg><span data-i18n="collie.quoteReply">引用回复</span></button>
+        </div>
         <div class="td-cbox">
           <div class="td-target" id="td-target">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5v8a3 3 0 0 0 3 3h9"/><path d="M15 13l3 3-3 3"/></svg>
@@ -1289,6 +1297,10 @@
     </div>
   </footer>
 </dialog>
+
+<div class="sel-quote-pop" id="sel-quote-pop" role="group" data-i18n-aria="collie.selQuoteBarAria" aria-label="选区引用操作" aria-hidden="true">
+  <button type="button" class="sel-quote-btn" id="sel-quote-btn" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/></svg><span data-i18n="collie.quoteReply">引用回复</span></button>
+</div>
 
 <div class="toasts" id="toasts" popover="manual" role="region" data-i18n-aria="common.notifRegion" aria-label="通知" aria-live="polite" aria-atomic="false"></div>
 

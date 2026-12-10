@@ -420,7 +420,8 @@ progress.q-ring.is-unavailable {
   #quota-popover.pos-anchor-rail {
     position-anchor: --quota-anchor-rail;
     inset: auto;
-    margin: 0 0 0 12px;
+    margin: 12px 0 12px 12px;
+    max-height: min(580px, calc(var(--vh, 100dvh) - 24px));
     position-area: inline-end span-block-start;
     position-try-fallbacks: flip-inline, flip-block, flip-block flip-inline;
   }
@@ -450,6 +451,25 @@ progress.q-ring.is-unavailable {
   overscroll-behavior: contain;
   transform-origin: bottom center;
   padding-bottom: max(6px, env(safe-area-inset-bottom));
+}
+@media (min-width: 560px) and (max-width: 760px) and (min-height: 700px) {
+  #quota-popover.is-sheet {
+    width: min(580px, calc(100vw - 32px));
+    max-width: 580px;
+    left: 0;
+    right: 0;
+    margin-inline: auto;
+    border-left: 1px solid var(--line-2);
+    border-right: 1px solid var(--line-2);
+  }
+}
+#quota-popover.is-sheet .qp-head {
+  padding-left: max(14px, env(safe-area-inset-left, 0px));
+  padding-right: max(14px, env(safe-area-inset-right, 0px));
+}
+#quota-popover.is-sheet .qp-foot {
+  padding-left: max(14px, env(safe-area-inset-left, 0px));
+  padding-right: max(14px, env(safe-area-inset-right, 0px));
 }
 @media (prefers-reduced-motion: no-preference) {
   #quota-popover.is-sheet {

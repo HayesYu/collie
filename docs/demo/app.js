@@ -12,6 +12,10 @@
     del(k) { try { localStorage.removeItem("collie." + k); } catch {} },
   };
   const narrow = () => matchMedia("(max-width: 760px)").matches;
+  const isCoarsePrimary = () => typeof matchMedia === "function"
+    && (matchMedia("(pointer: coarse)").matches
+      || (matchMedia("(hover: none)").matches && matchMedia("(any-pointer: coarse)").matches));
+  const shouldAutoFocusInput = () => !narrow() && !isCoarsePrimary();
   const AGENT_LABEL = { claude: "Claude Code", codex: "Codex", "windows-codex": "Windows Codex", agy: "Antigravity", doubao: "Doubao", cursor: "Cursor", pi: "Pi", omp: "Oh My Pi" };
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const tilde = (p) => (p || "").replace(/^\/Users\/[^/]+|^\/home\/[^/]+/, "~");
@@ -164,8 +168,17 @@
     if (!force && maxAgeMs > 0 && superPeersCache && (Date.now() - superPeersFetchedAt) < maxAgeMs) {
       return Promise.resolve(superPeersCache);
     }
-    const p = api("/api/super/peers", opts.etagKey === false ? undefined : { etagKey: "peers" }).then((pr) => {
-      if (pr && !pr._notModified) {
+    const useEtag = opts.etagKey !== false;
+    if (useEtag && !superPeersCache) apiEtags.delete("peers");
+    const p = api("/api/super/peers", useEtag ? { etagKey: "peers" } : undefined).then((pr) => {
+      if (pr?._notModified) {
+        if (superPeersCache) {
+          superPeersFetchedAt = Date.now();
+          return superPeersCache;
+        }
+        return pr;
+      }
+      if (pr) {
         superPeersCache = pr;
         superPeersFetchedAt = Date.now();
         if (seedPeerAvatarData(pr)) repaintPeerAvatarSurfaces();
@@ -1124,7 +1137,7 @@
     userScrolledSinceCacheHydrate = false;
     collieUserGestureSinceHydrate = false;
     cachedUnreadFirstId = "";
-    sup = { router: { status: "asleep" }, entries: [], workers: [], pending: [], topics: [], queued: 0 };
+    sup = { router: { status: "asleep" }, entries: [], workers: [], ended_worker_index: [], pending: [], topics: [], queued: 0 };
     localState = { ok: false, agents: [], shells: [] };
     state = localState;
     older = [];
@@ -2763,6 +2776,11 @@
     hideBootOfflineOverlay();
     clearSnapCache();
     resetCachedHydration();
+    superPeersCache = null;
+    superPeersFetchedAt = 0;
+    apiEtags.delete("peers");
+    if (typeof clearSideHydrating === "function") clearSideHydrating();
+    if (typeof clearNotebookColdHydrating === "function") clearNotebookColdHydrating(false);
     liveSuperSynced = false;
     if (msgStateRevealTimer) { clearTimeout(msgStateRevealTimer); msgStateRevealTimer = 0; }
     msgStateFirstQueued.clear();
@@ -5752,7 +5770,7 @@
     } else {
       delete s.pinned_topics;
     }
-    s.entries ||= []; s.workers ||= []; s.pending ||= []; s.pinned = Array.isArray(s.pinned) ? s.pinned : []; s.topics = Array.isArray(s.topics) ? s.topics : []; s.router ||= { status: "asleep" };
+    s.entries ||= []; s.workers ||= []; s.ended_worker_index = Array.isArray(s.ended_worker_index) ? s.ended_worker_index : []; s.pending ||= []; s.pinned = Array.isArray(s.pinned) ? s.pinned : []; s.topics = Array.isArray(s.topics) ? s.topics : []; s.router ||= { status: "asleep" };
     s.msg_states = (s.msg_states && typeof s.msg_states === "object" && !Array.isArray(s.msg_states)) ? s.msg_states : {};
     // Migrate legacy kind="later" pending items into pinned.
     if (s.pending.some((p) => p?.kind === "later")) {
@@ -7703,7 +7721,7 @@
       if (v && isCollieOwned(v)) return "#/collie";
     } else if (view === "ext" && extCur?.startsWith("h:")) {
       const h = hist.find((x) => x.id === extCur.slice(2));
-      if (h && (h.name === ROUTER || sup.workers.some((w) => w.name === h.name))) return "#/collie";
+      if (h && (h.name === ROUTER || getWorkerLookup().byName.has(h.name))) return "#/collie";
     }
     return "#/";
   }
@@ -7857,12 +7875,25 @@
     if (anchorJob && view === "collie" && typeof applySuperUnreadAnchorScrollNow === "function") {
       applySuperUnreadAnchorScrollNow(anchorJob.scroller, anchorJob.box, anchorJob.allEntries, anchorJob.forceBottom, preRead);
     }
-    if (needFocus && view === "collie" && !narrow()
+    if (needFocus && view === "collie" && shouldAutoFocusInput()
       && ($("#super-search")?.hidden ?? true)
       && !activeThreadRoot && !activeWorkerKey && !openInlineDecisionId
-      && (!document.activeElement || document.activeElement === document.body)) {
-      $("#super-input")?.focus?.({ preventScroll: true });
+      && !document.querySelector?.("dialog[open]")
+      && $("#login")?.hidden !== false) {
+      const ae = document.activeElement;
+      const inp = $("#super-input");
+      if (inp && ae !== inp && !isEditableActiveElement(ae)) {
+        inp.focus?.({ preventScroll: true });
+      }
     }
+  }
+  function isEditableActiveElement(el) {
+    if (!el || el === document.body || el === document.documentElement) return false;
+    const tag = String(el.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (el.isContentEditable) return true;
+    const ce = el.getAttribute?.("contenteditable");
+    return ce === "" || ce === "true" || ce === "plaintext-only";
   }
   function scheduleCollieLayoutBatch(job = {}) {
     if (job.topHeight) _collieLayoutPending.topHeight = true;
@@ -8118,7 +8149,7 @@
           immediate: true,
         });
       }
-      if (!narrow() && ($("#super-search")?.hidden ?? true) && !activeThreadRoot && !activeWorkerKey && !openInlineDecisionId && !wantEntry) {
+      if (shouldAutoFocusInput() && ($("#super-search")?.hidden ?? true) && !activeThreadRoot && !activeWorkerKey && !openInlineDecisionId && !wantEntry) {
         scheduleCollieLayoutBatch({ focusInput: true });
       }
     }
@@ -8153,7 +8184,7 @@
         };
         if (typeof requestAnimationFrame === "function") requestAnimationFrame(startPane);
         else startPane();
-        if (!narrow()) $("#input").focus({ preventScroll: true });
+        if (shouldAutoFocusInput()) $("#input").focus({ preventScroll: true });
       }
     }
     syncQuotaContext();
@@ -9292,6 +9323,39 @@
     if (activeSel) chpFocusEl(pop.querySelector(activeSel));
   }
 
+  let chpLastReposW = 0;
+  function resetChpPopPos(pop) {
+    if (!pop) return;
+    pop.classList?.remove?.("is-js-pos");
+    const st = pop.style;
+    if (!st) return;
+    for (const prop of ["position", "top", "left", "right", "bottom", "width", "min-width", "max-width", "height", "max-height", "transform-origin"]) {
+      st.removeProperty?.(prop);
+    }
+    st.position = "";
+    st.top = "";
+    st.left = "";
+    st.right = "";
+    st.bottom = "";
+    st.width = "";
+    st.minWidth = "";
+    st.maxWidth = "";
+    st.height = "";
+    st.maxHeight = "";
+    st.transformOrigin = "";
+  }
+  function clampChpPopBottom(pop) {
+    if (!pop || typeof pop.getBoundingClientRect !== "function") return;
+    const vh = window.innerHeight || document.documentElement?.clientHeight || 0;
+    if (vh <= 0) return;
+    const rc = pop.getBoundingClientRect();
+    if (!rc || (!rc.width && !rc.height)) return;
+    const avail = Math.max(120, Math.floor(vh - Math.max(8, rc.top) - 12));
+    if (rc.bottom > vh - 8 || rc.height > avail) {
+      if (pop.style?.setProperty) pop.style.setProperty("max-height", `${avail}px`);
+      else if (pop.style) pop.style.maxHeight = `${avail}px`;
+    }
+  }
   function positionChpPopJS() {
     const pop = chpPopEl(), btn = chpBtnEl();
     if (!pop || !btn || !btn.getBoundingClientRect) return;
@@ -9310,6 +9374,32 @@
       clampTop: false,
       transformOrigin: true,
     });
+    clampChpPopBottom(pop);
+  }
+  function clipClampIfNeeded() {
+    const pop = chpPopEl();
+    if (!chpOpen || !pop) return;
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    if (pop.classList.contains("chp-fallback-open") || !supportsChpNativeAnchor() || (vw > 0 && vw <= 430)) {
+      positionChpPopJS();
+      return;
+    }
+    if (!pop.getBoundingClientRect) return;
+    const rc = pop.getBoundingClientRect();
+    if (!rc || (!rc.width && !rc.height)) return;
+    const minLeft = (vw > 760 && vw <= 1000) ? 58 : 8;
+    if (rc.left < minLeft || (vw > 0 && rc.right > vw - 8) || rc.top < 8) {
+      positionChpPopJS();
+      return;
+    }
+    if (vh > 0 && rc.bottom > vh - 8) {
+      clampChpPopBottom(pop);
+      const rc2 = pop.getBoundingClientRect();
+      if (rc2 && (rc2.bottom > vh - 8 || rc2.top < 8)) {
+        positionChpPopJS();
+      }
+    }
   }
   function queueChpReposition() {
     if (chpReposRaf) return;
@@ -9317,9 +9407,14 @@
       chpReposRaf = 0;
       const pop = chpPopEl();
       if (!chpOpen || !pop) return;
-      if (pop.classList.contains("chp-fallback-open") || !supportsChpNativeAnchor() || pop.classList.contains("is-js-pos")) {
-        positionChpPopJS();
+      const w = window.innerWidth || 0;
+      const prevW = chpLastReposW || w;
+      chpLastReposW = w;
+      const crossedBreakpoint = (prevW <= 430) !== (w <= 430) || (prevW <= 760) !== (w <= 760) || (prevW <= 1000) !== (w <= 1000);
+      if (crossedBreakpoint || pop.classList.contains("is-js-pos")) {
+        resetChpPopPos(pop);
       }
+      clipClampIfNeeded();
     });
   }
 
@@ -9333,6 +9428,7 @@
     const btn = chpBtnEl(), pop = chpPopEl();
     if (btn) btn.setAttribute("aria-expanded", "false");
     if (pop) {
+      resetChpPopPos(pop);
       pop.classList.remove("chp-fallback-open");
       if (hasNativePopover && typeof pop.hidePopover === "function") {
         try { if (isPopoverShown(pop)) pop.hidePopover(); } catch {}
@@ -9982,6 +10078,8 @@
 
     const openPop = () => {
       chpOpen = true;
+      chpLastReposW = window.innerWidth || 0;
+      resetChpPopPos(pop);
       btn.setAttribute("aria-expanded", "true");
       try { closeCollieMenus(); } catch {}
       try { if (superSearchOpen && typeof closeSuperSearchFn === "function") closeSuperSearchFn(false); } catch {}
@@ -9994,19 +10092,8 @@
       ensureChpEngines().then(() => {
         if (chpOpen) { chpPopSig = ""; renderCollieHeadPop(); }
       }).catch(() => {});
-      if (!supportsChpNativeAnchor() || window.innerWidth <= 430) {
-        requestAnimationFrame(() => { if (chpOpen) positionChpPopJS(); });
-      } else {
-        const clipClampIfNeeded = () => {
-          if (!chpOpen || !pop.getBoundingClientRect || pop.classList.contains("is-js-pos")) return;
-          const rc = pop.getBoundingClientRect();
-          if (rc.left < 8 || rc.right > window.innerWidth - 8 || rc.top < 8 || rc.bottom > window.innerHeight - 8) {
-            positionChpPopJS();
-          }
-        };
-        requestAnimationFrame(clipClampIfNeeded);
-        setTimeout(clipClampIfNeeded, 260);
-      }
+      requestAnimationFrame(clipClampIfNeeded);
+      setTimeout(clipClampIfNeeded, 260);
     };
 
     pop.addEventListener("beforetoggle", (e) => {
@@ -10019,6 +10106,7 @@
       chpOpen = open;
       btn.setAttribute("aria-expanded", open ? "true" : "false");
       if (!open) {
+        resetChpPopPos(pop);
         pop.classList.remove("chp-fallback-open");
         chpEngineMenuOpen = false;
         if (chpMaintOpen) {
@@ -10283,6 +10371,23 @@
   let activeThreadRoot = null;
   let activeThreadAnchor = "";
   let drawerReplyTarget = null;
+  let drawerReplyExcerpt = "";
+  const SEL_QUOTE_MAX_RUNES = 300;
+  function cleanSelectionQuoteText(raw) {
+    const s = String(raw ?? "")
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/[\u0000-\u001F\u007F]+/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!s) return "";
+    const chars = Array.from(s);
+    if (chars.length <= SEL_QUOTE_MAX_RUNES) return s;
+    return chars.slice(0, SEL_QUOTE_MAX_RUNES - 1).join("").trimEnd() + "…";
+  }
+  function formatExcerptQuotes(text) {
+    const s = String(text || "").trim();
+    return s ? `“${s}”` : "";
+  }
   let pendingOpenThread = null;
   let pendingOpenWorker = null;
   let tdLastSig = "";
@@ -10968,9 +11073,24 @@
     const parts = String(inner || "").split(/[\s·•\/,|｜\-—–+]+/).filter(Boolean);
     return !parts.length || parts.every((p) => META_PAREN_TOKEN_RE.test(p));
   }
+  var _allKnownWorkersCache = null;
+  function allKnownWorkers() {
+    const ws = Array.isArray(sup?.workers) ? sup.workers : [];
+    const idx = Array.isArray(sup?.ended_worker_index) ? sup.ended_worker_index : [];
+    if (!idx.length) return ws;
+    if (_allKnownWorkersCache && _allKnownWorkersCache.wRef === ws && _allKnownWorkersCache.wLen === ws.length
+      && _allKnownWorkersCache.iRef === idx && _allKnownWorkersCache.iLen === idx.length) {
+      return _allKnownWorkersCache.list;
+    }
+    const list = ws.concat(idx.map((e) => (e && typeof e === "object"
+      ? { ...e, ended: true, task_clipped: true, _indexOnly: true }
+      : null)).filter(Boolean));
+    _allKnownWorkersCache = { wRef: ws, wLen: ws.length, iRef: idx, iLen: idx.length, list };
+    return list;
+  }
   let _workerLookupCache = { ref: null, len: -1, byPane: new Map(), byName: new Map() };
   function getWorkerLookup() {
-    const workers = sup.workers || [];
+    const workers = allKnownWorkers();
     if (_workerLookupCache.ref === workers && _workerLookupCache.len === workers.length) {
       return _workerLookupCache;
     }
@@ -10984,7 +11104,10 @@
       }
       if (w.name) {
         const prevN = byName.get(w.name);
-        if (!prevN || (prevN.ended && !w.ended) || (!!prevN.ended === !!w.ended && (+new Date(w.created_at) || 0) >= (+new Date(prevN.created_at) || 0))) {
+        if (!prevN
+          || (prevN.ended && !w.ended)
+          || (!!prevN.ended === !!w.ended && !!prevN._indexOnly && !w._indexOnly)
+          || (!!prevN.ended === !!w.ended && !!prevN._indexOnly === !!w._indexOnly && (+new Date(w.created_at) || 0) >= (+new Date(prevN.created_at) || 0))) {
           byName.set(w.name, w);
         }
       }
@@ -16512,7 +16635,7 @@
       input.removeAttribute("aria-activedescendant");
       syncNotebookVisibility();
       if (refocus && view === "collie") {
-        if (!narrow()) $("#super-input")?.focus({ preventScroll: true });
+        if (shouldAutoFocusInput()) $("#super-input")?.focus({ preventScroll: true });
         else btn.focus({ preventScroll: true });
       } else if (document.activeElement === input) {
         input.blur();
@@ -20570,10 +20693,12 @@
     const totalCount = openRoot ? trTh.totalCount : 0;
     const hasExplicitTopic = !!(hasNamedTopic && topicTitle);
     const workerLabel = isWorkerQuote ? quoteWorkerLabel(q, workerByNameMap) : "";
+    const isExcerpt = !!q.excerpt;
     return {
       q,
       targetId: effectiveTargetId,
       isWorkerQuote,
+      isExcerpt,
       synthesizedTopic,
       openRoot,
       topicTitle,
@@ -20581,7 +20706,7 @@
       hasExplicitTopic,
       workerLabel,
       fullTitle: openRoot ? (trTh.fullTitle || "") : "",
-      sig: `${effectiveTargetId}|${openRoot}|${topicTitle}|${totalCount}|${hasExplicitTopic ? 1 : 0}|${workerLabel}|${q.who || ""}|${q.worker || ""}|${q.text || ""}`,
+      sig: `${effectiveTargetId}|${openRoot}|${topicTitle}|${totalCount}|${hasExplicitTopic ? 1 : 0}|${isExcerpt ? 1 : 0}|${workerLabel}|${q.who || ""}|${q.worker || ""}|${q.text || ""}`,
     };
   }
 
@@ -20598,7 +20723,7 @@
     const useKnown = !!(knownTh && knownTh.totalCount > (trTh?.totalCount || 0));
     const effectiveTr = useKnown ? knownTr : tr;
     const effectiveTh = useKnown ? knownTh : trTh;
-    const quoteEntrySig = `${e.role || ""}|${e.at || ""}|${e.re?.entry || ""}|${e.re?.worker || ""}|${e.re?.who || ""}|${e.re?.text || ""}|${e.topic || ""}`;
+    const quoteEntrySig = `${e.role || ""}|${e.at || ""}|${e.re?.entry || ""}|${e.re?.worker || ""}|${e.re?.who || ""}|${e.re?.excerpt ? 1 : 0}|${e.re?.text || ""}|${e.topic || ""}`;
     const retainSticky = () => {
       const sticky = k ? stickyRenderedQuotes.get(k) : null;
       if (!sticky || sticky.entrySig !== quoteEntrySig || !sticky.qi) return null;
@@ -20656,13 +20781,15 @@
       } else {
         const targetVisible = !!(q.entry && renderedVisibleKeys.has(q.entry));
         const workerTargetVisible = !!(!q.entry && q.worker && q.worker === lastEvent && lastEventId && renderedVisibleKeys.has(lastEventId));
-        if (targetVisible && e.role === "user" && q.entry && ((q.entry === lastCollie && !sinceCollie) || (q.entry === lastUser && !sinceUser))) return retainSticky();
-        if (!afterTimeSep) {
-          if (targetVisible && q.entry && q.entry === lastUser && !sinceUser) return retainSticky();
-          if (targetVisible && e.role === "collie" && q.entry && q.entry === lastUser && prev === "collie" && prevCollieInfo?.re?.entry === q.entry) return retainSticky();
-          if (targetVisible && q.entry && q.entry === lastCollie && !sinceCollie) return retainSticky();
-          if (targetVisible && q.entry && q.entry === lastEventId) return retainSticky();
-          if (workerTargetVisible) return retainSticky();
+        if (!q.excerpt) {
+          if (targetVisible && e.role === "user" && q.entry && ((q.entry === lastCollie && !sinceCollie) || (q.entry === lastUser && !sinceUser))) return retainSticky();
+          if (!afterTimeSep) {
+            if (targetVisible && q.entry && q.entry === lastUser && !sinceUser) return retainSticky();
+            if (targetVisible && e.role === "collie" && q.entry && q.entry === lastUser && prev === "collie" && prevCollieInfo?.re?.entry === q.entry) return retainSticky();
+            if (targetVisible && q.entry && q.entry === lastCollie && !sinceCollie) return retainSticky();
+            if (targetVisible && q.entry && q.entry === lastEventId) return retainSticky();
+            if (workerTargetVisible) return retainSticky();
+          }
         }
       }
     }
@@ -20716,20 +20843,37 @@
 
   function renderSuperQuoteHtml(qi, e, entryById, threadInfo, knownThreadInfo) {
     if (!qi) return "";
-    const { q, targetId, isWorkerQuote, openRoot, topicTitle, totalCount, hasExplicitTopic, workerLabel, fullTitle } = qi;
+    const { q, targetId, isWorkerQuote, isExcerpt, openRoot, topicTitle, totalCount, hasExplicitTopic, workerLabel, fullTitle } = qi;
     const eKey = entryKey(e);
     const targetEnt = targetId
       ? (entryById.get(targetId) || threadInfo.byId.get(targetId) || knownThreadInfo.byId.get(targetId) || null)
       : null;
-    const fmtSnip = formatQuoteSnippet(q.text || "", targetEnt);
-    const rawSnip = fmtSnip.plain;
-    const rawSnipHtml = fmtSnip.html;
+    const fmtSnip = isExcerpt
+      ? { plain: cleanSelectionQuoteText(q.text || ""), html: esc(cleanSelectionQuoteText(q.text || "")) }
+      : formatQuoteSnippet(q.text || "", targetEnt);
+    const rawSnip = isExcerpt && fmtSnip.plain ? formatExcerptQuotes(fmtSnip.plain) : fmtSnip.plain;
+    const rawSnipHtml = isExcerpt && fmtSnip.plain ? esc(formatExcerptQuotes(fmtSnip.plain)) : fmtSnip.html;
     const snip = rawSnip || (isWorkerQuote ? (workerLabel || "") : "");
     const snipHtml = rawSnipHtml || (isWorkerQuote ? esc(workerLabel || "") : "");
+    const reCls = isExcerpt ? "re is-excerpt" : "re";
+    if (isExcerpt && targetId) {
+      const who = isWorkerQuote ? (workerLabel || (q.who || "").trim()) : (q.who || "").trim();
+      const hasTopicBar = !!(hasExplicitTopic && topicTitle);
+      if (!hasTopicBar && !who && !rawSnip) return "";
+      const body = hasTopicBar && rawSnip
+        ? `<span class="re-topic">${esc(topicTitle)}</span><span class="re-snip">${rawSnipHtml}</span>`
+        : (who && rawSnip
+          ? `<span class="re-who">${esc(who)}</span><span class="re-snip">${rawSnipHtml}</span>`
+          : (rawSnip
+            ? `<span class="re-snip">${rawSnipHtml}</span>`
+            : `<span class="re-who">${esc(who || topicTitle)}</span>`));
+      const tip = hasTopicBar && rawSnip ? `${topicTitle} · ${rawSnip}` : (rawSnip || who || topicTitle);
+      return `<a class="${reCls}" href="#" data-goto="${esc(targetId)}" title="${esc(tip)}">${body}</a>`;
+    }
     if (openRoot) {
       const title = topicTitle || (q.who || "").trim();
       if (!title && !snip) return "";
-      const redundant = !!(title && snip && (
+      const redundant = !isExcerpt && !!(title && snip && (
         isThreadPreviewRedundant(snip, title, fullTitle) ||
         (!hasExplicitTopic && normalizeThreadCompareText(snip).startsWith(normalizeThreadCompareText(title)))
       ));
@@ -20740,12 +20884,12 @@
       const tail = totalCount >= 2 ? `<span class="re-tail" aria-hidden="true">${totalCount}${ICON_RE_CHEV}</span>` : "";
       const tip = showBoth ? `${title} · ${snip}` : (snip || title);
       const gotoAttr = targetId ? ` data-goto="${esc(targetId)}"` : "";
-      return `<button type="button" class="re" data-open-thread="${esc(openRoot)}" data-focus-msg="${esc(eKey)}"${gotoAttr} aria-expanded="false" title="${esc(tip)}">${body}${tail}</button>`;
+      return `<button type="button" class="${reCls}" data-open-thread="${esc(openRoot)}" data-focus-msg="${esc(eKey)}"${gotoAttr} aria-expanded="false" title="${esc(tip)}">${body}${tail}</button>`;
     }
     const who = isWorkerQuote ? (workerLabel || (q.who || "").trim()) : (q.who || "").trim();
     const hasTopicBar = !!(hasExplicitTopic && topicTitle);
     if (!hasTopicBar && !who && !rawSnip) return "";
-    const topicRedundant = !!(hasTopicBar && snip && isThreadPreviewRedundant(snip, topicTitle, fullTitle));
+    const topicRedundant = !isExcerpt && !!(hasTopicBar && snip && isThreadPreviewRedundant(snip, topicTitle, fullTitle));
     const showTopicBoth = !!(hasTopicBar && snip && !topicRedundant);
     const body = showTopicBoth
       ? `<span class="re-topic">${esc(topicTitle)}</span><span class="re-snip">${snipHtml}</span>`
@@ -20761,15 +20905,15 @@
       if (targetEnt && isHiddenSuperEntry(targetEnt)) {
         const wName = q.worker || (targetEnt.ref && targetEnt.ref !== ROUTER && !isPeerEventRef(targetEnt.ref) ? targetEnt.ref : "");
         if (wName) {
-          return `<a class="re" href="#/w/${encodeURIComponent(wName)}" data-open-worker="${esc(wName)}" title="${esc(tip)}">${body}</a>`;
+          return `<a class="${reCls}" href="#/w/${encodeURIComponent(wName)}" data-open-worker="${esc(wName)}" title="${esc(tip)}">${body}</a>`;
         }
       }
-      return `<a class="re" href="#" data-goto="${esc(targetId)}" title="${esc(tip)}">${body}</a>`;
+      return `<a class="${reCls}" href="#" data-goto="${esc(targetId)}" title="${esc(tip)}">${body}</a>`;
     }
     if (q.worker) {
-      return `<a class="re" href="#/w/${encodeURIComponent(q.worker)}" data-open-worker="${esc(q.worker)}" data-goto-worker="${esc(q.worker)}" data-before="${esc(e.id || "")}" title="${esc(tip)}">${body}</a>`;
+      return `<a class="${reCls}" href="#/w/${encodeURIComponent(q.worker)}" data-open-worker="${esc(q.worker)}" data-goto-worker="${esc(q.worker)}" data-before="${esc(e.id || "")}" title="${esc(tip)}">${body}</a>`;
     }
-    return `<div class="re" title="${esc(tip)}">${body}</div>`;
+    return `<div class="${reCls}" title="${esc(tip)}">${body}</div>`;
   }
 
   function buildSuperUserItem(e, eKey, at, eRoot, qi, st) {
@@ -21559,9 +21703,11 @@
         if (!ScrollController.scheduleSuperRAF(() => {
           if (view !== "collie" || !ScrollController.initialAnchor) return;
           applyInitialAnchor();
+          if (_hasAnyTopicCursorUnread) syncTopicReadFromMainViewport({ allowDwellArm: true });
         })) {
           captureViewScroll("collie", null, navCur);
           if (!hasPendingUnreadImages(box, sepEl)) maybeScheduleReadAtBottom({ deferCursor: true });
+          if (_hasAnyTopicCursorUnread) syncTopicReadFromMainViewport({ allowDwellArm: true });
         }
       } else {
         beginInitialAnchor("unread", { atBottom: false });
@@ -21578,8 +21724,10 @@
         if (!ScrollController.scheduleRestoreRAF(() => {
           if (view !== "collie" || !ScrollController.restore?.unreadSep) return;
           applyInitialAnchor();
+          if (_hasAnyTopicCursorUnread) syncTopicReadFromMainViewport({ allowDwellArm: true });
         })) {
           captureViewScroll("collie", null, navCur);
+          if (_hasAnyTopicCursorUnread) syncTopicReadFromMainViewport({ allowDwellArm: true });
         }
       }
       updateSuperJump(placed.fitsAtBottom ? { dist: 0 } : (dist !== undefined ? { dist } : undefined));
@@ -21862,7 +22010,8 @@
     const openFilePathNow = !$("#file-view")?.hidden ? (fvCur?.reqPath || "") : "";
     const routerAuthErr = !onbActiveNow ? routerAuthNoticeError(r) : null;
     const routerRegionErr = !onbActiveNow && !routerAuthErr ? routerRegionNoticeError(r) : null;
-    const mainAtBottomForMsg = !anchorWin && (forceBottom || shouldApplyUnreadAnchor || initialBottomLock || stickBottomLock || (scroller ? isCollieNearBottom(scroller) : true));
+    const willAnchorAtUnread = shouldApplyUnreadAnchor && !!sessionUnreadMarkerId;
+    const mainAtBottomForMsg = !anchorWin && !willAnchorAtUnread && (forceBottom || shouldApplyUnreadAnchor || initialBottomLock || stickBottomLock || (scroller ? isCollieNearBottom(scroller) : true));
     lastMsgNearBottom = mainAtBottomForMsg;
     const retryingInBanner = !!(busy && isSuperWorkingRetrying(r) && !drawerSideBySide && !anchorWin);
     const msgCtx = computeMsgStateContext(allEntries, {
@@ -21934,7 +22083,11 @@
       }
       _inRenderSuper = prevInRenderSuper;
       if (!isEmptyChat) {
-        syncTopicReadFromMainViewport({ threadInfo: knownThreadInfo, entries: knownEntries, allowDwellArm: true, skipRender: true });
+        if (shouldApplyUnreadAnchor && !unreadAnchorApplied) {
+          ensureTopicReadSeeded(knownEntries);
+        } else {
+          syncTopicReadFromMainViewport({ threadInfo: knownThreadInfo, entries: knownEntries, allowDwellArm: true, skipRender: true });
+        }
       } else {
         ensureTopicReadSeeded(knownEntries);
       }
@@ -23285,9 +23438,38 @@
     const form = $("#super-composer");
     return !(inp?.value || "").trim() && !(form?._files?.length);
   };
+  function resolveQuoteEntryTopic(entry) {
+    if (!entry) return "";
+    const direct = typeof cleanTopicText === "function" ? cleanTopicText(entry.topic) : String(entry.topic || "").trim();
+    if (direct) return direct;
+    if (entry.id && typeof computeReplyThreads === "function" && typeof allKnownEntries === "function") {
+      const info = computeReplyThreads(allKnownEntries());
+      const rootId = info?.allMsgToRoot?.get(entry.id) || "";
+      const th = rootId ? info.allThreads?.get(rootId) : null;
+      const thTopic = typeof cleanTopicText === "function" ? cleanTopicText(th?.topic) : String(th?.topic || "").trim();
+      if (thTopic) return thTopic;
+    }
+    return "";
+  }
   const setReply = (e, opts = {}) => {
     const mode = opts.mode === "supplement" ? "supplement" : "quote";
-    replyTo = e ? { entry: e.id, who: e.role === "user" ? tx("common.you", "你") : "Collie", text: e.text, mode } : null;
+    const rawExcerpt = typeof opts.excerptText === "string"
+      ? opts.excerptText
+      : (opts.excerpt && typeof opts.text === "string" ? opts.text : "");
+    const excerptText = rawExcerpt ? cleanSelectionQuoteText(rawExcerpt) : "";
+    const resolvedTopic = e
+      ? (typeof cleanTopicText === "function"
+        ? cleanTopicText(opts.topic || resolveQuoteEntryTopic(e))
+        : String(opts.topic || "").trim())
+      : "";
+    replyTo = e ? {
+      entry: e.id,
+      who: e.role === "user" ? tx("common.you", "你") : "Collie",
+      text: excerptText || e.text,
+      ...(excerptText ? { excerpt: true } : {}),
+      ...(resolvedTopic ? { topic: resolvedTopic } : {}),
+      mode,
+    } : null;
     replyToSetLatestId = e ? latestPersistedEntryId() : "";
     replyToHadPick = !!(e && e.pick);
     if (e && view === "collie") {
@@ -23295,19 +23477,32 @@
       if (sc && !isCollieNearBottom(sc)) setCollieBottomStick(false);
     }
     const box = $("#re-draft");
+    if (!box) return;
     box.hidden = !e;
+    box.classList?.toggle?.("is-excerpt", !!(replyTo && replyTo.excerpt));
+    const topicEl = $(".re-topic", box);
+    if (topicEl) {
+      topicEl.textContent = resolvedTopic;
+      topicEl.hidden = !resolvedTopic;
+    }
     if (e) {
       const whoEl = $(".re-who", box);
       if (whoEl) whoEl.textContent = mode === "supplement" ? tx("collie.replyPrefix", "回复 ·") : replyTo.who;
       const reTEl = $(".re-t", box);
       if (reTEl) {
-        if (e.role === "user" && typeof formatQuoteSnippet === "function") {
-          reTEl.innerHTML = formatQuoteSnippet(e.text, e).html;
+        if (replyTo.excerpt) {
+          reTEl.textContent = formatExcerptQuotes(excerptText);
+          reTEl.title = excerptText;
         } else {
-          reTEl.textContent = reLine(e.text);
+          reTEl.title = "";
+          if (e.role === "user" && typeof formatQuoteSnippet === "function") {
+            reTEl.innerHTML = formatQuoteSnippet(e.text, e).html;
+          } else {
+            reTEl.textContent = reLine(e.text);
+          }
         }
       }
-      if (opts.focus !== false) $("#super-input").focus({ preventScroll: true });
+      if (opts.focus !== false) $("#super-input")?.focus?.({ preventScroll: true });
     }
   };
   function cancelComposerReplyTarget() {
@@ -23661,7 +23856,18 @@
     const isPick = !!opts.pick;
     if (!isPick) lastWebSayAt = Date.now();
     clearSuperTyping(false);
-    const normRe = re?.entry ? { entry: String(re.entry), who: re.who || "Collie", text: re.text || "" } : null;
+    const excerptText = re?.excerpt ? cleanSelectionQuoteText(re.text || "") : "";
+    const normRe = re?.entry
+      ? {
+        entry: String(re.entry),
+        who: re.who || "Collie",
+        text: excerptText || re.text || "",
+        ...(excerptText ? { excerpt: true } : {}),
+      }
+      : null;
+    const effTopic = typeof cleanTopicText === "function"
+      ? cleanTopicText(opts.topic || re?.topic || "")
+      : String(opts.topic || re?.topic || "").trim();
     const isInPlace = !isPick && !!opts.inPlace && !!normRe?.entry;
     const scrollBottom = (isPick || isInPlace) ? !!opts.scrollBottom : opts.scrollBottom !== false;
     const scBefore = scrollBottom && view === "collie" ? viewScroller("collie") : null;
@@ -23714,7 +23920,7 @@
         at: new Date().toISOString(),
         pending: true,
         ...(isInPlace ? { in_place: true } : {}),
-        ...(opts.topic ? { topic: String(opts.topic) } : {}),
+        ...(effTopic ? { topic: effTopic } : {}),
         re: normRe,
       };
       pendingSays.push(mine);
@@ -23781,7 +23987,8 @@
         text,
         re: normRe?.entry || "",
         ...(opts.replyTo ? { reply_to: String(opts.replyTo) } : {}),
-        ...(opts.topic ? { topic: String(opts.topic) } : {}),
+        ...(normRe?.excerpt && normRe.text ? { quote_text: normRe.text } : {}),
+        ...(effTopic ? { topic: effTopic } : {}),
         client_msg_id: clientMsgID,
         machine: "machine" in p ? (t.machine || "local") : "",
         kind: "kind" in p ? t.kind : "",
@@ -23798,7 +24005,14 @@
         const idx = pendingSays.indexOf(mine);
         if (idx >= 0) pendingSays.splice(idx, 1);
       }
-      if (restoreRe && normRe && !replyTo) setReply(findChatEntryById(normRe.entry), { focus: false, mode: re?.mode });
+      if (restoreRe && normRe && !replyTo) {
+        setReply(findChatEntryById(normRe.entry), {
+          focus: false,
+          mode: re?.mode,
+          ...(normRe.excerpt ? { excerptText: normRe.text } : {}),
+          ...(effTopic ? { topic: effTopic } : {}),
+        });
+      }
       opts.onRollback?.();
       const errSc = !scrollBottom && view === "collie" ? viewScroller("collie") : null;
       const errRestore = errSc && !isCollieNearBottom(errSc)
@@ -24501,6 +24715,7 @@
         inPlace: isInPlace,
         scrollBottom: !isInPlace,
         commitRead: !isInPlace,
+        ...(re?.topic ? { topic: re.topic } : {}),
         restore: isInPlace ? ctx?.restore : null,
         onRollback: () => {
           if (marksDecision) pickedReplyOpts.delete(targetEntry.id);
@@ -24536,7 +24751,14 @@
     },
     onError: (ctx) => {
       const re = ctx?.re;
-      if (re && !replyTo) setReply(findChatEntryById(re.entry), { focus: false, mode: re.mode });
+      if (re && !replyTo) {
+        setReply(findChatEntryById(re.entry), {
+          focus: false,
+          mode: re.mode,
+          ...(re.excerpt ? { excerptText: re.text } : {}),
+          ...(re.topic ? { topic: re.topic } : {}),
+        });
+      }
     },
   });
 
@@ -25437,7 +25659,7 @@
       fetchSuperPeers({ maxAgeMs: 5000 }).catch(() => null),
     ]).then(([r, pr]) => {
       const nextInt = r && !r._notModified ? r : intPayload;
-      const nextPeers = pr && !pr._notModified ? pr : peersPayload;
+      const nextPeers = pr && !pr._notModified ? pr : (peersPayload || superPeersCache);
       if (nextInt) {
         intPayload = nextInt;
         if (nextPeers) peersPayload = nextPeers;
@@ -26065,12 +26287,13 @@
     if (peersPayload || autoCache.integrations?.peersData || inboxPeersPromise) return;
     if (!hasPeerInboxRef(triggers, threads)) return;
     inboxPeersPromise = fetchSuperPeers({ maxAgeMs: 5000 }).then((pr) => {
-      if (pr && !pr._notModified) {
-        peersPayload = pr;
-        if (autoCache.integrations) autoCache.integrations.peersData = pr;
+      const resolved = pr && !pr._notModified ? pr : superPeersCache;
+      if (resolved) {
+        peersPayload = resolved;
+        if (autoCache.integrations) autoCache.integrations.peersData = resolved;
         refreshInboxIfStale();
       }
-      return pr;
+      return resolved || pr;
     }).catch(() => null).finally(() => {
       inboxPeersPromise = null;
     });
@@ -26090,7 +26313,8 @@
     });
   }
   function computeMemoryWorkerSig() {
-    return (sup.workers || []).map((w) => w.name + ":" + (w.label || "") + ":" + workerStatus(w)).join("|");
+    const ws = typeof allKnownWorkers === "function" ? allKnownWorkers() : (sup.workers || []);
+    return ws.map((w) => w.name + ":" + (w.label || "") + ":" + workerStatus(w)).join("|");
   }
   function computeMemorySig(r) {
     const base = r?.version ? `${r.version}|dc=${r.done_count || 0}` : JSON.stringify(r);
@@ -26334,14 +26558,16 @@
       } else if (targetTab === "integrations") {
         fetchAutoPlugins();
         const [r, pr] = intWarmPromise
-          ? await intWarmPromise.then((c) => [c?.intData || API_NOT_MODIFIED, c?.peersData || API_NOT_MODIFIED])
+          ? await intWarmPromise.then((c) => [c?.intData || API_NOT_MODIFIED, c?.peersData || superPeersCache || API_NOT_MODIFIED])
           : await Promise.all([
               api("/api/super/integrations", { etagKey: "integrations" }),
               fetchSuperPeers().catch(() => null),
             ]);
         if (seq !== autoLoadSeq || view !== "auto" || autoTab !== "integrations") return;
         const nextInt = r?._notModified ? (autoCache.integrations?.intData || intPayload) : r;
-        const nextPeers = pr?._notModified ? (autoCache.integrations?.peersData || peersPayload) : (pr || peersPayload);
+        const nextPeers = pr?._notModified
+          ? (autoCache.integrations?.peersData || peersPayload || superPeersCache)
+          : (pr || peersPayload || superPeersCache);
         if (!nextInt) return;
         const advOpen = body._renderedTab === "integrations" && !!body.querySelector("#int-adv-fold[open]");
         const focusedWebhook = document.activeElement?.id === "int-adv-webhook";
@@ -34043,16 +34269,21 @@
   }
 
   let _crewIdxWorkers = null;
+  let _crewIdxLen = -1;
   let _crewIdxCache = null;
   function getCrewIndex() {
-    const ws = sup.workers || [];
-    if (_crewIdxWorkers === ws && _crewIdxCache) return _crewIdxCache;
+    const ws = typeof allKnownWorkers === "function" ? allKnownWorkers() : (sup.workers || []);
+    if (_crewIdxWorkers === ws && _crewIdxLen === ws.length && _crewIdxCache) return _crewIdxCache;
     const latest = new Map();
     const latestTs = new Map();
     for (const w of ws) {
       if (!w?.name) continue;
       const ts = Date.parse(w.created_at) || 0;
-      if (!latest.has(w.name) || ts > (latestTs.get(w.name) || 0)) {
+      const prev = latest.get(w.name);
+      if (!prev
+        || (prev.ended && !w.ended)
+        || (!!prev.ended === !!w.ended && !!prev._indexOnly && !w._indexOnly)
+        || (!!prev.ended === !!w.ended && !!prev._indexOnly === !!w._indexOnly && ts > (latestTs.get(w.name) || 0))) {
         latest.set(w.name, w);
         latestTs.set(w.name, ts);
       }
@@ -34067,6 +34298,7 @@
       }
     }
     _crewIdxWorkers = ws;
+    _crewIdxLen = ws.length;
     _crewIdxCache = { wordMap, special };
     return _crewIdxCache;
   }
@@ -38333,10 +38565,11 @@
     const sessionKey = (s) => (s && s.session ? JSON.stringify([s.hub || "", s.machine || "", s.session]) : "");
     const ownedSessions = new Set();
     const addSess = (s) => {
-      const k = sessionKey(s);
+      const k = sessionKey(s) || (s && typeof s.session_key === "string" ? s.session_key : "");
       if (k) ownedSessions.add(k);
     };
-    for (const w of (sup?.workers || [])) addSess(w);
+    const knownWorkers = typeof allKnownWorkers === "function" ? allKnownWorkers() : (sup?.workers || []);
+    for (const w of knownWorkers) addSess(w);
     for (const a of (state?.agents || [])) {
       if (a && isCollieOwned(a)) addSess(a);
     }
@@ -38357,7 +38590,7 @@
   function collectSearchableTasks(wtMap = null, allEntries = null) {
     const entries = allEntries || chatEntries();
     const agents = Array.isArray(state?.agents) ? state.agents : [];
-    const workers = Array.isArray(sup?.workers) ? sup.workers : [];
+    const workers = typeof allKnownWorkers === "function" ? allKnownWorkers() : (Array.isArray(sup?.workers) ? sup.workers : []);
     const extList = Array.isArray(ext) ? ext : [];
     const histList = Array.isArray(hist) ? hist : [];
     const many = (state?.machines || []).length > 1;
@@ -57214,6 +57447,196 @@
       area.addEventListener("touchend", () => finishTouch(false), { passive: true });
       area.addEventListener("touchcancel", () => finishTouch(true), { passive: true });
     }
+
+    // 3) Right-sliding touch drawers (761-1000px + pointer: coarse): horizontal right-swipe dismiss (pure translate3d(dx, 0, 0)).
+    const allowRightSwipe = opt.allowRightSwipe !== undefined ? !!opt.allowRightSwipe : (!isDialog && !opt.isSheetMode);
+    if (allowRightSwipe) {
+      const isRightSwipeMode = () => isOverlaySidebarViewport() && isCoarsePrimary();
+      let rState = "idle"; // "idle" | "armed" | "dragging" | "rejected"
+      let rStartX = 0, rStartY = 0, rStartT = 0, rOriginX = 0, rLastX = 0;
+      let rApplied = false, rPendingDx = 0, rRafId = 0;
+      let rFadeDist = 280, rThreshold = 96;
+      let rTrackedHScrollers = [];
+      let rWinBound = false;
+      const rVel = createVel();
+      const cancelRFrame = () => {
+        if (rRafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rRafId);
+        rRafId = 0;
+      };
+      const applyRightDragStyles = (firstFrame, offset) => {
+        if (firstFrame) {
+          clearSpringBack();
+          clearMobileSheetOpen(drawerEl);
+          clearMobileSheetSwap(drawerEl);
+          promoteSheetWillChange(drawerEl, "transform", 0);
+          drawerEl.classList.add("is-dragging");
+          if (scrimEl) {
+            clearMobileSheetOpen(scrimEl);
+            promoteSheetWillChange(scrimEl, "opacity", 0);
+            scrimEl.classList.add("is-dragging");
+          }
+        }
+        drawerEl.style.transform = `translate3d(${offset}px, 0, 0)`;
+        const ratio = Math.min(1, offset / rFadeDist);
+        const alpha = Math.max(0, 1 - ratio);
+        if (scrimEl) scrimEl.style.opacity = String(alpha);
+      };
+      const flushRFrame = () => {
+        rRafId = 0;
+        if (rState !== "dragging") return;
+        const first = !rApplied;
+        if (first) rApplied = true;
+        applyRightDragStyles(first, rPendingDx);
+      };
+      const scheduleRFrame = () => {
+        if (rRafId) return;
+        if (typeof requestAnimationFrame === "function") rRafId = requestAnimationFrame(flushRFrame);
+        else flushRFrame();
+      };
+      const onRAbort = () => {
+        if (rState === "dragging" || rApplied) resetRightDrag(false, false);
+        else { unbindRWin(); rState = "idle"; rTrackedHScrollers = []; }
+      };
+      const onRVisChange = () => { if (document.hidden) onRAbort(); };
+      const unbindRWin = () => {
+        if (!rWinBound) return;
+        rWinBound = false;
+        window.removeEventListener?.("blur", onRAbort);
+        document.removeEventListener?.("visibilitychange", onRVisChange);
+      };
+      const bindRWin = () => {
+        if (rWinBound) return;
+        rWinBound = true;
+        window.addEventListener?.("blur", onRAbort);
+        document.addEventListener?.("visibilitychange", onRVisChange);
+      };
+      const resetRightDrag = (keepWillChangeForSettle = false, springBack = false) => {
+        unbindRWin();
+        cancelRFrame();
+        rState = "idle";
+        rTrackedHScrollers = [];
+        const hadApplied = rApplied;
+        rApplied = false;
+        rPendingDx = 0;
+        clearDragStyles(hadApplied, keepWillChangeForSettle, springBack);
+      };
+      const rejectRight = () => {
+        unbindRWin();
+        cancelRFrame();
+        rState = "rejected";
+        rTrackedHScrollers = [];
+      };
+      const collectHScrollAncestors = (target) => {
+        const list = [];
+        let cur = target;
+        for (let depth = 0; cur && depth < 24; depth++) {
+          if (typeof cur.scrollLeft === "number") {
+            if (cur.scrollLeft > 0.5) return null;
+            list.push(cur);
+          }
+          if (cur === drawerEl) break;
+          cur = cur.parentElement;
+        }
+        return list;
+      };
+      cancelers.push(() => {
+        if (rState === "armed" || rState === "dragging" || rApplied) {
+          resetRightDrag(false, false);
+        } else {
+          rState = "idle";
+          rTrackedHScrollers = [];
+        }
+      });
+      drawerEl.addEventListener("touchstart", (e) => {
+        if (rState === "dragging" || rApplied) resetRightDrag(false, false);
+        rState = "idle";
+        rTrackedHScrollers = [];
+        if (dismissing || !isRightSwipeMode() || !isOpenFn()) return;
+        if (!e.touches || e.touches.length !== 1 || e._collieSheetPullClaimed) return;
+        const tgt = e.target;
+        if (tgt?.closest?.(ignoreContentSel)) return;
+        if (hasActiveTextSelection()) return;
+        const hScrollers = collectHScrollAncestors(tgt);
+        if (!hScrollers) return;
+        const w = drawerEl.offsetWidth || 460;
+        rFadeDist = Math.max(200, w * 0.6);
+        rThreshold = Math.min(110, Math.max(72, w * 0.24));
+        const t = e.touches[0];
+        rStartX = rLastX = rOriginX = t.clientX;
+        rStartY = t.clientY;
+        rStartT = performance.now();
+        rVel.reset(rStartX, rStartT);
+        rPendingDx = 0;
+        rApplied = false;
+        rTrackedHScrollers = hScrollers;
+        rState = "armed";
+        bindRWin();
+      }, { passive: true });
+      drawerEl.addEventListener("touchmove", (e) => {
+        if (rState !== "armed" && rState !== "dragging") return;
+        if (!e.touches || e.touches.length !== 1) {
+          if (rState === "dragging") resetRightDrag(true, true);
+          else rejectRight();
+          return;
+        }
+        const t = e.touches[0];
+        const cx = t.clientX, cy = t.clientY;
+        const dx = cx - rStartX, dy = cy - rStartY;
+        const absDx = Math.abs(dx), absDy = Math.abs(dy);
+        const now = performance.now();
+        if (rState === "armed") {
+          if (dx < -3) { rejectRight(); return; }
+          if (absDy > 5 && absDx <= absDy * AXIS_RATIO) { rejectRight(); return; }
+          for (let i = 0; i < rTrackedHScrollers.length; i++) {
+            if (rTrackedHScrollers[i].scrollLeft > 0.5) { rejectRight(); return; }
+          }
+          if (dx <= 3) return;
+          if (absDx <= absDy * AXIS_RATIO) {
+            if (absDy > 4) rejectRight();
+            return;
+          }
+          if ((now - rStartT) > LONG_PRESS_MS || hasActiveTextSelection()) {
+            rejectRight();
+            return;
+          }
+          if (e.cancelable) e.preventDefault();
+          if (dx < 8) return;
+          rState = "dragging";
+          rTrackedHScrollers = [];
+          rOriginX = rStartX + 8;
+          rLastX = cx;
+          rVel.reset(rOriginX, rStartT);
+          rVel.sample(cx, now);
+          e._collieSheetPullClaimed = true;
+          rPendingDx = Math.max(0, cx - rOriginX);
+          scheduleRFrame();
+          return;
+        }
+        if (e.cancelable) e.preventDefault();
+        e._collieSheetPullClaimed = true;
+        rLastX = cx;
+        rVel.sample(cx, now);
+        rPendingDx = Math.max(0, cx - rOriginX);
+        scheduleRFrame();
+      }, { passive: false });
+      const finishRightTouch = (cancelled) => {
+        if (rState !== "armed" && rState !== "dragging") {
+          rState = "idle";
+          rTrackedHScrollers = [];
+          return;
+        }
+        const wasDragging = rState === "dragging";
+        const moved = Math.max(0, rLastX - rOriginX);
+        const now = performance.now();
+        const vx = wasDragging ? rVel.release(moved, rStartT, now) : 0;
+        const shouldClose = wasDragging && !cancelled && (moved >= rThreshold || (moved > 36 && vx > 0.45));
+        if (wasDragging) skipClickUntil = now + 140;
+        resetRightDrag(wasDragging, wasDragging && !shouldClose);
+        if (wasDragging && shouldClose) closeFn();
+      };
+      drawerEl.addEventListener("touchend", () => finishRightTouch(false), { passive: true });
+      drawerEl.addEventListener("touchcancel", () => finishRightTouch(true), { passive: true });
+    }
   }
   bindDrawerSheetDrag(
     pane,
@@ -57270,9 +57693,18 @@
       || (!_sideGlideCleanup && (sideEl?.classList?.contains("is-side-closing") || appEl.classList.contains("is-side-closing") || appEl.classList.contains("is-side-opening")))
     );
   }
+  let _lastScrimNarrow = null;
   function syncDrawerScrimsForViewport(opts = {}) {
     const appEl = $("#app");
     if (!appEl) return;
+    const isNowNarrow = narrow();
+    const crossed760 = _lastScrimNarrow !== null && _lastScrimNarrow !== isNowNarrow;
+    _lastScrimNarrow = isNowNarrow;
+    if (crossed760) {
+      for (const el of [pane, $("#thread-drawer"), $("#worker-drawer"), $("#notes-pane")]) {
+        if (el && typeof el._cancelSheetDrag === "function") el._cancelSheetDrag();
+      }
+    }
     const desktopMode = isDesktopDrawerViewport();
     const forceHeal = !!opts.force;
     const pairs = [
@@ -58181,7 +58613,7 @@
         watchEl.removeEventListener?.("transitioncancel", onEnd);
       };
     }
-    _collieShiftTimer = setTimeout(settle, 340);
+    _collieShiftTimer = setTimeout(settle, 270);
   }
   function persistSidePanePref(next) {
     sidePanePref = normalizeSidePanePref(next) || "none";
@@ -58742,7 +59174,7 @@
     } else if (hadNotes && !keepSlot && !wideNotes) {
       if (_notesClosingTimer) clearTimeout(_notesClosingTimer);
       col.classList.add("is-notes-closing");
-      _notesClosingTimer = setTimeout(() => { _notesClosingTimer = 0; col.classList.remove("is-notes-closing"); }, 320);
+      _notesClosingTimer = setTimeout(() => { _notesClosingTimer = 0; col.classList.remove("is-notes-closing"); }, 270);
     }
     const wantBodyNotes = keepSlot && wideNotes;
     if (document.body?.classList?.contains("collie-has-notes") !== wantBodyNotes) {
@@ -58755,11 +59187,11 @@
       _collieShiftTarget = shiftMode === "notes" && wideNotes ? computeCollieShiftPx(280, preSideW) : 0;
     } else syncCollieLeftShift(shiftMode, { immediate: immediate || view !== "collie" || blockedByDrawer, sideW: preSideW });
     if (wasHidden !== !wantOpen) {
-      const openSettleMs = opts.fromDrawerClose ? 400 : (wideNotes ? 340 : 360);
+      const openSettleMs = opts.fromDrawerClose ? 330 : (wideNotes ? 280 : 290);
       notesPane._slideSettleAt = (!immediate && wantOpen) ? performance.now() + openSettleMs : 0;
       if (innerWidth <= 760) {
         if (immediate) { clearSheetWillChange(notesPane); if (notesScrim) clearSheetWillChange(notesScrim); }
-        else { promoteSheetWillChange(notesPane, "transform", 380); if (notesScrim) promoteSheetWillChange(notesScrim, "opacity", 380); }
+        else { promoteSheetWillChange(notesPane, "transform", 300); if (notesScrim) promoteSheetWillChange(notesScrim, "opacity", 300); }
       }
       notesPane.classList.toggle("is-handoff-in", !!(wantOpen && opts.fromDrawerClose && !immediate));
       notesPane.classList.toggle("is-hidden", !wantOpen);
@@ -58817,7 +59249,7 @@
         if (incoming) {
           clearTimeout(_npModeAnimTimer);
           incoming.classList.remove("is-mode-entering"); void incoming.offsetWidth; incoming.classList.add("is-mode-entering");
-          _npModeAnimTimer = setTimeout(() => { _npModeAnimTimer = 0; incoming.classList.remove("is-mode-entering"); }, 260);
+          _npModeAnimTimer = setTimeout(() => { _npModeAnimTimer = 0; incoming.classList.remove("is-mode-entering"); }, 200);
         }
         if (swapDone) swapDone();
       }
@@ -59303,13 +59735,13 @@
   // ───────────────────────────── Notebook Pure-WAAPI Compositor Morph & FLIP Controller
   var _npMorph = null;
   var _inNotebookMorph = false;
-  var NP_MORPH_EASE_OPEN = "cubic-bezier(0.20, 0.88, 0.28, 1)";
-  var NP_MORPH_EASE_CLOSE = "cubic-bezier(0.26, 0.82, 0.32, 1)";
-  var NP_SWAP_FADE_OPEN_DUR = 260;
-  var NP_SWAP_FADE_CLOSE_DUR = 230;
-  var NP_SWAP_STAGGER_STEP = 16;
-  var NP_SWAP_STAGGER_MAX = 80;
-  var NP_FOLD_FADE_DUR = 160;
+  var NP_MORPH_EASE_OPEN = "cubic-bezier(0.24, 0.82, 0.30, 1)";
+  var NP_MORPH_EASE_CLOSE = "cubic-bezier(0.28, 0.76, 0.28, 1)";
+  var NP_SWAP_FADE_OPEN_DUR = 180;
+  var NP_SWAP_FADE_CLOSE_DUR = 160;
+  var NP_SWAP_STAGGER_STEP = 12;
+  var NP_SWAP_STAGGER_MAX = 56;
+  var NP_FOLD_FADE_DUR = 140;
   function stopNotebookMorph() {
     const m = _npMorph;
     if (!m) return;
@@ -59333,7 +59765,7 @@
     let i = 0;
     for (const el of els || []) {
       if (!el?.classList || el.hidden) continue;
-      el.style?.setProperty("--stagger", Math.min(55, i++ * 14) + "ms");
+      el.style?.setProperty("--stagger", Math.min(48, i++ * 12) + "ms");
       gmIn(el, "is-np-reveal");
     }
   }
@@ -59354,7 +59786,7 @@
     const canWAAPI = typeof notesPane.animate === "function";
     const wide = isWideNotesViewport(), stBefore = npBodyEl?.scrollTop || 0, wasScrolled = stBefore > 2;
     const swapBody = !!opts.swapBody, swapTab = !!opts.swapTab;
-    const skipFlip = !canWAAPI || swapBody || (wasScrolled && !!opts.resetScrollTop);
+    const skipFlip = !canWAAPI || (wasScrolled && !!opts.resetScrollTop);
     const snapY = (el) => { const r = el && !el.hidden && el.isConnected && el.getBoundingClientRect?.(); return (r && r.top != null && r.height > 0) ? r.top : null; };
     const clamp = (v, lim) => Math.max(-lim, Math.min(lim, v));
     const liveH = () => {
@@ -59365,17 +59797,48 @@
       return m.fromH + (m.toH - m.fromH) * t;
     };
     const fromH = (wide && canWAAPI) ? (liveH() || (notesPane.getBoundingClientRect?.()?.height || 0)) : 0;
-    const bodyRectBefore = swapTab ? (npBodyEl?.getBoundingClientRect?.() || null) : null;
+    const bodyRectBefore = (swapTab || swapBody) ? (npBodyEl?.getBoundingClientRect?.() || null) : null;
     const refSecs = [npSecPlansEl, $("#np-sec-files"), $("#np-sec-timers")].filter(Boolean);
-    const refBefore = skipFlip ? null : snapY(npRefEl);
+    let refBefore = skipFlip ? null : snapY(npRefEl);
     const refSecBefore = new Map(), rowBefore = new Map();
     const targetEl = opts.targetEl || null;
     const targetTopBefore = targetEl ? snapY(targetEl) : null;
+
+    // Snapshot already-visible items before whole-card expand so existing visible rows
+    // stay anchored at opacity: 1 while only newly revealed folded items gently fade in.
+    const preOpenTasks = new Set();
+    const preOpenRefSecs = new Set();
+    const preVisiblePinIds = new Set();
+    const prePlansTreeHidden = !!(npPlansTreeEl && npPlansTreeEl.hidden);
+    if (swapBody && !opts.isCollapse) {
+      if (sidePaneActiveMode === "pins") {
+        for (const el of $("#np-pins-list")?.children || []) {
+          if (!el.hidden && el.classList?.contains("np-pin-row") && el.dataset?.gotoPin) {
+            preVisiblePinIds.add(el.dataset.gotoPin);
+          }
+        }
+      } else if (thPopList) {
+        for (const ch of thPopList.children || []) {
+          if (!ch.hidden && ch.classList?.contains("is-open")) preOpenTasks.add(ch);
+        }
+      }
+      for (const s of refSecs) {
+        if (s && s.classList?.contains("is-ref-open")) preOpenRefSecs.add(s);
+      }
+    }
+
     if (!skipFlip) {
-      if (!swapTab) {
+      if (swapBody && refBefore !== null && bodyRectBefore && bodyRectBefore.height > 0) {
+        if (!opts.isCollapse && refBefore >= bodyRectBefore.bottom - 4) {
+          refBefore = null;
+        } else if (opts.isCollapse && refBefore > bodyRectBefore.bottom) {
+          refBefore = bodyRectBefore.bottom;
+        }
+      }
+      if (!swapTab && refBefore !== null) {
         for (const s of refSecs) { const y = snapY(s); if (y !== null) refSecBefore.set(s, y); }
       }
-      if (!opts.skipRowFlip && !swapTab && sidePaneActiveMode === "threads" && thPopList) {
+      if (!swapBody && !opts.skipRowFlip && !swapTab && sidePaneActiveMode === "threads" && thPopList) {
         const afterTarget = (el, y) => el !== targetEl && (targetTopBefore === null || y > targetTopBefore + 1);
         for (const r of thPopList.children || []) {
           if (r.classList?.contains("th-card") || r.classList?.contains("th-pop-item") || r.classList?.contains("np-fold-more")) {
@@ -59449,50 +59912,68 @@
     for (const it of items) maxD = Math.max(maxD, Math.abs(it.en - it.st));
     const closing = opts.isCollapse != null ? !!opts.isCollapse : deltaH < -0.5;
     const dur = closing
-      ? Math.round(Math.min(325, Math.max(280, 260 + maxD * 0.17)))
-      : Math.round(Math.min(360, Math.max(305, 280 + maxD * 0.22)));
+      ? Math.round(Math.min(255, Math.max(210, 195 + maxD * 0.16)))
+      : Math.round(Math.min(290, Math.max(240, 220 + maxD * 0.19)));
     const ease = closing ? NP_MORPH_EASE_CLOSE : NP_MORPH_EASE_OPEN;
 
-    const collectSwapOpenEls = () => {
+    // Collect ONLY newly revealed folded elements on whole-card expand.
+    // Already-visible top rows and #np-ref stay steady at opacity: 1 (zero blank flash).
+    const collectExpandRevealEls = () => {
       const out = [];
+      const seen = new Set();
+      const push = (el) => {
+        if (!el || el.hidden || seen.has(el) || out.length >= 10) return;
+        seen.add(el);
+        out.push(el);
+      };
       if (sidePaneActiveMode === "pins") {
         for (const el of $("#np-pins-list")?.children || []) {
-          if (!el.hidden) out.push(el);
-          if (out.length >= 12) break;
+          if (el.hidden) continue;
+          if (el.classList?.contains("np-pin-row") && el.dataset?.gotoPin && preVisiblePinIds.has(el.dataset.gotoPin)) continue;
+          push(el);
         }
       } else if (thPopList) {
         for (const ch of thPopList.children || []) {
           if (ch.hidden) continue;
           if (ch.classList?.contains("np-fold-more")) {
             if (ch.classList.contains("np-th-inactive-fold")) {
-              out.push(ch);
+              push(ch);
             } else {
               const sub = ch.querySelector?.(".np-th-sublist");
               if (sub?.children?.length) {
-                for (const sc of sub.children) {
-                  if (!sc.hidden) out.push(sc);
-                  if (out.length >= 12) break;
-                }
-              } else out.push(ch);
+                for (const sc of sub.children) push(sc);
+              } else {
+                push(ch);
+              }
             }
           } else {
-            out.push(ch);
+            if (ch.classList?.contains("is-open") && !preOpenTasks.has(ch) && ch.dataset?.npHasExp !== "0") {
+              const expInner = ch.querySelector?.(".np-task-exp-inner");
+              if (expInner) push(expInner);
+            }
+            for (const foldPreview of ch.querySelectorAll?.(".th-pop-item > .np-fold > .np-fold-inner") || []) {
+              push(foldPreview);
+            }
           }
-          if (out.length >= 12) break;
         }
       }
-      if (!out.length) {
-        const activePanel = sidePaneActiveMode === "pins" ? npPanelPinsEl : npPanelThreadsEl;
-        if (activePanel && !activePanel.hidden) out.push(activePanel);
+      if (npRefEl && !npRefEl.hidden) {
+        if (npSecPlansEl && !npSecPlansEl.hidden && !npSecPlansEl.classList?.contains("is-folded")
+          && prePlansTreeHidden && npPlansTreeEl && !npPlansTreeEl.hidden) {
+          push(npPlansTreeEl);
+        }
+        for (const sec of [$("#np-sec-files"), $("#np-sec-timers")]) {
+          if (!sec || sec.hidden || sec.classList?.contains("is-folded") || preOpenRefSecs.has(sec)) continue;
+          for (const inner of sec.querySelectorAll?.(".np-fold > .np-fold-inner") || []) push(inner);
+        }
       }
-      if (npRefEl && !npRefEl.hidden) out.push(npRefEl);
       return out;
     };
 
     const fadeOutEl = holdEl ? (opts.fadeOutEl || null) : null;
     const fadeInPlans = [];
     if (swapBody && !closing) {
-      const els = collectSwapOpenEls();
+      const els = collectExpandRevealEls();
       for (let i = 0; i < els.length; i++) {
         fadeInPlans.push({
           el: els[i],
@@ -59500,11 +59981,7 @@
           dur: NP_SWAP_FADE_OPEN_DUR,
         });
       }
-    } else if (swapBody) {
-      const activePanel = sidePaneActiveMode === "pins" ? npPanelPinsEl : npPanelThreadsEl;
-      if (activePanel && !activePanel.hidden) fadeInPlans.push({ el: activePanel, delay: 0, dur: NP_SWAP_FADE_CLOSE_DUR });
-      if (npRefEl && !npRefEl.hidden) fadeInPlans.push({ el: npRefEl, delay: 0, dur: NP_SWAP_FADE_CLOSE_DUR });
-    } else if (fadeRefOnTab && npRefEl && !npRefEl.hidden) {
+    } else if (!swapBody && fadeRefOnTab && npRefEl && !npRefEl.hidden) {
       fadeInPlans.push({ el: npRefEl, delay: 0, dur: closing ? NP_SWAP_FADE_CLOSE_DUR : NP_SWAP_FADE_OPEN_DUR });
     }
     if (!morphCard && !items.length && !fadeOutEl && !fadeInPlans.length) {
@@ -59564,7 +60041,7 @@
     _npMorph = stObj;
     const finish = () => { if (_npMorph === stObj) stopNotebookMorph(); };
     if (lead) lead.onfinish = finish;
-    stObj.timer = setTimeout(finish, Math.max(dur, maxEnd) + 90);
+    stObj.timer = setTimeout(finish, Math.max(dur, maxEnd) + 80);
   }
   // ───────────────────────────── natural reply-chain thread drawer
   var thPopSig = "";
@@ -61449,15 +61926,30 @@
   function updateThreadTargetBanner(th, byId) {
     if (!tdTargetText || !tdTargetReset) return;
     const latest = th.latest;
+    const excerptTarget = drawerReplyExcerpt
+      ? ((drawerReplyTarget && byId.get(drawerReplyTarget)) || latest)
+      : null;
+    if (excerptTarget && drawerReplyExcerpt) {
+      const snip = formatExcerptQuotes(threadSnippet(drawerReplyExcerpt, 24));
+      tdTargetText.innerHTML = tx("drawer.threadExcerptQuote", "引用 <b>{who}</b> · {snip}", {
+        who: esc(threadWhoLabel(excerptTarget)),
+        snip: esc(snip),
+      });
+      tdTargetReset.textContent = tx("drawer.threadExcerptReset", "取消引用");
+      tdTargetReset.hidden = false;
+      return;
+    }
     const explicit = drawerReplyTarget && drawerReplyTarget !== entryKey(latest) && byId.has(drawerReplyTarget)
       ? byId.get(drawerReplyTarget)
       : null;
+    tdTargetReset.textContent = tx("drawer.threadTargetReset", "回到最新");
     if (explicit) {
       const at = +new Date(explicit.at) || 0;
       tdTargetText.innerHTML = tx("drawer.threadFork", "分叉回复 <b>{at}{who}</b> · {snip}", { at: esc(at ? sepTime(at) + " " : ""), who: esc(threadWhoLabel(explicit)), snip: esc(threadSnippet(threadCleanText(explicit), 18)) });
       tdTargetReset.hidden = false;
     } else {
       drawerReplyTarget = null;
+      drawerReplyExcerpt = "";
       const at = +new Date(latest.at) || 0;
       const prefix = th.totalCount <= 1 ? tx("drawer.threadAutoQuote", "自动引用此消息") : tx("drawer.threadAutoFollow", "自动接续最新");
       tdTargetText.innerHTML = `${prefix} · <b>${esc(at ? sepTime(at) + " " : "")}${esc(threadWhoLabel(latest))}</b>`;
@@ -61920,7 +62412,7 @@
         const tdMsSig = msgStateSlotSig(resolveEntryMicroState(m, tdMsgCtx));
         const tdWkSig = m.role === "collie" ? (tdWorkersSigByMsgKey.get(k) || "") : "";
         const tdGrSig = m.role === "collie" ? entryGroundingSig(m) : "";
-        return [k, m.id || "", m.role, m.text, m.source_label || "", m.source_url || "", m.source_handoff ? 1 : 0, m.no_copy_open ? 1 : 0, m.approval_action || "", coTarget ? `${coTarget.url}:${coTarget.handoff ? 1 : 0}:${coUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}` : "", m.re?.entry || "", m.at || "", hasPendingOpts ? 1 : 0, picked ? `${picked.sending ? 1 : 0}:${picked.state || "picked"}:${picked.text}` : "", srvPick, m.id && m.id === openInlineDecisionId ? 1 : 0, filesSig, m.role === "collie" && m.id ? effectiveClaps(m.id, m) : 0, tdMsSig, tdWkSig, tdGrSig];
+        return [k, m.id || "", m.role, m.text, m.source_label || "", m.source_url || "", m.source_handoff ? 1 : 0, m.no_copy_open ? 1 : 0, m.approval_action || "", coTarget ? `${coTarget.url}:${coTarget.handoff ? 1 : 0}:${coUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}` : "", m.re?.entry || "", m.re?.excerpt ? `1:${m.re?.text || ""}` : "", m.at || "", hasPendingOpts ? 1 : 0, picked ? `${picked.sending ? 1 : 0}:${picked.state || "picked"}:${picked.text}` : "", srvPick, m.id && m.id === openInlineDecisionId ? 1 : 0, filesSig, m.role === "collie" && m.id ? effectiveClaps(m.id, m) : 0, tdMsSig, tdWkSig, tdGrSig];
       }),
     ]);
     if (sig !== tdLastSig || opts.force) {
@@ -61962,7 +62454,8 @@
         const at = +new Date(m.at) || 0;
         const who = threadWhoLabel(m);
         const isWorkerReport = !!info.workerReportOf?.has(k);
-        const hasRootQuote = !!(isRoot || isWorkerReport) && !!(m.re && m.re.text);
+        const hasExcerptQuote = !!(m.re && m.re.excerpt && m.re.text);
+        const hasRootQuote = !!(isRoot || isWorkerReport || hasExcerptQuote) && !!(m.re && m.re.text);
         const entryIdx = idxByKey.get(k) ?? -1;
         const hasOpts = Array.isArray(m.options) && m.options.some((o) => typeof o === "string" && o.trim());
         const hasPendingOpts = m.role === "collie" && !!m.id && (hasOpts || !!m.check) && entryIdx >= 0 && entryPendingNow(allEntries, entryIdx, m.id, pendIds, hasOpts);
@@ -61971,7 +62464,7 @@
         const srvPickSig = m.pick ? `${m.pick.state || ""}:${m.pick.text || ""}` : "";
         const filesSig = Array.isArray(m.files) && m.files.length ? m.files.join(",") : "";
         const branchSig = isBranch && parent ? `${entryKey(parent)}|${parent.at || ""}|${threadWhoLabel(parent)}|${parent.text || ""}` : "";
-        const rootQuoteSig = hasRootQuote ? `${m.re.who || ""}|${m.re.text}` : "";
+        const rootQuoteSig = hasRootQuote ? `${m.re.excerpt ? 1 : 0}|${m.re.entry || ""}|${m.re.who || ""}|${m.re.text}` : "";
         const copyOpenTarget = m.role === "collie" ? resolveCopyOpenTarget(m, info.byId) : null;
         const copyOpenUsed = !!(copyOpenTarget && isCopyOpenUsed(m.id));
         const hasCoCheck = !!(copyOpenTarget && isPureCheckEntry(m));
@@ -62037,11 +62530,20 @@
           `<span>${esc(tx("drawer.threadBranchRef", "↳ 回复 {at}{who}「{snip}」", { at: +new Date(parent.at) ? sepTime(+new Date(parent.at)) + " " : "", who: threadWhoLabel(parent), snip: threadSnippet(threadCleanText(parent), 24) }))}</span></button>`
               : "";
             const rootQuoteFmt = hasRootQuote
-              ? formatQuoteSnippet(m.re.text || "", m.re.entry ? (info.byId.get(m.re.entry) || null) : null)
+              ? (hasExcerptQuote
+                ? { plain: formatExcerptQuotes(cleanSelectionQuoteText(m.re.text || "")), html: esc(formatExcerptQuotes(cleanSelectionQuoteText(m.re.text || ""))) }
+                : formatQuoteSnippet(m.re.text || "", m.re.entry ? (info.byId.get(m.re.entry) || null) : null))
               : null;
-            const rootQuoteHtml = hasRootQuote
-              ? `<div class="re" title="${esc(rootQuoteFmt.plain || m.re.text || "")}"><span class="re-who">${esc(m.re.who || "")}</span><span class="re-snip">${rootQuoteFmt.html}</span></div>`
+            const rootQuoteInner = hasRootQuote
+              ? `<span class="re-who">${esc(m.re.who || "")}</span><span class="re-snip">${rootQuoteFmt.html}</span>`
               : "";
+            const rootQuoteHtml = !hasRootQuote
+              ? ""
+              : (hasExcerptQuote && m.re.entry
+                ? (info.byId.has(m.re.entry)
+                  ? `<button type="button" class="re is-excerpt" data-jump-drawer="${esc(m.re.entry)}" title="${esc(rootQuoteFmt.plain || m.re.text || "")}">${rootQuoteInner}</button>`
+                  : `<a class="re is-excerpt" href="#" data-goto="${esc(m.re.entry)}" title="${esc(rootQuoteFmt.plain || m.re.text || "")}">${rootQuoteInner}</a>`)
+                : `<div class="re${hasExcerptQuote ? " is-excerpt" : ""}" title="${esc(rootQuoteFmt.plain || m.re.text || "")}">${rootQuoteInner}</div>`);
             const artifactsHtml = renderEntryArtifacts(m);
             const srcBadgeHtml = renderSourceBadgeHtml(m, "td-src-badge");
             const attachedWorkersHtml = m.role === "collie" ? renderAttachedWorkersHtml(attachedWorkers) : "";
@@ -62235,6 +62737,7 @@
     activeThreadAnchor = anchorId || focusMsgId || realRoot;
     if (switched) {
       drawerReplyTarget = null;
+      drawerReplyExcerpt = "";
       tdLastSig = "";
       tdWorkersSig = "";
       tdLastCount = 0;
@@ -62542,6 +63045,7 @@
     activeThreadRoot = null;
     activeThreadAnchor = "";
     drawerReplyTarget = null;
+    drawerReplyExcerpt = "";
     tdLastSig = "";
     tdWorkersSig = "";
     tdLastCount = 0;
@@ -62720,6 +63224,7 @@
     });
     tdTargetReset?.addEventListener("click", () => {
       drawerReplyTarget = null;
+      drawerReplyExcerpt = "";
       const info = computeReplyThreads(allKnownEntries());
       const th = resolveThread(info, activeThreadRoot, activeThreadAnchor);
       if (th) updateThreadTargetBanner(th, info.byId);
@@ -62747,6 +63252,7 @@
         const th = resolveThread(info, activeThreadRoot, activeThreadAnchor);
         if (!th) return;
         drawerReplyTarget = replyBtn.dataset.tdReply;
+        drawerReplyExcerpt = "";
         updateThreadTargetBanner(th, info.byId);
         tdInput?.focus({ preventScroll: true });
         return;
@@ -62836,15 +63342,28 @@
             : fallbackLatest;
           if (!targetMsg?.id) return false;
           if (replyTo && (replyTo.entry === targetMsg.id || isSuperComposerEmpty())) setReply(null);
+          const excerpt = cleanSelectionQuoteText(drawerReplyExcerpt);
+          const tdTopic = cleanTopicText(th.topic || resolveQuoteEntryTopic(targetMsg));
           const ctx = {
-            targetRe: { entry: targetMsg.id, who: threadWhoLabel(targetMsg), text: targetMsg.text },
+            targetRe: {
+              entry: targetMsg.id,
+              who: threadWhoLabel(targetMsg),
+              text: excerpt || targetMsg.text,
+              ...(excerpt ? { excerpt: true } : {}),
+              ...(tdTopic ? { topic: tdTopic } : {}),
+            },
             prevBranch: drawerReplyTarget,
+            prevExcerpt: drawerReplyExcerpt,
           };
           drawerReplyTarget = null;
+          drawerReplyExcerpt = "";
           return ctx;
         },
         onError: (ctx) => {
-          if (ctx) drawerReplyTarget = ctx.prevBranch;
+          if (ctx) {
+            drawerReplyTarget = ctx.prevBranch;
+            drawerReplyExcerpt = ctx.prevExcerpt || "";
+          }
           if (activeThreadRoot) syncThreadDrawer();
         },
       });
@@ -63339,7 +63858,7 @@
   }
   function isClippedWorkerSummary(w) {
     if (!w) return false;
-    if (w.task_clipped || w.last_report_clipped || w.last_error_clipped) return true;
+    if (w.task_clipped || w.last_report_clipped || w.last_error_clipped || w.note_clipped || w._indexOnly) return true;
     const rep = String(w.last_report || "").trim();
     const err = String(w.last_error || "").trim();
     return (rep.length >= 200 && (rep.endsWith("…") || rep.endsWith("...")))
@@ -63376,7 +63895,7 @@
   }
   function mergeWorkerDetail(supW, detail) {
     if (!detail?.worker) return supW;
-    return { ...(supW || {}), ...detail.worker, task_clipped: false, last_report_clipped: false, last_error_clipped: false };
+    return { ...(supW || {}), ...detail.worker, task_clipped: false, last_report_clipped: false, last_error_clipped: false, note_clipped: false, _indexOnly: false };
   }
   function detailToTranscriptTarget(detail, mergedW, nameHint = "") {
     if (detail?.history?.session && detail.history.kind) {
@@ -66690,8 +67209,9 @@
   }
   function currentMdWorkerState() {
     const m = new Map();
-    for (const w of sup.workers || []) {
-      if (w?.name && w.name !== ROUTER) {
+    const ws = typeof allKnownWorkers === "function" ? allKnownWorkers() : (sup.workers || []);
+    for (const w of ws) {
+      if (w?.name && w.name !== ROUTER && (!m.has(w.name) || (!w.ended && !w._indexOnly))) {
         const pId = paneOf(w.name) || (!w.ended ? w.pane_id || "" : "");
         m.set(w.name, `${pId}|${workerDisplayName(w)}|${workerLinkStatus(w, null)}`);
       }
@@ -73334,7 +73854,7 @@
   var lastBlurAt = 0, kbBlurCheckTimer = 0, kbBlurResetTimer = 0, kbBlurFollowupTimer = 0;
   var kbUnfocusedHealTimer = 0, mobileReturnHealTimer1 = 0, mobileReturnHealTimer2 = 0;
   var staleVVUntilNextFocus = false;
-  let rootVHSyncTimer = 0, vvLastHeightTickAt = 0, vvLastShrankAt = 0, vvSettleTimer = 0, vvCapTimer = 0;
+  let rootVHSyncTimer = 0, rootVHStale = false, vvLastHeightTickAt = 0, vvLastShrankAt = 0, vvSettleTimer = 0, vvCapTimer = 0;
   function clearKbFlip(opts = {}) {
     if (kbFlipRAF && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(kbFlipRAF);
@@ -73571,9 +74091,6 @@
   function hasWideRootVHOverlayOpen() {
     return !!(superSearchOpen || pickOpen || dirCtx || $("#lightbox")?.open || document.querySelector("dialog[open]"));
   }
-  const isCoarsePrimary = () => typeof matchMedia === "function"
-    && (matchMedia("(pointer: coarse)").matches
-      || (matchMedia("(hover: none)").matches && matchMedia("(any-pointer: coarse)").matches));
   const isIPadTouchDevice = () => {
     const plat = typeof navigator !== "undefined" ? String(navigator.platform || "") : "";
     const ua = typeof navigator !== "undefined" ? String(navigator.userAgent || "") : "";
@@ -73665,8 +74182,9 @@
         narrowBaseH = fhNow;
         lastVTop = "0px";
         lastKbBottom = "0px";
+        rootVHStale = false;
         syncMobileOverlayInsets("0px", "0px");
-        syncVHConsumers(lastVH);
+        setRootVH(lastVH);
       }
       if (lastIsKbOpen) {
         lastIsKbOpen = false;
@@ -73776,10 +74294,11 @@
   function syncVHConsumers(v) {
     if (!v) return;
     for (const sel of [
-      "#super-input", "#input", "#x-input", "#wd-input",
+      "#super-input", "#input", "#x-input", "#wd-input", "#td-input",
       "#file-view", "#thread-drawer", "#worker-drawer", "#notes-pane",
       "#super-search", "#super-search-card", "#super-search-list",
       "#login", "#quota-popover", "#collie-head-pop", "#pending-list",
+      "#wd-topic-menu", "#wd-more-menu",
     ]) setVHProp($(sel), v);
     setVHProp(pickPop, v);
     setVHProp(dirPop, v);
@@ -73820,9 +74339,12 @@
     }
     rootVHSyncPending = false;
     if (isN) {
-      setRootVH(lastVH, { consumersOnly: true });
+      const writeRoot = rootVHStale || (force && !lastIsKbOpen);
+      rootVHStale = false;
+      setRootVH(lastVH, { consumersOnly: !writeRoot });
       return;
     }
+    rootVHStale = false;
     setRootVH((!hasWideRootVHOverlayOpen() && lastBaseH > 0) ? (lastBaseH + "px") : lastVH);
   }
   function ensureInlineVisibleAfterViewportSettle() {
@@ -73891,7 +74413,7 @@
     let effVHNum = nextVHNum;
     let effVTopNum = nextVTopNum;
     if (staleVVUntilNextFocus) {
-      const recovered = anyEditable || ((isN ? (nextVHNum >= fh - 20) : (nextVHNum >= appH - 20)) && nextVTopNum <= 2);
+      const recovered = anyEditable || widthChanged || modeChg || ((isN ? (nextVHNum >= fh - 20) : (nextVHNum >= appH - 20)) && nextVTopNum <= 2);
       if (recovered) {
         staleVVUntilNextFocus = false;
       } else {
@@ -73954,7 +74476,7 @@
     // screen for a frame or two. The inset may recover downward during the guard
     // window, but must never grow back up until the guard ends or focus returns.
     if (wideDismissGuard && lastKI >= 0 && ki > lastKI) ki = lastKI;
-    if (isN && !zoomed && !anyEditable && lastBlurAt > 0 && fh - nextVHNum > 40 && lastVHNum > 0 && visH < lastVHNum) {
+    if (isN && !zoomed && !anyEditable && !widthChanged && !modeChg && lastBlurAt > 0 && fh - nextVHNum > 40 && lastVHNum > 0 && visH < lastVHNum) {
       visH = Math.min(fh, lastVHNum);
     }
     const kbBottomNum = (isN && !zoomed) ? Math.max(0, fh - visH - effVTopNum) : 0;
@@ -74044,12 +74566,18 @@
         applyWideKeyboardInsets("0px", "0px");
         if (modeChg) applyWideBaseHeight("");
       }
-      if (vhChanged || modeChg) {
+      if (vhChanged || modeChg || widthChanged) {
         if (appEl?.style) appEl.style.height = nextVH;
-        if (isInitial || hasViewportOverlayOpen()) {
+        if (isInitial || modeChg || widthChanged || hasViewportOverlayOpen()) {
+          if (rootVHSyncTimer) { clearTimeout(rootVHSyncTimer); rootVHSyncTimer = 0; }
           rootVHSyncPending = false;
-          setRootVH(nextVH, { consumersOnly: !isInitial && !widthChanged && !modeChg });
+          const consumersOnly = !isInitial && !widthChanged && !modeChg && nextIsKbOpen;
+          if (!consumersOnly) rootVHStale = false;
+          setRootVH(nextVH, { consumersOnly });
         } else {
+          if ((kbOpenChg && !nextIsKbOpen) || (!nextIsKbOpen && Math.abs(deltaH) > 60)) {
+            rootVHStale = true;
+          }
           rootVHSyncPending = true;
           if (rootVHSyncTimer) clearTimeout(rootVHSyncTimer);
           rootVHSyncTimer = setTimeout(syncRootVHNow, 140);
@@ -74378,7 +74906,15 @@
       openPeerModal("add", { sub: "scan", inviteRaw: inv, refresh: true });
     }
   });
+  var _sideHydrateRevealTimer = 0;
+  function clearSideHydrating() {
+    if (_sideHydrateRevealTimer) { clearTimeout(_sideHydrateRevealTimer); _sideHydrateRevealTimer = 0; }
+    const sc = $(".side-scroll");
+    if (sc?.classList) sc.classList.remove("is-side-hydrating", "is-side-reveal");
+  }
   async function boot() {
+    clearSideHydrating();
+    if (typeof clearNotebookColdHydrating === "function") clearNotebookColdHydrating(false);
     stripLarkJumpParams();
     capturePeerInviteFromURL();
     const q = new URLSearchParams(location.search);
@@ -74483,6 +75019,8 @@
     }
 
     if (paintedFromCache) {
+      clearSideHydrating();
+      if (typeof clearNotebookColdHydrating === "function") clearNotebookColdHydrating(false);
       if (liveSup) {
         applyLiveSuper(liveSup, { fromCacheReconcile: true, allowNotify: false, liveState: liveSt });
       } else if (liveSt) {
@@ -74532,6 +75070,8 @@
       const sideScrollEl = $(".side-scroll");
       if (sideScrollEl && (!stateSettled || (!ext.length && !hist.length))) {
         sideScrollEl.classList.add("is-side-hydrating");
+      } else {
+        clearSideHydrating();
       }
       $("#login").hidden = true;
       $("#app").hidden = false;
@@ -74549,9 +75089,9 @@
     clearInterval(extTimer);
     const histBootP = loadHistory();
     if ($(".side-scroll")?.classList?.contains("is-side-hydrating")) {
-      let sideRevealTimer = 0;
+      if (_sideHydrateRevealTimer) { clearTimeout(_sideHydrateRevealTimer); _sideHydrateRevealTimer = 0; }
       const finishSideHydration = () => {
-        if (sideRevealTimer) { clearTimeout(sideRevealTimer); sideRevealTimer = 0; }
+        if (_sideHydrateRevealTimer) { clearTimeout(_sideHydrateRevealTimer); _sideHydrateRevealTimer = 0; }
         if (loginSeq !== seqBeforeFetch) return;
         const sc = $(".side-scroll");
         if (!sc || !sc.classList?.contains("is-side-hydrating")) return;
@@ -74562,7 +75102,7 @@
           setTimeout(() => { sc.classList?.remove("is-side-reveal"); }, 220);
         }
       };
-      sideRevealTimer = setTimeout(finishSideHydration, 450);
+      _sideHydrateRevealTimer = setTimeout(finishSideHydration, 450);
       Promise.allSettled([stateP, extBootP, histBootP]).then(() => {
         if (loginSeq !== seqBeforeFetch) return;
         if (typeof requestAnimationFrame === "function") requestAnimationFrame(finishSideHydration);
@@ -74868,6 +75408,407 @@
       _armScrolling(el);
     }, { capture: true, passive: true });
   }
+  function initSelectionQuoteReply() {
+    if (typeof document === "undefined" || typeof window === "undefined" || typeof document.addEventListener !== "function") return;
+    const pop = $("#sel-quote-pop");
+    const popBtn = $("#sel-quote-btn");
+    const mainBar = $("#sel-quote-bar");
+    const mainBarText = $("#sel-quote-bar-text");
+    const mainBarBtn = $("#sel-quote-bar-btn");
+    const tdBar = $("#td-sel-quote-bar");
+    const tdBarText = $("#td-sel-quote-bar-text");
+    const tdBarBtn = $("#td-sel-quote-bar-btn");
+    if (!pop && !mainBar && !tdBar) return;
+
+    const SEL_EXCLUDE_SEL = [
+      "input", "textarea", "select", "button", "[contenteditable]",
+      ".xterm", "#screen", "#log",
+      ".composer", ".td-foot", ".super-search", "dialog",
+      ".sel-quote-pop", ".sel-quote-bar",
+      ".msg-acts", ".re", ".re-draft", ".src-badge", ".pin-ind",
+      ".msg-workers", ".msg-artifacts", ".grounding-meta", ".grounding-btn", ".td-grounding-btn",
+      ".decision-wrap", ".reply-opts", ".reply-receipt", ".reply-receipt-wrap", ".reply-inline",
+      ".inplace-receipts", ".mine-state-bar", ".mine-reply-row", ".silent-ack-slot",
+      ".td-node-top", ".td-node-acts", ".td-branch-ref", ".td-branch-break", ".td-rail", ".td-older",
+      ".md-code-bar", ".md-code-fold-btn", ".md-float-acts", ".md-table-acts", ".rv-head", ".rv-foot", ".uf-toggle",
+      ".att", ".thumbs", ".mine-media", ".mine-videos",
+    ].join(", ");
+
+    let activeTarget = null;
+    let dismissedKey = "";
+    let isPointerDown = false;
+    let touchTimer = 0;
+    let evalRAF = 0;
+
+    const isTouchMode = () => {
+      if (typeof window.matchMedia !== "function") return false;
+      if (window.matchMedia("(pointer: coarse)").matches) return true;
+      if (window.matchMedia("(hover: none)").matches) {
+        if (!window.matchMedia("(pointer: none)").matches) return true;
+        if ((typeof navigator !== "undefined" && (navigator.maxTouchPoints || 0) > 0)) return true;
+      }
+      return false;
+    };
+    const setOpenState = (container, btn, open) => {
+      if (!container) return;
+      container.classList?.toggle?.("is-open", !!open);
+      container.setAttribute?.("aria-hidden", open ? "false" : "true");
+      if ("inert" in container) container.inert = !open;
+      if (btn) btn.setAttribute?.("tabindex", open ? "0" : "-1");
+    };
+    const isAnyOpen = () => !!(
+      pop?.classList?.contains("is-open")
+      || mainBar?.classList?.contains("is-open")
+      || tdBar?.classList?.contains("is-open")
+    );
+    const hideDesktopPop = () => {
+      setOpenState(pop, popBtn, false);
+    };
+    const hideTouchBars = () => {
+      setOpenState(mainBar, mainBarBtn, false);
+      setOpenState(tdBar, tdBarBtn, false);
+    };
+    const hideAll = () => {
+      activeTarget = null;
+      hideDesktopPop();
+      hideTouchBars();
+    };
+    // Ensure closed controls stay non-focusable on boot.
+    hideAll();
+
+    const nodeToElement = (node) => {
+      if (!node) return null;
+      return node.nodeType === 1 ? node : (node.parentElement || null);
+    };
+    const effectiveRangeBoundaryNode = (range, isEnd) => {
+      let node = isEnd ? range.endContainer : range.startContainer;
+      const offset = isEnd ? range.endOffset : range.startOffset;
+      if (!node) return null;
+      if (!isEnd) {
+        if (node.nodeType === 1 && offset < (node.childNodes?.length || 0)) {
+          return node.childNodes[offset];
+        }
+        return node;
+      }
+      if (offset === 0) {
+        let cur = node;
+        while (cur && cur !== range.commonAncestorContainer) {
+          if (cur.previousSibling) {
+            cur = cur.previousSibling;
+            while (cur.lastChild) cur = cur.lastChild;
+            return cur;
+          }
+          cur = cur.parentNode;
+        }
+        return node;
+      }
+      if (node.nodeType === 1 && offset > 0 && offset <= (node.childNodes?.length || 0)) {
+        let cur = node.childNodes[offset - 1];
+        while (cur && cur.lastChild) cur = cur.lastChild;
+        return cur || node;
+      }
+      return node;
+    };
+    const getSelectionRect = (range) => {
+      const r = range.getBoundingClientRect?.();
+      if (r && (r.width > 0 || r.height > 0)) return r;
+      const rects = range.getClientRects?.();
+      if (rects && rects.length) {
+        for (let i = 0; i < rects.length; i++) {
+          if (rects[i].width > 0 || rects[i].height > 0) return rects[i];
+        }
+      }
+      return null;
+    };
+    const lookupEntryById = (entryId) => {
+      if (!entryId) return null;
+      if (typeof findChatEntryById === "function") {
+        const hit = findChatEntryById(entryId);
+        if (hit && hit.id) return hit;
+      }
+      if (typeof allKnownEntries === "function") {
+        const all = allKnownEntries();
+        for (let i = all.length - 1; i >= 0; i--) {
+          if (all[i]?.id === entryId) return all[i];
+        }
+      }
+      return null;
+    };
+    const resolveSelectionTarget = () => {
+      if (typeof window.getSelection !== "function") return null;
+      if (typeof isLoginVisible === "function" && isLoginVisible()) return null;
+      if (superSearchOpen || document.querySelector?.("dialog[open]")) return null;
+      const ae = document.activeElement;
+      if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA")) {
+        if (typeof ae.selectionStart === "number" && typeof ae.selectionEnd === "number" && ae.selectionStart !== ae.selectionEnd) {
+          return null;
+        }
+      } else if (ae && ae.isContentEditable) {
+        const curSel = window.getSelection();
+        if (curSel?.anchorNode && ae.contains?.(curSel.anchorNode)) return null;
+      }
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
+      const excerpt = cleanSelectionQuoteText(sel.toString());
+      if (Array.from(excerpt).length < 2) return null;
+      let range = null;
+      try { range = sel.getRangeAt(0); } catch { return null; }
+      if (!range) return null;
+      const startEl = nodeToElement(effectiveRangeBoundaryNode(range, false));
+      const endEl = nodeToElement(effectiveRangeBoundaryNode(range, true));
+      if (!startEl || !endEl) return null;
+      if (startEl.closest?.(SEL_EXCLUDE_SEL) || endEl.closest?.(SEL_EXCLUDE_SEL)) return null;
+      if (range.startOffset > 0 && nodeToElement(range.startContainer)?.closest?.(SEL_EXCLUDE_SEL)) return null;
+      if (range.endOffset > 0 && nodeToElement(range.endContainer)?.closest?.(SEL_EXCLUDE_SEL)) return null;
+
+      // 1) Main chat messages inside #super-thread
+      const sMsg = startEl.closest?.("#super-thread .msg[data-id]");
+      const eMsg = endEl.closest?.("#super-thread .msg[data-id]");
+      if (sMsg || eMsg) {
+        if (!sMsg || !eMsg || sMsg !== eMsg) return null;
+        if (sMsg.classList?.contains("is-media-only")) return null;
+        const collieView = $("#v-collie");
+        if (view !== "collie" || collieView?.hidden) return null;
+        const mobileOverlayOpen = typeof isDesktopDrawerViewport === "function" && !isDesktopDrawerViewport()
+          && !!(activeThreadRoot || activeWorkerKey || $("#app")?.classList?.contains("has-file"));
+        if (mobileOverlayOpen) return null;
+        const entryId = String(sMsg.dataset?.id || "").trim();
+        const entry = lookupEntryById(entryId);
+        if (!entry || !entry.id || (entry.role !== "user" && entry.role !== "collie")) return null;
+        const topic = typeof resolveQuoteEntryTopic === "function" ? resolveQuoteEntryTopic(entry) : "";
+        return {
+          scope: "main",
+          entryId: entry.id,
+          entry,
+          excerpt,
+          topic,
+          range,
+          scrollEl: sMsg.closest?.(".viewer.chatbg") || $("#v-collie .viewer.chatbg"),
+          key: `main|${entry.id}|${excerpt}`,
+        };
+      }
+
+      // 2) Thread drawer messages inside #td-list
+      const sTd = startEl.closest?.("#td-list .td-node[data-entry-id] .td-text");
+      const eTd = endEl.closest?.("#td-list .td-node[data-entry-id] .td-text");
+      if (sTd || eTd) {
+        if (!sTd || !eTd || sTd !== eTd) return null;
+        if (!activeThreadRoot || !tdDrawer || tdDrawer.hidden) return null;
+        const node = sTd.closest?.(".td-node[data-entry-id]");
+        const entryId = String(node?.dataset?.entryId || "").trim();
+        const entry = lookupEntryById(entryId);
+        if (!entry || !entry.id || (entry.role !== "user" && entry.role !== "collie")) return null;
+        const topic = typeof resolveQuoteEntryTopic === "function" ? resolveQuoteEntryTopic(entry) : "";
+        return {
+          scope: "drawer",
+          entryId: entry.id,
+          entry,
+          excerpt,
+          topic,
+          range,
+          scrollEl: $("#td-body"),
+          key: `drawer|${entry.id}|${excerpt}`,
+        };
+      }
+
+      return null;
+    };
+
+    const showForTarget = (target) => {
+      if (!target) {
+        hideAll();
+        return;
+      }
+      if (dismissedKey && dismissedKey === target.key) {
+        hideAll();
+        return;
+      }
+      activeTarget = target;
+      if (isTouchMode()) {
+        hideDesktopPop();
+        if (target.scope === "drawer" && tdBar) {
+          setOpenState(mainBar, mainBarBtn, false);
+          if (tdBarText) tdBarText.textContent = formatExcerptQuotes(target.excerpt);
+          setOpenState(tdBar, tdBarBtn, true);
+        } else if (mainBar) {
+          setOpenState(tdBar, tdBarBtn, false);
+          if (mainBarText) mainBarText.textContent = formatExcerptQuotes(target.excerpt);
+          setOpenState(mainBar, mainBarBtn, true);
+        }
+        return;
+      }
+      hideTouchBars();
+      if (!pop) return;
+      const rect = getSelectionRect(target.range);
+      if (!rect) {
+        hideAll();
+        return;
+      }
+      const scRect = target.scrollEl?.getBoundingClientRect?.() || null;
+      if (scRect && (rect.bottom < scRect.top + 2 || rect.top > scRect.bottom - 2)) {
+        hideAll();
+        return;
+      }
+      const vw = window.innerWidth || document.documentElement?.clientWidth || 1280;
+      const vh = window.innerHeight || document.documentElement?.clientHeight || 800;
+      const popW = pop.offsetWidth || 104;
+      const popH = pop.offsetHeight || 34;
+      const pad = 12;
+      const gap = 8;
+      const minTop = Math.max(pad, scRect ? Math.round(scRect.top) + 6 : pad);
+      const maxTop = Math.max(pad, vh - popH - pad);
+      let top = rect.top - popH - gap;
+      let placement = "top";
+      if (top < minTop) {
+        top = rect.bottom + gap;
+        placement = "bottom";
+      }
+      top = Math.max(pad, Math.min(top, maxTop));
+      let left = rect.left + rect.width / 2 - popW / 2;
+      left = Math.max(pad, Math.min(left, vw - popW - pad));
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+      if (pop.dataset) pop.dataset.placement = placement;
+      setOpenState(pop, popBtn, true);
+    };
+
+    const evaluateNow = () => {
+      const target = resolveSelectionTarget();
+      if (!target) {
+        if (dismissedKey) {
+          const sel = window.getSelection?.();
+          if (!sel || sel.isCollapsed) dismissedKey = "";
+        }
+        hideAll();
+        return;
+      }
+      if (dismissedKey && dismissedKey !== target.key) dismissedKey = "";
+      showForTarget(target);
+    };
+    const scheduleEval = () => {
+      if (evalRAF && typeof cancelAnimationFrame === "function") cancelAnimationFrame(evalRAF);
+      if (typeof requestAnimationFrame === "function") {
+        evalRAF = requestAnimationFrame(() => {
+          evalRAF = 0;
+          evaluateNow();
+        });
+      } else {
+        evaluateNow();
+      }
+    };
+
+    const applySelectionQuote = (target) => {
+      const t = target || activeTarget || resolveSelectionTarget();
+      dismissedKey = "";
+      hideAll();
+      try { window.getSelection?.()?.removeAllRanges?.(); } catch {}
+      if (!t || !t.entry) return;
+      if (t.scope === "drawer" && activeThreadRoot && tdDrawer && !tdDrawer.hidden) {
+        drawerReplyTarget = t.entry.id;
+        drawerReplyExcerpt = t.excerpt;
+        const info = computeReplyThreads(allKnownEntries());
+        const th = resolveThread(info, activeThreadRoot, activeThreadAnchor);
+        if (th) updateThreadTargetBanner(th, info.byId);
+        $("#td-input")?.focus?.({ preventScroll: true });
+        return;
+      }
+      if (replyTo?.mode === "supplement" && replyTo.entry !== t.entry.id) {
+        const inp = $("#super-input");
+        if (inp) {
+          setInlineDraft(replyTo.entry, inp.value);
+          inp.value = "";
+          grow(inp);
+        }
+      }
+      setReply(t.entry, { mode: "quote", excerptText: t.excerpt, topic: t.topic, focus: true });
+    };
+
+    const bindActionBtn = (btn) => {
+      if (!btn) return;
+      const keepSelection = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+      };
+      btn.addEventListener("pointerdown", keepSelection);
+      btn.addEventListener("mousedown", keepSelection);
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        applySelectionQuote(activeTarget);
+      });
+    };
+    bindActionBtn(popBtn);
+    bindActionBtn(mainBarBtn);
+    bindActionBtn(tdBarBtn);
+
+    document.addEventListener("pointerdown", (ev) => {
+      if (ev.target?.closest?.(".sel-quote-pop, .sel-quote-bar")) return;
+      isPointerDown = true;
+      dismissedKey = "";
+      if (!isTouchMode()) hideDesktopPop();
+    }, { capture: true });
+    document.addEventListener("pointerup", (ev) => {
+      if (ev.target?.closest?.(".sel-quote-pop, .sel-quote-bar")) return;
+      isPointerDown = false;
+      if (!isTouchMode()) scheduleEval();
+    }, { capture: true });
+    document.addEventListener("pointercancel", () => {
+      isPointerDown = false;
+    }, { capture: true });
+    document.addEventListener("mouseup", (ev) => {
+      if (ev.target?.closest?.(".sel-quote-pop, .sel-quote-bar")) return;
+      isPointerDown = false;
+      if (!isTouchMode()) scheduleEval();
+    }, { capture: true });
+    document.addEventListener("keyup", (ev) => {
+      if (isTouchMode()) return;
+      if (!ev || ev.key === "Escape") return;
+      if (ev.key === "Shift" || ev.key.startsWith("Arrow") || ev.key === "Home" || ev.key === "End" || ((ev.metaKey || ev.ctrlKey) && String(ev.key).toLowerCase() === "a")) {
+        scheduleEval();
+      }
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (!ev || ev.key !== "Escape" || ev.isComposing || ev.keyCode === 229) return;
+      if (!isAnyOpen()) return;
+      dismissedKey = activeTarget?.key || "";
+      hideAll();
+      ev.preventDefault();
+    });
+    document.addEventListener("selectionchange", () => {
+      if (isTouchMode()) {
+        clearTimeout(touchTimer);
+        const sel = window.getSelection?.();
+        if (!sel || sel.isCollapsed) {
+          dismissedKey = "";
+          hideTouchBars();
+          activeTarget = null;
+          return;
+        }
+        touchTimer = setTimeout(() => {
+          touchTimer = 0;
+          evaluateNow();
+        }, 110);
+        return;
+      }
+      if (isPointerDown) return;
+      scheduleEval();
+    });
+    document.addEventListener("scroll", () => {
+      if (pop?.classList?.contains("is-open")) {
+        hideDesktopPop();
+        activeTarget = null;
+      }
+    }, { capture: true, passive: true });
+    window.addEventListener("resize", () => {
+      if (pop?.classList?.contains("is-open")) {
+        hideDesktopPop();
+        activeTarget = null;
+      }
+    }, { passive: true });
+    window.addEventListener("hashchange", () => hideAll());
+  }
+
+  initSelectionQuoteReply();
   window.CollieI18n?.onChange?.(() => refreshAllForLang());
   boot();
 })();

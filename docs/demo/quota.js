@@ -1935,11 +1935,33 @@
     pop.style.bottom = "";
   }
 
+  function isOverlaySidebarViewport() {
+    if (typeof window === "undefined") return false;
+    if (typeof window.matchMedia === "function" && window.matchMedia("(min-width: 1px)").matches) {
+      return window.matchMedia("(max-width: 1000px)").matches && !window.matchMedia("(max-width: 760px)").matches;
+    }
+    return typeof window.innerWidth === "number" && window.innerWidth > 760 && window.innerWidth <= 1000;
+  }
+
   function isVisibleTrigger(el) {
     if (!el || el.hidden) return false;
+    if (el.inert || el.getAttribute?.("aria-hidden") === "true") return false;
+    if (typeof el.closest === "function" && el.closest('[inert], [aria-hidden="true"]')) return false;
+    if (typeof getComputedStyle === "function") {
+      try {
+        const cs = getComputedStyle(el);
+        if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse")) return false;
+      } catch {}
+    }
     if (typeof el.getBoundingClientRect !== "function") return true;
     const r = el.getBoundingClientRect();
-    return !!(r && (r.width > 0 || r.height > 0));
+    if (!r || !(r.width > 0 || r.height > 0)) return false;
+    const vw = typeof window !== "undefined" ? (window.innerWidth || 0) : 0;
+    const vh = typeof window !== "undefined" ? (window.innerHeight || 0) : 0;
+    if (vw > 0 && vh > 0) {
+      if (r.right <= 0 || r.left >= vw || r.bottom <= 0 || r.top >= vh) return false;
+    }
+    return true;
   }
 
   function resolveTrigger(triggerEl) {
@@ -1949,7 +1971,8 @@
     const app = $("#app");
     const navBtn = $("#nav-quota");
     const railBtn = $("#rail-quota");
-    if (app?.classList.contains("side-collapsed") && !isNarrow()) {
+    const overlayCollapsed = isOverlaySidebarViewport() && !app?.classList?.contains("side-overlay-open");
+    if ((overlayCollapsed || app?.classList?.contains("side-collapsed")) && !isNarrow()) {
       if (isVisibleTrigger(railBtn)) return railBtn;
       if (isVisibleTrigger(navBtn)) return navBtn;
       return null;
@@ -2961,10 +2984,12 @@
     window.addEventListener("resize", () => {
       if (pop && isPopoverOpen(pop)) {
         const wasSheet = pop.classList.contains("is-sheet");
+        lastTrigger = resolveTrigger(lastTrigger);
         positionPopover(pop, lastTrigger);
         const nowSheet = pop.classList.contains("is-sheet");
         if (nowSheet && !wasSheet) ensureSheetStacking(pop);
         else if (!nowSheet && wasSheet) hideScrim();
+        setExpandedAria(true);
       } else if (!isNarrow() || (!scrimHold && isScrimOpen(getScrim()))) {
         hideScrim();
       }
@@ -3033,5 +3058,7 @@
     formatTokenUsageSummary,
     isSafeUsageLinkURL,
     resolveUsageLink,
+    isVisibleTrigger,
+    resolveTrigger,
   };
 })();

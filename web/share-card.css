@@ -842,39 +842,143 @@ dialog.sc-sheet[data-closing]::backdrop {
   padding: 11px 0;
   border-top: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
+  container-type: inline-size;
+  max-inline-size: 100%;
 }
 .sc-metrics-grid {
   display: grid;
   grid-template-columns: repeat(var(--sc-mcols, 3), minmax(0, 1fr));
-  row-gap: 10px;
+  row-gap: 12px;
+  column-gap: 0;
 }
 .sc-metric {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 0 12px;
+  padding: 0 14px;
   border-inline-start: 1px solid var(--line);
+  min-inline-size: 0;
   min-width: 0;
+  box-sizing: border-box;
 }
-.sc-metric:first-child { padding-inline-start: 0; border-inline-start: 0; }
-.sc-metric:last-child { padding-inline-end: 0; }
-.sc-metric-label { font-size: 11px; color: var(--fg-3); font-weight: 500; }
+.sc-metric:first-child,
+.sc-metrics[data-cols="1"] .sc-metric,
+.sc-metrics[data-cols="2"] .sc-metric:nth-child(2n + 1),
+.sc-metrics[data-cols="3"] .sc-metric:nth-child(3n + 1) {
+  padding-inline-start: 0;
+  border-inline-start: 0;
+}
+.sc-metrics[data-cols="1"] .sc-metric,
+.sc-metrics[data-cols="2"] .sc-metric:nth-child(2n),
+.sc-metrics[data-cols="3"] .sc-metric:nth-child(3n),
+.sc-metric:last-child {
+  padding-inline-end: 0;
+}
+.sc-metrics[data-cols="2"] .sc-metric:nth-child(n + 3),
+.sc-metrics[data-cols="3"] .sc-metric:nth-child(n + 4) {
+  padding-top: 10px;
+  border-top: 1px solid color-mix(in oklab, var(--line) 76%, transparent);
+}
+.sc-metric-label {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--fg-3);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
 .sc-metric-val {
   font-size: 20px;
+  font-size: clamp(1rem, 3.8cqi, 1.25rem);
   font-weight: 650;
-  line-height: 1.18;
+  line-height: 1.22;
   letter-spacing: -.02em;
   color: var(--fg);
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  text-wrap: pretty;
 }
 .sc-metric-delta {
   font-size: 11px;
+  line-height: 1.35;
   font-weight: 500;
   color: var(--fg-3);
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 .sc-metric-delta.is-pos { color: var(--ok); }
 .sc-metric-delta.is-neg { color: var(--danger); }
+
+@supports not (container-type: inline-size) {
+  @media (max-width: 600px) {
+    .sc-metrics[data-cols="3"] .sc-metrics-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .sc-metrics[data-cols="3"] .sc-metric {
+      padding: 0 12px;
+      border-top: 0;
+      border-inline-start: 1px solid var(--line);
+    }
+    .sc-metrics[data-cols="3"] .sc-metric:nth-child(2n + 1) {
+      padding-inline-start: 0;
+      padding-inline-end: 12px;
+      border-inline-start: 0;
+    }
+    .sc-metrics[data-cols="3"] .sc-metric:nth-child(2n) {
+      padding-inline-start: 12px;
+      padding-inline-end: 0;
+      border-inline-start: 1px solid var(--line);
+    }
+    .sc-metrics[data-cols="3"] .sc-metric:nth-child(n + 3) {
+      padding-top: 10px;
+      border-top: 1px solid color-mix(in oklab, var(--line) 76%, transparent);
+    }
+  }
+}
+@supports (container-type: inline-size) {
+  @container (max-width: 440px) {
+    .sc-metrics:is([data-cols="2"], [data-cols="3"]) .sc-metrics-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .sc-metrics:is([data-cols="2"], [data-cols="3"]) .sc-metric {
+      padding: 0 12px;
+      border-top: 0;
+      border-inline-start: 1px solid var(--line);
+    }
+    .sc-metrics:is([data-cols="2"], [data-cols="3"]) .sc-metric:nth-child(2n + 1) {
+      padding-inline-start: 0;
+      padding-inline-end: 12px;
+      border-inline-start: 0;
+    }
+    .sc-metrics:is([data-cols="2"], [data-cols="3"]) .sc-metric:nth-child(2n) {
+      padding-inline-start: 12px;
+      padding-inline-end: 0;
+      border-inline-start: 1px solid var(--line);
+    }
+    .sc-metrics:is([data-cols="2"], [data-cols="3"]) .sc-metric:nth-child(n + 3) {
+      padding-top: 10px;
+      border-top: 1px solid color-mix(in oklab, var(--line) 76%, transparent);
+    }
+  }
+  @container (max-width: 280px) {
+    .sc-metrics:is([data-cols="2"], [data-cols="3"]) .sc-metrics-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .sc-metrics:is([data-cols="2"], [data-cols="3"]) .sc-metric,
+    .sc-metrics:is([data-cols="2"], [data-cols="3"]) .sc-metric:nth-child(2n + 1),
+    .sc-metrics:is([data-cols="2"], [data-cols="3"]) .sc-metric:nth-child(2n) {
+      padding: 0;
+      border-inline-start: 0;
+      border-top: 0;
+    }
+    .sc-metrics:is([data-cols="2"], [data-cols="3"]) .sc-metric:nth-child(n + 2) {
+      padding-top: 10px;
+      border-top: 1px solid color-mix(in oklab, var(--line) 76%, transparent);
+    }
+  }
+}
 
 /* Native Steps Timeline inside Share Card */
 .sc-steps {

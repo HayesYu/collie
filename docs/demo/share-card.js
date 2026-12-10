@@ -2270,7 +2270,7 @@
           out += `<div${rCls("sc-chip-placeholder", b.rid, allowRedact)}>${esc(tr("share.attachChip", "附件 · {n} 个文件", { n: b.count }))}</div>`;
         } else if (b.type === "metrics") {
           const cols = b.items.length === 4 ? 2 : Math.min(3, Math.max(1, b.items.length));
-          out += `<div${rCls("sc-metrics", b.rid, allowRedact)} style="--sc-mcols:${cols}"><div class="sc-metrics-grid">${b.items.map((it) => `
+          out += `<div${rCls("sc-metrics", b.rid, allowRedact)} data-cols="${cols}" style="--sc-mcols:${cols}"><div class="sc-metrics-grid">${b.items.map((it) => `
             <div class="sc-metric">
               <span class="sc-metric-label">${renderInlineHtml(it.label, model.sanitize)}</span>
               <span class="sc-metric-val">${renderInlineHtml(it.value, model.sanitize)}</span>
@@ -2561,6 +2561,350 @@
     const s = String(text ?? "");
     if (!s) return [];
     return s.match(PROSE_RUN_RE) || [];
+  }
+
+  // Adaptive metrics-card typography & line-wrapping constants
+  const METRIC_COL_PAD = 14;
+  const METRIC_LABEL_FS = 11;
+  const METRIC_LABEL_LH = 15;
+  const METRIC_DELTA_FS = 11;
+  const METRIC_DELTA_LH = 15;
+  const METRIC_VAL_SINGLE_SIZES = [20, 18, 16, 15];
+  const METRIC_ROW_GAP = 10;
+  const METRIC_CJK_CHAR_RE = /^[\u4e00-\u9fff]$/;
+  const METRIC_LATIN_UNIT_RE = /^[A-Za-z%‰℃℉°µμΩ]{1,5}$/;
+  const METRIC_NUM_PREFIX_RE = /^(?:[+\-−~±≈≤≥$¥￥€£])?\d/;
+  const METRIC_SEP_TOKEN_RE = /^[/／|·•]$/;
+  const METRIC_OVERLONG_SUB_RE = /[^/\-_–~.,]+[/\-_–~.,]*|[/\-_–~.,]+/g;
+
+  function wrapMetricLines(ctx, text, maxW, font, opts = null) {
+    const safeMaxW = Math.max(24, Number(maxW) || 24);
+    const bindUnits = !!opts?.bindUnits;
+    const bindSlashes = !!opts?.bindSlashes;
+    ctx.font = font;
+
+    const pushOverlongToken = (lines, curLine, rawTok) => {
+      const emitChars = (str, line) => {
+        let cur = line;
+        for (const ch of Array.from(str)) {
+          const cand = cur + ch;
+          if (cur.length > 0 && measureTextWidth(ctx, cand) > safeMaxW) {
+            lines.push(cur.replace(/[ \t]+$/, ""));
+            cur = (ch === " " || ch === "\t") ? "" : ch;
+          } else {
+            cur = cand;
+          }
+        }
+        return cur;
+      };
+
+      const subs = String(rawTok).match(METRIC_OVERLONG_SUB_RE);
+      if (subs && subs.length > 1) {
+        let cur = curLine;
+        for (const sub of subs) {
+          const cand = cur + sub;
+          if (measureTextWidth(ctx, cand) <= safeMaxW) {
+            cur = cand;
+            continue;
+          }
+          if (cur.length > 0) {
+            lines.push(cur.replace(/[ \t]+$/, ""));
+            cur = "";
+          }
+          if (measureTextWidth(ctx, sub) <= safeMaxW) {
+            cur = sub;
+          } else {
+            cur = emitChars(sub, "");
+          }
+        }
+        return cur;
+      }
+      return emitChars(rawTok, curLine);
+    };
+
+    const out = [];
+    for (const rawPara of String(text ?? "").split("\n")) {
+      const para = rawPara.replace(/[ \t]+$/, "");
+      if (!para) {
+        out.push("");
+        continue;
+      }
+      if (measureTextWidth(ctx, para) <= safeMaxW) {
+        out.push(para);
+        continue;
+      }
+
+      const runs = segmentProseRuns(para);
+      const items = [];
+      let ri = 0;
+      while (ri < runs.length) {
+        const r = runs[ri];
+        if (/^[ \t]+$/.test(r)) {
+          if (items.length > 0 && items[items.length - 1].type === "cluster"
+            && ri + 1 < runs.length && !/^[ \t]+$/.test(runs[ri + 1]) && KINSOKU_NO_START_RE.test(runs[ri + 1])) {
+            let tail = r;
+            ri++;
+            while (ri < runs.length && !/^[ \t]+$/.test(runs[ri]) && KINSOKU_NO_START_RE.test(runs[ri])) {
+              tail += runs[ri];
+              ri++;
+            }
+            items[items.length - 1].text += tail;
+            continue;
+          }
+          items.push({ type: "space", text: r });
+          ri++;
+          continue;
+        }
+        if (KINSOKU_NO_START_RE.test(r) && items.length > 0 && items[items.length - 1].type === "cluster") {
+          items[items.length - 1].text += r;
+          ri++;
+          continue;
+        }
+        let chunk = r;
+        ri++;
+        if (KINSOKU_NO_END_RE.test(r)) {
+          while (ri < runs.length && !/^[ \t]+$/.test(runs[ri]) && KINSOKU_NO_END_RE.test(runs[ri])) {
+            chunk += runs[ri];
+            ri++;
+          }
+          if (ri < runs.length && !/^[ \t]+$/.test(runs[ri])) {
+            chunk += runs[ri];
+            ri++;
+          }
+        }
+        while (ri < runs.length && !/^[ \t]+$/.test(runs[ri]) && KINSOKU_NO_START_RE.test(runs[ri])) {
+          chunk += runs[ri];
+          ri++;
+        }
+        items.push({ type: "cluster", text: chunk });
+      }
+
+      const grouped = [];
+      let gi = 0;
+      while (gi < items.length) {
+        const it = items[gi];
+        if (it.type !== "cluster") {
+          grouped.push(it);
+          gi++;
+          continue;
+        }
+        let textAcc = it.text;
+        gi++;
+        if (bindUnits && METRIC_NUM_PREFIX_RE.test(textAcc)) {
+          let look = gi;
+          let sp = "";
+          if (look < items.length && items[look].type === "space") {
+            sp = items[look].text;
+            look++;
+          }
+          if (look < items.length && items[look].type === "cluster") {
+            const firstUnit = items[look].text;
+            if (METRIC_CJK_CHAR_RE.test(firstUnit)) {
+              let cjkEnd = look;
+              let unitTxt = "";
+              while (cjkEnd < items.length && items[cjkEnd].type === "cluster" && METRIC_CJK_CHAR_RE.test(items[cjkEnd].text)) {
+                unitTxt += items[cjkEnd].text;
+                cjkEnd++;
+              }
+              const cjkCount = cjkEnd - look;
+              if (cjkCount >= 1 && cjkCount <= 3) {
+                const cand = textAcc + sp + unitTxt;
+                if (measureTextWidth(ctx, cand) <= safeMaxW) {
+                  textAcc = cand;
+                  gi = cjkEnd;
+                }
+              }
+            } else if (sp && METRIC_LATIN_UNIT_RE.test(firstUnit)) {
+              const cand = textAcc + sp + firstUnit;
+              if (measureTextWidth(ctx, cand) <= safeMaxW) {
+                textAcc = cand;
+                gi = look + 1;
+              }
+            }
+          }
+        }
+        if (bindSlashes) {
+          let look = gi;
+          let sp = "";
+          if (look < items.length && items[look].type === "space") {
+            sp = items[look].text;
+            look++;
+          }
+          if (look < items.length && items[look].type === "cluster" && METRIC_SEP_TOKEN_RE.test(items[look].text)) {
+            const cand = textAcc + sp + items[look].text;
+            if (measureTextWidth(ctx, cand) <= safeMaxW) {
+              textAcc = cand;
+              gi = look + 1;
+            }
+          }
+        }
+        grouped.push({ type: "cluster", text: textAcc });
+      }
+
+      const paraLines = [];
+      let cur = "";
+      let pendingSpace = "";
+      for (const it of grouped) {
+        if (it.type === "space") {
+          if (cur.length > 0) pendingSpace = it.text;
+          continue;
+        }
+        const tok = it.text;
+        const tokW = measureTextWidth(ctx, tok);
+        if (tokW <= safeMaxW) {
+          const cand = cur.length > 0 ? (cur + pendingSpace + tok) : tok;
+          if (cur.length > 0 && measureTextWidth(ctx, cand) > safeMaxW) {
+            paraLines.push(cur.replace(/[ \t]+$/, ""));
+            cur = tok;
+          } else {
+            cur = cand;
+          }
+          pendingSpace = "";
+          continue;
+        }
+        pendingSpace = "";
+        if (cur.length > 0) {
+          paraLines.push(cur.replace(/[ \t]+$/, ""));
+          cur = "";
+        }
+        cur = pushOverlongToken(paraLines, "", tok);
+      }
+      if (cur.length > 0) paraLines.push(cur.replace(/[ \t]+$/, ""));
+      for (const pl of paraLines) out.push(pl);
+    }
+    return out.length ? out : [""];
+  }
+
+  function layoutMetricsBlockCanvas(mCtx, b, availW, indentX, y, model, pal) {
+    const cols = b.items.length === 4 ? 2 : Math.min(3, Math.max(1, b.items.length));
+    const colW = availW / cols;
+    const labelFont = `500 ${METRIC_LABEL_FS}px ${pal.bodyFont}`;
+    const deltaFont = `500 ${METRIC_DELTA_FS}px ${pal.bodyFont}`;
+    const numRows = Math.ceil(b.items.length / cols);
+    const rows = [];
+    const flatItems = [];
+    let curRowY = 0;
+
+    for (let r = 0; r < numRows; r++) {
+      const rowCells = [];
+      for (let col = 0; col < cols; col++) {
+        const idx = r * cols + col;
+        if (idx >= b.items.length) break;
+        const it = b.items[idx];
+        const padLeft = col > 0 ? METRIC_COL_PAD : 0;
+        const padRight = col < cols - 1 ? METRIC_COL_PAD : 0;
+        const cellMaxW = Math.max(48, colW - padLeft - padRight);
+        const xOff = col * colW + padLeft;
+
+        const label = plainInlineText(it.label, model.sanitize);
+        const value = plainInlineText(it.value, model.sanitize);
+        const delta = it.delta ? plainInlineText(it.delta, model.sanitize) : "";
+
+        const labelLines = wrapMetricLines(mCtx, label, cellMaxW, labelFont);
+        let valueSize = 0;
+        let valueLines = null;
+        if (!value.includes("\n")) {
+          for (const fs of METRIC_VAL_SINGLE_SIZES) {
+            mCtx.font = `650 ${fs}px ${pal.bodyFont}`;
+            if (measureTextWidth(mCtx, value) <= cellMaxW) {
+              valueSize = fs;
+              valueLines = [value];
+              break;
+            }
+          }
+        }
+        if (!valueLines) {
+          valueSize = cellMaxW < 110 ? 15 : 16;
+          valueLines = wrapMetricLines(mCtx, value, cellMaxW, `650 ${valueSize}px ${pal.bodyFont}`, {
+            bindUnits: true,
+            bindSlashes: true,
+          });
+        }
+        const valueLineH = Math.round(valueSize * 1.24);
+        const deltaLines = delta ? wrapMetricLines(mCtx, delta, cellMaxW, deltaFont) : [];
+
+        rowCells.push({
+          col,
+          xOff,
+          cellMaxW,
+          padLeft,
+          padRight,
+          label,
+          value,
+          delta,
+          tone: it.tone,
+          labelLines,
+          valueSize,
+          valueLineH,
+          valueLines,
+          deltaLines,
+          labelY: 18,
+          valueY: 43,
+          deltaY: 0,
+          contentBottom: 0,
+        });
+      }
+
+      const uniformLabelLines = rowCells.length > 0 && rowCells.every((c) => c.labelLines.length === rowCells[0].labelLines.length);
+      const rowMaxSingleValFs = rowCells.reduce(
+        (mx, c) => (c.valueLines.length === 1 && c.valueSize > mx ? c.valueSize : mx),
+        0
+      );
+
+      for (const c of rowCells) {
+        c.labelY = 18;
+        const labelBottomY = 6 + c.labelLines.length * METRIC_LABEL_LH;
+        const valTopY = labelBottomY + 6;
+        const valAscent = Math.round(c.valueSize * 0.80);
+        const alignDrop = (uniformLabelLines && c.valueLines.length === 1 && rowMaxSingleValFs > c.valueSize)
+          ? Math.round((rowMaxSingleValFs - c.valueSize) * 0.65)
+          : 0;
+        c.valueY = valTopY + valAscent + alignDrop;
+        const valDescent = Math.ceil(c.valueSize * 0.24);
+        const valueBottomY = c.valueY + (c.valueLines.length - 1) * c.valueLineH + valDescent;
+        if (c.deltaLines.length > 0) {
+          c.deltaY = valueBottomY + 12;
+          c.contentBottom = c.deltaY + (c.deltaLines.length - 1) * METRIC_DELTA_LH + 4;
+        } else {
+          c.deltaY = 0;
+          c.contentBottom = valueBottomY + 4;
+        }
+        flatItems.push(c);
+      }
+
+      const rowContentH = Math.max(52, ...rowCells.map((c) => c.contentBottom));
+      const rowH = rowContentH + 10;
+      const offsetY = curRowY;
+      curRowY += rowH;
+      let sepY = null;
+      if (r < numRows - 1) {
+        sepY = curRowY + Math.floor(METRIC_ROW_GAP / 2);
+        curRowY += METRIC_ROW_GAP;
+      }
+      rows.push({
+        index: r,
+        offsetY,
+        h: rowH,
+        dividerTop: 6,
+        dividerBottom: rowH - 10,
+        sepY,
+        cells: rowCells,
+      });
+    }
+
+    const totalH = curRowY + 8;
+    return {
+      kind: "metrics",
+      rid: b.rid,
+      xOff: indentX,
+      availW,
+      y,
+      cols,
+      colW,
+      rows,
+      items: flatItems,
+      h: totalH,
+    };
   }
 
   function inlineFontFor(tok, fontSize, pal, baseWeight = 400) {
@@ -3348,18 +3692,9 @@
         ops.push({ kind: "chip", rid: b.rid, xOff: indentX, availW, y, label, h: 28 });
         y += 38;
       } else if (b.type === "metrics") {
-        const cols = b.items.length === 4 ? 2 : Math.min(3, Math.max(1, b.items.length));
-        const rows = Math.ceil(b.items.length / cols);
-        const rowH = 74;
-        const h = rows * rowH + 14;
-        const cleanItems = b.items.map((it) => ({
-          label: plainInlineText(it.label, model.sanitize),
-          value: plainInlineText(it.value, model.sanitize),
-          delta: it.delta ? plainInlineText(it.delta, model.sanitize) : "",
-          tone: it.tone,
-        }));
-        ops.push({ kind: "metrics", rid: b.rid, xOff: indentX, availW, y, cols, rowH, h, items: cleanItems });
-        y += h + 14;
+        const mOp = layoutMetricsBlockCanvas(mCtx, b, availW, indentX, y, model, pal);
+        ops.push(mOp);
+        y += mOp.h + 14;
       } else if (b.type === "steps") {
         const stepLayouts = b.items.map((st) => {
           const titleTokens = tokenizeInline(st.title, model.sanitize, { bold: true, italic: false, strike: false, link: false });
@@ -3841,33 +4176,55 @@
             ctx.fillText(op.label, x0 + 11, oy + 6);
           }
         } else if (op.kind === "metrics") {
+          ctx.lineWidth = 1;
           ctx.strokeStyle = pal.line;
           ctx.beginPath(); ctx.moveTo(x0, oy - 6); ctx.lineTo(x0 + blockW, oy - 6); ctx.stroke();
           if (redacted.has(op.rid)) {
-            drawRedactedBlockCanvas(ctx, x0, oy + 4, blockW, op.h - 14, pal);
+            drawRedactedBlockCanvas(ctx, x0, oy + 4, blockW, Math.max(24, op.h - 14), pal);
           } else {
             const colW = blockW / op.cols;
-            op.items.forEach((it, idx) => {
-              const col = idx % op.cols;
-              const row = Math.floor(idx / op.cols);
-              const cx = x0 + col * colW + (col > 0 ? 14 : 0);
-              const ry = oy + row * op.rowH;
-              if (col > 0) {
+            ctx.textAlign = "left";
+            ctx.textBaseline = "alphabetic";
+            for (const row of op.rows) {
+              const ry = oy + row.offsetY;
+              for (const cell of row.cells) {
+                const cx = x0 + cell.xOff;
+                if (cell.col > 0) {
+                  ctx.strokeStyle = pal.line;
+                  ctx.beginPath();
+                  ctx.moveTo(x0 + cell.col * colW, ry + row.dividerTop);
+                  ctx.lineTo(x0 + cell.col * colW, ry + row.dividerBottom);
+                  ctx.stroke();
+                }
+                ctx.font = `500 ${METRIC_LABEL_FS}px ${pal.bodyFont}`;
+                ctx.fillStyle = pal.fg3;
+                for (let li = 0; li < cell.labelLines.length; li++) {
+                  ctx.fillText(cell.labelLines[li], cx, ry + cell.labelY + li * METRIC_LABEL_LH);
+                }
+                ctx.font = `650 ${cell.valueSize}px ${pal.bodyFont}`;
+                ctx.fillStyle = pal.fg;
+                for (let vi = 0; vi < cell.valueLines.length; vi++) {
+                  ctx.fillText(cell.valueLines[vi], cx, ry + cell.valueY + vi * cell.valueLineH);
+                }
+                if (cell.deltaLines.length > 0) {
+                  ctx.font = `500 ${METRIC_DELTA_FS}px ${pal.bodyFont}`;
+                  ctx.fillStyle = cell.tone === "pos" ? pal.ok : (cell.tone === "neg" ? pal.danger : pal.fg3);
+                  for (let di = 0; di < cell.deltaLines.length; di++) {
+                    ctx.fillText(cell.deltaLines[di], cx, ry + cell.deltaY + di * METRIC_DELTA_LH);
+                  }
+                }
+              }
+              if (row.sepY !== null) {
+                ctx.save();
                 ctx.strokeStyle = pal.line;
-                ctx.beginPath(); ctx.moveTo(x0 + col * colW, ry + 6); ctx.lineTo(x0 + col * colW, ry + op.rowH - 12); ctx.stroke();
+                ctx.globalAlpha = 0.72;
+                ctx.beginPath();
+                ctx.moveTo(x0, oy + row.sepY);
+                ctx.lineTo(x0 + blockW, oy + row.sepY);
+                ctx.stroke();
+                ctx.restore();
               }
-              ctx.font = `500 11px ${pal.bodyFont}`;
-              ctx.fillStyle = pal.fg3;
-              ctx.fillText(it.label, cx, ry + 18);
-              ctx.font = `650 20px ${pal.bodyFont}`;
-              ctx.fillStyle = pal.fg;
-              ctx.fillText(it.value, cx, ry + 43);
-              if (it.delta) {
-                ctx.font = `500 11px ${pal.bodyFont}`;
-                ctx.fillStyle = it.tone === "pos" ? pal.ok : (it.tone === "neg" ? pal.danger : pal.fg3);
-                ctx.fillText(it.delta, cx, ry + 60);
-              }
-            });
+            }
           }
           ctx.strokeStyle = pal.line;
           ctx.beginPath(); ctx.moveTo(x0, oy + op.h - 4); ctx.lineTo(x0 + blockW, oy + op.h - 4); ctx.stroke();
@@ -4692,6 +5049,7 @@
       buildDomCardHtml,
       layoutInlineTokens,
       layoutInlineLines,
+      wrapMetricLines,
       computeTableColWidths,
       roundRectPath,
       renderShareCanvas,

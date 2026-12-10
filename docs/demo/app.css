@@ -20495,6 +20495,8 @@ details.md-fold[open] > summary::before { transform: rotate(90deg); }
 .md-metrics[data-cols="4"] .md-metrics-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .md-metric {
   min-inline-size: 0;
+  min-width: 0;
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -20527,17 +20529,20 @@ details.md-fold[open] > summary::before { transform: rotate(90deg); }
   line-height: 1.35;
   color: var(--md-metric-sub);
   letter-spacing: .01em;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 .md-metric-val {
   margin: 0;
   font-size: 22px;
   font-weight: 600;
-  line-height: 1.18;
+  line-height: 1.2;
   letter-spacing: -.015em;
   color: var(--fg);
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
+  word-break: normal;
+  text-wrap: pretty;
 }
 .md-metric-delta {
   margin: 1px 0 0;
@@ -20546,7 +20551,8 @@ details.md-fold[open] > summary::before { transform: rotate(90deg); }
   line-height: 1.35;
   color: var(--md-metric-sub);
   font-variant-numeric: tabular-nums;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 .md-metric-delta.is-pos { color: var(--md-metric-pos); }
 .md-metric-delta.is-neg { color: var(--md-metric-neg); }
@@ -20579,6 +20585,31 @@ details.md-fold[open] > summary::before { transform: rotate(90deg); }
   .md-metric-val { font-size: 20px; }
 }
 @supports (container-type: inline-size) {
+  @container (max-width: 640px) {
+    .md-metrics[data-cols="4"] .md-metrics-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      row-gap: 14px;
+    }
+    .md-metrics[data-cols="4"] .md-metric {
+      padding: 2px 14px;
+      border-top: 0;
+      border-inline-start: 1px solid color-mix(in oklab, var(--line) 88%, transparent);
+    }
+    .md-metrics[data-cols="4"] .md-metric:nth-child(2n + 1) {
+      padding-inline-start: 0;
+      padding-inline-end: 14px;
+      border-inline-start: 0;
+    }
+    .md-metrics[data-cols="4"] .md-metric:nth-child(2n) {
+      padding-inline-start: 14px;
+      padding-inline-end: 0;
+      border-inline-start: 1px solid color-mix(in oklab, var(--line) 88%, transparent);
+    }
+    .md-metrics[data-cols="4"] .md-metric:nth-child(n + 3) {
+      padding-top: 12px;
+      border-top: 1px solid color-mix(in oklab, var(--line) 72%, transparent);
+    }
+  }
   @container (max-width: 520px) {
     .md-metrics:is([data-cols="2"], [data-cols="3"], [data-cols="4"]) .md-metrics-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -20603,7 +20634,26 @@ details.md-fold[open] > summary::before { transform: rotate(90deg); }
       padding-top: 12px;
       border-top: 1px solid color-mix(in oklab, var(--line) 72%, transparent);
     }
-    .md-metric-val { font-size: 20px; }
+    .md-metric-val {
+      font-size: 20px;
+      font-size: clamp(1rem, 5cqi, 1.25rem);
+    }
+  }
+  @container (max-width: 300px) {
+    .md-metrics:is([data-cols="2"], [data-cols="3"], [data-cols="4"]) .md-metrics-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .md-metrics:is([data-cols="2"], [data-cols="3"], [data-cols="4"]) .md-metric,
+    .md-metrics:is([data-cols="2"], [data-cols="3"], [data-cols="4"]) .md-metric:nth-child(2n + 1),
+    .md-metrics:is([data-cols="2"], [data-cols="3"], [data-cols="4"]) .md-metric:nth-child(2n) {
+      padding: 2px 0;
+      border-inline-start: 0;
+      border-top: 0;
+    }
+    .md-metrics:is([data-cols="2"], [data-cols="3"], [data-cols="4"]) .md-metric:nth-child(n + 2) {
+      padding-top: 12px;
+      border-top: 1px solid color-mix(in oklab, var(--line) 72%, transparent);
+    }
   }
 }
 

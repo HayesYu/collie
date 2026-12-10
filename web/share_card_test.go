@@ -2117,3 +2117,247 @@ function createShareEnv({ lang = "zh", theme = "light", coat = "border-collie", 
 		t.Fatalf("share card unit tests failed: %v\n%s", err, string(out))
 	}
 }
+
+func TestShareCardMetricsOverflowAndWrapping(t *testing.T) {
+	t.Parallel()
+
+	script := `
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const shareSrc = fs.readFileSync(path.join(process.cwd(), "share-card.js"), "utf8");
+const shareCss = fs.readFileSync(path.join(process.cwd(), "share-card.css"), "utf8");
+const i18nSrc = fs.readFileSync(path.join(process.cwd(), "i18n.js"), "utf8");
+
+// 1) CSS static contracts for DOM preview (.sc-metrics)
+assert.equal(shareCss.includes(".sc-metrics {") && shareCss.includes("container-type: inline-size;"), true, ".sc-metrics establishes inline-size container query context");
+assert.equal(shareCss.includes('.sc-metrics[data-cols="2"] .sc-metric:nth-child(2n + 1)') && shareCss.includes('.sc-metrics[data-cols="3"] .sc-metric:nth-child(3n + 1)'), true, ".sc-metrics clears left divider & start padding on row-start cells");
+assert.equal(shareCss.includes("@container (max-width: 440px)") && shareCss.includes("@container (max-width: 280px)"), true, ".sc-metrics adapts grid columns on narrow containers");
+for (const cls of [".sc-metric-label {", ".sc-metric-val {", ".sc-metric-delta {"]) {
+  const idx = shareCss.indexOf(cls);
+  assert.equal(idx >= 0, true, "share-card.css defines " + cls);
+  const blk = shareCss.slice(idx, shareCss.indexOf("}", idx) + 1);
+  assert.equal(blk.includes("overflow-wrap: anywhere;"), true, cls + " enforces overflow-wrap: anywhere");
+}
+
+// 2) Lightweight font-size-aware Canvas 2D sandbox for share-card.js
+const canvasDrawLogs = [];
+function makeFontAwareCanvas() {
+  const ops = { texts: [], textCalls: [], strokes: [] };
+  canvasDrawLogs.push(ops);
+  let curSeg = null;
+  const ctx2d = {
+    font: "", fillStyle: "", strokeStyle: "", lineWidth: 1, globalAlpha: 1,
+    textAlign: "left", textBaseline: "alphabetic",
+    shadowColor: "", shadowBlur: 0, shadowOffsetY: 0,
+    save() {}, restore() {}, translate() {}, scale() {},
+    beginPath() { curSeg = []; },
+    closePath() {},
+    moveTo(x, y) { if (curSeg) curSeg.push(["M", x, y]); },
+    lineTo(x, y) { if (curSeg) curSeg.push(["L", x, y]); },
+    arcTo() {}, arc() {}, clip() {}, setLineDash() {},
+    fill() {},
+    stroke() { if (curSeg && curSeg.length >= 2) ops.strokes.push({ segs: curSeg, strokeStyle: this.strokeStyle, alpha: this.globalAlpha }); },
+    fillRect() {},
+    fillText(str, x, y) {
+      ops.texts.push(String(str));
+      ops.textCalls.push({ text: String(str), x, y, align: this.textAlign, font: this.font });
+    },
+    measureText(str) {
+      const fsMatch = String(this.font || "").match(/(\d+(?:\.\d+)?)px/);
+      const fs = fsMatch ? parseFloat(fsMatch[1]) : 13.5;
+      const boldBoost = /\b(?:600|650|700|bold)\b/.test(String(this.font || "")) ? 1.05 : 1;
+      let w = 0;
+      for (const ch of String(str || "")) {
+        if (ch === " " || ch === "\t") w += fs * 0.30;
+        else if (/[\u2e80-\uffff]/.test(ch)) w += fs * 1.0 * boldBoost;
+        else w += fs * 0.58 * boldBoost;
+      }
+      return { width: w };
+    },
+  };
+  return {
+    width: 0, height: 0,
+    getContext(kind) { return kind === "2d" ? ctx2d : null; },
+    toDataURL() { return "data:image/png;base64,AA=="; },
+  };
+}
+
+const docEl = { lang: "zh-CN", dataset: { theme: "light", coat: "border-collie", font: "sans" }, getAttribute: () => "zh-CN", setAttribute() {} };
+const ctx = {
+  Math, Number, String, Boolean, Object, Array, Set, Map, Uint8Array, Promise, Date, RegExp, Error,
+  TextEncoder, encodeURIComponent, decodeURIComponent,
+  setTimeout: () => 1, clearTimeout() {},
+  navigator: { language: "zh-CN", languages: ["zh-CN"], userAgent: "NodeTest", platform: "Linux" },
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+  localStorage: { getItem: () => null, setItem() {} },
+  addEventListener() {}, dispatchEvent() {},
+  document: {
+    documentElement: docEl,
+    body: { appendChild() {} },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement(tag) { return String(tag).toLowerCase() === "canvas" ? makeFontAwareCanvas() : { style: {}, dataset: {} }; },
+  },
+};
+ctx.window = ctx;
+ctx.globalThis = ctx;
+vm.runInNewContext(i18nSrc, ctx, { filename: "web/i18n.js" });
+vm.runInNewContext(shareSrc, ctx, { filename: "web/share-card.js" });
+
+const { resolveContextBundle, buildRenderModel, buildDomCardHtml, layoutCardCanvas, renderShareCanvas, resolvePalette, wrapMetricLines } = ctx.__collieShareCard._test;
+const pal = resolvePalette();
+const mCtx = ctx.document.createElement("canvas").getContext("2d");
+
+// 3) Direct unit checks on wrapMetricLines: natural slash/unit breaks + hard width cap on unbroken tokens
+const wrapFont16 = "650 16px " + pal.bodyFont;
+const zhCompound = wrapMetricLines(mCtx, "1,234.5 万篇 / 98.7 TB", 150, wrapFont16, { bindUnits: true, bindSlashes: true });
+assert.equal(zhCompound.length, 2, "wraps compound CJK/unit metric cleanly onto 2 lines: " + JSON.stringify(zhCompound));
+assert.equal(zhCompound[0], "1,234.5 万篇 /", "keeps number+CJK unit+slash intact on line 1");
+assert.equal(zhCompound[1], "98.7 TB", "keeps trailing number+unit intact on line 2");
+
+const enCompound = wrapMetricLines(mCtx, "407.3K items / 40.1 TB", 150, wrapFont16, { bindUnits: true, bindSlashes: true });
+assert.equal(enCompound.length, 2, "wraps compound EN/unit metric cleanly onto 2 lines: " + JSON.stringify(enCompound));
+assert.equal(enCompound[0], "407.3K items /", "keeps EN number+unit+slash intact on line 1");
+assert.equal(enCompound[1], "40.1 TB", "keeps EN trailing number+unit intact on line 2");
+
+const unbrokenRaw = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+const unbrokenLines = wrapMetricLines(mCtx, unbrokenRaw, 120, wrapFont16, { bindUnits: true, bindSlashes: true });
+assert.equal(unbrokenLines.length >= 3, true, "breaks long no-space string into multiple bounded lines");
+assert.equal(unbrokenLines.join(""), unbrokenRaw, "unbroken wrap preserves every character without truncation");
+mCtx.font = wrapFont16;
+for (const ln of unbrokenLines) {
+  assert.equal(mCtx.measureText(ln).width <= 120.5, true, "every wrapped unbroken line stays <= maxW (" + ln + ")");
+}
+
+const BT = "\x60";
+const FENCE = BT + BT + BT;
+
+// 4) 3-col long value + long deltas + unbroken token: zero cross-column overflow & dynamic height
+const m3Text = [
+  FENCE + "metrics",
+  "总样本量 | 1,234.5 万篇 / 98.7 TB | 11-13 入库完成，周期已满 20 工作日并完成全量复核",
+  "构建标识 | RELEASE_CANDIDATE_20261210_998877 | checksum verified cleanly across all shards",
+  "基线档位 | $39.71 万 | 差额 $6.11 万（未含非中英额外扣减与复核项）",
+  FENCE,
+].join("\n");
+const m3Entry = { id: "m-3col", role: "collie", at: "2026-12-10T06:25:00.000Z", text: m3Text };
+const m3Bundle = resolveContextBundle({ target: m3Entry, entries: [m3Entry] });
+const m3Model = buildRenderModel(m3Bundle, {
+  contextMode: "reply-only", showEyebrow: false, hideUser: true, sanitize: false, showStamp: false, redactedIds: new Set(),
+});
+const m3Dom = buildDomCardHtml(m3Model);
+assert.equal(m3Dom.includes('data-cols="3"') && m3Dom.includes("--sc-mcols:3"), true, "DOM 3-col metrics emits data-cols=3");
+
+const m3Layout = layoutCardCanvas(mCtx, m3Model, pal);
+const m3Op = m3Layout.ops.find((o) => o.kind === "metrics");
+assert.equal(Boolean(m3Op), true, "layoutCardCanvas emits metrics op");
+assert.equal(m3Op.cols, 3, "3 items use 3 columns");
+assert.equal(m3Op.rows.length, 1, "3 items occupy 1 row");
+const row0 = m3Op.rows[0];
+assert.equal(row0.h > 74, true, "row height expands dynamically beyond legacy 74px when values/deltas wrap (got " + row0.h + ")");
+assert.equal(row0.dividerBottom > 74 - 12, true, "vertical divider height adapts to expanded row height");
+
+const [c0, c1, c2] = row0.cells;
+assert.equal(c0.padLeft === 0 && c0.padRight >= 14, true, "col 0 leaves >=14px breathing room before divider");
+assert.equal(c1.padLeft >= 14 && c1.padRight >= 14, true, "middle col leaves >=14px padding on both sides");
+assert.equal(c2.padLeft >= 14 && c2.padRight === 0, true, "last col leaves >=14px after divider and aligns flush right");
+assert.equal(c0.valueLines.length >= 2 || c0.valueSize < 20, true, "long compound value scales down or wraps instead of overflowing");
+assert.equal(c1.valueLines.length >= 2, true, "long unbroken token wraps safely across multiple lines");
+assert.equal(c2.valueSize, 20, "short metric value preserves full 20px hierarchy");
+assert.equal(c0.deltaLines.length >= 2 && c2.deltaLines.length >= 2, true, "long deltas wrap cleanly inside column width");
+
+canvasDrawLogs.length = 0;
+renderShareCanvas(m3Model, pal);
+const m3Paint = canvasDrawLogs[canvasDrawLogs.length - 1];
+const baseX = m3Layout.outerPad + m3Layout.padX;
+for (const cell of row0.cells) {
+  const colLeft = baseX + cell.xOff;
+  const colRight = colLeft + cell.cellMaxW;
+  const nextDividerX = cell.col < m3Op.cols - 1 ? baseX + (cell.col + 1) * m3Op.colW : baseX + m3Op.availW;
+  assert.equal(nextDividerX - colRight >= (cell.col < m3Op.cols - 1 ? 14 : 0) - 1e-6, true, "cell content box keeps >=14px clearance from right divider");
+  const allLines = [
+    ...cell.labelLines.map((t) => ({ t })),
+    ...cell.valueLines.map((t) => ({ t })),
+    ...cell.deltaLines.map((t) => ({ t })),
+  ];
+  for (const item of allLines) {
+    const call = m3Paint.textCalls.find((tc) => tc.text === item.t && Math.abs(tc.x - colLeft) < 1e-6);
+    assert.equal(Boolean(call), true, "Canvas draws wrapped metrics line inside expected column: " + item.t);
+    mCtx.font = call.font;
+    const measured = mCtx.measureText(call.text).width;
+    assert.equal(call.x + measured <= colRight + 0.5, true, "line width stays strictly inside cellMaxW (text=" + call.text + ", right=" + (call.x + measured).toFixed(1) + ", limit=" + colRight.toFixed(1) + ")");
+  }
+  const labelLastY = cell.labelY + (cell.labelLines.length - 1) * 15;
+  const valLastY = cell.valueY + (cell.valueLines.length - 1) * cell.valueLineH;
+  assert.equal(cell.valueY > labelLastY + 8, true, "value baseline clears wrapped label cleanly");
+  if (cell.deltaLines.length > 0) {
+    assert.equal(cell.deltaY > valLastY + 8, true, "delta baseline clears wrapped value cleanly");
+    assert.equal(cell.deltaY + (cell.deltaLines.length - 1) * 15 < row0.h, true, "last delta line fits cleanly above row bottom");
+  }
+}
+
+// 5) Single-line gentle font-size step-down (20 -> 18/16/15) before wrapping
+const stepText = [
+  FENCE + "metrics",
+  "Throughput | 407.3K / 40.1 TB | steady",
+  "Errors | 0 | clean",
+  "Latency | 42 ms | fast",
+  FENCE,
+].join("\n");
+const stepEntry = { id: "m-step", role: "collie", at: "2026-12-10T06:26:00.000Z", text: stepText };
+const stepBundle = resolveContextBundle({ target: stepEntry, entries: [stepEntry] });
+const stepModel = buildRenderModel(stepBundle, {
+  contextMode: "reply-only", showEyebrow: false, hideUser: true, sanitize: false, showStamp: false, redactedIds: new Set(),
+});
+const stepOp = layoutCardCanvas(mCtx, stepModel, pal).ops.find((o) => o.kind === "metrics");
+const stepC0 = stepOp.rows[0].cells[0];
+assert.equal(stepC0.valueLines.length === 1 && stepC0.valueSize >= 15 && stepC0.valueSize < 20, true, "moderately long value steps down gently (18/16/15px) on 1 line before wrapping (got size=" + stepC0.valueSize + ", lines=" + stepC0.valueLines.length + ")");
+
+// 6) 4-item 2x2 grid & 5-item 3-col (2 rows): independent row heights & zero stray left/orphan dividers
+const m4Text = [
+  FENCE + "metrics",
+  "Total Records | 420K | +12%",
+  "P99 Latency | 42 ms | -18%",
+  "Error Budget | 0.00% / 18h clean | zero alerts",
+  "Artifact Tag | BUILD_2026_12_10_LONG_TOKEN_ALPHA_BETA_GAMMA | checksum verified cleanly across shards",
+  FENCE,
+].join("\n");
+const m4Entry = { id: "m-4col", role: "collie", at: "2026-12-10T06:27:00.000Z", text: m4Text };
+const m4Bundle = resolveContextBundle({ target: m4Entry, entries: [m4Entry] });
+const m4Model = buildRenderModel(m4Bundle, {
+  contextMode: "reply-only", showEyebrow: false, hideUser: true, sanitize: false, showStamp: false, redactedIds: new Set(),
+});
+assert.equal(buildDomCardHtml(m4Model).includes('data-cols="2"'), true, "DOM 4-item metrics emits data-cols=2 for 2x2 grid");
+const m4Op = layoutCardCanvas(mCtx, m4Model, pal).ops.find((o) => o.kind === "metrics");
+assert.equal(m4Op.cols, 2, "4 items lay out as 2x2 grid");
+assert.equal(m4Op.rows.length, 2, "4 items form 2 rows");
+assert.equal(m4Op.rows[0].h === 74 && m4Op.rows[1].h > m4Op.rows[0].h, true, "row 1 stays compact 74px while wrapped row 2 expands independently");
+assert.equal(m4Op.rows[0].sepY !== null && m4Op.rows[1].sepY === null, true, "draws row separator only between rows");
+assert.equal(m4Op.rows[1].cells[0].col === 0 && m4Op.rows[1].cells[0].xOff === 0, true, "row 2 col 1 starts flush-left with zero stray divider");
+
+const m5Text = [
+  FENCE + "metrics",
+  "A | 100 | +1%",
+  "B | 200 | +2%",
+  "C | 300 | +3%",
+  "D | 400 | +4%",
+  "E | 500 | +5%",
+  FENCE,
+].join("\n");
+const m5Entry = { id: "m-5col", role: "collie", at: "2026-12-10T06:28:00.000Z", text: m5Text };
+const m5Bundle = resolveContextBundle({ target: m5Entry, entries: [m5Entry] });
+const m5Model = buildRenderModel(m5Bundle, {
+  contextMode: "reply-only", showEyebrow: false, hideUser: true, sanitize: false, showStamp: false, redactedIds: new Set(),
+});
+const m5Op = layoutCardCanvas(mCtx, m5Model, pal).ops.find((o) => o.kind === "metrics");
+assert.equal(m5Op.cols === 3 && m5Op.rows.length === 2, true, "5 items form 2 rows of 3 cols");
+assert.equal(m5Op.rows[0].cells.length === 3 && m5Op.rows[1].cells.length === 2, true, "row 2 of 5-item grid renders only 2 populated cells without orphan 3rd divider");
+`
+
+	if out, err := runNodeScript(t, "", script); err != nil {
+		t.Fatalf("share card metrics overflow tests failed: %v\n%s", err, string(out))
+	}
+}

@@ -35,6 +35,11 @@ const demoCssSrc = fs.readFileSync(path.join(root, "docs/demo/app.css"), "utf8")
   const metricValBlock = richCss.slice(richCss.indexOf(".md-metric-val {"), richCss.indexOf("}", richCss.indexOf(".md-metric-val {")) + 1);
   assert.ok(metricValBlock.includes("font-weight: 600;") && !metricValBlock.includes("font-weight: 650;"), "KPI .md-metric-val must use standard 600 weight instead of synthetic 650 faux-bold");
   assert.ok(metricValBlock.includes("font-size: 22px;"), "KPI .md-metric-val must use crisp integer base font-size");
+  assert.ok(metricValBlock.includes("overflow-wrap: anywhere;"), "KPI .md-metric-val must safely break unbroken tokens");
+  const metricLabelBlock = richCss.slice(richCss.indexOf(".md-metric-label {"), richCss.indexOf("}", richCss.indexOf(".md-metric-label {")) + 1);
+  const metricDeltaBlock = richCss.slice(richCss.indexOf(".md-metric-delta {"), richCss.indexOf("}", richCss.indexOf(".md-metric-delta {")) + 1);
+  assert.ok(metricLabelBlock.includes("overflow-wrap: anywhere;") && metricDeltaBlock.includes("overflow-wrap: anywhere;"), "KPI label & delta must enforce overflow-wrap: anywhere to prevent cross-column bleed");
+  assert.ok(richCss.includes("@container (max-width: 640px)") && richCss.includes("@container (max-width: 300px)"), "KPI metrics strip adapts 4-col at medium widths and collapses to 1-col on ultra-narrow containers");
   assert.ok(richCss.includes("--md-metric-sub: color-mix(in oklab, var(--fg-2) 86%, var(--fg-3));") && demoCssSrc.includes("--md-metric-sub: color-mix(in oklab, var(--fg-2) 86%, var(--fg-3));"), "KPI labels/deltas must use AA+ contrast token synced to demo");
 
   // Frameless stepper timeline + GPU-only breathing dot gated on prefers-reduced-motion: no-preference

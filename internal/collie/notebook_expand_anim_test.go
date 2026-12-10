@@ -14,9 +14,11 @@ import (
 //     --np-ease-close: cubic-bezier(.28, .76, .28, 1); desktop open 240/270ms &
 //     close 180/220ms with 0ms .np-body delay; main-chat shift 240ms; tablet
 //     drawer 270ms; mobile sheet 270ms; WAAPI morph 240-290ms open / 210-255ms close)
-//   - Whole-card expand keeps already-visible top rows and #np-ref rock-solid at
-//     opacity: 1 (ZERO blank flash), fading ONLY newly revealed folded rows
-//     (180ms pure opacity, 12ms stagger capped at 56ms) while #np-ref glides smoothly
+//   - Whole-card expand keeps already-visible top rows and visible #np-ref rock-solid at
+//     opacity: 1 (ZERO blank flash), fading ONLY newly revealed folded slots
+//     (36ms lead-in delay, 210ms pure opacity with cubic-bezier(0.22, 0.61, 0.36, 1),
+//     12ms stagger capped at 44ms, zero 10-item cap, container-level .np-fold-more fade,
+//     and direct .th-pop-item > .np-fold > .np-fold-inner coverage) while #np-ref glides smoothly
 //   - Whole-card collapse keeps visible rows and #np-ref at opacity: 1 (ZERO
 //     opacity 0->1 flash) while shrinking height via WAAPI clipPath + .np-morph-cap
 //   - Single-section fold / single-task accordion uses rigid downstream opaque-curtain
@@ -77,6 +79,7 @@ const cssTargets = testMode === "demo" ? [["docs/demo/app.css", demoCssSrc]] : [
 for (const [label, src] of cssTargets) {
   assert.ok(src.includes("--np-ease: cubic-bezier(.24, .82, .30, 1);"), label + ": defines crisp --np-ease");
   assert.ok(src.includes("--np-ease-close: cubic-bezier(.28, .76, .28, 1);"), label + ": defines crisp --np-ease-close");
+  assert.ok(src.includes("--np-ease-fade: cubic-bezier(.22, .61, .36, 1);"), label + ": defines soft --np-ease-fade for pure-opacity reveals");
   assert.ok(src.includes("--np-shadow: 0 1px 2px rgba(0, 0, 0, .03), 0 8px 24px rgba(0, 0, 0, .06);"), label + ": restores light subtle floating shadow");
   assert.ok(src.includes("--np-shadow-exp: 0 2px 6px rgba(0, 0, 0, .04), 0 12px 32px rgba(0, 0, 0, .085);"), label + ": restores light subtle expanded shadow");
   assert.ok(src.includes("inset 0 1px 0 rgba(255, 255, 255, .045), 0 2px 6px rgba(0, 0, 0, .28), 0 12px 28px rgba(0, 0, 0, .36)"), label + ": restores dark subtle floating shadow");
@@ -143,7 +146,7 @@ for (const [label, src] of cssTargets) {
   assert.ok(revealKf && revealKf[1].includes("opacity: 0") && revealKf[1].includes("opacity: 1") && !/transform|translate/i.test(revealKf[1]), label + ": @keyframes np-reveal must be pure opacity with zero transform");
   const skelKf = src.match(/@keyframes\s+np-skel-pulse\s*\{([\s\S]*?)\n\}/);
   assert.ok(skelKf && !/transform|translate|background-position/i.test(skelKf[1]), label + ": @keyframes np-skel-pulse must be pure opacity with zero transform/reflow");
-  assert.ok(src.includes(".is-np-reveal { animation: np-reveal 200ms var(--np-ease)"), label + ": uses crisp pure-opacity .is-np-reveal");
+  assert.ok(src.includes(".is-np-reveal { animation: np-reveal 210ms var(--np-ease-fade)"), label + ": uses soft pure-opacity .is-np-reveal");
   assert.ok(src.includes(".np-more-pill:not([hidden])") && src.includes("@starting-style"), label + ": keeps @starting-style soft opacity entrance on reappearing +N pill");
   assert.ok(src.includes(".np-morph-cap { display: none !important; }") && src.includes(".np-morph-shadow { display: none !important; }") && src.includes(".np-th-chev, .np-th-inactive-body-inner { transition: none; }"), label + ": disables motion and hides .np-morph-cap/.np-morph-shadow under prefers-reduced-motion: reduce");
 }
@@ -155,13 +158,18 @@ assert.ok(morphJsSrc.includes("translate3d(0px, "), "16b-notebook-morph.js must 
 assert.ok(
   morphJsSrc.includes('NP_MORPH_EASE_OPEN = "cubic-bezier(0.24, 0.82, 0.30, 1)"')
     && morphJsSrc.includes('NP_MORPH_EASE_CLOSE = "cubic-bezier(0.28, 0.76, 0.28, 1)"')
-    && morphJsSrc.includes("NP_SWAP_FADE_OPEN_DUR = 180")
+    && morphJsSrc.includes('NP_FADE_EASE_OPEN = "cubic-bezier(0.22, 0.61, 0.36, 1)"')
+    && morphJsSrc.includes('NP_FADE_EASE_CLOSE = "cubic-bezier(0.32, 0.72, 0.36, 1)"')
+    && morphJsSrc.includes("NP_SWAP_FADE_OPEN_DELAY = 36")
+    && morphJsSrc.includes("NP_SWAP_FADE_OPEN_DUR = 210")
     && morphJsSrc.includes("NP_SWAP_FADE_CLOSE_DUR = 160")
     && morphJsSrc.includes("NP_SWAP_STAGGER_STEP = 12")
-    && morphJsSrc.includes("NP_SWAP_STAGGER_MAX = 56")
+    && morphJsSrc.includes("NP_SWAP_STAGGER_MAX = 44")
     && morphJsSrc.includes("NP_FOLD_FADE_DUR = 140"),
-  "16b-notebook-morph.js must use crisp open/close curves and non-flashing newly-revealed fade",
+  "16b-notebook-morph.js must use crisp morph curves and soft delayed pure-opacity reveal pacing",
 );
+assert.ok(!morphJsSrc.includes("out.length >= 10"), "16b-notebook-morph.js must not hard-cap expand reveals at 10 items");
+assert.ok(!morphJsSrc.includes('".th-pop-item > .np-fold > .np-fold-inner"'), "16b-notebook-morph.js must match direct .th-pop-item > .np-fold > .np-fold-inner without self-selector miss");
 for (const forbidden of ["requestAnimationFrame", "cancelAnimationFrame", "--np-cap-y"]) {
   assert.ok(!morphJsSrc.includes(forbidden), "16b-notebook-morph.js must not contain " + forbidden);
 }
@@ -386,11 +394,18 @@ async function runSuite(label, src) {
   taskCard2.classList.add("th-card");
   const foldMore = makeEl("fold-more-1");
   foldMore.classList.add("np-fold", "np-fold-more");
+  const foldMoreInner = makeEl("fold-more-inner-1");
+  foldMoreInner.classList.add("np-fold-inner");
+  foldMoreInner.parentElement = foldMore;
   const foldSub = makeEl("fold-sub-1");
   foldSub.classList.add("np-th-sublist");
+  foldSub.parentElement = foldMoreInner;
   const extraCard = makeEl("extra-card-3");
   extraCard.classList.add("th-card");
+  extraCard.parentElement = foldSub;
   foldSub.children = [extraCard];
+  foldMoreInner.children = [foldSub];
+  foldMore.children = [foldMoreInner];
   foldMore._qs[".np-th-sublist"] = foldSub;
   taskCard.parentElement = thPopList;
   taskCard2.parentElement = thPopList;
@@ -558,7 +573,7 @@ async function runSuite(label, src) {
   const expandRow1Anim = animLog.find((a) => a.el === taskCard);
   const expandRow2Anim = animLog.find((a) => a.el === taskCard2);
   const expandTaskInnerAnim = animLog.find((a) => a.el === taskExpInner);
-  const expandExtraAnim = animLog.find((a) => a.el === extraCard);
+  const expandExtraAnim = animLog.find((a) => a.el === foldMoreInner);
   const expandPlansTreeAnim = animLog.find((a) => a.el === npPlansTree);
   const expandRefAnim = animLog.find((a) => a.el === npRef);
   const eqKF = (actual, expected, msg) => assert.deepEqual(JSON.parse(JSON.stringify(actual)), expected, msg);
@@ -592,11 +607,14 @@ async function runSuite(label, src) {
   eqKF(expandTaskInnerAnim.keyframes, [{ opacity: 0 }, { opacity: 1 }]);
   eqKF(expandExtraAnim.keyframes, [{ opacity: 0 }, { opacity: 1 }]);
   eqKF(expandPlansTreeAnim.keyframes, [{ opacity: 0 }, { opacity: 1 }]);
-  assert.equal(expandTaskInnerAnim.timing.duration, 180);
-  assert.equal(expandTaskInnerAnim.timing.delay ?? 0, 0);
-  assert.equal(expandExtraAnim.timing.delay, 12);
-  assert.equal(expandPlansTreeAnim.timing.delay, 24);
-  assert.equal(expandExtraAnim.timing.easing, "cubic-bezier(0.24, 0.82, 0.30, 1)");
+  assert.equal(expandTaskInnerAnim.timing.duration, 210);
+  assert.equal(expandTaskInnerAnim.timing.delay, 36);
+  assert.equal(expandExtraAnim.timing.delay, 48);
+  assert.equal(expandPlansTreeAnim.timing.delay, 60);
+  assert.equal(expandTaskInnerAnim.timing.easing, "cubic-bezier(0.22, 0.61, 0.36, 1)");
+  assert.equal(expandExtraAnim.timing.easing, "cubic-bezier(0.22, 0.61, 0.36, 1)");
+  assert.equal(expandTaskInnerAnim.timing.fill, "both");
+  assert.equal(expandExtraAnim.timing.fill, "both");
   assert.ok(expandRefAnim, label + ": #np-ref glides smoothly via transform FLIP during expand");
   eqKF(expandRefAnim.keyframes, [
     { transform: "translate3d(0px, -220.00px, 0px)" },
@@ -622,6 +640,200 @@ async function runSuite(label, src) {
   assert.equal(expandExtraAnim.cancelled, true);
   assert.equal(expandPlansTreeAnim.cancelled, true);
   assert.equal(expandRefAnim.cancelled, true);
+  advanceTimers(260);
+
+  // 2b-2) Comprehensive expand fade coverage: direct .th-pop-item preview, >10 folded items,
+  //       inactive fold, bottom #np-ref folds with nested .np-fold-more dedupe, top-row stability, and >10 pins
+  T.setNotesExpanded(false);
+  T.stopNotebookMorph();
+  const savedThChildren = thPopList.children;
+  const savedFilesQsa = npFiles._qsa[".np-fold > .np-fold-inner"];
+  const savedTimersQsa = npTimers._qsa[".np-fold > .np-fold-inner"];
+
+  // Build 12 top-level visible rows: mix of direct .th-pop-item and .th-card wrappers
+  const directTopRows = [];
+  const directTopPreviews = [];
+  for (let idx = 0; idx < 12; idx++) {
+    const isDirectPopItem = idx % 2 === 0;
+    const row = makeEl("top-row-" + idx, isDirectPopItem ? "BUTTON" : "DIV");
+    row.classList.add(isDirectPopItem ? "th-pop-item" : "th-card");
+    row.parentElement = thPopList;
+    const fold = makeEl("top-fold-" + idx);
+    fold.classList.add("np-fold");
+    const inner = makeEl("top-preview-inner-" + idx);
+    inner.classList.add("np-fold-inner");
+    inner.parentElement = fold;
+    fold.children = [inner];
+    if (isDirectPopItem) {
+      fold.parentElement = row;
+      row.children = [fold];
+      row._qsa[".np-fold > .np-fold-inner"] = [inner];
+    } else {
+      const pop = makeEl("inner-pop-" + idx, "BUTTON");
+      pop.classList.add("th-pop-item");
+      pop.parentElement = row;
+      fold.parentElement = pop;
+      pop.children = [fold];
+      row.children = [pop];
+      row._qsa[".np-fold > .np-fold-inner"] = [inner];
+    }
+    directTopRows.push(row);
+    directTopPreviews.push(inner);
+  }
+  const bigFoldMore = makeEl("big-fold-more");
+  bigFoldMore.classList.add("np-fold", "np-fold-more");
+  bigFoldMore.parentElement = thPopList;
+  const bigFoldMoreInner = makeEl("big-fold-more-inner");
+  bigFoldMoreInner.classList.add("np-fold-inner");
+  bigFoldMoreInner.parentElement = bigFoldMore;
+  bigFoldMore.children = [bigFoldMoreInner];
+
+  const inactiveFold = makeEl("inactive-fold");
+  inactiveFold.classList.add("np-fold", "np-fold-more", "np-th-inactive-fold");
+  inactiveFold.parentElement = thPopList;
+  const inactiveFoldInner = makeEl("inactive-fold-inner");
+  inactiveFoldInner.classList.add("np-fold-inner");
+  inactiveFoldInner.parentElement = inactiveFold;
+  inactiveFold.children = [inactiveFoldInner];
+
+  thPopList.children = [...directTopRows, bigFoldMore, inactiveFold];
+
+  // Build #np-sec-files folds: 2 compact sublines + 1 .np-fold-more (plus 1 nested subline inside .np-fold-more that must be skipped)
+  const fileSub1Fold = makeEl("file-sub-fold-1"); fileSub1Fold.classList.add("np-fold"); fileSub1Fold.parentElement = npFiles;
+  const fileSub1Inner = makeEl("file-sub-inner-1"); fileSub1Inner.classList.add("np-fold-inner"); fileSub1Inner.parentElement = fileSub1Fold;
+  const fileSub2Fold = makeEl("file-sub-fold-2"); fileSub2Fold.classList.add("np-fold"); fileSub2Fold.parentElement = npFiles;
+  const fileSub2Inner = makeEl("file-sub-inner-2"); fileSub2Inner.classList.add("np-fold-inner"); fileSub2Inner.parentElement = fileSub2Fold;
+  const filesMoreLi = makeEl("files-more-li", "LI"); filesMoreLi.classList.add("np-fold", "np-fold-more"); filesMoreLi.parentElement = npFiles;
+  const filesMoreInner = makeEl("files-more-inner"); filesMoreInner.classList.add("np-fold-inner"); filesMoreInner.parentElement = filesMoreLi;
+  const nestedExtraFileBtn = makeEl("files-extra-btn", "BUTTON"); nestedExtraFileBtn.parentElement = filesMoreInner;
+  const nestedExtraSubFold = makeEl("files-extra-sub-fold"); nestedExtraSubFold.classList.add("np-fold"); nestedExtraSubFold.parentElement = nestedExtraFileBtn;
+  const nestedExtraSubInner = makeEl("files-extra-sub-inner"); nestedExtraSubInner.classList.add("np-fold-inner"); nestedExtraSubInner.parentElement = nestedExtraSubFold;
+  npFiles._qsa[".np-fold > .np-fold-inner"] = [fileSub1Inner, fileSub2Inner, filesMoreInner, nestedExtraSubInner];
+
+  const timersMoreLi = makeEl("timers-more-li", "LI"); timersMoreLi.classList.add("np-fold", "np-fold-more"); timersMoreLi.parentElement = npTimers;
+  const timersMoreInner = makeEl("timers-more-inner"); timersMoreInner.classList.add("np-fold-inner"); timersMoreInner.parentElement = timersMoreLi;
+  npTimers._qsa[".np-fold > .np-fold-inner"] = [timersMoreInner];
+
+  animLog = [];
+  T.setNotesExpanded(true);
+  // 1) Every top-level row stays rock-solid at opacity: 1 (zero opacity/transform animation on visible row shells)
+  for (const row of directTopRows) {
+    assert.equal(animLog.some((a) => a.el === row), false, label + ": top row " + row.id + " must stay opacity:1 with zero flash");
+  }
+  // 2) ALL 12 top preview inners (both direct .th-pop-item and .th-card) fade 0->1 with pure opacity & capped delay
+  for (let idx = 0; idx < directTopPreviews.length; idx++) {
+    const pv = directTopPreviews[idx];
+    const a = animLog.find((x) => x.el === pv);
+    assert.ok(a, label + ": top preview #" + idx + " (" + pv.id + ") must receive WAAPI opacity fade-in");
+    eqKF(a.keyframes, [{ opacity: 0 }, { opacity: 1 }]);
+    assert.equal(a.timing.duration, 210);
+    assert.equal(a.timing.easing, "cubic-bezier(0.22, 0.61, 0.36, 1)");
+    assert.equal(a.timing.delay, 36 + Math.min(44, idx * 12));
+    assert.ok(a.timing.delay + a.timing.duration <= 290, label + ": fade end stays synced with 290ms card expansion");
+  }
+  // 3) Items beyond index 10 (.np-fold-more, .np-th-inactive-fold, #np-plans-tree, #np-sec-files, #np-sec-timers) ALL fade without cap drop!
+  for (const [desc, el] of [
+    ["extra active fold-more inner", bigFoldMoreInner],
+    ["inactive history fold inner", inactiveFoldInner],
+    ["#np-plans-tree", npPlansTree],
+    ["compact file 1 subline", fileSub1Inner],
+    ["compact file 2 subline", fileSub2Inner],
+    ["extra files fold-more inner", filesMoreInner],
+    ["extra timers fold-more inner", timersMoreInner],
+  ]) {
+    const a = animLog.find((x) => x.el === el);
+    assert.ok(a, label + ": >10 items expand must still fade " + desc);
+    eqKF(a.keyframes, [{ opacity: 0 }, { opacity: 1 }]);
+    assert.equal(a.timing.duration, 210);
+    assert.equal(a.timing.delay, 80);
+    assert.equal(a.timing.easing, "cubic-bezier(0.22, 0.61, 0.36, 1)");
+  }
+  // 4) Nested .np-file-sub inside .np-fold-more is NOT double-animated
+  assert.equal(
+    animLog.some((x) => x.el === nestedExtraSubInner),
+    false,
+    label + ": nested .np-fold-inner inside .np-fold-more must not double-fade",
+  );
+  T.stopNotebookMorph();
+
+  // 5) Offscreen #np-ref below compact card bottom before expand fades smoothly 0->1 instead of hard-cutting
+  T.setNotesExpanded(false);
+  T.stopNotebookMorph();
+  const savedNpRefRectFn = npRef._rectFn;
+  npRef._rectFn = () => ({ top: isCardExpandedLayout() ? 450 : 460, left: 1173, width: 230, height: 220 });
+  animLog = [];
+  T.setNotesExpanded(true);
+  const offscreenRefFade = animLog.find((a) => a.el === npRef && a.keyframes.some((k) => "opacity" in k));
+  assert.ok(offscreenRefFade, label + ": #np-ref hidden below compact fold before expand must gently fade 0->1");
+  eqKF(offscreenRefFade.keyframes, [{ opacity: 0 }, { opacity: 1 }]);
+  assert.equal(offscreenRefFade.timing.duration, 210);
+  assert.equal(offscreenRefFade.timing.easing, "cubic-bezier(0.22, 0.61, 0.36, 1)");
+  assert.equal(animLog.some((a) => a.el === npRef && a.keyframes.some((k) => "transform" in k)), false, label + ": offscreen #np-ref does not FLIP-jump from offscreen");
+  T.stopNotebookMorph();
+  npRef._rectFn = savedNpRefRectFn;
+
+  // 6) Bookmarks (pins) tab expand with >10 newly revealed pins & group headers: zero cap, pre-visible 3 pins stay opacity:1
+  T.setNotesExpanded(false);
+  T.stopNotebookMorph();
+  const savedPinsChildren = npPinsList.children;
+  const pinsNowIso = new Date().toISOString();
+  const manyPins = Array.from({ length: 15 }, (_, idx) => ({ id: "bm-" + idx, at: pinsNowIso, summary: "Bookmark " + idx }));
+  T.setSup({ router: { status: "idle", alive: true }, entries: [], workers: [], pending: [], pinned: manyPins });
+  T.switchNotebookTab("pins");
+  T.stopNotebookMorph();
+  const makePinRow = (id) => {
+    const r = makeEl("pin-row-" + id);
+    r.classList.add("np-pin-row");
+    r.dataset.gotoPin = id;
+    return r;
+  };
+  const compactPinRows = [makePinRow("bm-0"), makePinRow("bm-1"), makePinRow("bm-2")];
+  const expandedPinGrp = makeEl("pin-grp-today");
+  expandedPinGrp.classList.add("np-pin-grp");
+  const expandedPinRows = manyPins.map((p) => makePinRow(p.id));
+  npPinsList.children = compactPinRows;
+  const origPinsDesc = Object.getOwnPropertyDescriptor(npPinsList, "innerHTML");
+  Object.defineProperty(npPinsList, "innerHTML", {
+    configurable: true,
+    get() { return origPinsDesc.get.call(npPinsList); },
+    set(v) {
+      origPinsDesc.set.call(npPinsList, v);
+      npPinsList.children = notesPane.classList.contains("is-expanded") ? [expandedPinGrp, ...expandedPinRows] : compactPinRows;
+    },
+  });
+  animLog = [];
+  T.setNotesExpanded(true);
+  for (let idx = 0; idx < 3; idx++) {
+    assert.equal(animLog.some((a) => a.el === expandedPinRows[idx]), false, label + ": pre-visible pin #" + idx + " must stay opacity:1");
+  }
+  assert.ok(animLog.some((a) => a.el === expandedPinGrp && a.keyframes[0].opacity === 0 && a.keyframes[1].opacity === 1), label + ": newly revealed pin group header fades 0->1");
+  for (let idx = 3; idx < expandedPinRows.length; idx++) {
+    const a = animLog.find((x) => x.el === expandedPinRows[idx]);
+    assert.ok(a, label + ": newly revealed pin #" + idx + " (>10 items) must fade 0->1 without cap");
+    eqKF(a.keyframes, [{ opacity: 0 }, { opacity: 1 }]);
+    assert.equal(a.timing.duration, 210);
+    assert.equal(a.timing.easing, "cubic-bezier(0.22, 0.61, 0.36, 1)");
+  }
+  T.stopNotebookMorph();
+  Object.defineProperty(npPinsList, "innerHTML", origPinsDesc);
+  npPinsList.children = savedPinsChildren;
+  T.setNotesExpanded(false);
+  T.stopNotebookMorph();
+  T.setSup({ router: { status: "idle", alive: true }, entries: [], workers: [], pending: [], pinned: [] });
+  T.switchNotebookTab("threads");
+  T.stopNotebookMorph();
+
+  // Restore original harness children/qsa before 2c collapse test
+  thPopList.children = savedThChildren;
+  if (savedFilesQsa) npFiles._qsa[".np-fold > .np-fold-inner"] = savedFilesQsa;
+  else delete npFiles._qsa[".np-fold > .np-fold-inner"];
+  if (savedTimersQsa) npTimers._qsa[".np-fold > .np-fold-inner"] = savedTimersQsa;
+  else delete npTimers._qsa[".np-fold > .np-fold-inner"];
+  // Re-establish clean expanded state for 2c collapse verification
+  T.setNotesExpanded(false);
+  T.stopNotebookMorph();
+  T.setNotesExpanded(true);
+  T.stopNotebookMorph();
   advanceTimers(260);
 
   // 2c) Wide desktop Collapse: ZERO whole-card .is-np-folding, ZERO opacity 0->1 flash anywhere, crisp WAAPI clipPath shrink + cap sync + #np-ref smooth upward glide
@@ -743,7 +955,7 @@ async function runSuite(label, src) {
   assert.equal(taskCard.classList.contains("is-np-folding"), true, label + ": task collapse holds .is-np-folding during shrink");
   assert.equal(taskCard.classList.contains("is-np-target"), true);
   assert.ok(animLog.some((a) => a.el === taskCard2 && a.keyframes[1].transform === "translate3d(0px, -72.00px, 0px)"), label + ": task collapse FLIPs sibling card upward");
-  assert.ok(animLog.some((a) => a.el === taskExpInner && a.keyframes[0].opacity === 1 && a.keyframes[1].opacity === 0 && a.timing.duration === 140), label + ": task collapse fades inner out crisply (140ms)");
+  assert.ok(animLog.some((a) => a.el === taskExpInner && a.keyframes[0].opacity === 1 && a.keyframes[1].opacity === 0 && a.timing.duration === 140 && a.timing.easing === "cubic-bezier(0.32, 0.72, 0.36, 1)"), label + ": task collapse fades inner out softly (140ms)");
   animLog.find((a) => a.el === npInner).finish();
   assert.equal(taskCard.classList.contains("is-np-folding"), false);
   assert.equal(taskCard.classList.contains("is-np-target"), false);

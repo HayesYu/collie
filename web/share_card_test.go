@@ -270,8 +270,10 @@ function createShareEnv({ lang = "zh", theme = "light", coat = "border-collie", 
   }
 
   function makeCanvas() {
-    const ops = { texts: [], textCalls: [], rects: 0, rectCalls: [], lines: 0, clips: 0, scales: [], fillStyles: [], drawImages: [] };
+    const ops = { texts: [], textCalls: [], rects: 0, rectCalls: [], lines: 0, clips: 0, scales: [], fillStyles: [], drawImages: [], paths: [] };
     canvasDrawLogs.push(ops);
+    let curPath = null;
+    let lastClosedPath = null;
     const ctx2d = {
       font: "",
       fillStyle: "",
@@ -289,16 +291,27 @@ function createShareEnv({ lang = "zh", theme = "light", coat = "border-collie", 
       restore() {},
       translate() {},
       scale(sx, sy) { ops.scales.push([sx, sy]); },
-      beginPath() {},
-      closePath() {},
-      moveTo() {},
+      beginPath() { curPath = { moveTo: null, arcTos: [], fillStyle: "", strokeStyle: "" }; },
+      closePath() {
+        if (curPath && curPath.arcTos.length) {
+          ops.paths.push(curPath);
+          lastClosedPath = curPath;
+        }
+        curPath = null;
+      },
+      moveTo(x, y) { if (curPath) curPath.moveTo = [x, y]; },
       lineTo() { ops.lines++; },
-      arcTo() {},
+      arcTo(x1, y1, x2, y2, r) { if (curPath) curPath.arcTos.push({ x1, y1, x2, y2, r }); },
       arc() {},
       clip() { ops.clips++; },
       setLineDash() {},
-      fill() { ops.fillStyles.push(this.fillStyle); },
-      stroke() {},
+      fill() {
+        ops.fillStyles.push(this.fillStyle);
+        if (lastClosedPath && !lastClosedPath.fillStyle) lastClosedPath.fillStyle = this.fillStyle;
+      },
+      stroke() {
+        if (lastClosedPath && !lastClosedPath.strokeStyle) lastClosedPath.strokeStyle = this.strokeStyle;
+      },
       drawImage(img, x, y, w, h) {
         ops.drawImages.push({ src: img?.src || "", x, y, w, h });
       },
@@ -1945,6 +1958,143 @@ function createShareEnv({ lang = "zh", theme = "light", coat = "border-collie", 
     const rRes = redSvgEnv.api._test.renderShareCanvas(rModel);
     assert.equal(rRes.ready, null, "redacted SVG never initiates async Image decode");
     assert.equal(redSvgEnv.imageLoads.length, 0, "redacted SVG loads zero data URLs");
+  }
+
+  // ─── 7e. User bubble proportional sizing, asymmetric corners [16,16,4,16], vertical baseline, meta spacing & redacted floor ───
+  {
+    // 1) CSS contracts: asymmetric corners preserved on .sc-redactable & .is-redacted, matching padding/limits
+    const ubStart = shareCss.indexOf(".sc-user-bubble {");
+    assert.equal(ubStart >= 0, true, "share-card.css defines .sc-user-bubble");
+    const ubBlock = shareCss.slice(ubStart, shareCss.indexOf("}", ubStart) + 1);
+    assert.equal(ubBlock.includes("border-radius: 16px 16px 4px 16px;"), true, ".sc-user-bubble uses asymmetric chat-tail radius 16 16 4 16");
+    assert.equal(ubBlock.includes("padding: 10px 14px;"), true, ".sc-user-bubble uses symmetric 10px/14px padding");
+    assert.equal(ubBlock.includes("min-width: 48px;") && ubBlock.includes("max-width: 86%;"), true, ".sc-user-bubble aligns min-width 48px and max-width 86% with Canvas");
+    assert.equal(shareCss.includes(".sc-user-bubble.sc-redactable"), true, "share-card.css overrides .sc-redactable border-radius on single-block user bubbles");
+    assert.equal(shareCss.includes(".sc-user-bubble.is-redacted"), true, "share-card.css protects redacted user bubble min-width and asymmetric corners");
+    const umStart = shareCss.indexOf(".sc-user-meta {");
+    const umBlock = shareCss.slice(umStart, shareCss.indexOf("}", umStart) + 1);
+    assert.equal(umBlock.includes("line-height: 1.35;") && umBlock.includes("gap: 5px;"), true, ".sc-user-meta sets crisp line-height 1.35 and 5px gap");
+
+    // 2) Short message ("六表分别存啥呢") tight width, symmetric padding, centered baseline, asymmetric corners & mono time meta
+    const env = createShareEnv({ lang: "zh", theme: "light", coat: "border-collie" });
+    const { resolveContextBundle, buildRenderModel, layoutCardCanvas, renderShareCanvas, resolvePalette, roundRectPath } = env.api._test;
+    const pal = resolvePalette();
+    const mCtx = env.ctx.document.createElement("canvas").getContext("2d");
+
+    const shortUser = { id: "u-short", role: "user", at: "2026-12-10T13:41:00.000Z", text: "六表分别存啥呢" };
+    const shortReply = { id: "c-short", role: "collie", at: "2026-12-10T13:41:30.000Z", re: { entry: "u-short" }, text: "这六张表分别负责主目录、文件校验与批次流转。" };
+    const sBundle = resolveContextBundle({ target: shortReply, entries: [shortUser, shortReply], userLabel: "我", assistantName: "Collie" });
+    const sModel = buildRenderModel(sBundle, {
+      contextMode: "with-q", showEyebrow: true, hideUser: false, sanitize: false, showStamp: true, redactedIds: new Set(),
+    });
+
+    const sLayout = layoutCardCanvas(mCtx, sModel, pal);
+    const uOp = sLayout.ops.find((o) => o.kind === "user-turn");
+    assert.equal(Boolean(uOp), true, "layoutCardCanvas emits user-turn op");
+    assert.equal(uOp.maxLineW, 91, "7 CJK chars measure 91px in mock (not clamped to legacy 140px)");
+    assert.equal(uOp.bubW, 119, "short user bubble hugs text width + 28px symmetric pad (119px, not bloated to 168/170px)");
+    assert.equal(uOp.bubW < 140, true, "short 7-char message bubble stays well below legacy 140/168px floor");
+    assert.equal(uOp.bubH, 41, "single-line user bubble height is 21 + 20 = 41px");
+    assert.equal(uOp.baselineOffset, 15.5, "user bubble baseline offset is calibrated to 15.5px for vertical optical centering");
+    assert.equal(uOp.radii.join(","), "16,16,4,16", "user bubble layout records CSS-matching asymmetric radii [16,16,4,16]");
+
+    env.canvasDrawLogs.length = 0;
+    renderShareCanvas(sModel, pal);
+    const sPaint = env.canvasDrawLogs[env.canvasDrawLogs.length - 1];
+    const bubRightX = sLayout.outerPad + sLayout.padX + sLayout.innerW;
+    const bubX = bubRightX - uOp.bubW;
+    const metaY = sLayout.outerPad + uOp.y;
+    const bubY = metaY + 8;
+
+    // Bubble fill path draws exact asymmetric radii [tr=16, br=4, bl=16, tl=16]
+    const bubFillPath = sPaint.paths.find((p) => p.fillStyle === pal.humanBg);
+    assert.equal(Boolean(bubFillPath), true, "Canvas fills user bubble path with pal.humanBg");
+    assert.equal(bubFillPath.arcTos.map((a) => a.r).join(","), "16,4,16,16", "Canvas arcTo corners follow [tr=16, br=4, bl=16, tl=16] matching CSS 16px 16px 4px 16px");
+    assert.equal(Math.abs(bubFillPath.moveTo[0] - (bubX + 16)) < 1e-6 && Math.abs(bubFillPath.moveTo[1] - bubY) < 1e-6, true, "user bubble path starts at (bubX + tl, bubY)");
+
+    // Text inside short bubble is horizontally symmetric and vertically centered on calibrated baseline
+    const txtCall = sPaint.textCalls.find((tc) => tc.text === "六表分别存啥呢" && tc.y >= bubY);
+    assert.equal(Boolean(txtCall), true, "Canvas draws short user message text");
+    const leftMargin = txtCall.x - bubX;
+    const rightMargin = (bubX + uOp.bubW) - (txtCall.x + uOp.maxLineW);
+    assert.equal(Math.abs(leftMargin - 14) < 1e-6 && Math.abs(rightMargin - 14) < 1e-6, true, "short bubble has exact symmetric 14px left/right margins (got L=" + leftMargin + ", R=" + rightMargin + ")");
+    assert.equal(Math.abs(txtCall.y - (bubY + 10 + 15.5)) < 1e-6, true, "short bubble text baseline aligns at bubY + padY + 15.5 (not high legacy +14)");
+
+    // Above-bubble meta ("我 · 13:41") uses monospace time flush-right + exact 5px dot spacing (no legacy double-space string)
+    assert.equal(sPaint.texts.some((t) => t.includes("  ·  ")), false, "user meta no longer uses double-space proportional string");
+    const timeCall = sPaint.textCalls.find((tc) => tc.text === "13:41" && tc.y === metaY);
+    const dotCall = sPaint.textCalls.find((tc) => tc.text === "·" && tc.y === metaY);
+    const whoCall = sPaint.textCalls.find((tc) => tc.text === "我" && tc.y === metaY);
+    assert.equal(Boolean(timeCall && dotCall && whoCall), true, "Canvas draws user meta as separate right-aligned segments (我 · 13:41)");
+    assert.equal(timeCall.font.includes("monospace") && timeCall.align === "right" && Math.abs(timeCall.x - bubRightX) < 1e-6, true, "user meta time renders in monospace flush-right with bubble edge");
+    assert.equal(Math.abs((timeCall.x - mCtx.measureText("13:41").width - 5) - dotCall.x) < 1e-6, true, "meta dot sits exactly 5px left of timestamp");
+    assert.equal(Math.abs((dotCall.x - mCtx.measureText("·").width - 5) - whoCall.x) < 1e-6, true, "meta label sits exactly 5px left of dot");
+
+    // 3) Dark theme draws crisp 0.5px-inset asymmetric border [15.5, 3.5, 15.5, 15.5]
+    env.docEl.dataset.theme = "dark";
+    const darkPal = resolvePalette();
+    env.canvasDrawLogs.length = 0;
+    renderShareCanvas(sModel, darkPal);
+    const darkPaint = env.canvasDrawLogs[env.canvasDrawLogs.length - 1];
+    const darkFillPath = darkPaint.paths.find((p) => p.fillStyle === darkPal.humanBg);
+    const darkStrokePath = darkPaint.paths.find((p) => p.strokeStyle === "rgba(255,255,255,0.08)");
+    assert.equal(Boolean(darkFillPath && darkStrokePath), true, "dark theme fills bubble and strokes crisp inset border");
+    assert.equal(darkFillPath.arcTos.map((a) => a.r).join(","), "16,4,16,16", "dark theme bubble fill keeps asymmetric radii [16,4,16,16]");
+    assert.equal(darkStrokePath.arcTos.map((a) => a.r).join(","), "15.5,3.5,15.5,15.5", "dark theme inset stroke keeps concentric asymmetric radii [15.5,3.5,15.5,15.5]");
+    env.docEl.dataset.theme = "light";
+
+    // 4) Single-char message hits ~48px minimum floor with centered text; long message wraps <= 86%
+    const oneChar = { id: "u-one", role: "user", at: "2026-12-10T13:42:00.000Z", text: "好" };
+    const longMsg = { id: "u-long", role: "user", at: "2026-12-10T13:43:00.000Z", text: "这是一段足够长的用户提问文本，用于验证超过单行最大内宽时仍然按 maxBubInnerW 正常换行，且最终气泡宽度严格不超过卡片内容区宽度的 86%，同时保持紧凑美观。" };
+    const eEntries = [oneChar, longMsg, shortReply];
+    const eBundle = resolveContextBundle({ target: shortReply, entries: eEntries, thread: { list: eEntries } });
+    const eModel = buildRenderModel(eBundle, {
+      contextMode: "multi", multiSelectedIds: new Set(["u-one", "u-long"]), showEyebrow: false, hideUser: false, sanitize: false, showStamp: false, redactedIds: new Set(),
+    });
+    const eLayout = layoutCardCanvas(mCtx, eModel, pal);
+    const [oneOp, longOp] = eLayout.ops.filter((o) => o.kind === "user-turn");
+    assert.equal(oneOp.bubW, 48, "single-character bubble clamps cleanly to 48px minimum floor");
+    assert.equal(longOp.blocks[0].lines.length >= 2, true, "long user message wraps across multiple lines within maxBubInnerW");
+    assert.equal(longOp.bubW <= Math.floor(eLayout.innerW * 0.86), true, "long user bubble width never exceeds 86% of innerW (got " + longOp.bubW + " vs cap " + Math.floor(eLayout.innerW * 0.86) + ")");
+    assert.equal(longOp.bubH, longOp.blocks[0].lines.length * 21 + 20, "multi-line user bubble height matches lines * 21 + 20");
+
+    env.canvasDrawLogs.length = 0;
+    renderShareCanvas(eModel, pal);
+    const ePaint = env.canvasDrawLogs[env.canvasDrawLogs.length - 1];
+    const oneCall = ePaint.textCalls.find((tc) => tc.text === "好");
+    const oneBubX = eLayout.outerPad + eLayout.padX + eLayout.innerW - oneOp.bubW;
+    const oneLeft = oneCall.x - oneBubX;
+    const oneRight = (oneBubX + oneOp.bubW) - (oneCall.x + oneOp.maxLineW);
+    assert.equal(Math.abs(oneLeft - oneRight) < 1e-6, true, "single-char narrow bubble centers text horizontally inside 48px floor (L=" + oneLeft + ", R=" + oneRight + ")");
+
+    // 5) Redacted user bubbles (single-block & multi-block partial) preserve readable width and never draw redacted text
+    const multiBlkUser = { id: "u-multi", role: "user", at: "2026-12-10T13:44:00.000Z", text: "好\n\n私密信息" };
+    const rEntries = [oneChar, multiBlkUser];
+    const rBundle = resolveContextBundle({ target: oneChar, entries: rEntries, thread: { list: rEntries } });
+    const rModel = buildRenderModel(rBundle, {
+      contextMode: "multi", multiSelectedIds: new Set(["u-one", "u-multi"]), showEyebrow: false, hideUser: false, sanitize: false, showStamp: false,
+      redactedIds: new Set(["mu-one-p0", "mu-multi-p1"]),
+    });
+    const rLayout = layoutCardCanvas(mCtx, rModel, pal);
+    const [rOneOp, rMultiOp] = rLayout.ops.filter((o) => o.kind === "user-turn");
+    assert.equal(rOneOp.hasRedacted && rOneOp.bubW >= 120, true, "redacted single-block short bubble keeps readable width >=120px (got " + rOneOp.bubW + ")");
+    assert.equal(rMultiOp.hasRedacted && rMultiOp.bubW >= 120 && rMultiOp.bubW - rMultiOp.padX * 2 >= 72, true, "multi-block user bubble with redacted paragraph keeps inner width >=72px for REDACTED label");
+
+    env.canvasDrawLogs.length = 0;
+    renderShareCanvas(rModel, pal);
+    const rPaint = env.canvasDrawLogs[env.canvasDrawLogs.length - 1];
+    const rCanvasStr = rPaint.texts.join("\n");
+    assert.equal(rCanvasStr.includes("私密信息"), false, "redacted user paragraph text never drawn to Canvas");
+    assert.equal(rPaint.texts.filter((t) => t === "REDACTED").length, 2, "both redacted single-block and inner multi-block user bubbles render REDACTED stamp");
+    const rBubPath = rPaint.paths.find((p) => p.fillStyle === pal.redactBg && p.arcTos.map((a) => a.r).join(",") === "16,4,16,16");
+    assert.equal(Boolean(rBubPath), true, "redacted whole user bubble retains asymmetric [16,16,4,16] silhouette");
+
+    // 6) roundRectPath proportional CSS clamping on tiny boxes prevents corner overlap
+    const tinyCv = env.ctx.document.createElement("canvas");
+    const tinyCtx = tinyCv.getContext("2d");
+    roundRectPath(tinyCtx, 0, 0, 20, 20, [16, 16, 4, 16]);
+    assert.equal(tinyCv._ops.paths.length, 1, "roundRectPath closes path cleanly");
+    assert.equal(tinyCv._ops.paths[0].arcTos.map((a) => a.r).join(","), "10,2.5,10,10", "roundRectPath scales overlapping radii proportionally per CSS spec (20/32 = 0.625)");
   }
 
   // ─── 8. Public-repo hygiene: zero external CDN links or unexpected URLs in share card assets ───

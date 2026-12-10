@@ -28099,6 +28099,26 @@
     finally { d.logLoad = false; if (isPlgModal("plugin", d)) renderPluginModal(); }
   }
 
+  function normalizePluginStringListItem(raw, preserveTrailingSpace) {
+    const s = String(raw ?? "");
+    if (preserveTrailingSpace) {
+      return s.replace(/^\s+/, "").replace(/[^\S ]+$/, "");
+    }
+    return s.trim();
+  }
+
+  function normalizePluginStringListValue(raw, preserveTrailingSpace) {
+    const src = Array.isArray(raw)
+      ? raw
+      : (typeof raw === "string" ? raw.replace(/\r\n/g, "\n").split(/[\n,]/) : []);
+    const out = [];
+    for (const item of src) {
+      const v = normalizePluginStringListItem(item, preserveTrailingSpace);
+      if (v && !out.includes(v)) out.push(v);
+    }
+    return out;
+  }
+
   function validatePluginField(f, d) {
     if (!f || f.type === "secret" || f.type === "boolean") return "";
     const raw = d.val[f.key], v = { label: f.label };
@@ -28111,7 +28131,10 @@
       if (f.max != null && n > f.max) return tx("plg.cfgMaxErr", "", { ...v, max: f.max });
       return "";
     }
-    if (f.type === "string_list") return f.required && (!Array.isArray(raw) || !raw.length) ? tx("plg.cfgRequiredErr", "", v) : "";
+    if (f.type === "string_list") {
+      const arr = normalizePluginStringListValue(raw, Boolean(f.preserve_trailing_space));
+      return f.required && !arr.length ? tx("plg.cfgRequiredErr", "", v) : "";
+    }
     return f.required && !String(raw ?? "").trim() ? tx("plg.cfgRequiredErr", "", v) : "";
   }
 
@@ -28346,8 +28369,12 @@
       }
       if (f.type === "number") return wrap(f.min != null && f.max != null ? `<span class="opt tnum">${f.min}–${f.max}</span>` : "", `<input class="tnum" id="${esc(fid)}" name="${esc(f.key)}" type="number" inputmode="decimal" ${f.min != null ? `min="${f.min}"` : ""} ${f.max != null ? `max="${f.max}"` : ""} value="${esc(d.val[f.key] ?? "")}" data-plg-val="${esc(f.key)}" ${a11y}>`);
       if (f.type === "string_list") {
-        const arr = Array.isArray(d.val[f.key]) ? d.val[f.key] : [];
-        return wrap(`<span class="opt tnum">${esc(tx("plg.cfgItemsCount", "", { n: arr.length }))}</span>`, `${arr.length ? `<div class="plg-chip-list">${arr.map((item, idx) => `<span class="plg-chip-item"><span>${esc(item)}</span><button type="button" aria-label="${esc(tx("plg.cfgChipRmAria", "", { item }))}" data-plg-chip-rm="${esc(f.key)}" data-plg-chip-idx="${idx}">×</button></span>`).join("")}</div>` : ""}<div class="int-input-row"><input class="mono" id="${esc(fid)}" type="text" placeholder="${esc(tx("plg.cfgChipPh"))}" data-plg-chip-in="${esc(f.key)}" ${noAuto} enterkeyhint="done" ${fe ? 'aria-invalid="true"' : ""} ${descBy ? `aria-describedby="${esc(descBy)}"` : ""}><button type="button" class="btn small" data-plg-chip-add="${esc(f.key)}">${esc(tx("plg.cfgChipAdd"))}</button></div>`);
+        const preserve = Boolean(f.preserve_trailing_space);
+        const arr = Array.isArray(d.val[f.key])
+          ? d.val[f.key]
+          : (typeof d.val[f.key] === "string" ? normalizePluginStringListValue(d.val[f.key], preserve) : []);
+        const chipCls = preserve ? "plg-chip-item has-preserve-space" : "plg-chip-item";
+        return wrap(`<span class="opt tnum">${esc(tx("plg.cfgItemsCount", "", { n: arr.length }))}</span>`, `${arr.length ? `<div class="plg-chip-list">${arr.map((item, idx) => `<span class="${chipCls}"${preserve ? ' data-preserve-trailing-space="true"' : ""}><span>${esc(item)}</span><button type="button" aria-label="${esc(tx("plg.cfgChipRmAria", "", { item }))}" data-plg-chip-rm="${esc(f.key)}" data-plg-chip-idx="${idx}">×</button></span>`).join("")}</div>` : ""}<div class="int-input-row"><input class="mono" id="${esc(fid)}" type="text" placeholder="${esc(tx("plg.cfgChipPh"))}" data-plg-chip-in="${esc(f.key)}"${preserve ? ' data-preserve-trailing-space="true"' : ""} ${noAuto} enterkeyhint="done" ${fe ? 'aria-invalid="true"' : ""} ${descBy ? `aria-describedby="${esc(descBy)}"` : ""}><button type="button" class="btn small" data-plg-chip-add="${esc(f.key)}">${esc(tx("plg.cfgChipAdd"))}</button></div>`);
       }
       if (f.type === "secret") {
         const isSet = Boolean(d.secSet[f.key]) && !d.clr.has(f.key), nv = d.sec[f.key] || "", rv = d.rev.has(f.key);
@@ -28363,11 +28390,21 @@
     $("#plg-cfg-cancel").onclick = () => closeIntModal("cancel");
 
     const form = $("#plg-config-form");
+    const ensureList = (k) => {
+      const fld = schema.find((x) => x.key === k);
+      if (!Array.isArray(d.val[k])) {
+        d.val[k] = typeof d.val[k] === "string" ? normalizePluginStringListValue(d.val[k], Boolean(fld?.preserve_trailing_space)) : [];
+      }
+      return d.val[k];
+    };
     const addChip = (k) => {
-      const inp = form?.querySelector(`[data-plg-chip-in="${CSS.escape(k)}"]`), v = (inp?.value || "").trim();
+      const fld = schema.find((x) => x.key === k);
+      const preserve = Boolean(fld?.preserve_trailing_space);
+      const inp = form?.querySelector(`[data-plg-chip-in="${CSS.escape(k)}"]`);
+      const v = normalizePluginStringListItem(inp?.value || "", preserve);
       if (!v) return;
-      if (!Array.isArray(d.val[k])) d.val[k] = [];
-      if (!d.val[k].includes(v)) d.val[k].push(v);
+      const list = ensureList(k);
+      if (!list.includes(v)) list.push(v);
       delete d.ferr[k]; renderPluginModal();
       try { $(`[data-plg-chip-in="${CSS.escape(k)}"]`, intModal)?.focus?.({ preventScroll: true }); } catch {}
     };
@@ -28376,7 +28413,7 @@
       if (!b) return;
       if (b.dataset.plgBool) { d.val[b.dataset.plgBool] = !d.val[b.dataset.plgBool]; renderPluginModal(); }
       else if (b.dataset.plgChipAdd) addChip(b.dataset.plgChipAdd);
-      else if (b.dataset.plgChipRm) { d.val[b.dataset.plgChipRm]?.splice(Number(b.dataset.plgChipIdx), 1); renderPluginModal(); }
+      else if (b.dataset.plgChipRm) { ensureList(b.dataset.plgChipRm).splice(Number(b.dataset.plgChipIdx), 1); renderPluginModal(); }
       else if (b.dataset.plgSecretEye) { const k = b.dataset.plgSecretEye; d.rev.has(k) ? d.rev.delete(k) : d.rev.add(k); renderPluginModal(); }
       else if (b.dataset.plgSecretClear) { const k = b.dataset.plgSecretClear; d.clr.add(k); delete d.sec[k]; d.rev.delete(k); renderPluginModal(); toast(tx("plg.cfgSecretWillClear")); }
     };
@@ -28417,6 +28454,7 @@
       for (const f of schema) {
         if (f.type === "secret") continue;
         if (f.type === "number") { const s = String(d.val[f.key] ?? "").trim(); if (s !== "") values[f.key] = Number(s); }
+        else if (f.type === "string_list") values[f.key] = normalizePluginStringListValue(d.val[f.key], Boolean(f.preserve_trailing_space));
         else values[f.key] = d.val[f.key];
       }
       for (const [k, v] of Object.entries(d.sec)) { if (String(v || "").trim()) secrets[k] = String(v).trim(); }
@@ -28424,6 +28462,7 @@
       try {
         const r = await api(`/api/super/plugins/${encodeURIComponent(p.id)}/config`, { body: { values, secrets, clear_secrets: Array.from(d.clr), apply_restart: willRestart } });
         if (!isPlgModal("plugin", d)) return;
+        if (Array.isArray(r.schema)) d.schema = r.schema;
         d.val = r.values || values; d.secSet = r.secret_set || d.secSet;
         d.sec = {}; d.clr = new Set(); d.rev = new Set();
         if (r.plugin) d.p = r.plugin;
@@ -60560,10 +60599,13 @@
   var _inNotebookMorph = false;
   var NP_MORPH_EASE_OPEN = "cubic-bezier(0.24, 0.82, 0.30, 1)";
   var NP_MORPH_EASE_CLOSE = "cubic-bezier(0.28, 0.76, 0.28, 1)";
-  var NP_SWAP_FADE_OPEN_DUR = 180;
+  var NP_FADE_EASE_OPEN = "cubic-bezier(0.22, 0.61, 0.36, 1)";
+  var NP_FADE_EASE_CLOSE = "cubic-bezier(0.32, 0.72, 0.36, 1)";
+  var NP_SWAP_FADE_OPEN_DELAY = 36;
+  var NP_SWAP_FADE_OPEN_DUR = 210;
   var NP_SWAP_FADE_CLOSE_DUR = 160;
   var NP_SWAP_STAGGER_STEP = 12;
-  var NP_SWAP_STAGGER_MAX = 56;
+  var NP_SWAP_STAGGER_MAX = 44;
   var NP_FOLD_FADE_DUR = 140;
   var NP_SHADOW_COMPACT_OP = 0.76;
   function clearNotebookShadowStyles(msTop, msMid, msMidBox, msBtm) {
@@ -60668,10 +60710,12 @@
       }
     }
 
+    let refOffscreenBefore = false;
     if (!skipFlip) {
       if (swapBody && refBefore !== null && bodyRectBefore && bodyRectBefore.height > 0) {
         if (!opts.isCollapse && refBefore >= bodyRectBefore.bottom - 4) {
           refBefore = null;
+          refOffscreenBefore = true;
         } else if (opts.isCollapse && refBefore > bodyRectBefore.bottom) {
           refBefore = bodyRectBefore.bottom;
         }
@@ -60757,15 +60801,30 @@
       : Math.round(Math.min(290, Math.max(240, 220 + maxD * 0.19)));
     const ease = closing ? NP_MORPH_EASE_CLOSE : NP_MORPH_EASE_OPEN;
 
-    // Collect ONLY newly revealed folded elements on whole-card expand.
-    // Already-visible top rows and #np-ref stay steady at opacity: 1 (zero blank flash).
+    // Collect ONLY newly revealed folded elements on whole-card expand (zero item cap).
+    // Already-visible top rows and visible #np-ref stay steady at opacity: 1 (zero blank flash).
     const collectExpandRevealEls = () => {
       const out = [];
       const seen = new Set();
       const push = (el) => {
-        if (!el || el.hidden || seen.has(el) || out.length >= 10) return;
+        if (!el || el.hidden || seen.has(el)) return;
         seen.add(el);
         out.push(el);
+      };
+      const directFoldInner = (foldEl) => {
+        for (const c of foldEl?.children || []) {
+          if (c?.classList?.contains("np-fold-inner")) return c;
+        }
+        return null;
+      };
+      const isNestedInFoldMore = (inner) => {
+        const fold = inner?.parentElement;
+        let cur = fold?.parentElement || null;
+        while (cur) {
+          if (cur.classList?.contains("np-fold-more")) return true;
+          cur = cur.parentElement || null;
+        }
+        return false;
       };
       if (sidePaneActiveMode === "pins") {
         for (const el of $("#np-pins-list")?.children || []) {
@@ -60777,35 +60836,39 @@
         for (const ch of thPopList.children || []) {
           if (ch.hidden) continue;
           if (ch.classList?.contains("np-fold-more")) {
-            if (ch.classList.contains("np-th-inactive-fold")) {
-              push(ch);
-            } else {
-              const sub = ch.querySelector?.(".np-th-sublist");
-              if (sub?.children?.length) {
-                for (const sc of sub.children) push(sc);
-              } else {
-                push(ch);
-              }
-            }
+            push(directFoldInner(ch) || ch);
           } else {
             if (ch.classList?.contains("is-open") && !preOpenTasks.has(ch) && ch.dataset?.npHasExp !== "0") {
               const expInner = ch.querySelector?.(".np-task-exp-inner");
               if (expInner) push(expInner);
             }
-            for (const foldPreview of ch.querySelectorAll?.(".th-pop-item > .np-fold > .np-fold-inner") || []) {
-              push(foldPreview);
+            const folds = ch.querySelectorAll?.(".np-fold > .np-fold-inner");
+            if (folds?.length) {
+              for (const inner of folds) {
+                if (!isNestedInFoldMore(inner)) push(inner);
+              }
+            } else {
+              for (const c of ch.children || []) {
+                if (c?.classList?.contains("np-fold")) push(directFoldInner(c) || c);
+              }
             }
           }
         }
       }
       if (npRefEl && !npRefEl.hidden) {
-        if (npSecPlansEl && !npSecPlansEl.hidden && !npSecPlansEl.classList?.contains("is-folded")
-          && prePlansTreeHidden && npPlansTreeEl && !npPlansTreeEl.hidden) {
-          push(npPlansTreeEl);
-        }
-        for (const sec of [$("#np-sec-files"), $("#np-sec-timers")]) {
-          if (!sec || sec.hidden || sec.classList?.contains("is-folded") || preOpenRefSecs.has(sec)) continue;
-          for (const inner of sec.querySelectorAll?.(".np-fold > .np-fold-inner") || []) push(inner);
+        if (refOffscreenBefore) {
+          push(npRefEl);
+        } else {
+          if (npSecPlansEl && !npSecPlansEl.hidden && !npSecPlansEl.classList?.contains("is-folded")
+            && prePlansTreeHidden && npPlansTreeEl && !npPlansTreeEl.hidden) {
+            push(npPlansTreeEl);
+          }
+          for (const sec of [$("#np-sec-files"), $("#np-sec-timers")]) {
+            if (!sec || sec.hidden || sec.classList?.contains("is-folded") || preOpenRefSecs.has(sec)) continue;
+            for (const inner of sec.querySelectorAll?.(".np-fold > .np-fold-inner") || []) {
+              if (!isNestedInFoldMore(inner)) push(inner);
+            }
+          }
         }
       }
       return out;
@@ -60818,12 +60881,18 @@
       for (let i = 0; i < els.length; i++) {
         fadeInPlans.push({
           el: els[i],
-          delay: Math.min(NP_SWAP_STAGGER_MAX, i * NP_SWAP_STAGGER_STEP),
+          delay: NP_SWAP_FADE_OPEN_DELAY + Math.min(NP_SWAP_STAGGER_MAX, i * NP_SWAP_STAGGER_STEP),
           dur: NP_SWAP_FADE_OPEN_DUR,
+          easing: NP_FADE_EASE_OPEN,
         });
       }
     } else if (!swapBody && fadeRefOnTab && npRefEl && !npRefEl.hidden) {
-      fadeInPlans.push({ el: npRefEl, delay: 0, dur: closing ? NP_SWAP_FADE_CLOSE_DUR : NP_SWAP_FADE_OPEN_DUR });
+      fadeInPlans.push({
+        el: npRefEl,
+        delay: 0,
+        dur: closing ? NP_SWAP_FADE_CLOSE_DUR : NP_SWAP_FADE_OPEN_DUR,
+        easing: closing ? NP_FADE_EASE_CLOSE : NP_FADE_EASE_OPEN,
+      });
     }
     if (!morphCard && !items.length && !fadeOutEl && !fadeInPlans.length) {
       holdEl?.classList?.remove("is-np-folding", "is-np-folding-open");
@@ -60922,10 +60991,10 @@
       }
     }
     if (fadeOutEl) {
-      track(startNotebookWAAPI(fadeOutEl, [{ opacity: 1 }, { opacity: 0 }], { duration: NP_FOLD_FADE_DUR, easing: NP_MORPH_EASE_CLOSE, fill: "both" }), NP_FOLD_FADE_DUR);
+      track(startNotebookWAAPI(fadeOutEl, [{ opacity: 1 }, { opacity: 0 }], { duration: NP_FOLD_FADE_DUR, easing: NP_FADE_EASE_CLOSE, fill: "both" }), NP_FOLD_FADE_DUR);
     }
     for (const f of fadeInPlans) {
-      const fOpt = { duration: f.dur, easing: ease, fill: "both" };
+      const fOpt = { duration: f.dur, easing: f.easing || NP_FADE_EASE_OPEN, fill: "both" };
       if (f.delay > 0) fOpt.delay = f.delay;
       track(startNotebookWAAPI(f.el, [{ opacity: 0 }, { opacity: 1 }], fOpt), f.delay + f.dur);
     }

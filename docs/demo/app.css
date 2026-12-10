@@ -12726,7 +12726,7 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
 @media (prefers-reduced-motion: no-preference) {
   .np-th-chev { transition: transform 240ms var(--np-ease, cubic-bezier(.24, .82, .30, 1)), opacity 160ms ease; }
   .np-th-inactive-body-inner { transition: opacity 160ms var(--np-ease-close, cubic-bezier(.28, .76, .28, 1)); }
-  .np-th-sec-inactive.is-open .np-th-inactive-body-inner { transition: opacity 200ms var(--np-ease, cubic-bezier(.24, .82, .30, 1)) 15ms; }
+  .np-th-sec-inactive.is-open .np-th-inactive-body-inner { transition: opacity 210ms var(--np-ease-fade, cubic-bezier(.22, .61, .36, 1)) 30ms; }
 }
 .th-card { min-width: 0; }
 .th-row-wrap {
@@ -12907,7 +12907,7 @@ html.is-idle .th-pop-dot.is-worker::after {
 .th-card.is-open > .np-task-exp > .np-task-exp-inner { opacity: 1; }
 @media (prefers-reduced-motion: no-preference) {
   .th-card.is-open > .np-task-exp > .np-task-exp-inner {
-    transition: opacity 200ms var(--np-ease);
+    transition: opacity 210ms var(--np-ease-fade, cubic-bezier(.22, .61, .36, 1));
   }
 }
 .th-pop-preview {
@@ -13901,6 +13901,7 @@ dialog.int-sheet [aria-invalid="true"] { border-color: var(--danger); }
 .plg-chip-list { display: flex; flex-wrap: wrap; gap: 6px; }
 .plg-chip-item { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 6px 0 9px; border-radius: 7px; border: 1px solid var(--line-2); background: var(--bg-2); font: 12px var(--mono); color: var(--fg-2); max-width: 100%; }
 .plg-chip-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plg-chip-item.has-preserve-space span { white-space: pre; }
 .plg-chip-item button { border: 0; background: transparent; color: var(--fg-3); width: 18px; height: 18px; border-radius: 4px; padding: 0; display: grid; place-items: center; font-size: 14px; line-height: 1; }
 .plg-chip-item button:hover { background: var(--bg-3); color: var(--fg); }
 .plg-log-bar-left, .plg-log-bar-right { display: inline-flex; align-items: center; gap: 6px; }
@@ -15996,6 +15997,7 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   --np-inset-hl-exp: none;
   --np-ease: cubic-bezier(.24, .82, .30, 1);
   --np-ease-close: cubic-bezier(.28, .76, .28, 1);
+  --np-ease-fade: cubic-bezier(.22, .61, .36, 1);
   position: absolute;
   top: calc(var(--collie-top-h, var(--head-h, 60px)) + 6px);
   left: auto;
@@ -16101,8 +16103,8 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
 .notepane.is-hidden .np-body { opacity: 0; }
 @media (prefers-reduced-motion: no-preference) {
   /* Pure GPU compositor transitions (transform / opacity / WAAPI clip-path only, 0 per-frame layout reflow) */
-  .np-sec-panel.is-mode-entering { animation: np-mode-enter 180ms var(--np-ease); }
-  .is-np-reveal { animation: np-reveal 200ms var(--np-ease) var(--stagger, 0ms) backwards; }
+  .np-sec-panel.is-mode-entering { animation: np-mode-enter 180ms var(--np-ease-fade); }
+  .is-np-reveal { animation: np-reveal 210ms var(--np-ease-fade) var(--stagger, 0ms) backwards; }
   .notepane {
     will-change: transform, opacity;
     transition:
@@ -16262,7 +16264,7 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   }
   .notepane.is-expanded .np-sec-primary .np-fold > .np-fold-inner,
   .np-ref-sec.is-ref-open .np-fold > .np-fold-inner {
-    transition: opacity 200ms var(--np-ease) var(--stagger, 15ms);
+    transition: opacity 210ms var(--np-ease-fade) var(--stagger, 36ms);
   }
   @starting-style {
     .np-more-pill:not([hidden]) {
@@ -16416,7 +16418,7 @@ html.is-idle .np-skel-bar { animation: none; }
   }
   .np-task-card.is-open > .np-task-exp > .np-task-exp-inner,
   .np-adhoc-row.is-open > .np-adhoc-body > .np-adhoc-body-inner {
-    transition: opacity 200ms var(--np-ease);
+    transition: opacity 210ms var(--np-ease-fade);
   }
 }
 .np-task-detail {
@@ -16932,6 +16934,7 @@ html.is-idle .np-skel-bar { animation: none; }
 #v-collie.no-notes-anim .notepane .np-fold > .np-fold-inner,
 #v-collie.no-notes-anim .notepane .np-task-exp > .np-task-exp-inner,
 #v-collie.no-notes-anim .notepane .np-adhoc-body > .np-adhoc-body-inner,
+#v-collie.no-notes-anim .notepane .np-th-inactive-body-inner,
 #v-collie.no-notes-anim .thread,
 #v-collie.no-notes-anim .working-row,
 #v-collie.no-notes-anim .composer {

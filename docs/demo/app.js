@@ -38868,6 +38868,7 @@
     const { sessionKey, isCollieExternal, isCollieHist } = buildCollieSessionFilter();
     const visibleExt = extList.filter((e) => e && e.id && !isCollieExternal(e));
     const agyHistory = new Set(visibleExt.filter((e) => e.app === "Antigravity CLI").map(sessionKey).filter(Boolean));
+    const cursorHistory = new Set(visibleExt.filter((e) => e.app === "Cursor CLI").map(sessionKey).filter(Boolean));
 
     const out = [];
     const livePaneIds = new Set();
@@ -39079,6 +39080,7 @@
         continue;
       }
       if (h.kind === "agy" && agyHistory.has(sessionKey(h))) continue;
+      if (h.kind === "cursor" && cursorHistory.has(sessionKey(h))) continue;
       const displayTitle = histName(h);
       const timeMs = parseCreatedMs(h.ended);
       const hBadge = renderEngineModelBadge({ kind: h.kind, model: h.model, effort: h.effort, machine: h.machine || "", omitIcon: true });
@@ -39631,11 +39633,12 @@
       }
     } else {
       const agyHistory = new Set(visibleExt.filter((e) => e.app === "Antigravity CLI").map(sessionKey).filter(Boolean));
+      const cursorHistory = new Set(visibleExt.filter((e) => e.app === "Cursor CLI").map(sessionKey).filter(Boolean));
       const recent = [
         // Retired error workers stay quietly reviewable here (neutral row + small red dot + full error in tooltip/drawer).
         ...retiredErrPanes.map((a) => ({ kind: "pane", id: "p:" + a.pane_id, t: toValidTs(findWorkerForAgent(a)?.ended_at) || toValidTs(a.updated) || liveCreatedMs(a) || 0, raw: a })),
         ...visibleExt.filter((e) => !going(e)).map((e) => ({ kind: "ext", id: e.id, t: toValidTs(e.updated || e.started) || 0, raw: e })),
-        ...hist.filter((h) => !isCollieHist(h) && !(h.kind === "agy" && agyHistory.has(sessionKey(h)))).map((h) => ({ kind: "hist", id: "h:" + h.id, t: toValidTs(h.ended) || 0, raw: h })),
+        ...hist.filter((h) => !isCollieHist(h) && !(h.kind === "agy" && agyHistory.has(sessionKey(h))) && !(h.kind === "cursor" && cursorHistory.has(sessionKey(h)))).map((h) => ({ kind: "hist", id: "h:" + h.id, t: toValidTs(h.ended) || 0, raw: h })),
       ].sort((x, y) => y.t - x.t);
       recentTotalCount = recent.length;
       let shown = extAll ? recent : recent.slice(0, RECENT_PLAN_A_N);

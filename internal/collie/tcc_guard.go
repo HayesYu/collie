@@ -32,11 +32,12 @@ import (
 // regression:
 //
 //   - On macOS, scanning third-party app-data directories (such as
-//     ~/Library/Application Support/Claude*, ~/Library/Containers, and
-//     ~/Library/Group Containers) is gated by a silent, non-prompting Full Disk
-//     Access (FDA) probe (with COLLIE_CLAUDE_DESKTOP=1/0 override for Claude
-//     Desktop resting history; live Claude Desktop sessions still appear via
-//     ~/.claude/sessions without touching ~/Library).
+//     ~/Library/Application Support/Claude*, ~/Library/Application Support/Cursor/User,
+//     ~/Library/Containers, and ~/Library/Group Containers) is gated by a silent,
+//     non-prompting Full Disk Access (FDA) probe (with COLLIE_CLAUDE_DESKTOP=1/0
+//     and COLLIE_CURSOR_IDE=1/0 overrides; live Claude Desktop sessions still
+//     appear via ~/.claude/sessions and Cursor IDE transcripts still appear via
+//     ~/.cursor/projects without touching ~/Library).
 //   - Every external/desktop directory scan goes through permDeniedGuard, which
 //     probes directories explicitly, replaces filepath.Glob with a permission-
 //     aware progressive glob, serializes concurrent probes to the same path,
@@ -701,6 +702,47 @@ func claudeDesktopScanAllowed(home string) bool {
 	macOSFDACache.Unlock()
 	if shouldLog {
 		log.Printf("skipping macOS ~/Library/Application Support/Claude* index scan (Full Disk Access not granted; live Claude Desktop sessions still appear via ~/.claude/sessions; grant Full Disk Access or set COLLIE_CLAUDE_DESKTOP=1 to include resting history)")
+	}
+	return false
+}
+
+// cursorIDEScanAllowed decides whether background polling should scan
+// ~/Library/Application Support/Cursor/User on macOS for Cursor IDE metadata
+// enrichment (state.vscdb and workspaceStorage/*/workspace.json).
+//
+// Without Full Disk Access, polling ~/Library/Application Support/Cursor/User
+// can trigger repeated macOS app-data TCC prompts. Cursor IDE transcripts under
+// ~/.cursor/projects/*/agent-transcripts/ remain discoverable and viewable
+// without touching ~/Library, so IDE metadata enrichment is gated behind Full
+// Disk Access on macOS with an optional COLLIE_CURSOR_IDE=1/0 override.
+func cursorIDEScanAllowed(home string) bool {
+	if raw, ok := os.LookupEnv("COLLIE_CURSOR_IDE"); ok {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "0", "false", "off", "no":
+			return false
+		case "1", "true", "on", "yes":
+			return true
+		}
+	}
+	if desktopGOOS != "darwin" {
+		return true
+	}
+	if hasMacOSFullDiskAccess(home) {
+		return true
+	}
+	key := "cursor:" + filepath.Clean(home)
+	shouldLog := false
+	macOSFDACache.Lock()
+	if macOSFDACache.loggedNo == nil {
+		macOSFDACache.loggedNo = map[string]bool{}
+	}
+	if !macOSFDACache.loggedNo[key] {
+		macOSFDACache.loggedNo[key] = true
+		shouldLog = true
+	}
+	macOSFDACache.Unlock()
+	if shouldLog {
+		log.Printf("skipping macOS ~/Library/Application Support/Cursor/User metadata scan (Full Disk Access not granted; Cursor IDE transcripts still appear via ~/.cursor/projects; grant Full Disk Access or set COLLIE_CURSOR_IDE=1 to include workspace/title enrichment)")
 	}
 	return false
 }

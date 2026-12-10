@@ -562,9 +562,38 @@
     const form = $("#super-composer");
     return !(inp?.value || "").trim() && !(form?._files?.length);
   };
+  function resolveQuoteEntryTopic(entry) {
+    if (!entry) return "";
+    const direct = typeof cleanTopicText === "function" ? cleanTopicText(entry.topic) : String(entry.topic || "").trim();
+    if (direct) return direct;
+    if (entry.id && typeof computeReplyThreads === "function" && typeof allKnownEntries === "function") {
+      const info = computeReplyThreads(allKnownEntries());
+      const rootId = info?.allMsgToRoot?.get(entry.id) || "";
+      const th = rootId ? info.allThreads?.get(rootId) : null;
+      const thTopic = typeof cleanTopicText === "function" ? cleanTopicText(th?.topic) : String(th?.topic || "").trim();
+      if (thTopic) return thTopic;
+    }
+    return "";
+  }
   const setReply = (e, opts = {}) => {
     const mode = opts.mode === "supplement" ? "supplement" : "quote";
-    replyTo = e ? { entry: e.id, who: e.role === "user" ? tx("common.you", "你") : "Collie", text: e.text, mode } : null;
+    const rawExcerpt = typeof opts.excerptText === "string"
+      ? opts.excerptText
+      : (opts.excerpt && typeof opts.text === "string" ? opts.text : "");
+    const excerptText = rawExcerpt ? cleanSelectionQuoteText(rawExcerpt) : "";
+    const resolvedTopic = e
+      ? (typeof cleanTopicText === "function"
+        ? cleanTopicText(opts.topic || resolveQuoteEntryTopic(e))
+        : String(opts.topic || "").trim())
+      : "";
+    replyTo = e ? {
+      entry: e.id,
+      who: e.role === "user" ? tx("common.you", "你") : "Collie",
+      text: excerptText || e.text,
+      ...(excerptText ? { excerpt: true } : {}),
+      ...(resolvedTopic ? { topic: resolvedTopic } : {}),
+      mode,
+    } : null;
     replyToSetLatestId = e ? latestPersistedEntryId() : "";
     replyToHadPick = !!(e && e.pick);
     if (e && view === "collie") {
@@ -572,12 +601,32 @@
       if (sc && !isCollieNearBottom(sc)) setCollieBottomStick(false);
     }
     const box = $("#re-draft");
+    if (!box) return;
     box.hidden = !e;
+    box.classList?.toggle?.("is-excerpt", !!(replyTo && replyTo.excerpt));
+    const topicEl = $(".re-topic", box);
+    if (topicEl) {
+      topicEl.textContent = resolvedTopic;
+      topicEl.hidden = !resolvedTopic;
+    }
     if (e) {
       const whoEl = $(".re-who", box);
       if (whoEl) whoEl.textContent = mode === "supplement" ? tx("collie.replyPrefix", "回复 ·") : replyTo.who;
-      $(".re-t", box).textContent = reLine(e.text);
-      if (opts.focus !== false) $("#super-input").focus({ preventScroll: true });
+      const reTEl = $(".re-t", box);
+      if (reTEl) {
+        if (replyTo.excerpt) {
+          reTEl.textContent = formatExcerptQuotes(excerptText);
+          reTEl.title = excerptText;
+        } else {
+          reTEl.title = "";
+          if (e.role === "user" && typeof formatQuoteSnippet === "function") {
+            reTEl.innerHTML = formatQuoteSnippet(e.text, e).html;
+          } else {
+            reTEl.textContent = reLine(e.text);
+          }
+        }
+      }
+      if (opts.focus !== false) $("#super-input")?.focus?.({ preventScroll: true });
     }
   };
   function cancelComposerReplyTarget() {
@@ -606,6 +655,7 @@
       setReply(null);
       return;
     }
+    if (replyTo.mode !== "supplement") return;
     const baseNum = entryIdNum(replyToSetLatestId);
     for (let i = (allEntries?.length || 0) - 1; i >= 0; i--) {
       const e = allEntries[i];
@@ -931,7 +981,18 @@
     const isPick = !!opts.pick;
     if (!isPick) lastWebSayAt = Date.now();
     clearSuperTyping(false);
-    const normRe = re?.entry ? { entry: String(re.entry), who: re.who || "Collie", text: re.text || "" } : null;
+    const excerptText = re?.excerpt ? cleanSelectionQuoteText(re.text || "") : "";
+    const normRe = re?.entry
+      ? {
+        entry: String(re.entry),
+        who: re.who || "Collie",
+        text: excerptText || re.text || "",
+        ...(excerptText ? { excerpt: true } : {}),
+      }
+      : null;
+    const effTopic = typeof cleanTopicText === "function"
+      ? cleanTopicText(opts.topic || re?.topic || "")
+      : String(opts.topic || re?.topic || "").trim();
     const isInPlace = !isPick && !!opts.inPlace && !!normRe?.entry;
     const scrollBottom = (isPick || isInPlace) ? !!opts.scrollBottom : opts.scrollBottom !== false;
     const scBefore = scrollBottom && view === "collie" ? viewScroller("collie") : null;
@@ -984,11 +1045,12 @@
         at: new Date().toISOString(),
         pending: true,
         ...(isInPlace ? { in_place: true } : {}),
-        ...(opts.topic ? { topic: String(opts.topic) } : {}),
+        ...(effTopic ? { topic: effTopic } : {}),
         re: normRe,
       };
       pendingSays.push(mine);
     }
+    noteUserActive();
     const localSendTok = beginSuperLocalSend({ isPick });
     if (scrollBottom) {
       if (anchorWin) exitAnchorWindowToTail();
@@ -1035,7 +1097,7 @@
         if (visTop >= 0) {
           skippedUnreadReturn = null;
           updateSuperJump();
-          maybeScheduleReadAtBottom();
+          maybeScheduleReadAtBottom({ fromUserAction: true });
         }
       }
     }
@@ -1050,7 +1112,8 @@
         text,
         re: normRe?.entry || "",
         ...(opts.replyTo ? { reply_to: String(opts.replyTo) } : {}),
-        ...(opts.topic ? { topic: String(opts.topic) } : {}),
+        ...(normRe?.excerpt && normRe.text ? { quote_text: normRe.text } : {}),
+        ...(effTopic ? { topic: effTopic } : {}),
         client_msg_id: clientMsgID,
         machine: "machine" in p ? (t.machine || "local") : "",
         kind: "kind" in p ? t.kind : "",
@@ -1067,7 +1130,14 @@
         const idx = pendingSays.indexOf(mine);
         if (idx >= 0) pendingSays.splice(idx, 1);
       }
-      if (restoreRe && normRe && !replyTo) setReply(findChatEntryById(normRe.entry), { focus: false, mode: re?.mode });
+      if (restoreRe && normRe && !replyTo) {
+        setReply(findChatEntryById(normRe.entry), {
+          focus: false,
+          mode: re?.mode,
+          ...(normRe.excerpt ? { excerptText: normRe.text } : {}),
+          ...(effTopic ? { topic: effTopic } : {}),
+        });
+      }
       opts.onRollback?.();
       const errSc = !scrollBottom && view === "collie" ? viewScroller("collie") : null;
       const errRestore = errSc && !isCollieNearBottom(errSc)
@@ -1186,7 +1256,7 @@
     inlineDecisionDrafts.delete(id);
     if (openInlineDecisionId === id) openInlineDecisionId = null;
     if (lastInlineFocusMeta?.id === id) lastInlineFocusMeta = null;
-    if (replyTo && (replyTo.entry === id || isSuperComposerEmpty())) setReply(null);
+    if (replyTo?.mode === "supplement" && (replyTo.entry === id || isSuperComposerEmpty())) setReply(null);
     const e = findChatEntryById(id);
     const sc = viewScroller("collie");
     const nearBot = !anchorWin && isCollieNearBottom(sc);
@@ -1382,7 +1452,7 @@
     inlineDecisionDrafts.delete(id);
     if (openInlineDecisionId === id) openInlineDecisionId = null;
     if (lastInlineFocusMeta?.id === id) lastInlineFocusMeta = null;
-    if (replyTo && (replyTo.entry === id || isSuperComposerEmpty())) setReply(null);
+    if (replyTo?.mode === "supplement" && (replyTo.entry === id || isSuperComposerEmpty())) setReply(null);
     const canPlayOptSettle = !prefersReducedMotion() && !document.hidden
       && typeof grp.getAnimations === "function" && !!grp.classList && !!b.classList;
     if (canPlayOptSettle) {
@@ -1770,6 +1840,7 @@
         inPlace: isInPlace,
         scrollBottom: !isInPlace,
         commitRead: !isInPlace,
+        ...(re?.topic ? { topic: re.topic } : {}),
         restore: isInPlace ? ctx?.restore : null,
         onRollback: () => {
           if (marksDecision) pickedReplyOpts.delete(targetEntry.id);
@@ -1805,7 +1876,14 @@
     },
     onError: (ctx) => {
       const re = ctx?.re;
-      if (re && !replyTo) setReply(findChatEntryById(re.entry), { focus: false, mode: re.mode });
+      if (re && !replyTo) {
+        setReply(findChatEntryById(re.entry), {
+          focus: false,
+          mode: re.mode,
+          ...(re.excerpt ? { excerptText: re.text } : {}),
+          ...(re.topic ? { topic: re.topic } : {}),
+        });
+      }
     },
   });
 

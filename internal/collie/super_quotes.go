@@ -613,7 +613,7 @@ func (sp *Super) quoteLocked(id string) *Quote {
 			return &Quote{Who: "定时", Text: routineQuoteLabel(t.Ref)}
 		}
 	case "webhook:feishu":
-		if strings.HasPrefix(strings.TrimSpace(t.Text), feishuGroupFeedbackTag) {
+		if isFeishuGroupFeedbackText(t.Text) {
 			who := "群反馈"
 			if from := strings.TrimSpace(t.From); from != "" {
 				who = "群反馈·" + from
@@ -654,8 +654,9 @@ func (sp *Super) quoteLocked(id string) *Quote {
 // singleTurnWorkerLocked returns the unique worker name driving the Router's
 // active delivered turn on thread when the turn contains only triggers from
 // that single worker (ignoring silent system housekeeping). Mixed turns
-// (human chat, multiple workers, timers, routines, webhooks, peers) or topic
-// conflicts return "" so replies never guess across parallel work.
+// (human chat, multiple workers, timers, routines, webhooks, peers — including
+// non-worker triggers mid-flight in routerDelivering) or topic conflicts return
+// "" so replies never guess across parallel work.
 func (sp *Super) singleTurnWorkerLocked(thread, replyTopic string) string {
 	if sp == nil || sp.st == nil || len(sp.routerTurnTriggers) == 0 {
 		return ""
@@ -705,6 +706,28 @@ func (sp *Super) singleTurnWorkerLocked(thread, replyTopic string) string {
 		} else if uniqueWorker != wName {
 			return ""
 		}
+	}
+	if uniqueWorker == "" {
+		return ""
+	}
+	for tid, delivering := range sp.routerDelivering {
+		if !delivering || contains(sp.routerTurnTriggers, tid) {
+			continue
+		}
+		t := sp.findTriggerLocked(tid)
+		if t == nil || t.Status == "ignored" || t.Source == "router" {
+			continue
+		}
+		if len(t.Targets) > 0 && !contains(t.Targets, routerName) {
+			continue
+		}
+		if t.Source == "system" && !strings.HasPrefix(t.From, "routine:") && t.From != "watchdog" {
+			continue
+		}
+		if t.Source == "worker" || (t.Source == "system" && t.From == "watchdog") {
+			continue
+		}
+		return ""
 	}
 	return uniqueWorker
 }
@@ -1049,6 +1072,28 @@ const (
 
 func clipQuoteRunes(s string, maxRunes int) string {
 	return clipRunesPreserveLines(strings.TrimSpace(s), maxRunes)
+}
+
+// formatReplyQuoteContext builds the bracketed reply context header prepended to
+// a human chat trigger sent to the Router, distinguishing user-selected excerpts
+// from whole-message replies while preserving legacy formatting verbatim.
+func formatReplyQuoteContext(re *Quote) string {
+	if re == nil {
+		return ""
+	}
+	if re.Excerpt {
+		excerpt := cleanQuoteExcerpt(re.Text)
+		if excerpt != "" {
+			if re.Who == "你" {
+				return "[In reply to an excerpt from what the human said earlier: \"" + excerpt + "\"]"
+			}
+			return "[In reply to an excerpt from what you said earlier: \"" + excerpt + "\"]"
+		}
+	}
+	if re.Who == "你" {
+		return "[In reply to what the human said earlier: \"" + clipQuoteRunes(re.Text, replyToQuoteClipRunes) + "\"]"
+	}
+	return "[In reply to what you said earlier: \"" + clipQuoteRunes(re.Text, replyToQuoteClipRunes) + "\"]"
 }
 
 // collieQuoteLocked is a message of Collie's you answer, as a Quote.

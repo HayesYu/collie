@@ -121,7 +121,7 @@
     }
   }
 
-  const CHP_ENGINE_SHORT = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", cursor: "Cursor" };
+  const CHP_ENGINE_SHORT = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", cursor: "Cursor", pi: "Pi", omp: "Oh My Pi" };
 
   const chpPopEl = () => $("#collie-head-pop");
   const chpBtnEl = () => $("#collie-head-btn");
@@ -144,7 +144,7 @@
   function supportsChpNativeAnchor() {
     return supportsNativeAnchorPositioning();
   }
-  const chpKindKey = (k) => (k === "antigravity" ? "agy" : k === "cursor-agent" ? "cursor" : (k || "claude"));
+  const chpKindKey = (k) => (k === "antigravity" ? "agy" : k === "cursor-agent" ? "cursor" : k === "oh-my-pi" ? "omp" : (k || "claude"));
   const chpRouterKindKey = (k) => (k ? chpKindKey(k) : "");
   const chpHasRouterSnap = (r) => !!(r && (r.kind || r.model || r.status || r.alive || r.pending));
   const chpRouterSyncKey = (r) => {
@@ -252,7 +252,7 @@
     const raw = (chpUseSettingsBase(r) && chpSettingsBase.router_kind) || r.kind || (chpSettingsBase && chpSettingsBase.router_kind) || "claude";
     return chpKindKey(raw);
   }
-  const chpWebKindOf = (k) => (k === "agy" ? "antigravity" : k === "cursor-agent" ? "cursor" : (k || "claude"));
+  const chpWebKindOf = (k) => (k === "agy" ? "antigravity" : k === "cursor-agent" ? "cursor" : k === "oh-my-pi" ? "omp" : (k || "claude"));
   function chpCurrentWebKind() {
     const r = sup.router || {};
     const fromSettings = chpUseSettingsBase(r) && chpSettingsBase.router_kind;
@@ -260,8 +260,9 @@
     return chpWebKindOf(r.kind || (chpSettingsBase && chpSettingsBase.router_kind) || "claude");
   }
   function chpEngineLabel(webKind) {
-    const e = (chpEngines || []).find((x) => x && x.kind === webKind);
-    return (e && e.label) || CHP_ENGINE_SHORT[webKind] || webKind;
+    const wk = webKind ? chpWebKindOf(webKind) : "";
+    const e = (chpEngines || []).find((x) => x && x.kind === wk);
+    return (e && e.label) || CHP_ENGINE_SHORT[wk] || webKind;
   }
 
   async function ensureChpEngines(force) {
@@ -782,9 +783,10 @@
     for (const m of catalog) {
       if (!m || !m.id) continue;
       const name = friendlyCatalogModelName(m) || m.id;
+      const cleanSubId = cleanModelOptionSubId(m.id);
       const subParts = [];
       if (m.note) subParts.push(m.note);
-      if (name && name !== m.id) subParts.push(m.id);
+      if (name && cleanSubId && cleanSubId.toLowerCase() !== name.toLowerCase()) subParts.push(cleanSubId);
       if (m.id === info.default) subParts.push(tx("common.default", "默认"));
       rows.push({
         id: m.id, name, sub: subParts.join(" · "),
@@ -795,11 +797,13 @@
       const extraId = checkedId || runningModel;
       if (extraId && !catalogIds.has(extraId)) {
         const extraName = friendlyCatalogModelName(extraId);
-        rows.push({ id: extraId, name: extraName, sub: extraName !== extraId ? extraId : "", checked: extraId === checkedId });
+        const extraSub = cleanModelOptionSubId(extraId);
+        rows.push({ id: extraId, name: extraName, sub: extraSub && extraSub.toLowerCase() !== extraName.toLowerCase() ? extraSub : "", checked: extraId === checkedId });
       }
     } else if (chpPreviewModel && !catalogIds.has(chpPreviewModel)) {
       const prevName = friendlyCatalogModelName(chpPreviewModel);
-      rows.push({ id: chpPreviewModel, name: prevName, sub: prevName !== chpPreviewModel ? chpPreviewModel : "", checked: true });
+      const prevSub = cleanModelOptionSubId(chpPreviewModel);
+      rows.push({ id: chpPreviewModel, name: prevName, sub: prevSub && prevSub.toLowerCase() !== prevName.toLowerCase() ? prevSub : "", checked: true });
     }
     const modelRowsHtml = rows.map((row) => {
       const checked = !!row.checked;
@@ -892,7 +896,7 @@
     } else if (warn) {
       desc = tx("collie.head.ctxDescWarn", "接近 {pct}% 自动交接阈值，可现在整理记忆并开启新会话。", { pct: rotate > 0 ? rotate : CHP_NUDGE_PCT });
     } else if (rotate > 0) {
-      desc = tx("collie.head.ctxDescNormal", "用到 {pct}% 时自动整理记忆并切换新会话，平时无需刻意关注。", { pct: rotate });
+      desc = tx("collie.head.ctxDescNormal", "用到 {pct}% 时自动整理记忆并开新会话，平时无需关注。", { pct: rotate });
     } else {
       desc = tx("collie.head.ctxDescOff", "自动交接已关闭；需要时可点下方按钮，立即整理记忆并开启新会话。");
     }
@@ -1026,6 +1030,19 @@
       ${maintFoldHtml}`;
   }
 
+  function cleanModelOptionSubId(rawId) {
+    let s = String(rawId || "").trim();
+    if (!s) return "";
+    if (/(?:^|\S)\/\S/.test(s)) s = s.split("/").pop().trim();
+    const segs = s.includes(":") ? s.split(":").map((x) => x.trim()).filter(Boolean) : null;
+    if (segs && segs.length >= 2) {
+      const last = segs[segs.length - 1];
+      const isEff = /^(?:off|none|minimal|low|medium|high|xhigh|max|ultra|auto)$/i.test(last);
+      s = isEff ? (segs.length >= 3 ? `${segs[segs.length - 2]}:${last}` : s) : last;
+    }
+    return s;
+  }
+
   function renderCollieHeadPop() {
     const pop = chpPopEl();
     if (!pop) return;
@@ -1103,6 +1120,39 @@
     if (activeSel) chpFocusEl(pop.querySelector(activeSel));
   }
 
+  let chpLastReposW = 0;
+  function resetChpPopPos(pop) {
+    if (!pop) return;
+    pop.classList?.remove?.("is-js-pos");
+    const st = pop.style;
+    if (!st) return;
+    for (const prop of ["position", "top", "left", "right", "bottom", "width", "min-width", "max-width", "height", "max-height", "transform-origin"]) {
+      st.removeProperty?.(prop);
+    }
+    st.position = "";
+    st.top = "";
+    st.left = "";
+    st.right = "";
+    st.bottom = "";
+    st.width = "";
+    st.minWidth = "";
+    st.maxWidth = "";
+    st.height = "";
+    st.maxHeight = "";
+    st.transformOrigin = "";
+  }
+  function clampChpPopBottom(pop) {
+    if (!pop || typeof pop.getBoundingClientRect !== "function") return;
+    const vh = window.innerHeight || document.documentElement?.clientHeight || 0;
+    if (vh <= 0) return;
+    const rc = pop.getBoundingClientRect();
+    if (!rc || (!rc.width && !rc.height)) return;
+    const avail = Math.max(120, Math.floor(vh - Math.max(8, rc.top) - 12));
+    if (rc.bottom > vh - 8 || rc.height > avail) {
+      if (pop.style?.setProperty) pop.style.setProperty("max-height", `${avail}px`);
+      else if (pop.style) pop.style.maxHeight = `${avail}px`;
+    }
+  }
   function positionChpPopJS() {
     const pop = chpPopEl(), btn = chpBtnEl();
     if (!pop || !btn || !btn.getBoundingClientRect) return;
@@ -1121,6 +1171,32 @@
       clampTop: false,
       transformOrigin: true,
     });
+    clampChpPopBottom(pop);
+  }
+  function clipClampIfNeeded() {
+    const pop = chpPopEl();
+    if (!chpOpen || !pop) return;
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    if (pop.classList.contains("chp-fallback-open") || !supportsChpNativeAnchor() || (vw > 0 && vw <= 430)) {
+      positionChpPopJS();
+      return;
+    }
+    if (!pop.getBoundingClientRect) return;
+    const rc = pop.getBoundingClientRect();
+    if (!rc || (!rc.width && !rc.height)) return;
+    const minLeft = (vw > 760 && vw <= 1000) ? 58 : 8;
+    if (rc.left < minLeft || (vw > 0 && rc.right > vw - 8) || rc.top < 8) {
+      positionChpPopJS();
+      return;
+    }
+    if (vh > 0 && rc.bottom > vh - 8) {
+      clampChpPopBottom(pop);
+      const rc2 = pop.getBoundingClientRect();
+      if (rc2 && (rc2.bottom > vh - 8 || rc2.top < 8)) {
+        positionChpPopJS();
+      }
+    }
   }
   function queueChpReposition() {
     if (chpReposRaf) return;
@@ -1128,9 +1204,14 @@
       chpReposRaf = 0;
       const pop = chpPopEl();
       if (!chpOpen || !pop) return;
-      if (pop.classList.contains("chp-fallback-open") || !supportsChpNativeAnchor() || pop.classList.contains("is-js-pos")) {
-        positionChpPopJS();
+      const w = window.innerWidth || 0;
+      const prevW = chpLastReposW || w;
+      chpLastReposW = w;
+      const crossedBreakpoint = (prevW <= 430) !== (w <= 430) || (prevW <= 760) !== (w <= 760) || (prevW <= 1000) !== (w <= 1000);
+      if (crossedBreakpoint || pop.classList.contains("is-js-pos")) {
+        resetChpPopPos(pop);
       }
+      clipClampIfNeeded();
     });
   }
 
@@ -1144,6 +1225,7 @@
     const btn = chpBtnEl(), pop = chpPopEl();
     if (btn) btn.setAttribute("aria-expanded", "false");
     if (pop) {
+      resetChpPopPos(pop);
       pop.classList.remove("chp-fallback-open");
       if (hasNativePopover && typeof pop.hidePopover === "function") {
         try { if (isPopoverShown(pop)) pop.hidePopover(); } catch {}
@@ -1793,6 +1875,8 @@
 
     const openPop = () => {
       chpOpen = true;
+      chpLastReposW = window.innerWidth || 0;
+      resetChpPopPos(pop);
       btn.setAttribute("aria-expanded", "true");
       try { closeCollieMenus(); } catch {}
       try { if (superSearchOpen && typeof closeSuperSearchFn === "function") closeSuperSearchFn(false); } catch {}
@@ -1805,19 +1889,8 @@
       ensureChpEngines().then(() => {
         if (chpOpen) { chpPopSig = ""; renderCollieHeadPop(); }
       }).catch(() => {});
-      if (!supportsChpNativeAnchor() || window.innerWidth <= 430) {
-        requestAnimationFrame(() => { if (chpOpen) positionChpPopJS(); });
-      } else {
-        const clipClampIfNeeded = () => {
-          if (!chpOpen || !pop.getBoundingClientRect || pop.classList.contains("is-js-pos")) return;
-          const rc = pop.getBoundingClientRect();
-          if (rc.left < 8 || rc.right > window.innerWidth - 8 || rc.top < 8 || rc.bottom > window.innerHeight - 8) {
-            positionChpPopJS();
-          }
-        };
-        requestAnimationFrame(clipClampIfNeeded);
-        setTimeout(clipClampIfNeeded, 260);
-      }
+      requestAnimationFrame(clipClampIfNeeded);
+      setTimeout(clipClampIfNeeded, 260);
     };
 
     pop.addEventListener("beforetoggle", (e) => {
@@ -1830,6 +1903,7 @@
       chpOpen = open;
       btn.setAttribute("aria-expanded", open ? "true" : "false");
       if (!open) {
+        resetChpPopPos(pop);
         pop.classList.remove("chp-fallback-open");
         chpEngineMenuOpen = false;
         if (chpMaintOpen) {

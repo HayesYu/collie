@@ -62,14 +62,15 @@ func TestMemorySummaryDoneFileSearchAndETag(t *testing.T) {
 			now.Add(-time.Duration(5-i)*24*time.Hour))
 	}
 
-	// 1) Default full endpoint remains backward-compatible and includes ETag + done_count.
-	fullRec := call("GET", "/api/super/memory", nil)
+	// 1) Explicit ?full=1 stays backward-compatible with full text + ETag + done_count,
+	//    while default GET /api/super/memory now serves the slim summary payload.
+	fullRec := call("GET", "/api/super/memory?full=1", nil)
 	if fullRec.Code != 200 {
-		t.Fatalf("GET /api/super/memory = %d: %s", fullRec.Code, fullRec.Body.String())
+		t.Fatalf("GET /api/super/memory?full=1 = %d: %s", fullRec.Code, fullRec.Body.String())
 	}
 	fullETag := fullRec.Header().Get("ETag")
 	if fullETag == "" {
-		t.Fatalf("expected non-empty ETag on GET /api/super/memory")
+		t.Fatalf("expected non-empty ETag on GET /api/super/memory?full=1")
 	}
 	var fullOut struct {
 		Files     []memFile `json:"files"`
@@ -88,7 +89,61 @@ func TestMemorySummaryDoneFileSearchAndETag(t *testing.T) {
 	}
 	for _, f := range fullOut.Files {
 		if f.SummaryOnly {
-			t.Fatalf("default full mode must not set summary_only on %s", f.Name)
+			t.Fatalf("?full=1 mode must not set summary_only on %s", f.Name)
+		}
+	}
+
+	// 1b) Default GET /api/super/memory (no query params) defaults to slim summary mode.
+	defRec := call("GET", "/api/super/memory", nil)
+	if defRec.Code != 200 {
+		t.Fatalf("GET /api/super/memory (default) = %d: %s", defRec.Code, defRec.Body.String())
+	}
+	if defRec.Body.Len()*4 >= fullRec.Body.Len() {
+		t.Fatalf("expected default /api/super/memory (%d B) to be much smaller than ?full=1 (%d B)", defRec.Body.Len(), fullRec.Body.Len())
+	}
+	var defOut struct {
+		SummaryMode bool      `json:"summary_mode"`
+		DoneCount   int       `json:"done_count"`
+		Files       []memFile `json:"files"`
+		Dreams      []memFile `json:"dreams"`
+	}
+	if err := json.Unmarshal(defRec.Body.Bytes(), &defOut); err != nil {
+		t.Fatal(err)
+	}
+	if !defOut.SummaryMode || defOut.DoneCount != 120 {
+		t.Fatalf("expected default /api/super/memory to use summary mode with done_count=120: %+v", defOut)
+	}
+	for _, f := range defOut.Files {
+		if strings.HasPrefix(f.Name, "tasks/done/") {
+			t.Fatalf("default /api/super/memory must omit tasks/done file %s", f.Name)
+		}
+	}
+
+	// 1c) Pure metadata mode (?meta=1) omits bodies even for up-front files and latest dream.
+	metaRec := call("GET", "/api/super/memory?meta=1", nil)
+	if metaRec.Code != 200 {
+		t.Fatalf("GET /api/super/memory?meta=1 = %d: %s", metaRec.Code, metaRec.Body.String())
+	}
+	var metaOut struct {
+		SummaryMode bool      `json:"summary_mode"`
+		MetaMode    bool      `json:"meta_mode"`
+		Files       []memFile `json:"files"`
+		Dreams      []memFile `json:"dreams"`
+	}
+	if err := json.Unmarshal(metaRec.Body.Bytes(), &metaOut); err != nil {
+		t.Fatal(err)
+	}
+	if !metaOut.SummaryMode || !metaOut.MetaMode {
+		t.Fatalf("expected ?meta=1 flags true, got %+v", metaOut)
+	}
+	for _, f := range metaOut.Files {
+		if !f.SummaryOnly || f.Text != "" {
+			t.Fatalf("?meta=1 file %s must be summary_only with empty text: %+v", f.Name, f)
+		}
+	}
+	for _, d := range metaOut.Dreams {
+		if !d.SummaryOnly || d.Text != "" {
+			t.Fatalf("?meta=1 dream %s must be summary_only with empty text: %+v", d.Name, d)
 		}
 	}
 
@@ -193,10 +248,23 @@ func TestMemorySummaryDoneFileSearchAndETag(t *testing.T) {
 		t.Fatalf("unexpected final done page: len=%d has_more=%v", len(donePage.Files), donePage.HasMore)
 	}
 
-	// 5) On-demand single file endpoint reads memory & dreams and rejects traversal.
+	// 5) On-demand single file endpoints (/api/super/memory/file?path=... and /api/super/memory?file=...)
+	//    read memory & dreams with ETag/304 and reject traversal.
 	fRec := call("GET", "/api/super/memory/file?path=tasks/done/2026-11-task-077.md", nil)
 	if fRec.Code != 200 || !strings.Contains(fRec.Body.String(), "quantum-zebra-77") {
 		t.Fatalf("GET /api/super/memory/file done = %d: %s", fRec.Code, fRec.Body.String())
+	}
+	fShortRec := call("GET", "/api/super/memory?file=tasks/done/2026-11-task-077.md", nil)
+	if fShortRec.Code != 200 || !strings.Contains(fShortRec.Body.String(), "quantum-zebra-77") || fShortRec.Header().Get("ETag") == "" {
+		t.Fatalf("GET /api/super/memory?file= done = %d etag=%q: %s", fShortRec.Code, fShortRec.Header().Get("ETag"), fShortRec.Body.String())
+	}
+	reqFile304 := httptest.NewRequest("GET", "/api/super/memory?file=tasks/done/2026-11-task-077.md", nil)
+	reqFile304.Header.Set("Authorization", "Bearer "+sp.s.token)
+	reqFile304.Header.Set("If-None-Match", fShortRec.Header().Get("ETag"))
+	recFile304 := httptest.NewRecorder()
+	mux.ServeHTTP(recFile304, reqFile304)
+	if recFile304.Code != http.StatusNotModified || recFile304.Body.Len() != 0 {
+		t.Fatalf("expected 304 on /api/super/memory?file=... matching ETag, got %d len=%d", recFile304.Code, recFile304.Body.Len())
 	}
 	dRec := call("GET", "/api/super/memory/file?path=dreams/2026-11-21-0400.md", nil)
 	if dRec.Code != 200 || !strings.Contains(dRec.Body.String(), "Consolidated 1 notes") {
@@ -338,7 +406,7 @@ func TestTimersPaginationAndAutoETags(t *testing.T) {
 	// ETag / 304 support across auto tab endpoints.
 	mux := http.NewServeMux()
 	sp.s.superRoutes(mux)
-	for _, path := range []string{"/api/super/timers?ended_limit=0", "/api/super/triggers", "/api/super/integrations", "/api/super/settings"} {
+	for _, path := range []string{"/api/super/timers?ended_limit=0", "/api/super/triggers", "/api/super/integrations", "/api/super/settings", "/api/super/notebook"} {
 		r1 := httptest.NewRequest("GET", path, nil)
 		r1.Header.Set("Authorization", "Bearer "+sp.s.token)
 		w1 := httptest.NewRecorder()

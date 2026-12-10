@@ -66,7 +66,7 @@ type proc struct {
 }
 
 // externalKinds maps program names to agent kinds.
-var externalKinds = map[string]string{"claude": "claude", "codex": "codex", "agy": "agy", "antigravity": "agy"}
+var externalKinds = map[string]string{"claude": "claude", "codex": "codex", "agy": "agy", "antigravity": "agy", "cursor-agent": "cursor"}
 
 func listProcs() (map[int]*proc, error) {
 	out, err := exec.Command("ps", "-axww", "-o", "pid=,ppid=,tty=,etime=,command=").Output()
@@ -129,7 +129,7 @@ func terminalApp(ps map[int]*proc, p *proc) (app string, inHerdr bool) {
 		if strings.HasPrefix(name, "herdr") {
 			return "", true
 		}
-		if app == "" && !shells[name] && externalKinds[name] == "" {
+		if app == "" && !shells[name] && externalKindOf(q) == "" {
 			app = q.name
 			switch {
 			case strings.HasPrefix(name, "sshd"):
@@ -209,13 +209,22 @@ func (s *Server) externalSessions() []*External {
 		return []*External{}
 	}
 	var cands []*proc
+	listed := map[string]bool{}
+	for id := range s.activeBridgeCursorSessions() {
+		listed[id] = true
+	}
 	for _, p := range ps {
-		kind := externalKinds[p.name]
+		// Record cursor sessions currently running inside Collie's ACP bridge
+		// so their resting CLI rows are not duplicated in the sidebar.
+		if id := collieBridgeCursorSession(p.args); id != "" {
+			listed[id] = true
+		}
+		kind := externalKindOf(p)
 		if kind == "" || p.tty == "" || strings.HasPrefix(p.tty, "?") {
 			continue
 		}
 		// One agent can be a wrapper plus its real process; keep the outer one.
-		if parent := ps[p.ppid]; parent != nil && externalKinds[parent.name] == kind {
+		if parent := ps[p.ppid]; parent != nil && externalKindOf(parent) == kind {
 			continue
 		}
 		cands = append(cands, p)
@@ -275,21 +284,25 @@ func (s *Server) externalSessions() []*External {
 	threadNames := sync.OnceValue(s.uniqueCodexThreadNames)
 	used := map[int]bool{}
 	var codex []*External
-	listed := map[string]bool{}
 	for i, p := range cands {
 		app, inHerdr := metaOf[i].app, metaOf[i].inHerdr
 		if r := regOf[p.pid]; r != nil {
 			used[r.PID] = true
 		}
 		if inHerdr {
-			if externalKinds[p.name] == "agy" {
+			switch externalKindOf(p) {
+			case "agy":
 				if id := agyConversationArg(p.args); id != "" {
+					listed[id] = true
+				}
+			case "cursor":
+				if id := cursorResumeArg(p.args); id != "" {
 					listed[id] = true
 				}
 			}
 			continue
 		}
-		kind := externalKinds[p.name]
+		kind := externalKindOf(p)
 		e := &External{ID: fmt.Sprintf("%s-%d", kind, p.pid), Kind: kind, PID: p.pid, Cwd: cwds[p.pid], App: app, Started: now.Add(-p.age), Live: true}
 		if kind == "codex" {
 			handled := false
@@ -313,11 +326,16 @@ func (s *Server) externalSessions() []*External {
 			if fi, err := tccPermGuard.stat(e.path); err == nil {
 				e.Updated = fi.ModTime()
 			}
+			if e.format == "cursor-store" {
+				if _, newest, ok := cursorStoreFingerprint(e.path); ok && newest.After(e.Updated) {
+					e.Updated = newest
+				}
+			}
 			if e.Title == "" {
 				e.Title = firstUserLine(e.path, e.format)
 			}
 		}
-		e.CanTakeOver = e.Session != ""
+		e.CanTakeOver = e.Session != "" && (e.Kind != "cursor" || s.cursorCLIResumeData(e.Session, e.Cwd, e.path))
 		if e.Session != "" {
 			listed[e.Session] = true
 		}
@@ -386,6 +404,8 @@ func (s *Server) reachable(e *External) {
 		default:
 			e.CanSend = true
 		}
+	case "cursor":
+		e.ReadOnly = "Cursor 不支持从外面发消息；要对话可以在 herdr 里接管"
 	default:
 		e.ReadOnly = "Antigravity 不支持从外面发消息；要对话可以在 herdr 里接管"
 	}
@@ -452,6 +472,8 @@ func (s *Server) locateExternal(e *External, p *proc) {
 			}
 			e.Session, e.path, e.format, bestAt = id, f, "agy", fi.ModTime()
 		}
+	case "cursor":
+		s.locateExternalCursor(e, p, since)
 	}
 }
 
@@ -792,6 +814,14 @@ func (s *Server) takeOverExternal(w http.ResponseWriter, r *http.Request) {
 		// A second viewer or a terminal may already have resumed it.
 		forgetExternalSessions()
 		defer forgetExternalSessions()
+	} else if strings.HasPrefix(id, "cu-cli-") {
+		if _, busy := s.cursorResuming.LoadOrStore(id, true); busy {
+			writeJSON(w, 409, map[string]any{"error": "正在恢复这个会话"})
+			return
+		}
+		defer s.cursorResuming.Delete(id)
+		forgetExternalSessions()
+		defer forgetExternalSessions()
 	}
 	e := s.externalByID(id)
 	if e == nil {
@@ -823,6 +853,12 @@ func (s *Server) takeOverExternal(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	forgetExternalSessions()
+	if e.Kind == "cursor" {
+		if err := s.prepareCursorACPResume(e.Session, e.Cwd, e.Title, e.path); err != nil {
+			writeJSON(w, 409, map[string]any{"error": "无法准备 Cursor 会话数据：" + err.Error()})
+			return
+		}
+	}
 	name := e.Kind + "-" + strconv.Itoa(e.PID)
 	if e.PID == 0 {
 		name = e.Kind + "-" + strings.SplitN(e.Session, "-", 2)[0]

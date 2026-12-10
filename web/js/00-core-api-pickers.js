@@ -9,6 +9,10 @@
     del(k) { try { localStorage.removeItem("collie." + k); } catch {} },
   };
   const narrow = () => matchMedia("(max-width: 760px)").matches;
+  const isCoarsePrimary = () => typeof matchMedia === "function"
+    && (matchMedia("(pointer: coarse)").matches
+      || (matchMedia("(hover: none)").matches && matchMedia("(any-pointer: coarse)").matches));
+  const shouldAutoFocusInput = () => !narrow() && !isCoarsePrimary();
   const AGENT_LABEL = { claude: "Claude Code", codex: "Codex", "windows-codex": "Windows Codex", agy: "Antigravity", doubao: "Doubao", cursor: "Cursor", pi: "Pi", omp: "Oh My Pi" };
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const tilde = (p) => (p || "").replace(/^\/Users\/[^/]+|^\/home\/[^/]+/, "~");
@@ -49,7 +53,6 @@
   let peerHubAvatarSrc = "";
   // Compact peer-avatar fingerprint for render sigs.
   let peerAvatarVersion = 0;
-  let peerAvatarFingerprint = "";
   function peerAvatarFingerprintOf() {
     let h = 0x811c9dc5;
     const mix = (s) => {
@@ -60,9 +63,13 @@
     };
     mix(peerHubAvatarSrc || "");
     const ids = Array.from(peerAvatarMap.keys()).sort();
-    for (const id of ids) mix(id + ":" + (peerAvatarMap.get(id) || ""));
+    for (const id of ids) {
+      const av = peerAvatarMap.get(id) || "";
+      if (av) mix(id + ":" + av);
+    }
     return (h >>> 0).toString(16);
   }
+  let peerAvatarFingerprint = peerAvatarFingerprintOf();
 
   function isSafeIdentityAvatar(src) {
     const s = String(src || "");
@@ -148,11 +155,42 @@
       } catch {}
     } catch {}
   }
-  async function loadPeerAvatarMap() {
+  var superPeersInflight = null;
+  var superPeersCache = null;
+  var superPeersFetchedAt = 0;
+  function fetchSuperPeers(opts = {}) {
+    const force = !!opts.force;
+    const maxAgeMs = typeof opts.maxAgeMs === "number" ? opts.maxAgeMs : 0;
+    if (!force && superPeersInflight) return superPeersInflight;
+    if (!force && maxAgeMs > 0 && superPeersCache && (Date.now() - superPeersFetchedAt) < maxAgeMs) {
+      return Promise.resolve(superPeersCache);
+    }
+    const useEtag = opts.etagKey !== false;
+    if (useEtag && !superPeersCache) apiEtags.delete("peers");
+    const p = api("/api/super/peers", useEtag ? { etagKey: "peers" } : undefined).then((pr) => {
+      if (pr?._notModified) {
+        if (superPeersCache) {
+          superPeersFetchedAt = Date.now();
+          return superPeersCache;
+        }
+        return pr;
+      }
+      if (pr) {
+        superPeersCache = pr;
+        superPeersFetchedAt = Date.now();
+        if (seedPeerAvatarData(pr)) repaintPeerAvatarSurfaces();
+      }
+      return pr;
+    }).finally(() => {
+      if (superPeersInflight === p) superPeersInflight = null;
+    });
+    superPeersInflight = p;
+    return p;
+  }
+  async function loadPeerAvatarMap(opts = {}) {
     try {
-      const pr = await api("/api/super/peers", { etagKey: "peer-avatars" });
+      const pr = await fetchSuperPeers({ force: !!opts.force, maxAgeMs: opts.force ? 0 : 5000 });
       if (!pr || pr._notModified) return null;
-      if (seedPeerAvatarData(pr)) repaintPeerAvatarSurfaces();
       return pr;
     } catch { return null; }
   }
@@ -171,9 +209,13 @@
     if (identityLoadPromise && !force) return identityLoadPromise;
     identityLoadPromise = (async () => {
       try {
+        const prevName = identityDisplayName();
+        const prevAvatar = collieAvatarSrc();
         const v = await api("/api/identity");
         applyIdentityView(v);
-        applyIdentityToChrome();
+        if (force || identityDisplayName() !== prevName || collieAvatarSrc() !== prevAvatar) {
+          applyIdentityToChrome();
+        }
       } catch {
         // Old hub / offline / demo mock gap: built-in defaults keep the UI usable.
         identityProfile.loaded = true;
@@ -187,7 +229,7 @@
     const v = await api("/api/identity", { method: "POST", body: patch });
     applyIdentityView(v);
     applyIdentityToChrome();
-    loadPeerAvatarMap().catch(() => {});
+    loadPeerAvatarMap({ force: true }).catch(() => {});
     return v;
   }
   function identityErrorText(err) {
@@ -335,19 +377,69 @@
     } catch {}
   }
 
-  let _dayBoundsAt = 0, _todayStart = 0, _yestStart = 0, _tomorrowStart = 0, _dayStamp = "";
+  let _dayBoundsAt = 0, _todayStart = 0, _yestStart = 0, _tomorrowStart = 0, _todayYear = 0, _dayStamp = "";
+  function pad2(n) { return String(n).padStart(2, "0"); }
   function dayBounds() {
     const now = Date.now();
-    if (now >= _tomorrowStart || now - _dayBoundsAt > 30000 || !_todayStart) {
+    if (now < _todayStart || now >= _tomorrowStart || now - _dayBoundsAt > 30000 || now < _dayBoundsAt || !_todayStart) {
       const d = new Date(now);
-      d.setHours(0, 0, 0, 0);
-      _todayStart = d.getTime();
-      _yestStart = _todayStart - 86400e3;
-      _tomorrowStart = _todayStart + 86400e3;
+      const y = d.getFullYear(), m = d.getMonth(), day = d.getDate();
+      _todayYear = y;
+      _todayStart = new Date(y, m, day).getTime();
+      _yestStart = new Date(y, m, day - 1).getTime();
+      _tomorrowStart = new Date(y, m, day + 1).getTime();
       _dayBoundsAt = now;
-      _dayStamp = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+      _dayStamp = `${y}-${m}-${day}`;
     }
     return _dayStamp;
+  }
+  function toValidTs(t) {
+    if (t == null || t === "" || t === false) return 0;
+    const ms = typeof t === "number" ? t : (t instanceof Date ? t.getTime() : Date.parse(String(t)));
+    return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  }
+  function formatHHMM24(t) {
+    const ms = toValidTs(t);
+    if (!ms) return "";
+    const d = new Date(ms);
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+  function localCalendarDayKey(t) {
+    const ms = toValidTs(t);
+    if (!ms) return "";
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  }
+  function formatSubtleDayLabel(t, opts = null) {
+    const ms = toValidTs(t);
+    if (!ms) return "";
+    dayBounds();
+    if (ms >= _todayStart && ms < _tomorrowStart) {
+      return opts && opts.hideToday ? "" : tx("mem.bucketToday", "今天");
+    }
+    if (ms >= _yestStart && ms < _todayStart) {
+      return tx("mem.bucketYesterday", "昨天");
+    }
+    const d = new Date(ms);
+    const md = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    return d.getFullYear() === _todayYear ? md : `${d.getFullYear()}-${md}`;
+  }
+  function formatCompactElapsed(startedAt, nowMs) {
+    const ms = toValidTs(startedAt);
+    if (!ms) return "";
+    const now = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
+    const sec = Math.max(0, Math.floor((now - ms) / 1000));
+    if (sec < 60) return "<1m";
+    if (sec < 3600) return `${Math.floor(sec / 60)}m`;
+    if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
+    return `${Math.floor(sec / 86400)}d`;
+  }
+  function formatCalendarTimeCompact(t) {
+    const ms = toValidTs(t);
+    if (!ms) return "";
+    const hm = formatHHMM24(ms);
+    const day = formatSubtleDayLabel(ms, { hideToday: true });
+    return day ? `${day} ${hm}` : hm;
   }
   const hhmm = (t) => {
     const ms = typeof t === "number" ? t : +new Date(t);
@@ -1092,7 +1184,7 @@
     userScrolledSinceCacheHydrate = false;
     collieUserGestureSinceHydrate = false;
     cachedUnreadFirstId = "";
-    sup = { router: { status: "asleep" }, entries: [], workers: [], pending: [], topics: [], queued: 0 };
+    sup = { router: { status: "asleep" }, entries: [], workers: [], ended_worker_index: [], pending: [], topics: [], queued: 0 };
     localState = { ok: false, agents: [], shells: [] };
     state = localState;
     older = [];

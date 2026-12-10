@@ -103,7 +103,7 @@ assert.ok(/\.np-body\s*\{[\s\S]*?overscroll-behavior:\s*contain;/.test(cssSrc), 
 // Desktop & tablet rules remain intact (zero regression)
 assert.ok(
   /\.notepane\s*\{[\s\S]*?border-radius:\s*14px;/.test(cssSrc) &&
-    cssSrc.includes(".notepane .np-head { height: var(--head-h); padding: 0 10px 0 16px; border-bottom: 1px solid var(--line); }"),
+    /\.notepane \.np-head\s*\{[\s\S]*?height:\s*var\(--head-h\);[\s\S]*?padding:\s*0 max\(10px, env\(safe-area-inset-right, 0px\)\) 0 16px;[\s\S]*?border-bottom:\s*1px solid var\(--line\);/.test(cssSrc),
   "desktop floating card and tablet slide-over header rules must remain intact"
 );
 

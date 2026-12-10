@@ -402,6 +402,9 @@ func restartDarwinServices(ctx context.Context, exe string, out io.Writer) ([]st
 			hasPlist = true
 			if pb, rerr := updateReadFile(plist); rerr == nil {
 				if svcBin := parsePlistProgram(pb); svcBin != "" && !sameExecutablePath(svcBin, exe) {
+					if out != nil {
+						fmt.Fprintf(out, "• Skipped service %s (launchd): plist binary %s differs from updated binary %s (%s)\n", label, svcBin, exe, plist)
+					}
 					continue
 				}
 			}

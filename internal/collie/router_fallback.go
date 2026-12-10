@@ -59,7 +59,7 @@ func (f *routerFallbackState) markExhausted(key string) {
 }
 
 // normalizeRouterWebKind canonicalizes web-facing RouterKind aliases
-// ("agy" -> "antigravity", "cursor-agent" -> "cursor").
+// ("agy" -> "antigravity", "cursor-agent" -> "cursor", "oh-my-pi" -> "omp").
 func normalizeRouterWebKind(kind string) string {
 	k := strings.TrimSpace(kind)
 	switch k {
@@ -67,6 +67,8 @@ func normalizeRouterWebKind(kind string) string {
 		return "antigravity"
 	case "cursor-agent":
 		return "cursor"
+	case "oh-my-pi":
+		return "omp"
 	default:
 		return k
 	}

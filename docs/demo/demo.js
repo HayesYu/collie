@@ -93,6 +93,7 @@
     entry("event", "ux-polish 回报：胶囊三短语已改为极淡描边居中样式，明暗与 390/1440 截图全绿。", { tone: "done", ref: "ux-polish", at: ago(0.15) }),
   );
   const pinnedIds = [entries[1].id, entries[4].id, entries[9].id, entries[10].id, entries[11].id, entries[14].id];
+  const pinnedTopics = [];
   const pendingSummary = (t) => String(t || "").replace(/```[\s\S]*?```/g, " ").replace(/\[image:[^\]]+\]/g, " ")
     .replace(/\[([^\]\n]+)\]\([^)\n]+\)/g, "$1").split("\n")
     .map((l) => l.replace(/^\s*(?:[#>*•\-]+|\d+[.)])\s+/, "").replace(/\*\*|__|`/g, "").trim())
@@ -138,7 +139,7 @@
   let routerRun = { kind: "claude", model: "sonnet", effort: "", args: "", ask_permissions: false };
   let routerHandover = false;
   const routerSig = (s) => ({
-    kind: s.router_kind === "antigravity" ? "agy" : (s.router_kind || "claude"),
+    kind: s.router_kind === "antigravity" ? "agy" : s.router_kind === "oh-my-pi" ? "omp" : (s.router_kind || "claude"),
     model: s.router_model || "",
     effort: s.router_effort || "",
     args: (s.router_args || []).join(" "),
@@ -150,7 +151,8 @@
   };
   const sup = () => ({
     router: { alive: true, status: routerStatus, pane_id: "w1:p1", kind: routerRun.kind, context: 23, rotate_at: 70, model: routerRun.model, effort: routerRun.effort, pending: routerPending(), handover: routerHandover },
-    entries, pending: computePending(), pinned: computePinned(), ...(lastReadEntryId ? { last_read_entry_id: lastReadEntryId } : {}), workers, queued: 0, queued_router: 0, paused: !!settings.settings.paused, earlier: true,
+    entries, pending: computePending(), pinned: computePinned(), pinned_topics: [...pinnedTopics], ...(lastReadEntryId ? { last_read_entry_id: lastReadEntryId } : {}), workers, queued: 0, queued_router: 0, paused: !!settings.settings.paused, earlier: true,
+    delegate_decision: { enabled: settings.settings.delegate_decision_enabled !== false, ...(settings.settings.delegate_decision_label ? { label: settings.settings.delegate_decision_label } : {}) },
     follow: { next: new Date(new Date().setHours(33, 0, 0, 0)).toISOString(), next_text: "复查首页暗色模式的回归测试" }, // a check-again tomorrow 09:00
     timers_count: timers.filter((t) => t.enabled).length,
     integrations_summary: {
@@ -1211,6 +1213,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     ];
     return {
       date: today,
+      pinned_topics: [...pinnedTopics],
       tasks: [
         {
           id: "v1.4-release",
@@ -1230,6 +1233,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
           progress_total: 3,
           path: "tasks/v1.4-release.md",
           file_path: "~/.collie/router/memory/tasks/v1.4-release.md",
+          updated_at: ago(14),
         },
         {
           id: "migrations-cleanup",
@@ -1248,6 +1252,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
           progress_total: 3,
           path: "tasks/migrations-cleanup.md",
           file_path: "~/.collie/router/memory/tasks/migrations-cleanup.md",
+          updated_at: ago(60 * 26),
         },
         {
           id: "mobile-lcp",
@@ -1265,6 +1270,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
           progress_total: 4,
           path: "tasks/mobile-lcp.md",
           file_path: "~/.collie/router/memory/tasks/mobile-lcp.md",
+          updated_at: ago(60 * 74),
         },
         {
           id: "w:claude-1",
@@ -1275,6 +1281,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
           tone: "active",
           worker: "claude-1",
           workers: [{ name: "claude-1", label: "首页暗色模式适配", status: "working" }],
+          updated_at: ago(38),
         },
       ],
       plans: [o1Items[0], o1Items[1], o1Items[2], o2Items[0], o2Items[1], o1Items[3]],
@@ -1412,10 +1419,14 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       if (method === "POST") {
         if (body.settings) settings.settings = { ...settings.settings, ...body.settings };
         if (typeof body.auto_update === "boolean") settings.settings.auto_update = body.auto_update;
+        if (typeof body.delegate_decision_enabled === "boolean") settings.settings.delegate_decision_enabled = body.delegate_decision_enabled;
+        if (typeof body.delegate_decision_label === "string") settings.settings.delegate_decision_label = body.delegate_decision_label.trim().slice(0, 24);
         if (body.policies) settings.policies = body.policies;
         pushAll();
       }
       if (typeof settings.settings.auto_update !== "boolean") settings.settings.auto_update = true;
+      if (typeof settings.settings.delegate_decision_enabled !== "boolean") settings.settings.delegate_decision_enabled = true;
+      if (typeof settings.settings.delegate_decision_label !== "string") settings.settings.delegate_decision_label = "";
       return json(settings);
     }
     if (p === "/api/super/router/recover" && method === "POST") {
@@ -1587,6 +1598,22 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       pushAll();
       return json({ ok: true, pinned: on, on });
     }
+    if (p === "/api/super/topics/pin") {
+      const on = typeof body.pinned === "boolean" ? body.pinned : !!body.on;
+      const topic = String(body.topic || "").trim();
+      if (!topic) return json({ error: "topic is required" }, 400);
+      const norm = topic.toLowerCase();
+      if (on) {
+        const idx = pinnedTopics.findIndex((t) => String(t || "").trim().toLowerCase() === norm);
+        if (idx < 0) pinnedTopics.push(topic);
+      } else {
+        for (let i = pinnedTopics.length - 1; i >= 0; i--) {
+          if (String(pinnedTopics[i] || "").trim().toLowerCase() === norm) pinnedTopics.splice(i, 1);
+        }
+      }
+      pushAll();
+      return json({ ok: true, topic, pinned: on, pinned_topics: [...pinnedTopics] });
+    }
     if (p === "/api/super/earlier") { // earlier history pages, anchor window, after pagination, + legacy `until`
       const idN = (id) => parseInt(String(id || "").replace(/^[a-z]+/i, ""), 10) || 0;
       const allPool = [...earlierEntries, ...entries];
@@ -1665,8 +1692,9 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       };
       const hits = [];
       for (const e of all) {
-        const sn = snipOf(cleanOne(e, false)) ?? snipOf(cleanOne(e, true));
-        if (sn !== null) hits.push({ id: e.id, role: e.role, at: e.at, snippet: sn });
+        const topicStr = String(e.topic || "").trim();
+        const sn = snipOf(cleanOne(e, false)) ?? snipOf(cleanOne(e, true)) ?? (topicStr && snipOf(topicStr) !== null ? (cleanOne(e, false) || topicStr) : null);
+        if (sn !== null) hits.push({ id: e.id, role: e.role, at: e.at, snippet: sn, ...(topicStr ? { topic: topicStr } : {}) });
       }
       hits.sort((a, b) => new Date(b.at) - new Date(a.at));
       return json({ query: rawQ, results: hits.slice(0, lim), total: hits.length, has_more: hits.length > lim });

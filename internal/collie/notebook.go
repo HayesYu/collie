@@ -73,12 +73,13 @@ type notebookTimer struct {
 }
 
 type notebookView struct {
-	Date      string             `json:"date"`
-	Tasks     []notebookTask     `json:"tasks"`
-	Plans     []notebookPlan     `json:"plans"`
-	OKR       *notebookOKR       `json:"okr,omitempty"`
-	Artifacts []notebookArtifact `json:"artifacts"`
-	Timers    []notebookTimer    `json:"timers"`
+	Date         string             `json:"date"`
+	Tasks        []notebookTask     `json:"tasks"`
+	Plans        []notebookPlan     `json:"plans"`
+	OKR          *notebookOKR       `json:"okr,omitempty"`
+	Artifacts    []notebookArtifact `json:"artifacts"`
+	Timers       []notebookTimer    `json:"timers"`
+	PinnedTopics []string           `json:"pinned_topics"`
 }
 
 var (
@@ -449,10 +450,18 @@ func memoryTasksDirSig(memDir string) string {
 
 func (s *Server) superNotebook(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
-	entries, pending, workers, timers, memDir := s.sup.notebookSnapshot(now)
+	entries, pending, workers, timers, pinnedTopics, memDir := s.sup.notebookSnapshot(now)
 	tasksDir := filepath.Join(memDir, "tasks")
 
-	sort.Slice(workers, func(i, j int) bool { return workers[i].CreatedAt.After(workers[j].CreatedAt) })
+	sort.Slice(workers, func(i, j int) bool {
+		if !workers[i].CreatedAt.Equal(workers[j].CreatedAt) {
+			return workers[i].CreatedAt.After(workers[j].CreatedAt)
+		}
+		if workers[i].Name != workers[j].Name {
+			return workers[i].Name < workers[j].Name
+		}
+		return workers[i].PaneID < workers[j].PaneID
+	})
 	activeWorkers := make([]*Worker, 0, len(workers))
 	for _, wk := range workers {
 		if wk == nil || wk.Ended || wk.Stopped || wk.Status == "gone" || wk.Status == "stopped" {
@@ -596,6 +605,10 @@ func (s *Server) superNotebook(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+		adHocUpdated := wk.CreatedAt
+		if wk.ReportAt.After(adHocUpdated) {
+			adHocUpdated = wk.ReportAt
+		}
 		taskItems = append(taskItems, notebookTask{
 			ID:        "w:" + wk.Name,
 			Kind:      "ad_hoc",
@@ -606,7 +619,7 @@ func (s *Server) superNotebook(w http.ResponseWriter, r *http.Request) {
 			Worker:    wk.Name,
 			Workers:   []notebookTaskWorker{{Name: wk.Name, Label: clip(stripMarkdownInline(oneLine(wk.Label)), 48), Status: wk.Status}},
 			EntryID:   matchedEntry,
-			UpdatedAt: wk.CreatedAt,
+			UpdatedAt: adHocUpdated,
 		})
 	}
 	if taskItems == nil {
@@ -704,12 +717,17 @@ func (s *Server) superNotebook(w http.ResponseWriter, r *http.Request) {
 
 	plans, okr := s.readNotebookOKR(memDir)
 
-	writeJSON(w, 200, notebookView{
-		Date:      now.Format("2006-01-02"),
-		Tasks:     taskItems,
-		Plans:     plans,
-		OKR:       okr,
-		Artifacts: artifacts,
-		Timers:    timerItems,
+	if pinnedTopics == nil {
+		pinnedTopics = []string{}
+	}
+
+	writeJSONETag(w, r, notebookView{
+		Date:         now.Format("2006-01-02"),
+		Tasks:        taskItems,
+		Plans:        plans,
+		OKR:          okr,
+		Artifacts:    artifacts,
+		Timers:       timerItems,
+		PinnedTopics: pinnedTopics,
 	})
 }

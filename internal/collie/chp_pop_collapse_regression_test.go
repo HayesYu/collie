@@ -27,11 +27,11 @@ const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
 for (const [label, css] of [["web", cssSrc], ["demo", demoCssSrc]]) {
   assert.match(
     css,
-    /\.chp-pop\s*\{[^}]*max-height:\s*min\(540px,\s*calc\(var\(--vh,\s*100dvh\)\s*-\s*32px\)\);[^}]*overflow-y:\s*auto;/,
+    /\.chp-pop\s*\{[^}]*max-height:\s*min\(540px,\s*calc\(var\(--vh,\s*100dvh\)\s*-\s*var\(--head-h,\s*54px\)\s*-\s*env\(safe-area-inset-top,\s*0px\)\s*-\s*16px\)\);[^}]*overflow-y:\s*auto;/,
     label + ": desktop .chp-pop must relax max-height to 540px and stay vertically scrollable",
   );
   assert.ok(
-    css.includes("@media (max-width: 430px) {\n  .chp-pop { width: calc(100vw - 24px); max-height: min(520px, calc(var(--vh, 100dvh) - 24px)); }"),
+    css.includes("@media (max-width: 430px) {\n  .chp-pop { width: calc(100vw - 24px); max-height: min(520px, calc(var(--vh, 100dvh) - var(--head-h, 54px) - env(safe-area-inset-top, 0px) - 16px)); }"),
     label + ": phone <=430px .chp-pop must relax max-height to 520px",
   );
 

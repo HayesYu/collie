@@ -1164,18 +1164,18 @@ const settle = async (n = 8) => { for (let i = 0; i < n; i++) await flush(); };
   ];
   const filterEntries = [
     // T1: >=3 msgs + active working agent wk-run (NO pending buttons) -> in 活跃话题
-    { id: "q1", role: "user", text: "帮我优化查询索引", at: qTs(22) },
-    { id: "q2", role: "collie", text: "已派 wk-run（查询索引优化）去处理。", at: qTs(21), re: { entry: "q1", who: "你", text: "帮我优化查询索引" } },
-    { id: "q3", role: "user", text: "注意兼容旧分页参数。", at: qTs(19), re: { entry: "q2", who: "Collie", text: "已派 wk-run" } },
+    { id: "q1", role: "user", text: "帮我优化查询索引", at: qTs(42) },
+    { id: "q2", role: "collie", text: "已派 wk-run（查询索引优化）去处理。", at: qTs(41), re: { entry: "q1", who: "你", text: "帮我优化查询索引" } },
+    { id: "q3", role: "user", text: "注意兼容旧分页参数。", at: qTs(39), re: { entry: "q2", who: "Collie", text: "已派 wk-run" } },
     // T2: 2-msg Q&A + active blocked agent wk-blk (<3 msgs, active agent!) -> in 活跃话题
     { id: "q10", role: "user", text: "修一下登录态刷新问题", at: qTs(18) },
     { id: "q11", role: "collie", text: "交给 wk-blk 去排查了。", at: qTs(17), re: { entry: "q10", who: "你", text: "修一下登录态刷新问题" } },
     // T3: 1-msg standalone Collie with pending options -> in 活跃话题
     { id: "q20", role: "collie", text: "wk-fin 整理完旧脚本了，要直接删掉吗？", at: qTs(10), options: ["直接删", "先留档"] },
-    // T4: >=3 msgs settled (no active worker, no pending) -> in folded 历史话题
-    { id: "q30", role: "user", text: "明早提醒我看周报", at: qTs(30) },
-    { id: "q31", role: "collie", text: "好的，设好了 09:00。", at: qTs(29), re: { entry: "q30", who: "你", text: "明早提醒我看周报" } },
-    { id: "q32", role: "user", text: "谢谢。", at: qTs(28), re: { entry: "q31", who: "Collie", text: "好的，设好了 09:00。" } },
+    // T4: >=3 msgs settled (>30m cooling window, no active worker, no pending) -> in folded 历史话题
+    { id: "q30", role: "user", text: "明早提醒我看周报", at: qTs(50) },
+    { id: "q31", role: "collie", text: "好的，设好了 09:00。", at: qTs(49), re: { entry: "q30", who: "你", text: "明早提醒我看周报" } },
+    { id: "q32", role: "user", text: "谢谢。", at: qTs(48), re: { entry: "q31", who: "Collie", text: "好的，设好了 09:00。" } },
     // Casual 1-msg standalone (no worker, no pending) -> NOT in list
     { id: "q40", role: "user", text: "顺便记一句随手备忘", at: qTs(5) },
   ];

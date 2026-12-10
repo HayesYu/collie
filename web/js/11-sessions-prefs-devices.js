@@ -70,13 +70,15 @@
   function ensureHistoryLoaded() {
     if (!hist.length && !_lastHistSig && typeof loadHistory === "function") loadHistory();
   }
-  let _histIndexCache = { ref: null, len: -1, byName: new Map(), bySession: new Map(), byId: new Map(), routers: [] };
+  let _histIndexCache = { ref: null, len: -1, byName: new Map(), bySession: new Map(), bySessionLoose: new Map(), byId: new Map(), routers: [] };
   const transcriptKey = (s) => JSON.stringify([s.hub || "", s.machine || "", normTranscriptKind(s.kind), s.session]);
+  const transcriptLooseKey = (s) => JSON.stringify([s.hub || "", s.machine || "", s.session]);
   function getHistIndex() {
     const arr = hist || [];
     if (_histIndexCache.ref === arr && _histIndexCache.len === arr.length) return _histIndexCache;
     const byName = new Map();
     const bySession = new Map();
+    const bySessionLoose = new Map();
     const byId = new Map();
     const routers = [];
     for (let i = 0; i < arr.length; i++) {
@@ -86,9 +88,10 @@
       const item = { h, endedMs };
       if (h.id) byId.set(h.id, h);
       if (h.session) {
-        const sk = transcriptKey(h);
-        const prev = bySession.get(sk);
-        if (!prev || endedMs >= (+new Date(prev.ended) || 0)) bySession.set(sk, h);
+        for (const [m, k] of [[bySession, transcriptKey(h)], [bySessionLoose, transcriptLooseKey(h)]]) {
+          const prev = m.get(k);
+          if (!prev || endedMs >= (+new Date(prev.ended) || 0)) m.set(k, h);
+        }
       }
       if (h.name === ROUTER) routers.push(item);
       if (h.name) {
@@ -97,26 +100,43 @@
         list.push(item);
       }
     }
-    _histIndexCache = { ref: arr, len: arr.length, byName, bySession, byId, routers };
+    _histIndexCache = { ref: arr, len: arr.length, byName, bySession, bySessionLoose, byId, routers };
     return _histIndexCache;
   }
-  // First ended session named `name` that ended at/after `at`.
-  const workerHist = (name, at, scope = null) => {
+  // First ended session named `name` that ended at/after `at` (or closest to `scope.ended_at` on minor skew).
+  const workerHist = (name, at, scope = null, requireEmptySession = false) => {
     if (!name) return null;
     const list = getHistIndex().byName.get(name);
     if (!list || !list.length) return null;
     const t = +new Date(at) || 0;
+    const endedHint = scope ? (+new Date(scope.ended_at || scope.updated_at || 0) || 0) : 0;
     let best = null, bestMs = Infinity;
+    let nearBest = null, nearDiff = 2 * 60e3;
     for (let i = 0; i < list.length; i++) {
       const item = list[i];
+      if (requireEmptySession && item.h.session) continue;
       if (scope && ((item.h.hub || "") !== (scope.hub || "") || (item.h.machine || "") !== (scope.machine || ""))) continue;
       if (item.endedMs >= t && item.endedMs < bestMs) { best = item.h; bestMs = item.endedMs; }
+      if (endedHint > 0 && item.endedMs > 0) {
+        const d = Math.abs(item.endedMs - endedHint);
+        if (d <= nearDiff) { nearBest = item.h; nearDiff = d; }
+      }
     }
-    return best;
+    return best || nearBest;
   };
   function archiveForWorker(w) {
     if (!w) return null;
-    return w.session ? (getHistIndex().bySession.get(transcriptKey(w)) || null) : workerHist(w.name, w.created_at, w);
+    const idx = getHistIndex();
+    if (w.hist_id) {
+      const byId = idx.byId.get(w.hist_id);
+      if (byId && (!w.session || !byId.session || byId.session === w.session)) return byId;
+    }
+    if (w.session) {
+      return idx.bySession.get(transcriptKey(w))
+        || idx.bySessionLoose.get(transcriptLooseKey(w))
+        || workerHist(w.name, w.created_at, w, true);
+    }
+    return workerHist(w.name, w.created_at, w, false);
   }
   // Ended Collie session closest to a legacy handover/dream line.
   const routerHist = (at) => {
@@ -359,10 +379,11 @@
     const sessionKey = (s) => (s && s.session ? JSON.stringify([s.hub || "", s.machine || "", s.session]) : "");
     const ownedSessions = new Set();
     const addSess = (s) => {
-      const k = sessionKey(s);
+      const k = sessionKey(s) || (s && typeof s.session_key === "string" ? s.session_key : "");
       if (k) ownedSessions.add(k);
     };
-    for (const w of (sup?.workers || [])) addSess(w);
+    const knownWorkers = typeof allKnownWorkers === "function" ? allKnownWorkers() : (sup?.workers || []);
+    for (const w of knownWorkers) addSess(w);
     for (const a of (state?.agents || [])) {
       if (a && isCollieOwned(a)) addSess(a);
     }
@@ -383,7 +404,7 @@
   function collectSearchableTasks(wtMap = null, allEntries = null) {
     const entries = allEntries || chatEntries();
     const agents = Array.isArray(state?.agents) ? state.agents : [];
-    const workers = Array.isArray(sup?.workers) ? sup.workers : [];
+    const workers = typeof allKnownWorkers === "function" ? allKnownWorkers() : (Array.isArray(sup?.workers) ? sup.workers : []);
     const extList = Array.isArray(ext) ? ext : [];
     const histList = Array.isArray(hist) ? hist : [];
     const many = (state?.machines || []).length > 1;
@@ -391,6 +412,7 @@
     const { sessionKey, isCollieExternal, isCollieHist } = buildCollieSessionFilter();
     const visibleExt = extList.filter((e) => e && e.id && !isCollieExternal(e));
     const agyHistory = new Set(visibleExt.filter((e) => e.app === "Antigravity CLI").map(sessionKey).filter(Boolean));
+    const cursorHistory = new Set(visibleExt.filter((e) => e.app === "Cursor CLI").map(sessionKey).filter(Boolean));
 
     const out = [];
     const livePaneIds = new Set();
@@ -435,6 +457,7 @@
         stateLabel = effStatus === "done" ? tx("st.done", "已完成") : tx("search.taskStatusEnded", "已结束");
       }
       const timeMs = parseCreatedMs(a.updated || w?.updated_at || w?.created_at || a.started || a.created_at);
+      const startedMs = liveCreatedMs(a) || parseCreatedMs(w?.created_at || a.started || a.created_at);
       out.push({
         key: "p:" + (a.pane_id || a.name || ""),
         source: "live-agent",
@@ -450,6 +473,7 @@
         stateLabel,
         isAttn,
         timeMs,
+        startedMs,
         kind: a.kind || "agent",
         glyphHtml: glyph(a),
         action: isCollie
@@ -459,6 +483,7 @@
     }
 
     const seenEndedWorker = new Set();
+    const endedWorkerItems = [];
     for (const w of workers) {
       if (!w || (!w.ended && w.status !== "gone") || w.name === ROUTER) continue;
       if (w.pane_id && livePaneIds.has(w.pane_id)) continue;
@@ -476,14 +501,14 @@
       const kind = w.kind || h?.kind || "agent";
       const machine = w.machine || h?.machine || "";
       const wBadge = renderEngineModelBadge({ kind, run: resolveWorkerRunTuple(null, w, h), machine, omitIcon: true });
-      const subFallback = [wBadge.text || wBadge.engineName || "", many && machine ? machineName(machine) : "", timeMs ? ago(timeMs) : ""].filter(Boolean).join(" · ");
+      const subFallback = [wBadge.text || wBadge.engineName || "", many && machine ? machineName(machine) : ""].filter(Boolean).join(" · ");
       const rawSearchBrief = [briefText, w.task || "", w.note || "", w.last_report || "", h?.title || "", subFallback].filter(Boolean).join(" ");
       const stateLabel = w.status === "failed"
         ? tx("st.execFailed", "执行失败")
         : w.status === "error"
           ? tx("st.error", "出错")
           : tx("search.taskStatusEnded", "已结束");
-      out.push({
+      const entry = {
         key: "w:" + wKey,
         source: "ended-worker",
         isArchivedWorker: false,
@@ -503,6 +528,15 @@
         kind,
         glyphHtml: engineGlyph(kind),
         action: { kind: "worker", worker: w.name || "", paneId: "", histId },
+      };
+      out.push(entry);
+      endedWorkerItems.push({
+        entry,
+        hub: w.hub || "",
+        session: w.session || "",
+        name: w.name || "",
+        title: String(displayTitle || "").trim().toLowerCase(),
+        timeMs,
       });
     }
 
@@ -511,8 +545,8 @@
       const isGoing = goingFn(e);
       const displayTitle = extName(e);
       const timeMs = parseCreatedMs(e.updated || e.started);
-      const open = e.live && e.status === "idle";
-      const subText = [e.app || KIND_LABEL[e.kind] || e.kind, many && e.machine ? machineName(e.machine) : "", e.live && !open ? "" : (timeMs ? ago(timeMs) : "")].filter(Boolean).join(" · ");
+      const startedMs = parseCreatedMs(e.started || e.created_at || e.updated);
+      const subText = [e.app || KIND_LABEL[e.kind] || e.kind, many && e.machine ? machineName(e.machine) : ""].filter(Boolean).join(" · ");
       const rawSearchBrief = [e.app || "", e.cwd || "", e.kind || "", subText].filter(Boolean).join(" ");
       const stateBucket = e.status === "blocked" ? "blocked" : isGoing ? "active" : "ended";
       out.push({
@@ -534,6 +568,7 @@
             : tx("search.taskStatusEnded", "已结束"),
         isAttn: stateBucket === "blocked",
         timeMs,
+        startedMs,
         kind: e.kind || "agent",
         glyphHtml: engineGlyph(e.kind),
         liveExt: !!e.live,
@@ -548,6 +583,18 @@
       if (isCollieHist(h)) {
         const displayTitle = histName(h);
         const timeMs = parseCreatedMs(h.ended);
+        const hHub = h.hub || "";
+        const hTitleLow = String(displayTitle || "").trim().toLowerCase();
+        const dupEnded = endedWorkerItems.find((ew) => {
+          if (ew.hub !== hHub) return false;
+          if (h.session && ew.session) return h.session === ew.session;
+          if (h.name && ew.name && h.name === ew.name && (!ew.timeMs || !timeMs || Math.abs(ew.timeMs - timeMs) <= 5 * 60e3)) return true;
+          return !!(hTitleLow && ew.title === hTitleLow && ew.timeMs > 0 && timeMs > 0 && Math.abs(ew.timeMs - timeMs) <= 2 * 60e3);
+        });
+        if (dupEnded) {
+          if (!dupEnded.entry.action.histId) dupEnded.entry.action.histId = h.id;
+          continue;
+        }
         const kind = h.kind || "agent";
         const subText = [KIND_LABEL[kind] || kind, many && h.machine ? machineName(h.machine) : "", h.cwd ? base(tilde(h.cwd)) : ""].filter(Boolean).join(" · ");
         const topic = cleanLabel(h.topic || "");
@@ -577,10 +624,11 @@
         continue;
       }
       if (h.kind === "agy" && agyHistory.has(sessionKey(h))) continue;
+      if (h.kind === "cursor" && cursorHistory.has(sessionKey(h))) continue;
       const displayTitle = histName(h);
       const timeMs = parseCreatedMs(h.ended);
       const hBadge = renderEngineModelBadge({ kind: h.kind, model: h.model, effort: h.effort, machine: h.machine || "", omitIcon: true });
-      const subText = [hBadge.text || hBadge.engineName || "", many && h.machine ? machineName(h.machine) : "", timeMs ? ago(timeMs) : ""].filter(Boolean).join(" · ");
+      const subText = [hBadge.text || hBadge.engineName || "", many && h.machine ? machineName(h.machine) : ""].filter(Boolean).join(" · ");
       const topic = cleanLabel(h.topic || "");
       const briefText = topic || subText;
       const rawSearchBrief = [topic, h.name || "", h.cwd || "", h.kind || "", subText].filter(Boolean).join(" ");
@@ -865,29 +913,55 @@
     const many = (state.machines || []).length > 1;
     let herdSeen = null;
     const getHerdSeen = () => (herdSeen || (herdSeen = readHerdSeenCache()));
-    const extRow = (e) => {
+    const extRow = (e, rowOpts = null) => {
       const open = e.live && e.status === "idle";
       const name = extName(e);
       const engName = engineDisplayName(e.kind);
-      const where = [e.app || engName, many && e.machine ? machineName(e.machine) : "", e.live && !open ? "" : ago(e.updated || e.started)].filter(Boolean).join(" · ");
+      const isLiveGoing = !!(e.live && !open && !(rowOpts && rowOpts.grouped));
+      const where = [e.app || engName, many && e.machine ? machineName(e.machine) : ""].filter(Boolean).join(" · ");
+      let metaHtml = "";
+      let metaCls = "";
+      let metaTip = "";
+      if (isLiveGoing) {
+        const startedMs = toValidTs(e.started || e.created_at || e.updated);
+        const ageText = startedMs ? formatCompactElapsed(startedMs) : "";
+        if (ageText) {
+          metaTip = tx("side.startedAtTip", "启动于 {time}", { time: fullTime(startedMs) });
+          metaHtml = `<span class="item-age" title="${esc(metaTip)}">${esc(ageText)}</span>`;
+          metaCls = " has-age";
+        }
+      } else {
+        const ts = toValidTs(e.updated || e.started);
+        const hm = ts ? formatHHMM24(ts) : "";
+        if (hm) {
+          metaTip = fullTime(ts);
+          metaHtml = `<time class="item-time" datetime="${esc(new Date(ts).toISOString())}" title="${esc(metaTip)}">${esc(hm)}</time>`;
+          metaCls = " has-time";
+        }
+      }
+      const tip = [name, where, metaTip].filter(Boolean).join(" · ");
       const dot = e.live ? `<span class="dot ${esc(e.status || "unknown")}" title="${esc(EXT_STATE[e.status] || tx("ext.st.running", "正在运行"))}"></span>` : "";
-      return `<li><a class="item ${e.live ? "" : "ended"}" href="#/x/${encodeURIComponent(e.id)}" title="${esc(name)}">
+      return `<li><a class="item ${e.live ? "" : "ended"}${metaCls}" href="#/x/${encodeURIComponent(e.id)}" title="${esc(tip)}">
         <span class="glyph"${engName ? ` title="${esc(engName)}"` : ""}>${engineGlyph(e.kind)}</span>
-        <span class="body"><div class="name">${esc(name)}</div><div class="sub">${esc(where)}</div></span>${dot}</a></li>`;
+        <span class="body"><div class="name"><span class="nm">${esc(name)}</span>${metaHtml}</div><div class="sub">${esc(where)}</div></span>${dot}</a></li>`;
     };
     const histRow = (h) => {
       const name = histName(h);
       const hBadge = renderEngineModelBadge({ kind: h.kind, model: h.model, effort: h.effort, machine: h.machine || "", omitIcon: true, className: "eng-meta-sm" });
-      const tailParts = [many ? machineName(h.machine) : "", ago(h.ended)].filter(Boolean);
+      const ts = toValidTs(h.ended);
+      const hm = ts ? formatHHMM24(ts) : "";
+      const full = ts ? fullTime(ts) : "";
+      const timeHtml = hm ? `<time class="item-time" datetime="${esc(new Date(ts).toISOString())}" title="${esc(full)}">${esc(hm)}</time>` : "";
+      const tailParts = [many ? machineName(h.machine) : ""].filter(Boolean);
       const subParts = [hBadge.text, ...tailParts].filter(Boolean);
       const subText = subParts.join(" · ") || hBadge.engineName || "";
       const subHtml = hBadge.html
         ? `${hBadge.html}${tailParts.length ? `<span class="eng-sep" aria-hidden="true"> · </span>${esc(tailParts.join(" · "))}` : ""}`
         : esc(subText);
-      const tip = [name, hBadge.tip, ...tailParts].filter(Boolean).join(" · ");
-      return `<li><a class="item ended" href="#/h/${encodeURIComponent(h.id)}" title="${esc(tip)}">
+      const tip = [name, hBadge.tip, ...tailParts, full].filter(Boolean).join(" · ");
+      return `<li><a class="item ended${hm ? " has-time" : ""}" href="#/h/${encodeURIComponent(h.id)}" title="${esc(tip)}">
         <span class="glyph"${hBadge.engineName ? ` title="${esc(hBadge.engineName)}"` : ""}>${engineGlyph(h.kind)}</span>
-        <span class="body"><div class="name">${esc(name)}</div><div class="sub"${hBadge.tip ? ` title="${esc(hBadge.tip)}"` : ""}>${subHtml}</div></span></a></li>`;
+        <span class="body"><div class="name"><span class="nm">${esc(name)}</span>${timeHtml}</div><div class="sub"${hBadge.tip ? ` title="${esc(hBadge.tip)}"` : ""}>${subHtml}</div></span></a></li>`;
     };
 
     const { sessionKey, isCollieExternal, isCollieHist } = buildCollieSessionFilter();
@@ -1023,6 +1097,15 @@
     let recentSpecs;
     let recentMatchCount = 0;
     let recentTotalCount = 0;
+    const pushDayHeaderSpec = (specs, seenKeys, prefix, tsMs) => {
+      const dayKey = localCalendarDayKey(tsMs) || "unknown";
+      const dayLabel = formatSubtleDayLabel(tsMs) || tx("mem.bucketEarlier", "更早");
+      const n = (seenKeys.get(dayKey) || 0) + 1;
+      seenKeys.set(dayKey, n);
+      const key = n === 1 ? `${prefix}${dayKey}` : `${prefix}${dayKey}:${n}`;
+      const html = `<li class="side-day-head" role="presentation" data-day="${esc(dayKey)}">${esc(dayLabel)}</li>`;
+      specs.push({ key, sig: html, html });
+    };
     if (activeRecentQuery) {
       const pool = collectSearchableTasks(wtMap, entries);
       const matches = scoreAndFilterTasks(pool, activeRecentQuery, { recentOnly: true });
@@ -1031,9 +1114,40 @@
         const emptyHtml = `<li class="empty-hint">${esc(tx("side.recentFindEmpty", "没有匹配的任务"))}<button type="button" class="recent-empty-clear" data-act="recent-find-clear">${esc(tx("side.recentFindClear", "清空"))}</button></li>`;
         recentSpecs = [{ key: "__recent_find_empty__", sig: emptyHtml, html: emptyHtml }];
       } else {
-        recentSpecs = matches.map((t) => {
+        const parsedFind = parseTaskStatusPrefix(activeRecentQuery);
+        const groupFindByDay = !parsedFind.textQuery && (parsedFind.statusFilter === "ended" || parsedFind.statusFilter === "archived");
+        recentSpecs = [];
+        const seenFindDays = new Map();
+        let lastFindDay = "";
+        for (const t of matches) {
           const isEnded = t.stateBucket === "ended" && !t.liveExt;
-          const itemCls = `item${isEnded ? " ended" : ""}${t.stateBucket === "blocked" ? " is-blocked" : ""}`;
+          const isLiveRow = t.stateBucket === "active" || t.stateBucket === "blocked";
+          if (groupFindByDay) {
+            const dk = localCalendarDayKey(t.timeMs) || "unknown";
+            if (dk !== lastFindDay) {
+              lastFindDay = dk;
+              pushDayHeaderSpec(recentSpecs, seenFindDays, "__rfday:", t.timeMs);
+            }
+          }
+          let metaHtml = "", metaCls = "", metaTip = "";
+          if (isLiveRow) {
+            const stMs = toValidTs(t.startedMs) || toValidTs(t.timeMs);
+            const ageText = stMs ? formatCompactElapsed(stMs) : "";
+            if (ageText) {
+              metaTip = tx("side.startedAtTip", "启动于 {time}", { time: fullTime(stMs) });
+              metaHtml = `<span class="item-age" title="${esc(metaTip)}">${esc(ageText)}</span>`;
+              metaCls = " has-age";
+            }
+          } else {
+            const ts = toValidTs(t.timeMs);
+            const tStr = ts ? (groupFindByDay ? formatHHMM24(ts) : formatCalendarTimeCompact(ts)) : "";
+            if (tStr) {
+              metaTip = fullTime(ts);
+              metaHtml = `<time class="item-time" datetime="${esc(new Date(ts).toISOString())}" title="${esc(metaTip)}">${esc(tStr)}</time>`;
+              metaCls = " has-time";
+            }
+          }
+          const itemCls = `item${isEnded ? " ended" : ""}${t.stateBucket === "blocked" ? " is-blocked" : ""}${metaCls}`;
           let href = "#/collie";
           let attrs = "";
           if (t.action.kind === "worker") {
@@ -1054,32 +1168,42 @@
               ? `<span class="dot ${esc(t.effStatus === "retrying" ? "working" : (t.effStatus || "working"))}" title="${esc(t.stateLabel)}" aria-hidden="true"></span>`
               : (t.liveExt ? `<span class="dot ${esc(t.extStatus || "idle")}" title="${esc(EXT_STATE[t.extStatus] || tx("ext.st.running", "正在运行"))}" aria-hidden="true"></span>` : "");
           const subRaw = t.briefSnippet || t.subText || "";
-          const html = `<li><a class="${itemCls}" href="${href}"${attrs} title="${esc(t.displayTitle)}">
+          const rowTip = metaTip ? `${t.displayTitle} · ${metaTip}` : t.displayTitle;
+          const html = `<li><a class="${itemCls}" href="${href}"${attrs} title="${esc(rowTip)}">
         <span class="glyph">${t.glyphHtml}</span>
-        <span class="body"><div class="name">${highlightTermsHTML(t.displayTitle, t.highlightQuery)}</div><div class="sub">${highlightTermsHTML(subRaw, t.highlightQuery)}</div></span>${dotHtml}</a></li>`;
-          return { key: "rf:" + t.key, sig: html, html };
-        });
+        <span class="body"><div class="name"><span class="nm">${highlightTermsHTML(t.displayTitle, t.highlightQuery)}</span>${metaHtml}</div><div class="sub">${highlightTermsHTML(subRaw, t.highlightQuery)}</div></span>${dotHtml}</a></li>`;
+          recentSpecs.push({ key: "rf:" + t.key, sig: html, html });
+        }
       }
     } else {
       const agyHistory = new Set(visibleExt.filter((e) => e.app === "Antigravity CLI").map(sessionKey).filter(Boolean));
+      const cursorHistory = new Set(visibleExt.filter((e) => e.app === "Cursor CLI").map(sessionKey).filter(Boolean));
       const recent = [
         // Retired error workers stay quietly reviewable here (neutral row + small red dot + full error in tooltip/drawer).
-        ...retiredErrPanes.map((a) => ({ kind: "pane", id: "p:" + a.pane_id, t: liveCreatedMs(a) || 0, raw: a })),
-        ...visibleExt.filter((e) => !going(e)).map((e) => ({ kind: "ext", id: e.id, t: +new Date(e.updated || e.started) || 0, raw: e })),
-        ...hist.filter((h) => !isCollieHist(h) && !(h.kind === "agy" && agyHistory.has(sessionKey(h)))).map((h) => ({ kind: "hist", id: "h:" + h.id, t: +new Date(h.ended) || 0, raw: h })),
+        ...retiredErrPanes.map((a) => ({ kind: "pane", id: "p:" + a.pane_id, t: toValidTs(findWorkerForAgent(a)?.ended_at) || toValidTs(a.updated) || liveCreatedMs(a) || 0, raw: a })),
+        ...visibleExt.filter((e) => !going(e)).map((e) => ({ kind: "ext", id: e.id, t: toValidTs(e.updated || e.started) || 0, raw: e })),
+        ...hist.filter((h) => !isCollieHist(h) && !(h.kind === "agy" && agyHistory.has(sessionKey(h))) && !(h.kind === "cursor" && cursorHistory.has(sessionKey(h)))).map((h) => ({ kind: "hist", id: "h:" + h.id, t: toValidTs(h.ended) || 0, raw: h })),
       ].sort((x, y) => y.t - x.t);
       recentTotalCount = recent.length;
       let shown = extAll ? recent : recent.slice(0, RECENT_PLAN_A_N);
       const cur = view === "ext" && extCur && !shown.some((x) => x.id === extCur) && recent.find((x) => x.id === extCur);
       if (cur) shown = [...shown, cur];
-      recentSpecs = shown.map((x) => {
+      recentSpecs = [];
+      const seenRecentDays = new Map();
+      let lastRecentDay = "";
+      for (const x of shown) {
+        const dk = localCalendarDayKey(x.t) || "unknown";
+        if (dk !== lastRecentDay) {
+          lastRecentDay = dk;
+          pushDayHeaderSpec(recentSpecs, seenRecentDays, "__rday:", x.t);
+        }
         const html = x.kind === "pane"
-          ? itemSpec(x.raw, wtMap, entries).html
+          ? itemSpec(x.raw, wtMap, entries, getHerdSeen, { inRecent: true }).html
           : x.kind === "ext"
-            ? extRow(x.raw)
+            ? extRow(x.raw, { grouped: true })
             : histRow(x.raw);
-        return { key: "rc:" + x.id, sig: html, html };
-      });
+        recentSpecs.push({ key: "rc:" + x.id, sig: html, html });
+      }
       const recentRest = Math.max(0, recent.length - RECENT_PLAN_A_N);
       if (recent.length > RECENT_PLAN_A_N) {
         const moreLabel = extAll
@@ -1108,10 +1232,11 @@
       for (let i = 0; i < specs.length; i++) if (!m.has(specs[i].key)) return true;
       return false;
     };
-    const liveWillFlip = liveChanged && !!liveBox._kR && !liveBox.hidden;
-    const recentStructWillFlip = recentChanged && !!recentBox._kR && (recentGroupOpen || recentFindOpen) && listKeysChanged(recentBox, recentSpecs);
+    const sideScrollHydrating = !!$(".side-scroll")?.classList?.contains("is-side-hydrating");
+    const liveWillFlip = !sideScrollHydrating && liveChanged && !!liveBox._kR && !liveBox.hidden;
+    const recentStructWillFlip = !sideScrollHydrating && recentChanged && !!recentBox._kR && (recentGroupOpen || recentFindOpen) && listKeysChanged(recentBox, recentSpecs);
     if (shouldOpenLiveGroup) liveGroup.open = true;
-    const grpB = (liveWillFlip || wasHid)
+    const grpB = (!sideScrollHydrating && (liveWillFlip || wasHid))
       ? gmSnap([recGrp, $("#shell-group")])
       : recentStructWillFlip
         ? gmSnap([$("#shell-group")])
@@ -1194,7 +1319,7 @@
       if (recentSpecs.some((it) => it.key?.[0] !== "_")) recentBox._kR = 1;
     }
     const lf = liveBox?._kF, rf = recentBox?._kF;
-    if (lf || rf || (grpB.size && wasHid !== !!recGrp?.hidden)) {
+    if (!sideScrollHydrating && (lf || rf || (grpB.size && wasHid !== !!recGrp?.hidden))) {
       const fl = [...grpB, ...(lf || [])];
       if (rf) for (const [e, t] of rf) fl.push([e, t, recGrp]);
       gmFlip(fl, $(".side-scroll"));
@@ -1588,6 +1713,8 @@
     sound: () => store.get("sound", true),
     fold: () => store.get("fold", true),
     devMode: () => !!store.get("devMode", false),
+    delegateDecisionEnabled: () => delegateDecisionEnabled(),
+    delegateDecisionLabel: () => delegateDecisionCustomLabel(),
   };
   const darkMQ = matchMedia("(prefers-color-scheme: dark)");
   function syncThemeColor(t, dark, coatId = prefs.coat()) {
@@ -1646,6 +1773,12 @@
     if (!ev.key || ev.key === "collie.devMode") {
       syncDevModeUI();
       if (view === "prefs") renderPrefs();
+    }
+    if (!ev.key || ev.key === "collie.delegateDecisionEnabled" || ev.key === "collie.delegateDecisionLabel") {
+      applyDelegateDecisionPref({
+        enabled: store.get("delegateDecisionEnabled", true) !== false,
+        label: store.get("delegateDecisionLabel", ""),
+      }, { persist: false, rerender: true });
     }
   });
   applyLook();
@@ -1737,6 +1870,12 @@
     }
     fetchSettingsCached().then((r) => {
       if (seq !== prefsSettingsSeq || view !== "prefs" || !r?.settings) return;
+      if (Object.prototype.hasOwnProperty.call(r.settings, "delegate_decision_enabled") || Object.prototype.hasOwnProperty.call(r.settings, "delegate_decision_label")) {
+        applyDelegateDecisionPref({
+          ...(Object.prototype.hasOwnProperty.call(r.settings, "delegate_decision_enabled") ? { enabled: r.settings.delegate_decision_enabled !== false } : {}),
+          ...(Object.prototype.hasOwnProperty.call(r.settings, "delegate_decision_label") ? { label: r.settings.delegate_decision_label || "" } : {}),
+        }, { persist: true, rerender: false });
+      }
       const wm = r.settings.worker_machine || "";
       if (wm && !pluginCatalogByMachine.has(wm)) {
         loadAgentPlugins(wm, false).then(() => {
@@ -1765,6 +1904,7 @@
     const machSig = machines.map((m) => `${m.id}:${m.alias || m.name}:${m.online ? 1 : 0}`).join(",");
     const sig = [
       curLang(), prefsTab, langPref, prefs.theme(), prefs.coat(), prefs.font(), prefs.text(), mode, prefs.sendKey(), prefs.fold(), devOn ? 1 : 0,
+      `del:${delegateDecisionPrefSig()}`,
       env.active ? 1 : 0, env.supported ? 1 : 0, env.warn ? 1 : 0, env.text, mac ? 1 : 0,
       prefs.sound() ? 1 : 0,
       `id:${identityProfile.rev}:${identityProfile.loaded ? 1 : 0}`,
@@ -1826,7 +1966,7 @@
         ${row(esc(tx("prefs.channelsLabel", "飞书 / Webhook 通知渠道")), esc(notifyChanSummary),
           `<button type="button" class="btn small" data-go-tab="integrations" data-go-adv="1">${esc(tx("prefs.manageChannels", "前往配置"))}</button>`)}
         ${row(esc(tx("nudge.sheetTitle", "在手机上接着看")), esc(tx("nudge.sheetSub", "合上电脑后，随时用手机查看进展或拍板确认。")),
-          `<button type="button" class="btn small ghost" data-act="open-mobile-connect">${esc(tx("prefs.pairPhone", "手机扫码配对"))}</button>`)}
+          `<button type="button" class="btn small" data-act="open-mobile-connect">${esc(tx("prefs.pairPhone", "手机扫码配对"))}</button>`)}
       </div>
     </div>`;
     // #t17083 restrained personalization card: nickname + cropped avatar.
@@ -1861,6 +2001,11 @@
     const devSummary = machines.length > 1
       ? tx("side.machinesOnline", "{online}/{total} 台电脑在线", { online: onlineCnt, total: machines.length })
       : (onlineCnt > 0 ? tx("side.localOnline", "本机在线") : tx("side.herdrUnavailable", "herdr 不可用"));
+    const delEnabled = delegateDecisionEnabled();
+    const delCustom = delegateDecisionCustomLabel();
+    const delDefault = delegateDecisionDefaultLabel();
+    const delPlaceholder = tx("prefs.delegateLabelPlaceholder", "{def}（如：从第一性原理出发）", { def: delDefault });
+    const delLabelRowHtml = delEnabled ? `<div class="pref pref-delegate-label"><div class="pl"><label for="prefs-delegate-label"><b>${esc(tx("prefs.delegateLabel", "委托键文案"))}</b></label><small>${esc(tx("prefs.delegateLabelSub", "留空自动回退默认「{def}」，跨设备同步，最多 {max} 字", { def: delDefault, max: DELEGATE_DECISION_MAX_RUNES }))}</small></div><div class="prefs-delegate-ctl"><div class="prefs-delegate-row"><input type="text" id="prefs-delegate-label" class="prefs-delegate-input" maxlength="48" autocomplete="off" placeholder="${esc(delPlaceholder)}" value="${esc(delCustom)}"><span class="prefs-delegate-cnt" id="prefs-delegate-cnt">${runeCount(delCustom)}/${DELEGATE_DECISION_MAX_RUNES}</span><button type="button" class="btn small primary prefs-delegate-save" data-delegate-act="save-label">${esc(tx("prefs.delegateLabelSave", "保存"))}</button></div><div class="prefs-delegate-err" id="prefs-delegate-err" role="alert"></div></div></div>` : "";
     const appearancePanelHtml = `<div class="prefs">
       ${identityCardHtml}
       <div class="card"><div class="card-h">${esc(tx("prefs.appearance", "外观"))}</div>
@@ -1873,6 +2018,8 @@
       <div class="card"><div class="card-h">${esc(tx("prefs.chat", "对话"))}</div>
         ${row(esc(tx("prefs.sendKey", "发送消息")), esc(tx("prefs.sendKeySub", "另一种按法用来换行；Shift+Enter 总是换行")), seg("sendKey", prefs.sendKey(), [["enter", "Enter"], ["mod", mac ? "⌘ Enter" : "Ctrl Enter"]]))}
         ${row(esc(tx("prefs.fold", "折叠连续的工具步骤")), esc(tx("prefs.foldSub", "超过 3 步时收成一行，只露出最后一步")), sw("fold", prefs.fold()))}
+        ${row(esc(tx("prefs.delegateDecision", "决策条委托键")), esc(tx("prefs.delegateDecisionSub", "在多选项决策条末尾显示 1 个快捷委托键，一键把决定权交回 Collie")), `<button type="button" class="switch" role="switch" aria-checked="${delEnabled}" data-delegate-pref="enabled" aria-label="${esc(tx("prefs.delegateDecision", "决策条委托键"))}"></button>`)}
+        ${delLabelRowHtml}
       </div>
       <div class="card"><div class="card-h">${esc(tx("dev.title", "设备"))}</div>
         ${row(esc(tx("side.devicesConn", "设备与连接")), esc(devSummary), `<a class="btn small" href="#/devices">${esc(tx("prefs.manageDevices", "管理设备与配对"))}</a>`)}
@@ -1985,6 +2132,112 @@
       if (key === "sendKey") syncThreadComposerHint();
     }
     renderPrefs();
+  });
+
+  let delegateLabelSaving = false;
+  let delegateLabelLastReq = null;
+  async function saveDelegateDecisionEnabled(nextEnabled) {
+    const on = !!nextEnabled;
+    applyDelegateDecisionPref({ enabled: on }, { persist: true, rerender: true });
+    renderPrefs();
+    try {
+      const res = await api("/api/super/settings", { body: { delegate_decision_enabled: on } });
+      if (res?.settings) {
+        cacheSettingsData(res, true);
+        noteSettingsSaved(res.settings);
+        applyDelegateDecisionPref({
+          enabled: res.settings.delegate_decision_enabled !== false,
+          ...(Object.prototype.hasOwnProperty.call(res.settings, "delegate_decision_label") ? { label: res.settings.delegate_decision_label || "" } : {}),
+        }, { persist: true, rerender: true });
+      }
+      toast(tx("common.saved", "已保存"));
+    } catch (err) {
+      toast(err?.status ? (err.message || tx("common.saveFailed", "保存失败")) : tx("prefs.delegateSavedLocal", "已在当前设备生效（网络恢复后可再次保存同步全端）"), "attn");
+    }
+  }
+  async function saveDelegateDecisionLabel(rawVal, opts = {}) {
+    const v = validateDelegateDecisionLabel(rawVal);
+    const errEl = $("#prefs-delegate-err");
+    if (!v.ok) {
+      if (errEl) errEl.textContent = tx("prefs.delegateLabelTooLong", "文案最多 {max} 个字符", { max: DELEGATE_DECISION_MAX_RUNES });
+      return false;
+    }
+    if (errEl) errEl.textContent = "";
+    const cur = delegateDecisionCustomLabel();
+    if (!opts.explicit && v.value === cur) return true;
+    if (delegateLabelSaving && delegateLabelLastReq === v.value) return true;
+    delegateLabelSaving = true;
+    delegateLabelLastReq = v.value;
+    const input = $("#prefs-delegate-label");
+    if (input && input.value !== v.value) input.value = v.value;
+    const cnt = $("#prefs-delegate-cnt");
+    if (cnt) {
+      cnt.textContent = `${v.runes}/${DELEGATE_DECISION_MAX_RUNES}`;
+      cnt.classList.remove("is-over");
+    }
+    applyDelegateDecisionPref({ enabled: delegateDecisionEnabled(), label: v.value }, { persist: true, rerender: true });
+    try {
+      const res = await api("/api/super/settings", { body: { delegate_decision_label: v.value } });
+      if (res?.settings) {
+        cacheSettingsData(res, true);
+        noteSettingsSaved(res.settings);
+        applyDelegateDecisionPref({
+          enabled: res.settings.delegate_decision_enabled !== false,
+          label: res.settings.delegate_decision_label || "",
+        }, { persist: true, rerender: true });
+      }
+      toast(v.value ? tx("common.saved", "已保存") : tx("prefs.delegateLabelResetToast", "已恢复默认委托文案"));
+      return true;
+    } catch (err) {
+      if (err?.status === 400) {
+        if (errEl) errEl.textContent = tx("prefs.delegateLabelTooLong", "文案最多 {max} 个字符", { max: DELEGATE_DECISION_MAX_RUNES });
+        return false;
+      }
+      toast(tx("prefs.delegateSavedLocal", "已在当前设备生效（网络恢复后可再次保存同步全端）"), "attn");
+      return false;
+    } finally {
+      delegateLabelSaving = false;
+      delegateLabelLastReq = null;
+    }
+  }
+  $("#prefs-body").addEventListener("click", (e) => {
+    const swDel = e.target.closest?.('button.switch[data-delegate-pref="enabled"]');
+    if (swDel && !swDel.disabled) {
+      const next = swDel.getAttribute("aria-checked") !== "true";
+      void saveDelegateDecisionEnabled(next);
+      return;
+    }
+    const saveDel = e.target.closest?.('button[data-delegate-act="save-label"]');
+    if (saveDel && !saveDel.disabled) {
+      const inp = $("#prefs-delegate-label");
+      void saveDelegateDecisionLabel(inp?.value || "", { explicit: true });
+    }
+  });
+  $("#prefs-body").addEventListener("input", (e) => {
+    const input = e.target;
+    if (!input || input.id !== "prefs-delegate-label") return;
+    const v = validateDelegateDecisionLabel(input.value);
+    const cnt = $("#prefs-delegate-cnt");
+    if (cnt) {
+      cnt.textContent = `${v.runes}/${DELEGATE_DECISION_MAX_RUNES}`;
+      cnt.classList.toggle("is-over", !v.ok);
+    }
+    const errEl = $("#prefs-delegate-err");
+    if (errEl && v.ok) errEl.textContent = "";
+  });
+  $("#prefs-body").addEventListener("keydown", (e) => {
+    if (e.target?.id !== "prefs-delegate-label") return;
+    if (e.key === "Enter" && !e.isComposing) {
+      e.preventDefault();
+      void saveDelegateDecisionLabel(e.target.value, { explicit: true });
+    }
+  });
+  $("#prefs-body").addEventListener("change", (e) => {
+    if (e.target?.id !== "prefs-delegate-label") return;
+    const v = validateDelegateDecisionLabel(e.target.value);
+    if (v.ok && v.value !== delegateDecisionCustomLabel()) {
+      void saveDelegateDecisionLabel(e.target.value, { explicit: false });
+    }
   });
 
   // ── #t17083 identity card: nickname save / avatar crop-upload / reset ──
@@ -2300,9 +2553,19 @@
     } else {
       loadDevices(restore);
     }
-    devTimer = setInterval(() => loadDevices(), 5000);
+    if (!document.hidden) devTimer = setInterval(() => loadDevices(), 5000);
     triggerDeviceVersionCheck({ force: false });
   }
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (devTimer) { clearInterval(devTimer); devTimer = 0; }
+      return;
+    }
+    if (view === "devices" && booted && !isLoginVisible()) {
+      if (!devTimer) devTimer = setInterval(() => loadDevices(), 5000);
+      loadDevices();
+    }
+  });
 
   async function newCode(kind) {
     const r = await api("/api/pair/new", { body: { kind } });
@@ -3348,7 +3611,7 @@
   };
 
   async function loadDevices(restore = null) {
-    if (isLoginVisible()) return;
+    if (isLoginVisible() || document.hidden) return;
     const body = $("#devices-body");
     const keepTop = !restore && body.clientHeight > 0 ? { scrollTop: body.scrollTop, atBottom: body.scrollHeight - body.scrollTop - body.clientHeight <= AT_BOTTOM_PX } : null;
     let r;
@@ -3492,7 +3755,7 @@
                <p class="pair-status${pairFlash.machine ? " is-flash" : ""}" data-pair-status="machine" role="status" aria-live="polite">${esc(pairFlash.machine)}</p>
                <button type="button" class="btn ghost small pair-regen" data-pair-regen="machine"><svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v4h-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>${esc(tx("dev.pairRegen", "换一个"))}</button>`
              : `<button class="btn primary small" id="new-node-code">${esc(tx("dev.pairMachineGenBtn", "生成连接命令"))}</button>`}
-          <p class="pair-hint muted">${esc(tx("dev.pairMachineNetHint", "需要这台电脑能访问上面的地址（同一内网或 VPN）。"))}</p>
+          <p class="pair-hint muted">${esc(tx("dev.pairMachineNetHint", "需要这台电脑能访问该地址（同一内网或 VPN）。"))}</p>
         </div>
       </div>
 

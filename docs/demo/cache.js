@@ -456,6 +456,15 @@
       paused: !!rawSup.paused,
     };
     if (rawSup.chat_revision) compactSup.chat_revision = rawSup.chat_revision;
+    if (rawSup.delegate_decision && typeof rawSup.delegate_decision === "object") {
+      const rawLbl = typeof rawSup.delegate_decision.label === "string"
+        ? rawSup.delegate_decision.label.replace(/[\r\n\t]+/g, " ").replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]+/g, "").replace(/\s+/g, " ").trim()
+        : "";
+      const cleanLbl = rawLbl ? Array.from(rawLbl).slice(0, 24).join("").trim() : "";
+      compactSup.delegate_decision = cleanLbl
+        ? { enabled: rawSup.delegate_decision.enabled !== false, label: cleanLbl }
+        : { enabled: rawSup.delegate_decision.enabled !== false };
+    }
     if (rawSup.last_read_entry_id) compactSup.last_read_entry_id = String(rawSup.last_read_entry_id);
     if (Array.isArray(rawSup.topics) && rawSup.topics.length) {
       compactSup.topics = rawSup.topics.slice(0, 30).filter((t) => t && t.root_id).map((t) => {
@@ -474,6 +483,19 @@
         if (wtNext) item.waiting_timer_next_run = wtNext;
         return item;
       });
+    }
+    if (Object.prototype.hasOwnProperty.call(rawSup, "pinned_topics") && Array.isArray(rawSup.pinned_topics)) {
+      const seenTopicPins = new Set();
+      const pt = [];
+      for (const item of rawSup.pinned_topics.slice(0, 64)) {
+        const raw = typeof item === "string" ? item : (item && typeof item === "object" ? (item.topic || item.root_id || item.rootId || item.key || item.id || "") : "");
+        const key = clipChars(String(raw || "").trim(), 80);
+        const norm = key.toLowerCase();
+        if (!key || seenTopicPins.has(norm)) continue;
+        seenTopicPins.add(norm);
+        pt.push(key);
+      }
+      compactSup.pinned_topics = pt;
     }
     if (Array.isArray(rawSup.waiting_timers) && rawSup.waiting_timers.length) {
       const wts = rawSup.waiting_timers

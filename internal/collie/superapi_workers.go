@@ -465,8 +465,10 @@ func (s *Server) superWorker(w http.ResponseWriter, r *http.Request) {
 	}
 	cp := cloneWorker(wk)
 	normalizeWorkerViewMeta(cp)
+	cp.TaskClipped = false
 	cp.LastReportClipped = false
 	cp.LastErrorClipped = false
+	cp.NoteClipped = false
 	silencedByPane, silencedByName := sp.workerBlockedSilencedSetLocked(sp.now())
 	cp.AskSilenced = !cp.Ended && cp.Status == "blocked" && (silencedByPane[cp.PaneID] || silencedByName[cp.Name])
 	sp.mu.Unlock()

@@ -1,7 +1,11 @@
   const dismissedLocal = new Set();
   const pickedReplyOpts = new Map();
   const ICON_X = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>`;
-  const ICON_PIN = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="pin-body" d="M15 4.5l-4 4-4 1.5-1.5 1.5 7 7 1.5-1.5 1.5-4 4-4z"/><path d="M14.5 4l5.5 5.5M9 15l-4.5 4.5"/></svg>`;
+  const ICON_BOOKMARK = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="pin-body" d="M6 4h9l3 3v13l-6-4-6 4V4z"/><path d="M15 4v3h3"/></svg>`;
+  const ICON_BOOKMARK_SM = `<svg class="np-bm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4h9l3 3v13l-6-4-6 4V4z"/><path d="M15 4v3h3"/></svg>`;
+  const ICON_PIN = ICON_BOOKMARK;
+  const ICON_TOPIC_PIN = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4h6l-1 5.5 3 2.5v1.5H7V12l3-2.5L9 4z"/><path d="M12 13.5V20"/></svg>`;
+  const ICON_TOPIC_PIN_FILLED = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4h6l-1 5.5 3 2.5v1.5H7V12l3-2.5L9 4z" fill="currentColor" fill-opacity=".22"/><path d="M12 13.5V20"/></svg>`;
   let flashEntry = { id: "", until: 0 }, jumpSeq = 0, superJumpHiding = false;
   const SUPER_JUMP_DIST = 120;
   const SUPER_JUMP_DIST_MOBILE = 180;
@@ -320,6 +324,7 @@
   }
   function maybeScheduleReadAtBottom(opts = {}) {
     if (anchorWin || isMainChatObscuredForRead(true) || updateReloadPassiveReadPaused || skippedUnreadReturn) return;
+    if (!opts?.fromUserAction && !isUserRecentlyActive()) return;
     if ((!unreadAnchorApplied && computeUnreadInfo().count > 0) || collieInitialAnchor?.mode === "unread") return;
     const latestId = latestPersistedEntryId();
     if (!latestId) return;
@@ -348,7 +353,7 @@
     if (curN <= 0) return;
     const dist = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
     if (dist <= AT_BOTTOM_PX) {
-      maybeScheduleReadAtBottom();
+      maybeScheduleReadAtBottom({ fromUserAction: true });
       return;
     }
     if (collieScrollDir < 0) return;
@@ -593,7 +598,8 @@
   }
   function liveChatEntries() {
     const supArr = sup.entries || [];
-    if (!older.length && !pendingSays.length) return supArr;
+    const delSig = pendingChatDeleteSig();
+    if (!older.length && !pendingSays.length && !delSig) return supArr;
     if (pendingSays.length) {
       const have = new Set();
       const byClientId = new Map();
@@ -647,7 +653,7 @@
           }
         }
       }
-      if (!older.length && !pendingSays.length) return supArr;
+      if (!older.length && !pendingSays.length && !delSig) return supArr;
     }
     const oldArr = older;
     const pLen = pendingSays.length;
@@ -655,27 +661,33 @@
     if (_chatEntriesCache &&
       _chatEntriesCache.supArr === supArr && _chatEntriesCache.supLen === supArr.length &&
       _chatEntriesCache.oldArr === oldArr && _chatEntriesCache.oldLen === oldArr.length &&
-      _chatEntriesCache.pKey === pKey) {
+      _chatEntriesCache.pKey === pKey && _chatEntriesCache.delSig === delSig) {
       return _chatEntriesCache.out;
     }
     const have = new Set(supArr.map((e) => e.id));
     const old = oldArr.length ? oldArr.filter((e) => !have.has(e.id)) : [];
-    const out = old.length || pLen ? [...old, ...supArr, ...pendingSays] : supArr;
-    _chatEntriesCache = { supArr, supLen: supArr.length, oldArr, oldLen: oldArr.length, pKey, out };
+    const merged = old.length || pLen ? [...old, ...supArr, ...pendingSays] : supArr;
+    const out = delSig ? merged.filter((e) => !e?.id || !isPendingChatDelete(e.id)) : merged;
+    _chatEntriesCache = { supArr, supLen: supArr.length, oldArr, oldLen: oldArr.length, pKey, delSig, out };
     return out;
   }
   function chatEntries() {
-    return anchorWin ? anchorWin.entries : liveChatEntries();
+    if (!anchorWin) return liveChatEntries();
+    const delSig = pendingChatDeleteSig();
+    if (!delSig) return anchorWin.entries;
+    return (anchorWin.entries || []).filter((e) => !e?.id || !isPendingChatDelete(e.id));
   }
   function allKnownEntries() {
     const live = liveChatEntries();
     if (!anchorWin && !tdEntries.length) return live;
     const winArr = anchorWin?.entries || null;
     const tdArr = tdEntries;
+    const delSig = pendingChatDeleteSig();
     if (_knownEntriesCache &&
       _knownEntriesCache.live === live && _knownEntriesCache.liveLen === live.length &&
       _knownEntriesCache.winArr === winArr && _knownEntriesCache.winLen === (winArr?.length || 0) &&
-      _knownEntriesCache.tdArr === tdArr && _knownEntriesCache.tdLen === tdArr.length) {
+      _knownEntriesCache.tdArr === tdArr && _knownEntriesCache.tdLen === tdArr.length &&
+      _knownEntriesCache.delSig === delSig) {
       return _knownEntriesCache.out;
     }
     const byId = new Map();
@@ -685,6 +697,7 @@
       for (let i = 0; i < arr.length; i++) {
         const e = arr[i];
         if (!e) continue;
+        if (e.id && delSig && isPendingChatDelete(e.id)) continue;
         if (e.id) byId.set(e.id, e);
         else unsynced.push(e);
       }
@@ -694,7 +707,7 @@
     addList(live);
     const out = [...byId.values()].sort((a, b) => entryIdNum(a.id) - entryIdNum(b.id));
     if (unsynced.length) out.push(...unsynced);
-    _knownEntriesCache = { live, liveLen: live.length, winArr, winLen: winArr?.length || 0, tdArr, tdLen: tdArr.length, out };
+    _knownEntriesCache = { live, liveLen: live.length, winArr, winLen: winArr?.length || 0, tdArr, tdLen: tdArr.length, delSig, out };
     return out;
   }
   const canLoadOlder = () => (anchorWin ? !!anchorWin.hasOlder : (olderMore ?? !!sup.earlier));

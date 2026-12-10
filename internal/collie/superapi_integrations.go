@@ -275,15 +275,21 @@ func (s *Server) superFeishuReply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	targetKey := strings.TrimSpace(body.ChatID) + ":" + strings.TrimSpace(body.ReplyToMessageID)
-	if err := s.sup.validateApprovalToken(token, approvalActionFeishuReply, targetKey); err != nil {
-		writeApprovalError(w, err)
-		return
+	autoApproved := token == "" && s.sup.isFeishuChatAutoApproved(body.ChatID)
+	if !autoApproved {
+		if err := s.sup.validateApprovalToken(token, approvalActionFeishuReply, targetKey); err != nil {
+			writeApprovalError(w, err)
+			return
+		}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	receipt, err := s.sup.feishu.ReplyFeedbackGroup(ctx, body.ChatID, body.ReplyToMessageID, body.Text, FeishuFeedbackReplyOptions{
 		NoMention: body.NoMention,
 		BeforeSend: func() error {
+			if autoApproved {
+				return nil
+			}
 			return s.sup.consumeApprovalToken(token, approvalActionFeishuReply, targetKey)
 		},
 	})

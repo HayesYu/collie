@@ -64,6 +64,7 @@ type Super struct {
 	feishuOnboard *feishuOnboarder
 	peers         *PeerManager
 	plugins       *LocalPluginManager
+	autoApprove   *unattendedApprovalAllowlist
 }
 
 // routerRuntime holds the resident router's in-memory session lifecycle,
@@ -301,6 +302,8 @@ type deliveryQueue struct {
 	routerDebounceDueAt          time.Time               // scheduled fire time of routerDebounceTimer
 	lastChatDelete               []string
 	lastChatDeleteUntil          time.Time
+	chatDeleteHold               map[string]time.Time  // entry ID → hold deadline during client 5s undo window
+	chatDeleteHoldTimer          *time.Timer           // wakes router loop when earliest delete hold expires
 	entryCache                   map[string]*Entry     // older later/pending entries resolved from SQLite
 	sayDedup                     map[string]sayReceipt // client_msg_id → recent /api/super/say receipt
 	approvalTokens               map[string]*approvalToken
@@ -326,6 +329,11 @@ type searchSync struct {
 	walCheckpointMu    sync.Mutex
 	lastWALPassive     time.Time
 	lastWALTruncate    time.Time
+	dbMaintMu          sync.Mutex
+	dbMaintRunning     atomic.Bool
+	dbMaintWG          sync.WaitGroup
+	lastDBMaint        time.Time
+	lastDBMaintLoaded  bool
 	searchBackfillOnce sync.Once
 	searchBackfillDone chan struct{}
 	searchStop         chan struct{} // closed on shutdown to abort a running backfill
@@ -379,16 +387,19 @@ type workerReportTrack struct {
 }
 
 const (
-	defaultAuthWallConfirmDelay = 2500 * time.Millisecond
-	authWallPendingStaleWindow  = 15 * time.Second
-	maxTrackedPromptsPerTarget  = 4
+	defaultAuthWallConfirmDelay   = 2500 * time.Millisecond
+	coldStartAuthWallConfirmDelay = 6 * time.Second
+	coldStartAuthWallGraceWindow  = 15 * time.Second
+	authWallPendingStaleWindow    = 15 * time.Second
+	maxTrackedPromptsPerTarget    = 4
 )
 
 type authWallPendingHit struct {
-	paneID  string
-	rule    string
-	firstAt time.Time
-	lastAt  time.Time
+	paneID       string
+	rule         string
+	firstAt      time.Time
+	lastAt       time.Time
+	confirmDelay time.Duration
 }
 
 func (sp *Super) recordRouterPromptLocked(prompt string) {
@@ -467,39 +478,76 @@ func (sp *Super) workerAuthDetectOptions(w *Worker, extraSpans ...string) cliAut
 	}
 }
 
-// confirmAuthWall enforces a short re-scan confirmation window (default 2.5s)
-// on live running sessions before stopping a router or worker, so transient
-// tool/search output that scrolls off within a tick never triggers a false kill
-// while genuine interactive sign-in screens stay pinned and confirm promptly.
+// authWallConfirmDelayLocked resolves the required re-scan confirmation window
+// for targetKey. Newly spawned workers (and freshly launched routers) within
+// coldStartAuthWallGraceWindow receive a slightly longer confirmation window
+// (6s) so transient credential-loading banners during cold start never false-kill
+// while genuine unauthenticated sessions still fail promptly (~10s).
+func (sp *Super) authWallConfirmDelayLocked(targetKey, rule string, now time.Time) time.Duration {
+	if sp == nil {
+		return 0
+	}
+	if sp.authWallConfirmDelay != 0 {
+		return sp.authWallConfirmDelay
+	}
+	delay := defaultAuthWallConfirmDelay
+	if rule == workerHardQuotaRule || rule == workerStaleAPIErrorRule {
+		return delay
+	}
+	var startedAt time.Time
+	if targetKey == routerName {
+		startedAt = sp.routerLaunchAt
+	} else if sp.st != nil {
+		if w := sp.st.Workers[targetKey]; w != nil {
+			startedAt = w.CreatedAt
+		}
+	}
+	if !startedAt.IsZero() {
+		age := now.Sub(startedAt)
+		if age >= -time.Second && age < coldStartAuthWallGraceWindow {
+			delay = coldStartAuthWallConfirmDelay
+		}
+	}
+	return delay
+}
+
+// confirmAuthWall enforces a short re-scan confirmation window (default 2.5s,
+// or 6s during a target's cold-start grace window) on live sessions before
+// stopping a router or worker, so transient tool/search output or cold-start
+// credential-loading flashes never trigger a false kill while genuine
+// interactive sign-in screens stay pinned and confirm promptly.
 func (sp *Super) confirmAuthWall(targetKey, paneID string, wall cliAuthWall, now time.Time) bool {
 	if sp == nil {
 		return true
 	}
-	delay := sp.authWallConfirmDelay
-	if delay < 0 {
-		return true
-	}
-	if delay == 0 {
-		delay = defaultAuthWallConfirmDelay
-	}
 	rule := firstNonEmpty(wall.Rule, classifyCLIAuthRule(wall.Reason))
 	sp.mu.Lock()
+	delay := sp.authWallConfirmDelayLocked(targetKey, rule, now)
+	if delay < 0 {
+		sp.mu.Unlock()
+		return true
+	}
 	if sp.authWallPending == nil {
 		sp.authWallPending = map[string]authWallPendingHit{}
 	}
 	prev, ok := sp.authWallPending[targetKey]
 	if !ok || prev.paneID != paneID || prev.rule != rule || now.Sub(prev.lastAt) > authWallPendingStaleWindow {
 		sp.authWallPending[targetKey] = authWallPendingHit{
-			paneID:  paneID,
-			rule:    rule,
-			firstAt: now,
-			lastAt:  now,
+			paneID:       paneID,
+			rule:         rule,
+			firstAt:      now,
+			lastAt:       now,
+			confirmDelay: delay,
 		}
 		sp.mu.Unlock()
 		log.Printf("auth-wall candidate on %s (pane=%s rule=%s); awaiting %.1fs re-scan confirmation", targetKey, paneID, rule, delay.Seconds())
 		return false
 	}
-	if now.Sub(prev.firstAt) < delay {
+	needed := prev.confirmDelay
+	if needed <= 0 {
+		needed = delay
+	}
+	if now.Sub(prev.firstAt) < needed {
 		prev.lastAt = now
 		sp.authWallPending[targetKey] = prev
 		sp.mu.Unlock()
@@ -508,6 +556,49 @@ func (sp *Super) confirmAuthWall(targetKey, paneID string, wall cliAuthWall, now
 	delete(sp.authWallPending, targetKey)
 	sp.mu.Unlock()
 	return true
+}
+
+type workerAuthCheckResult uint8
+
+const (
+	workerAuthNone workerAuthCheckResult = iota
+	workerAuthPending
+	workerAuthConfirmed
+)
+
+// evaluateWorkerAuthWall runs context-aware CLI auth-wall detection on screen
+// and gates termination through confirmAuthWall so startup, blocked, and live
+// watchdog paths share one source of truth.
+func (sp *Super) evaluateWorkerAuthWall(w *Worker, paneID, screen string, now time.Time, extraSpans ...string) (cliAuthWall, workerAuthCheckResult) {
+	if sp == nil || w == nil {
+		return cliAuthWall{}, workerAuthNone
+	}
+	wall, ok := detectCLIAuthWallEx(screen, sp.workerAuthDetectOptions(w, extraSpans...))
+	if !ok {
+		return cliAuthWall{}, workerAuthNone
+	}
+	if paneID == "" {
+		paneID = w.PaneID
+	}
+	if sp.confirmAuthWall(w.Name, paneID, wall, now) {
+		return wall, workerAuthConfirmed
+	}
+	return wall, workerAuthPending
+}
+
+// handleWorkerScreenAuthWall evaluates screen for a CLI auth wall on w and
+// terminates the worker only once confirmAuthWall confirms persistence.
+func (sp *Super) handleWorkerScreenAuthWall(ctx context.Context, w *Worker, paneID, screen string, now time.Time, extraSpans ...string) (matched, confirmed bool) {
+	wall, res := sp.evaluateWorkerAuthWall(w, paneID, screen, now, extraSpans...)
+	switch res {
+	case workerAuthConfirmed:
+		sp.failWorkerCLIAuthWall(ctx, w, wall)
+		return true, true
+	case workerAuthPending:
+		return true, false
+	default:
+		return false, false
+	}
 }
 
 func (sp *Super) clearAuthWallPending(targetKey string) {
@@ -574,6 +665,10 @@ func newSuper(s *Server, dir string) (*Super, error) {
 		searchSync: searchSync{
 			searchStop: make(chan struct{}),
 		},
+		autoApprove: loadAutoApproveAllowlistFromEnv(),
+	}
+	if len(sp.autoApprove.feishuChats) > 0 || len(sp.autoApprove.peers) > 0 {
+		log.Printf("collie: unattended approval allowlist enabled (feishu_chats=%d, peers=%d)", len(sp.autoApprove.feishuChats), len(sp.autoApprove.peers))
 	}
 	db, err := openDB(filepath.Join(dir, "herd.db")) // ~/.collie/collie.db belongs to another app
 	if err != nil {
@@ -583,6 +678,7 @@ func newSuper(s *Server, dir string) (*Super, error) {
 	if sp.st, err = initState(db, s.home, func(home string) Settings { return detectInitialSettingsFn(s, home) }); err != nil {
 		return nil, err
 	}
+	sp.loadLastDBMaint()
 	_, sp.activeDreamPending = sp.loadActiveDream()
 	if hm, ok := sp.loadActiveHandover(); ok {
 		sp.handover = &handover{
@@ -732,6 +828,7 @@ func cloneStateForFlush(st *State) *State {
 		Seq:             st.Seq,
 		ChatRevision:    st.ChatRevision,
 		Pinned:          slices.Clone(st.Pinned),
+		PinnedTopics:    slices.Clone(st.PinnedTopics),
 		PendingIDs:      slices.Clone(st.PendingIDs),
 		LastReadEntryID: st.LastReadEntryID,
 		Settings:        cloneSettingsForFlush(st.Settings),
@@ -837,6 +934,7 @@ func stateSilentlyChangedSinceSnapshot(snap, cur *State) bool {
 		len(cur.Entries) != len(snap.Entries) ||
 		len(cur.Timers) != len(snap.Timers) ||
 		len(cur.Pinned) != len(snap.Pinned) ||
+		!slices.Equal(cur.PinnedTopics, snap.PinnedTopics) ||
 		len(cur.PendingIDs) != len(snap.PendingIDs) ||
 		len(cur.Dismissed) != len(snap.Dismissed) {
 		return true
@@ -863,16 +961,28 @@ func stateSilentlyChangedSinceSnapshot(snap, cur *State) bool {
 }
 
 func (sp *Super) flush() {
+	_ = sp.flushErr()
+}
+
+func (sp *Super) flushErr() error {
 	if sp == nil || sp.db == nil {
-		return
+		return nil
 	}
 	sp.flushMu.Lock()
 	defer sp.flushMu.Unlock()
+	return sp.flushLocked(false, nil, nil)
+}
 
+// flushLocked persists sp.st to SQLite while the caller holds sp.flushMu (and
+// NOT sp.mu). When force is false it skips clean state. Optional mutateSnap
+// stages a candidate change onto the flushed snapshot without exposing
+// uncommitted state in sp.st, and applyOnSuccess commits that change under
+// sp.mu only after the save succeeds.
+func (sp *Super) flushLocked(force bool, mutateSnap func(*State), applyOnSuccess func()) error {
 	sp.mu.Lock()
-	if !sp.dirty || sp.st == nil {
+	if sp.st == nil || (!force && !sp.dirty) {
 		sp.mu.Unlock()
-		return
+		return nil
 	}
 	if sp.saved == nil {
 		sp.saved = newFlushCache()
@@ -880,6 +990,9 @@ func (sp *Super) flush() {
 		sp.saved.ensureMaps()
 	}
 	snap := cloneStateForFlush(sp.st)
+	if mutateSnap != nil {
+		mutateSnap(snap)
+	}
 	delTimers := slices.Clone(sp.deletedTimers)
 	delCount := len(sp.deletedTimers)
 	gen := sp.dirtyGen
@@ -907,7 +1020,7 @@ func (sp *Super) flush() {
 	searchDelta, err := saveFn(sp.db, snap, delTimers, workCache)
 	if err != nil {
 		log.Printf("save state: %v", err)
-		return
+		return err
 	}
 
 	sp.mu.Lock()
@@ -926,12 +1039,16 @@ func (sp *Super) flush() {
 			sp.deletedTimers = append([]string(nil), sp.deletedTimers[delCount:]...)
 		}
 	}
+	if applyOnSuccess != nil {
+		applyOnSuccess()
+	}
 	if sp.dirtyGen == gen && !stateSilentlyChangedSinceSnapshot(snap, sp.st) {
 		sp.st.trim() // history beyond the working set stays in SQLite
 		sp.saved.prune(sp.st)
 		sp.dirty = false
 	}
 	sp.mu.Unlock()
+	return nil
 }
 
 func (sp *Super) addEntryLocked(role, thread, text, ref, tone string) *Entry {
@@ -1713,19 +1830,12 @@ func (sp *Super) IngestIntegration(source, thread, from, text, key, target, ref,
 // waking Router (status="done") and posts a concise summary to the user stream
 // and configured notification channels.
 func (sp *Super) IngestNotify(source, thread, from, text, key, ref, summary, tone string) *Trigger {
-	return sp.ingestNotify(source, thread, from, text, key, ref, summary, tone, true)
-}
-
-// IngestSilentNotify records a lightweight event in the inbox and user stream
-// without waking Router and without pushing to Feishu/webhook outboxes (e.g.
-// peer ack receipts).
-func (sp *Super) IngestSilentNotify(source, thread, from, text, key, ref, summary, tone string) *Trigger {
-	return sp.ingestNotify(source, thread, from, text, key, ref, summary, tone, false)
-}
-
-func (sp *Super) ingestNotify(source, thread, from, text, key, ref, summary, tone string, pushOutbox bool) *Trigger {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
+	return sp.ingestNotifyLocked(source, thread, from, text, key, ref, summary, tone)
+}
+
+func (sp *Super) ingestNotifyLocked(source, thread, from, text, key, ref, summary, tone string) *Trigger {
 	if key != "" {
 		for i := len(sp.st.Triggers) - 1; i >= 0 && i > len(sp.st.Triggers)-400; i-- {
 			if sp.st.Triggers[i].Key == key {
@@ -1754,7 +1864,7 @@ func (sp *Super) ingestNotify(source, thread, from, text, key, ref, summary, ton
 	}
 	e := sp.addEntryLocked("event", mainThread, sum, ref, tone)
 	t.Entry = e.ID
-	if pushOutbox && tone == "info" {
+	if tone == "info" {
 		// addEntryLocked only auto-queues error/blocked events; notify-only
 		// summaries should still reach Feishu/webhook outbox when away.
 		sp.queueNotifyLocked("event", sum, tone, nil, false)
@@ -1763,51 +1873,6 @@ func (sp *Super) ingestNotify(source, thread, from, text, key, ref, summary, ton
 			sp.notifyBuf[n-1].topic = sp.effectiveEntryTopicDisplayLocked(e)
 			sp.notifyBuf[n-1].workerLabel = sp.effectiveEntryWorkerLabelLocked(e)
 		}
-	}
-	sp.changedLocked()
-	return t
-}
-
-// IngestPeerNote records a sanitized, visible notify-mode pal message directly
-// in the main conversation without waking Router (0 tokens), queuing only a
-// quiet plain-text summary for away Feishu/webhook batches (no <at> mention).
-func (sp *Super) IngestPeerNote(source, thread, from, triggerText, key, ref, noteMarkdown, notifySummary string) *Trigger {
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	if key != "" {
-		for i := len(sp.st.Triggers) - 1; i >= 0 && i > len(sp.st.Triggers)-400; i-- {
-			if sp.st.Triggers[i].Key == key {
-				return nil
-			}
-		}
-	}
-	if thread == "" {
-		thread = mainThread
-	}
-	now := time.Now()
-	t := &Trigger{
-		ID: sp.st.nextID("t"), Source: source, Thread: thread, From: from, Text: triggerText,
-		At: now, Action: "notify", Status: "done", Key: key, Ref: ref,
-	}
-	sp.st.Triggers = append(sp.st.Triggers, t)
-	th := sp.threadLocked(thread)
-	th.LastAt = now
-	th.Triggers = append(th.Triggers, t.ID)
-
-	e := &Entry{
-		ID: sp.st.nextID("e"), Role: "collie", Thread: mainThread,
-		Text: noteMarkdown, At: now, Ref: ref, Tone: "peer-note",
-	}
-	sp.st.Entries = append(sp.st.Entries, e)
-	t.Entry = e.ID
-
-	sum := strings.TrimSpace(notifySummary)
-	if sum == "" {
-		sum = clip(oneLine(stripPeerNoteMarkup(noteMarkdown)), 220)
-	}
-	sp.queueNotifyLocked("event", sum, "info", nil, false)
-	if n := len(sp.notifyBuf); n > 0 {
-		sp.notifyBuf[n-1].entryID = e.ID
 	}
 	sp.changedLocked()
 	return t
@@ -1859,7 +1924,6 @@ func (sp *Super) isPeerFYIEntry(entryID string) bool {
 }
 
 func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref string) *Trigger {
-	text = strings.ToValidUTF8(text, "\ufffd")
 	if key != "" {
 		for i := len(sp.st.Triggers) - 1; i >= 0 && i > len(sp.st.Triggers)-400; i-- {
 			if sp.st.Triggers[i].Key == key {
@@ -1870,6 +1934,24 @@ func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref strin
 	if thread == "" {
 		thread = mainThread
 	}
+	t := sp.newTriggerLocked(source, thread, from, text, key, target, ref)
+	t.ID = sp.st.nextID("t")
+	sp.st.Triggers = append(sp.st.Triggers, t)
+	th := sp.threadLocked(thread)
+	th.LastAt = t.At
+	th.Triggers = append(th.Triggers, t.ID)
+	sp.wakeForTriggerLocked(t)
+	sp.changedLocked()
+	return t
+}
+
+func (sp *Super) wakeForTriggerLocked(t *Trigger) {
+	if t.Status == "queued" && (len(t.Targets) == 0 || slices.Contains(t.Targets, routerName)) && t.Source != "chat" {
+		sp.scheduleRouterDebounceWakeLocked(routerDebounceBackground, t.At)
+	}
+}
+
+func (sp *Super) newTriggerLocked(source, thread, from, text, key, target, ref string) *Trigger {
 	pol := sp.st.policyFor(source)
 	action := pol.Action
 	if len(pol.Allow) > 0 && !contains(pol.Allow, from) {
@@ -1884,7 +1966,7 @@ func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref strin
 		entry = ref
 	}
 	t := &Trigger{
-		ID: sp.st.nextID("t"), Source: source, Thread: thread, From: from, Topic: topic, Text: text,
+		Source: source, Thread: thread, From: from, Topic: topic, Text: strings.ToValidUTF8(text, "\ufffd"),
 		At: sp.now(), Action: action, Status: "queued", Key: key, Ref: ref, Entry: entry,
 	}
 	if action == "ignore" {
@@ -1892,14 +1974,6 @@ func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref strin
 	} else if target != "" {
 		t.Targets = []string{target}
 	}
-	sp.st.Triggers = append(sp.st.Triggers, t)
-	th := sp.threadLocked(thread)
-	th.LastAt = t.At
-	th.Triggers = append(th.Triggers, t.ID)
-	if t.Status == "queued" && (len(t.Targets) == 0 || slices.Contains(t.Targets, routerName)) && t.Source != "chat" {
-		sp.scheduleRouterDebounceWakeLocked(routerDebounceBackground, t.At)
-	}
-	sp.changedLocked()
 	return t
 }
 
@@ -2339,9 +2413,9 @@ func (sp *Super) workerStateSnapshot(pollNow time.Time) workerStateSnap {
 	return snap
 }
 
-func (sp *Super) notebookSnapshot(now time.Time) (entries []*Entry, pending []PendingItem, workers []*Worker, timers []*Timer, memDir string) {
+func (sp *Super) notebookSnapshot(now time.Time) (entries []*Entry, pending []PendingItem, workers []*Worker, timers []*Timer, pinnedTopics []string, memDir string) {
 	if sp == nil {
-		return nil, nil, nil, nil, ""
+		return nil, nil, nil, nil, []string{}, ""
 	}
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
@@ -2354,7 +2428,10 @@ func (sp *Super) notebookSnapshot(now time.Time) (entries []*Entry, pending []Pe
 			workers = append(workers, &cp)
 		}
 		timers = sortedTimers(sp.st.Timers)
+		pinnedTopics = sp.pinnedTopicsLocked()
+	} else {
+		pinnedTopics = []string{}
 	}
 	memDir = sp.memDir()
-	return entries, pending, workers, timers, memDir
+	return entries, pending, workers, timers, pinnedTopics, memDir
 }

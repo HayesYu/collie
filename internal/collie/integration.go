@@ -1402,11 +1402,7 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 			sp.resolvePendingChainForUserReplyLocked(e, thread)
 		}
 		if re != nil {
-			if re.Who == "你" {
-				promptText = "[In reply to what the human said earlier: \"" + clipQuoteRunes(re.Text, replyToQuoteClipRunes) + "\"]\n" + promptText
-			} else {
-				promptText = "[In reply to what you said earlier: \"" + clipQuoteRunes(re.Text, replyToQuoteClipRunes) + "\"]\n" + promptText
-			}
+			promptText = formatReplyQuoteContext(re) + "\n" + promptText
 		}
 	}
 	// #t17087: answering one card of an exact-duplicate cluster from an

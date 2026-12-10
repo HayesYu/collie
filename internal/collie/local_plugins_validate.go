@@ -777,7 +777,8 @@ func isCollieSecretEnvKey(key string) bool {
 		return false
 	}
 	switch up {
-	case "COLLIE_TOKEN", "COLLIE_ADDR", "COLLIE_URL", "COLLIE_UI":
+	case "COLLIE_TOKEN", "COLLIE_ADDR", "COLLIE_URL", "COLLIE_UI",
+		autoApproveFeishuChatsEnv, autoApprovePeersEnv:
 		return true
 	}
 	for _, kw := range []string{"TOKEN", "SECRET", "KEY", "PASS", "AUTH", "CREDENTIAL", "COOKIE", "SESSION"} {

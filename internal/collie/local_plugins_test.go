@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -2126,5 +2127,280 @@ func TestResolveConfigPathSymlinkedHomeFirstInstall(t *testing.T) {
 	fi, err := os.Stat(realCfgPath)
 	if err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("expected mode 0600 on %q, err=%v mode=%v", realCfgPath, err, fi)
+	}
+}
+
+func TestCoerceStringListPreserveTrailingSpace(t *testing.T) {
+	t.Parallel()
+
+	t.Run("preserve_true_array_and_string_inputs", func(t *testing.T) {
+		f := LocalPluginField{Key: "triggers", Label: "Triggers", Type: "string_list", PreserveTrailingSpace: true}
+
+		gotAny, err := coerceSchemaValue(f, []any{"收到 ", "  收到 ", "收到", "   ", "\t  ", "ok  ", "tab\t", "keep \t"})
+		if err != nil {
+			t.Fatalf("[]any coerce failed: %v", err)
+		}
+		wantAny := []string{"收到 ", "收到", "ok  ", "tab", "keep "}
+		if !reflect.DeepEqual(gotAny, wantAny) {
+			t.Fatalf("[]any got %#v, want %#v", gotAny, wantAny)
+		}
+
+		gotStrSlice, err := coerceSchemaValue(f, []string{"  /ask ", "/ask ", "/ask", "   "})
+		if err != nil {
+			t.Fatalf("[]string coerce failed: %v", err)
+		}
+		wantStrSlice := []string{"/ask ", "/ask"}
+		if !reflect.DeepEqual(gotStrSlice, wantStrSlice) {
+			t.Fatalf("[]string got %#v, want %#v", gotStrSlice, wantStrSlice)
+		}
+
+		gotMultiline, err := coerceSchemaValue(f, "  收到 \n   \n\t\n/collie \n收到\n收到 ")
+		if err != nil {
+			t.Fatalf("multiline string coerce failed: %v", err)
+		}
+		wantMultiline := []string{"收到 ", "/collie ", "收到"}
+		if !reflect.DeepEqual(gotMultiline, wantMultiline) {
+			t.Fatalf("multiline got %#v, want %#v", gotMultiline, wantMultiline)
+		}
+
+		gotCRLF, err := coerceSchemaValue(f, "收到 \r\n  \r\n/c  \r\n")
+		if err != nil {
+			t.Fatalf("CRLF string coerce failed: %v", err)
+		}
+		wantCRLF := []string{"收到 ", "/c  "}
+		if !reflect.DeepEqual(gotCRLF, wantCRLF) {
+			t.Fatalf("CRLF got %#v, want %#v", gotCRLF, wantCRLF)
+		}
+
+		gotComma, err := coerceSchemaValue(f, "收到 , /collie , 收到")
+		if err != nil {
+			t.Fatalf("comma string coerce failed: %v", err)
+		}
+		wantComma := []string{"收到 ", "/collie ", "收到"}
+		if !reflect.DeepEqual(gotComma, wantComma) {
+			t.Fatalf("comma got %#v, want %#v", gotComma, wantComma)
+		}
+
+		gotBlankOnly, err := coerceSchemaValue(f, "  \n\t\n , ")
+		if err != nil {
+			t.Fatalf("blank-only optional field failed: %v", err)
+		}
+		if !reflect.DeepEqual(gotBlankOnly, []string{}) {
+			t.Fatalf("blank-only got %#v, want empty slice", gotBlankOnly)
+		}
+
+		reqField := f
+		reqField.Required = true
+		if _, err := coerceSchemaValue(reqField, "  \n   \t "); err == nil || !strings.Contains(err.Error(), "requires at least one item") {
+			t.Fatalf("expected required error for whitespace-only lines, got %v", err)
+		}
+		if _, err := coerceSchemaValue(reqField, []any{"   ", "\t"}); err == nil || !strings.Contains(err.Error(), "requires at least one item") {
+			t.Fatalf("expected required error for whitespace-only array, got %v", err)
+		}
+	})
+
+	t.Run("preserve_false_keeps_default_trim_behavior", func(t *testing.T) {
+		f := LocalPluginField{Key: "prefixes", Label: "Prefixes", Type: "string_list"}
+
+		gotAny, err := coerceSchemaValue(f, []any{"收到 ", "  收到  ", "收到", "   ", " /collie "})
+		if err != nil {
+			t.Fatalf("[]any coerce failed: %v", err)
+		}
+		want := []string{"收到", "/collie"}
+		if !reflect.DeepEqual(gotAny, want) {
+			t.Fatalf("default []any got %#v, want %#v", gotAny, want)
+		}
+
+		gotStrSlice, err := coerceSchemaValue(f, []string{" /c ", "/c", "  "})
+		if err != nil {
+			t.Fatalf("[]string coerce failed: %v", err)
+		}
+		if !reflect.DeepEqual(gotStrSlice, []string{"/c"}) {
+			t.Fatalf("default []string got %#v, want [/c]", gotStrSlice)
+		}
+
+		gotMultiline, err := coerceSchemaValue(f, "  收到 \n   \n/collie , /collie ")
+		if err != nil {
+			t.Fatalf("default multiline coerce failed: %v", err)
+		}
+		if !reflect.DeepEqual(gotMultiline, want) {
+			t.Fatalf("default multiline got %#v, want %#v", gotMultiline, want)
+		}
+	})
+
+	t.Run("control_characters_rejected", func(t *testing.T) {
+		for _, preserve := range []bool{false, true} {
+			f := LocalPluginField{Key: "triggers", Label: "Triggers", Type: "string_list", PreserveTrailingSpace: preserve}
+			badInputs := []struct {
+				name string
+				raw  any
+			}{
+				{"any_nul", []any{"收到\x00"}},
+				{"any_mid_lf", []any{"foo\nbar"}},
+				{"any_mid_cr", []any{"foo\rbar"}},
+				{"slice_nul", []string{"收到\x00"}},
+				{"string_nul", "收到 \nfoo\x00bar"},
+				{"string_bare_cr", "收到 \rfoo"},
+			}
+			if preserve {
+				badInputs = append(badInputs,
+					struct {
+						name string
+						raw  any
+					}{"any_trailing_lf", []any{"收到\n"}},
+					struct {
+						name string
+						raw  any
+					}{"any_trailing_cr", []any{"收到\r"}},
+					struct {
+						name string
+						raw  any
+					}{"any_leading_lf", []any{"\n收到 "}},
+					struct {
+						name string
+						raw  any
+					}{"slice_trailing_lf", []string{"收到\n"}},
+				)
+			}
+			for _, tc := range badInputs {
+				if _, err := coerceSchemaValue(f, tc.raw); err == nil || !strings.Contains(err.Error(), "control character") {
+					t.Fatalf("preserve=%v %s: expected control character error, got %v", preserve, tc.name, err)
+				}
+			}
+		}
+	})
+}
+
+func TestLocalPluginConfigStringListTrailingSpaceRoundTrip(t *testing.T) {
+	t.Parallel()
+	s, _, collieDir := newTestPluginServer(t)
+	h := s.Routes()
+
+	plugDir := filepath.Join(collieDir, "plugins", "trigger-svc")
+	if err := os.MkdirAll(plugDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctlPath := filepath.Join(plugDir, "ctl.sh")
+	writeTestExecutable(t, ctlPath, "#!/bin/sh\necho '{\"state\":\"stopped\",\"summary\":\"idle\"}'\nexit 0\n")
+
+	mf := `{
+		"id": "trigger-svc",
+		"name": "Trigger Service",
+		"description": "Generic service plugin testing string_list trailing-space fidelity.",
+		"kind": "service",
+		"version": "1.0.0",
+		"status_cmd": ["${PLUGIN_DIR}/ctl.sh"],
+		"config_schema": [
+			{ "key": "triggers", "label": "Triggers", "type": "string_list", "preserve_trailing_space": true, "required": true, "default": ["收到 "] },
+			{ "key": "prefixes", "label": "Prefixes", "type": "string_list", "default": ["/c"] }
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(plugDir, "plugin.json"), []byte(mf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) Initial GET config exposes preserve_trailing_space on schema and keeps default trailing space.
+	rec := doPluginReq(t, h, "GET", "/api/super/plugins/trigger-svc/config", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET config -> %d: %s", rec.Code, rec.Body.String())
+	}
+	var initResp LocalPluginConfigResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &initResp); err != nil {
+		t.Fatalf("unmarshal GET config: %v", err)
+	}
+	if len(initResp.Schema) != 2 || !initResp.Schema[0].PreserveTrailingSpace || initResp.Schema[1].PreserveTrailingSpace {
+		t.Fatalf("unexpected schema preserve_trailing_space flags: %+v", initResp.Schema)
+	}
+	if !reflect.DeepEqual(initResp.Values["triggers"], []any{"收到 "}) {
+		t.Fatalf("initial default triggers lost trailing space: %#v", initResp.Values["triggers"])
+	}
+
+	// 2) POST array values: preserve_trailing_space=true preserves trailing spaces & exact dedup; default trims.
+	rec = doPluginReq(t, h, "POST", "/api/super/plugins/trigger-svc/config", map[string]any{
+		"values": map[string]any{
+			"triggers": []string{"  收到 ", "收到", "收到 ", "   ", "/ask  "},
+			"prefixes": []string{"  /collie ", "/c ", "/c"},
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST config (array) -> %d: %s", rec.Code, rec.Body.String())
+	}
+	var saveResp struct {
+		OK     bool               `json:"ok"`
+		Schema []LocalPluginField `json:"schema"`
+		Values map[string]any     `json:"values"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &saveResp); err != nil {
+		t.Fatalf("unmarshal POST config: %v", err)
+	}
+	wantTriggers := []any{"收到 ", "收到", "/ask  "}
+	wantPrefixes := []any{"/collie", "/c"}
+	if !reflect.DeepEqual(saveResp.Values["triggers"], wantTriggers) {
+		t.Fatalf("POST response triggers = %#v, want %#v", saveResp.Values["triggers"], wantTriggers)
+	}
+	if !reflect.DeepEqual(saveResp.Values["prefixes"], wantPrefixes) {
+		t.Fatalf("POST response prefixes = %#v, want %#v", saveResp.Values["prefixes"], wantPrefixes)
+	}
+
+	// Verify on-disk config.json preserves trailing spaces verbatim.
+	rawDisk, err := os.ReadFile(filepath.Join(plugDir, "config.json"))
+	if err != nil {
+		t.Fatalf("read config.json: %v", err)
+	}
+	var diskMap map[string]any
+	if err := json.Unmarshal(rawDisk, &diskMap); err != nil {
+		t.Fatalf("unmarshal config.json: %v", err)
+	}
+	if !reflect.DeepEqual(diskMap["triggers"], wantTriggers) {
+		t.Fatalf("config.json triggers = %#v, want %#v", diskMap["triggers"], wantTriggers)
+	}
+
+	// Subsequent GET config returns exact trailing spaces without loss.
+	rec = doPluginReq(t, h, "GET", "/api/super/plugins/trigger-svc/config", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET config after save -> %d: %s", rec.Code, rec.Body.String())
+	}
+	var afterResp LocalPluginConfigResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &afterResp); err != nil {
+		t.Fatalf("unmarshal GET config after save: %v", err)
+	}
+	if !reflect.DeepEqual(afterResp.Values["triggers"], wantTriggers) {
+		t.Fatalf("round-trip GET triggers = %#v, want %#v", afterResp.Values["triggers"], wantTriggers)
+	}
+	if !reflect.DeepEqual(afterResp.Values["prefixes"], wantPrefixes) {
+		t.Fatalf("round-trip GET prefixes = %#v, want %#v", afterResp.Values["prefixes"], wantPrefixes)
+	}
+
+	// 3) POST multiline string input preserves trailing spaces and filters blank lines.
+	rec = doPluginReq(t, h, "POST", "/api/super/plugins/trigger-svc/config", map[string]any{
+		"values": map[string]any{
+			"triggers": "  收到 \n   \n/go \n收到 ",
+			"prefixes": " /c \n  /collie  ",
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST config (multiline) -> %d: %s", rec.Code, rec.Body.String())
+	}
+	var multiResp struct {
+		Values map[string]any `json:"values"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &multiResp); err != nil {
+		t.Fatalf("unmarshal multiline POST: %v", err)
+	}
+	if !reflect.DeepEqual(multiResp.Values["triggers"], []any{"收到 ", "/go "}) {
+		t.Fatalf("multiline triggers = %#v, want [\"收到 \", \"/go \"]", multiResp.Values["triggers"])
+	}
+	if !reflect.DeepEqual(multiResp.Values["prefixes"], []any{"/c", "/collie"}) {
+		t.Fatalf("multiline prefixes = %#v, want [\"/c\", \"/collie\"]", multiResp.Values["prefixes"])
+	}
+
+	// 4) POST control characters returns 400 Bad Request.
+	for _, bad := range []any{[]string{"收到\n"}, []string{"收到\x00"}, "收到 \x00/go"} {
+		rec = doPluginReq(t, h, "POST", "/api/super/plugins/trigger-svc/config", map[string]any{
+			"values": map[string]any{"triggers": bad},
+		})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("bad triggers %#v: expected 400, got %d (%s)", bad, rec.Code, rec.Body.String())
+		}
 	}
 }

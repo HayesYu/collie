@@ -843,7 +843,7 @@ function runSuite(label, appSrc) {
   });
   T.renderSuper();
   assert.equal(quotedRow.children[0].classList.contains("pin-eyebrow"), true, label + ": streaming update preserves .pin-eyebrow");
-  assert.equal(quotedRow.children[0].querySelector(".pin-ind span")?.textContent, "Pinned", label + ": English label synced in place");
+  assert.equal(quotedRow.children[0].querySelector(".pin-ind span")?.textContent, "Bookmarked", label + ": English label synced in place");
   assert.equal(quotedMsg.querySelector(".pin-ind") === null, true, label + ": streaming update never puts .pin-ind back inside .msg.assistant");
   ctx.window.CollieI18n.setLang("zh");
 

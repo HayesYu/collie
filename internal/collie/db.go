@@ -22,6 +22,7 @@ import (
 const schema = `
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
+PRAGMA journal_size_limit=16777216;
 CREATE TABLE IF NOT EXISTS kv       (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS triggers (id TEXT PRIMARY KEY, n INTEGER NOT NULL, at INTEGER NOT NULL,
                                      status TEXT NOT NULL, source TEXT NOT NULL, thread TEXT NOT NULL, data TEXT NOT NULL);
@@ -192,6 +193,14 @@ func openDB(path string) (*sql.DB, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	// On a brand-new database (page_count == 0), enable INCREMENTAL auto_vacuum
+	// before creating tables so future deletions can reclaim dead pages without
+	// requiring a full VACUUM. Existing databases with auto_vacuum=0 switch
+	// cleanly during low-peak maintenance.
+	var initPages int64
+	if err := db.QueryRow(`PRAGMA page_count`).Scan(&initPages); err == nil && initPages == 0 {
+		_, _ = db.Exec(`PRAGMA auto_vacuum=INCREMENTAL`)
+	}
 	if _, err := db.Exec(schema); err != nil {
 		return nil, err
 	}
@@ -554,10 +563,12 @@ func (sp *Super) maybeCheckpointWAL(now time.Time) (string, walCheckpointResult,
 }
 
 func (sp *Super) maybeCheckpointWALWith(now time.Time, minTruncateBytes, urgentTruncateBytes int64) (string, walCheckpointResult, bool) {
-	if sp == nil || sp.db == nil {
+	if sp == nil || sp.db == nil || sp.dbMaintRunning.Load() {
 		return "", walCheckpointResult{}, false
 	}
-	sp.walCheckpointMu.Lock()
+	if !sp.walCheckpointMu.TryLock() {
+		return "", walCheckpointResult{}, false
+	}
 	defer sp.walCheckpointMu.Unlock()
 
 	dbPath := ""
@@ -760,6 +771,15 @@ func boolToInt(b bool) int {
 	return 0
 }
 
+const (
+	upsertKVSQL      = `INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`
+	insertTriggerSQL = `INSERT INTO triggers(id,n,at,status,source,thread,data) VALUES(?,?,?,?,?,?,?)`
+	upsertTriggerSQL = insertTriggerSQL + ` ON CONFLICT(id) DO UPDATE SET status=excluded.status, data=excluded.data`
+	upsertThreadSQL  = `INSERT INTO threads(id,last_at,data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET last_at=excluded.last_at, data=excluded.data`
+	insertEntrySQL   = `INSERT INTO entries(id,n,at,thread,data,claps,downvoted,source_label,source_url,source_handoff) VALUES(?,?,?,?,?,?,?,?,?,?)`
+	upsertEntrySQL   = insertEntrySQL + ` ON CONFLICT(id) DO UPDATE SET data=excluded.data, claps=excluded.claps, downvoted=excluded.downvoted, source_label=excluded.source_label, source_url=excluded.source_url, source_handoff=excluded.source_handoff`
+)
+
 func upsertEntryClaps(db *sql.DB, e *Entry) error {
 	return upsertEntryClapsPinned(db, e, nil)
 }
@@ -789,8 +809,7 @@ func upsertEntryClapsPinned(db *sql.DB, e *Entry, pinned map[string]bool) error 
 	}
 	defer tx.Rollback()
 	if _, err = tx.Exec(
-		`INSERT INTO entries(id,n,at,thread,data,claps,downvoted,source_label,source_url,source_handoff) VALUES(?,?,?,?,?,?,?,?,?,?)
-		 ON CONFLICT(id) DO UPDATE SET data=excluded.data, claps=excluded.claps, downvoted=excluded.downvoted, source_label=excluded.source_label, source_url=excluded.source_url, source_handoff=excluded.source_handoff`,
+		upsertEntrySQL,
 		cp.ID, idNum(cp.ID), cp.At.Unix(), cp.Thread, string(b), cp.Claps, boolToInt(cp.Downvoted), cp.SourceLabel, cp.SourceURL, boolToInt(cp.SourceHandoff),
 	); err != nil {
 		return err
@@ -1045,6 +1064,12 @@ func loadStateWithKV(db *sql.DB, home string) (*State, map[string]string, bool, 
 		_, _ = db.Exec(`DELETE FROM kv WHERE k = 'later'`)
 	} else if n := len(st.Pinned); n > maxPinned {
 		st.Pinned = append([]string(nil), st.Pinned[n-maxPinned:]...)
+	}
+	if ptv, hasPinnedTopics := kv["pinned_topics"]; hasPinnedTopics {
+		var topics []string
+		if json.Unmarshal([]byte(ptv), &topics) == nil {
+			st.PinnedTopics = normalizePinnedTopics(topics)
+		}
 	}
 
 	// Load or bootstrap kv.pending_ids, strictly pruning entries older than
@@ -1375,7 +1400,7 @@ func saveStateWithChatDelete(db *sql.DB, st *State, deletedTimers []string, cach
 			return
 		}
 		if kvStmt == nil {
-			kvStmt, err = tx.Prepare(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`)
+			kvStmt, err = tx.Prepare(upsertKVSQL)
 			if err != nil {
 				return
 			}
@@ -1413,6 +1438,8 @@ func saveStateWithChatDelete(db *sql.DB, st *State, deletedTimers []string, cach
 		pinned = pinned[len(pinned)-maxPinned:]
 	}
 	putKV("pinned", js(pinned))
+	pinnedTopics := normalizePinnedTopics(st.PinnedTopics)
+	putKV("pinned_topics", js(pinnedTopics))
 	pendingIDs := st.PendingIDs
 	if pendingIDs == nil {
 		pendingIDs = []string{}
@@ -1446,8 +1473,7 @@ func saveStateWithChatDelete(db *sql.DB, st *State, deletedTimers []string, cach
 			continue
 		}
 		if trigStmt == nil {
-			trigStmt, err = tx.Prepare(`INSERT INTO triggers(id,n,at,status,source,thread,data) VALUES(?,?,?,?,?,?,?)
-		     ON CONFLICT(id) DO UPDATE SET status=excluded.status, data=excluded.data`)
+			trigStmt, err = tx.Prepare(upsertTriggerSQL)
 			if err != nil {
 				break
 			}
@@ -1466,7 +1492,7 @@ func saveStateWithChatDelete(db *sql.DB, st *State, deletedTimers []string, cach
 			continue
 		}
 		if threadStmt == nil {
-			threadStmt, err = tx.Prepare(`INSERT INTO threads(id,last_at,data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET last_at=excluded.last_at, data=excluded.data`)
+			threadStmt, err = tx.Prepare(upsertThreadSQL)
 			if err != nil {
 				break
 			}
@@ -1530,7 +1556,7 @@ func saveStateWithChatDelete(db *sql.DB, st *State, deletedTimers []string, cach
 			continue
 		}
 		if entryStmt == nil {
-			entryStmt, err = tx.Prepare(`INSERT INTO entries(id,n,at,thread,data,claps,downvoted,source_label,source_url,source_handoff) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data, claps=excluded.claps, downvoted=excluded.downvoted, source_label=excluded.source_label, source_url=excluded.source_url, source_handoff=excluded.source_handoff`)
+			entryStmt, err = tx.Prepare(upsertEntrySQL)
 			if err != nil {
 				break
 			}

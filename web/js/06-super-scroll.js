@@ -31,22 +31,26 @@
       if (collieResizeAnchorTimer) { clearTimeout(collieResizeAnchorTimer); collieResizeAnchorTimer = 0; }
       captureCollieResizeMidAnchor();
     };
-    syncCollieContentAnchor = (scrollerEl = sc, snap = null) => {
+    syncCollieContentAnchor = (scrollerEl = sc, snap = null, preRead = null) => {
       if (!sc || (scrollerEl && scrollerEl !== sc)) return;
-      if (collieResizeW === 0 && collieResizeH === 0 && sc.clientWidth > 0 && sc.clientHeight > 0) {
-        collieResizeW = sc.clientWidth;
-        collieResizeH = sc.clientHeight;
-        if (typeof sc.getBoundingClientRect === "function") collieResizeTop = sc.getBoundingClientRect().top;
+      const cw = preRead ? preRead.clientWidth : sc.clientWidth;
+      const ch = preRead ? preRead.clientHeight : sc.clientHeight;
+      if (collieResizeW === 0 && collieResizeH === 0 && cw > 0 && ch > 0) {
+        collieResizeW = cw;
+        collieResizeH = ch;
+        if (preRead?.scRect) collieResizeTop = preRead.scRect.top;
+        else if (typeof sc.getBoundingClientRect === "function") collieResizeTop = sc.getBoundingClientRect().top;
       }
-      const h = measureCollieContentH();
+      const h = preRead ? preRead.contentH : measureCollieContentH();
       if (h > 0) collieContentH = h;
-      if (view !== "collie" || sc.clientHeight <= 0) return;
-      if (snap === null && !anchorWin && isCollieNearBottom(sc) && collieStickBottom) {
+      if (view !== "collie" || ch <= 0) return;
+      const nearBot = preRead && typeof preRead.atBottom === "boolean" ? preRead.atBottom : isCollieNearBottom(sc);
+      if (snap === null && !anchorWin && nearBot && collieStickBottom) {
         collieResizeWasBottom = true;
         collieResizeAnchor = null;
       } else if (snap && !snap.atBottom && snap.anchorId) {
         collieResizeWasBottom = false;
-        collieResizeAnchor = { ...snap, scrollTop: sc.scrollTop };
+        collieResizeAnchor = { ...snap, scrollTop: preRead ? preRead.scrollTop : sc.scrollTop };
       } else if (!collieStickBottom && !collieScrolling && !collieTouchActive) {
         collieResizeWasBottom = false;
         collieResizeAnchor = captureCollieAnchor(sc);
@@ -412,8 +416,9 @@
         }
         updateSuperJump();
         if (sawUser && performance.now() >= programmaticScrollUntil) {
+          noteUserActive();
           if (_hasAnyTopicCursorUnread) syncTopicReadFromMainViewport({ fromUserScroll: true });
-          maybeScheduleReadAtBottom();
+          maybeScheduleReadAtBottom({ fromUserAction: true });
           scheduleScrollReadCheck(260);
           maybePrefetchOlder({ fromUserScroll: true });
           maybePrefetchNewer();
@@ -532,7 +537,7 @@
       }
     };
     bindHorizontalStrip($("#td-workers"));
-    const resumePassiveReadOnVisibleFocus = () => {
+    const resumePassiveReadOnUserInteract = () => {
       if (document.hidden || cachePreAuth || isLoginVisible() || isMainChatObscuredForRead(true)) return;
       if (flushPendingUnreadAnchor()) return;
       if (!pendingResumeAnchor) maybeScheduleReadAtBottom({ deferCursor: true });
@@ -540,45 +545,43 @@
         syncTopicReadFromMainViewport({ allowDwellArm: true });
       }
     };
-    const UPDATE_RELOAD_INTERACT_EVENTS = ["pointerdown", "wheel", "keydown", "touchstart"];
-    const onFirstUpdateReloadInteraction = (e) => {
+    const USER_ACTIVE_INTERACT_EVENTS = ["pointerdown", "keydown", "wheel", "touchstart"];
+    const onUserActivity = (e) => {
+      const wasActive = isUserRecentlyActive();
       const wasPaused = updateReloadPassiveReadPaused;
-      clearUpdateReloadPassiveReadPause();
-      if (!wasPaused) return;
-      if (e?.type === "wheel" && Number(e.deltaY) < 0) return;
-      resumePassiveReadOnVisibleFocus();
-    };
-    if (updateReloadPassiveReadPaused) {
-      for (const evName of UPDATE_RELOAD_INTERACT_EVENTS) {
-        document.addEventListener?.(evName, onFirstUpdateReloadInteraction, { capture: true, passive: true });
+      noteUserActive();
+      if (wasPaused) clearUpdateReloadPassiveReadPause();
+      if (wasPaused || !wasActive) {
+        if (e?.type === "wheel" && Number(e.deltaY) < 0) return;
+        resumePassiveReadOnUserInteract();
       }
-      _unbindUpdateReloadInteract = () => {
-        for (const evName of UPDATE_RELOAD_INTERACT_EVENTS) {
-          document.removeEventListener?.(evName, onFirstUpdateReloadInteraction, true);
-        }
-      };
+    };
+    for (const evName of USER_ACTIVE_INTERACT_EVENTS) {
+      document.addEventListener?.(evName, onUserActivity, { capture: true, passive: true });
     }
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
+        clearUserActive();
         if (clearAllTopicDwellTimers(true) && thPopList) renderCollieThreadsMenu();
         if (pendingReadDeferCursor) cancelPendingChatRead();
         else flushPendingChatRead(true);
         flushAllPendingClaps(true);
         flushAllPendingDownvotes(true);
-      } else if (flushPendingUnreadAnchor()) {
       } else {
-        if (!pendingResumeAnchor) maybeScheduleReadAtBottom();
-        if (view === "collie" && _hasAnyTopicCursorUnread) {
-          syncTopicReadFromMainViewport({ allowDwellArm: true });
-        }
+        flushPendingUnreadAnchor();
       }
     });
-    addEventListener("focus", resumePassiveReadOnVisibleFocus);
+    addEventListener("focus", () => {
+      if (document.hidden || cachePreAuth || isLoginVisible() || isMainChatObscuredForRead(true)) return;
+      flushPendingUnreadAnchor();
+    });
     addEventListener("blur", () => {
+      clearUserActive();
       if (clearAllTopicDwellTimers(true) && thPopList) renderCollieThreadsMenu();
       if (pendingReadDeferCursor) cancelPendingChatRead();
     });
     addEventListener("pagehide", () => {
+      clearUserActive();
       flushSnapCacheWrite();
       if (clearAllTopicDwellTimers(true) && thPopList) renderCollieThreadsMenu();
       if (pendingReadDeferCursor) cancelPendingChatRead();

@@ -439,6 +439,47 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
       && coarseBlock.includes("-webkit-tap-highlight-color: transparent;"),
     name + ": coarse-pointer .msg-acts buttons must provide invisible >=32x36px ::after touch hitboxes without bloated visual height",
   );
+  // Narrow-screen (<=480px / <=440px) zero-layout-shift guard for .msg-acts & [data-time]::after:
+  // tapping (.show-time) or focusing (:focus-within) must never flip position: absolute <-> relative,
+  // wrap .msg-acts to a second line, or toggle static display: none -> block on ::after.
+  for (const r of staticRules) {
+    if (r.sel.includes(".msg-acts") && /(?:show-time|focus-within|delete-chat-btn)/.test(r.sel)) {
+      assert.ok(
+        !/\bposition:\s*relative\b/.test(r.body)
+          && !/\bmargin-bottom:\s*-22px\b/.test(r.body)
+          && !/\bflex-wrap:\s*wrap\b/.test(r.body),
+        name + ": .msg-acts interactive/delete rule must never cause layout shift or wrap: " + r.sel + " => " + r.body,
+      );
+    }
+    if (r.sel.includes(".msg") && r.sel.includes("::after") && (r.sel.includes("show-time") || r.sel.includes("data-time"))) {
+      assert.ok(
+        !/\bposition:\s*static\b/.test(r.body) && !/\bdisplay:\s*block\b/.test(r.body),
+        name + ": #v-collie .msg[data-time]::after must stay out-of-flow with opacity-only reveal on touch: " + r.sel + " => " + r.body,
+      );
+    }
+  }
+  assert.ok(
+    staticRules.some((r) => r.sel === ".msg-acts .t" && /\bwhite-space:\s*nowrap\b/.test(r.body) && /\bflex-shrink:\s*0\b/.test(r.body)),
+    name + ": base .msg-acts .t must declare white-space: nowrap and flex-shrink: 0 so timestamps never wrap vertically",
+  );
+  assert.ok(
+    src.includes("@media (max-width: 480px) {\n  #v-collie .say .msg-acts button {\n    flex: none;\n  }")
+      && src.includes("#v-collie .say.has-copy-open:not(.has-co-check) .msg-acts {\n    flex-wrap: nowrap;\n    max-width: calc(100% + 6px);\n    height: 28px;\n    min-height: 28px;\n  }")
+      && src.includes("#v-collie .say:is(.has-copy-open:not(.has-co-check), .has-grounding) .msg-acts,\n  #v-collie .say .msg-acts:has(.dv-note-btn:not([hidden])) {\n    overflow-x: auto;\n    overflow-y: hidden;\n    scrollbar-width: none;"),
+    name + ": <=480px must keep .say .msg-acts buttons un-squished and wide-pill rows single-line scrollable without reflow",
+  );
+  assert.ok(
+    src.includes("@media (max-width: 440px) {\n  #v-collie .say .msg-acts {\n    flex-wrap: nowrap;\n    gap: 1px;\n  }")
+      && src.includes("#v-collie .say .msg-acts button:not(.clap-btn, .dv-note-btn, .copy-open-btn, .grounding-btn) {\n    width: 24px;\n    min-width: 24px;\n  }")
+      && src.includes("#v-collie .say .msg-acts .pin-btn + .delete-chat-btn {\n    margin-inline-start: 2px;\n  }")
+      && src.includes("@media (max-width: 440px) and (pointer: coarse) {\n  #v-collie .say .msg-acts button::after,\n  #v-collie .say .msg-acts button.dv-note-btn::after {\n    inset: -7px 0;\n  }\n}"),
+    name + ": <=440px must keep compact single-line 24px icon sizing and non-overlapping touch hitboxes so 375px rows fit with 0px shift",
+  );
+  assert.ok(
+    src.includes("@media (max-width: 480px) and (pointer: coarse) {\n  #v-collie .say:is(.has-copy-open:not(.has-co-check), .has-grounding) .msg-acts button::after,")
+      && src.includes("inset: 0;"),
+    name + ": <=480px scrollable wide-pill .msg-acts bars must clamp ::after inset to 0 so scrollHeight matches clientHeight with zero vertical scroll",
+  );
   assert.ok(
     staticRules.some((r) => r.sel === "#v-collie .working-row.say" && /\bmargin-top:\s*0\b/.test(r.body))
       && staticRules.some((r) => r.sel === "#v-collie .working-row.say > .avatar" && /\bmargin-top:\s*0\b/.test(r.body)),
@@ -716,19 +757,26 @@ T.setView("collie");
 T.syncCollieLeftShift("none", { immediate: true });
 assert.equal(colEl.classList.contains("is-collie-gliding"), false, "resting state has no .is-collie-gliding");
 
-// Transition none -> notes activates .is-collie-gliding during 240ms glide and clears on settle
+// Transition none -> notes activates transient .is-collie-gliding + .is-notes-shifting via pure CSS transition (0 inline transform writes) and clears on settle
 T.syncCollieLeftShift("notes");
-assert.equal(colEl.classList.contains("is-collie-gliding"), true, "wide notes glide adds transient .is-collie-gliding");
-stepRAF(120);
-assert.equal(colEl.classList.contains("is-collie-gliding"), true, ".is-collie-gliding stays active mid-glide");
-stepRAF(140);
+assert.equal(colEl.classList.contains("is-collie-gliding"), true, "wide notes shift adds transient .is-collie-gliding");
+assert.equal(colEl.classList.contains("is-notes-shifting"), true, "wide notes shift adds transient .is-notes-shifting");
+assert.equal(getEl("#super-thread").style.transform, "", "CSS transition must not write inline JS transform on #super-thread");
+assert.equal(getEl("#super-composer").style.transform, "", "CSS transition must not write inline JS transform on #super-composer");
+advanceTimers(120);
+assert.equal(colEl.classList.contains("is-collie-gliding"), true, ".is-collie-gliding stays active mid-transition");
+assert.equal(colEl.classList.contains("is-notes-shifting"), true, ".is-notes-shifting stays active mid-transition");
+advanceTimers(230);
 assert.equal(colEl.classList.contains("is-collie-gliding"), false, ".is-collie-gliding clears immediately on settle");
+assert.equal(colEl.classList.contains("is-notes-shifting"), false, ".is-notes-shifting clears immediately on settle");
 
-// Interruption via clearCollieShiftInline clears .is-collie-gliding immediately
+// Interruption via clearCollieShiftInline clears .is-collie-gliding and .is-notes-shifting immediately
 T.syncCollieLeftShift("none");
 assert.equal(colEl.classList.contains("is-collie-gliding"), true);
+assert.equal(colEl.classList.contains("is-notes-shifting"), true);
 T.clearCollieShiftInline();
 assert.equal(colEl.classList.contains("is-collie-gliding"), false, "clearCollieShiftInline removes .is-collie-gliding");
+assert.equal(colEl.classList.contains("is-notes-shifting"), false, "clearCollieShiftInline removes .is-notes-shifting");
 
 // Desktop drawer open glide promotes transiently and clears on finishDrawerGlide
 const drawer = getEl("#worker-drawer");

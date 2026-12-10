@@ -148,6 +148,12 @@ func TestRouterContextUsageAndHandoverBridgeAndACPPlugin(t *testing.T) {
 	if !isACPBridgeRouterKind(srv, "cursor") {
 		t.Fatal("cursor must be treated as an ACP bridge router kind")
 	}
+	if !isACPBridgeRouterKind(srv, "pi") {
+		t.Fatal("pi must be treated as an ACP bridge router kind")
+	}
+	if !isACPBridgeRouterKind(srv, "omp") {
+		t.Fatal("omp must be treated as an ACP bridge router kind")
+	}
 	if !isACPBridgeRouterKind(srv, "custom-acp") {
 		t.Fatal("standalone ACP plugin must be treated as an ACP bridge router kind")
 	}
@@ -223,6 +229,70 @@ func TestRouterContextUsageAndHandoverBridgeAndACPPlugin(t *testing.T) {
 	sp.st.Settings.RouterModel = "claude-opus-4-8[context=1m,effort=high,fast=false]"
 	if win := sp.routerWindowLocked(); win != 1000000 {
 		t.Fatalf("cursor context=1m model window = %d, want 1000000", win)
+	}
+
+	// 4) Built-in Pi and Oh My Pi routers backfill session from .panes, parse
+	// usage from bridge JSONL (including explicit contextWindow / usage_update),
+	// never bleed ~/.claude/settings.json 1M, and qualify for auto handover.
+	for _, tc := range []struct {
+		liveKind   string
+		dirKind    string
+		paneID     string
+		sid        string
+		usageLine  string
+		wantUsed   int
+		wantWindow int
+		wantPct    int
+	}{
+		{
+			liveKind:   "pi",
+			dirKind:    "pi",
+			paneID:     "w3:p-pi",
+			sid:        "pi-ho-003",
+			usageLine:  `{"type":"usage","used":198000,"window":256000,"input_tokens":12000,"output_tokens":900}` + "\n",
+			wantUsed:   198000,
+			wantWindow: 256000,
+			wantPct:    77,
+		},
+		{
+			liveKind:   "oh-my-pi",
+			dirKind:    "omp",
+			paneID:     "w4:p-omp",
+			sid:        "omp-ho-004",
+			usageLine:  `{"type":"usage","used":154000,"window":200000}` + "\n",
+			wantUsed:   154000,
+			wantWindow: 200000,
+			wantPct:    77,
+		},
+	} {
+		tDir := filepath.Join(sp.dir, "transcripts", tc.dirKind)
+		if err := os.MkdirAll(tDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		tLog := filepath.Join(tDir, tc.sid+".jsonl")
+		if err := os.WriteFile(tLog, []byte(tc.usageLine), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeACPPaneMeta(tDir, acpPaneMeta{
+			PaneID:    tc.paneID,
+			SessionID: tc.sid,
+			Path:      tLog,
+			Cwd:       sp.routerDir(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		u, sess := sp.routerContextUsage(liveAgent{Kind: tc.liveKind, Pane: tc.paneID}, 200000)
+		if sess != tc.sid || u.Used != tc.wantUsed || u.Window != tc.wantWindow || u.Pct() != tc.wantPct {
+			t.Fatalf("%s routerContextUsage = (%+v, %q), want used=%d window=%d pct=%d sid=%q", tc.liveKind, u, sess, tc.wantUsed, tc.wantWindow, tc.wantPct, tc.sid)
+		}
+		if rotate, why := shouldRotateForSize(u, defaultRotatePct); !rotate || why != "pct" {
+			t.Fatalf("%s shouldRotateForSize = (%v, %q), want (true, pct)", tc.liveKind, rotate, why)
+		}
+		sp.st.Settings.RouterKind = tc.dirKind
+		sp.st.Settings.RouterModel = "anthropic/claude-sonnet-4-5"
+		if win := sp.routerWindowLocked(); win != 200000 {
+			t.Fatalf("%s routerWindowLocked = %d, want 200000 (must not bleed claude settings)", tc.dirKind, win)
+		}
 	}
 }
 

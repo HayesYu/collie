@@ -1286,15 +1286,86 @@
     return { state: "dismissed", text: "", at: "", sending: false, inPlace: false };
   }
   const INLINE_PILL_FIXED_W = 340;
+  const DELEGATE_DECISION_MAX_RUNES = 24;
   const DELEGATE_DECISION_COPY = Object.freeze({
     key: "collie.delegateDecision",
     zh: "就决定交给你了",
     en: "Your call",
   });
   const DELEGATE_OPT_DUP_RE = /^(?:(?:(?:(?:都可以|都行|无所谓|随便|好的|好|行|可以)[，,\s]+)?(?:那|好|行|直接|还是|干脆|就){0,2}(?:就决定交给你了|决定交给你|全权交给你|交给你(?:了|吧|办|来定|决定|来决定|判断|来判断|处理|安排|拿主意|看着办|定)?|你来定|由你(?:来定|定|决定|来决定|判断|拿主意|做主|来做主)|你看着办|你看着定|看着办|你来判断|你判断|你来决定|你决定|你拿主意|你拍板|你来做主|你做主|都?听你的|听你安排|随你(?:定|决定|便)?)(?:吧|了|就行|就好|即可)?)|(?:(?:(?:ok|okay|sure|fine|either way|any is fine|all good)[,.\s]+)?(?:just\s+)?(?:you\s+(?:decide|choose|pick|handle\s+it|make\s+the\s+call)|your\s+(?:call|choice|judgment|discretion)|(?:it'?s\s+)?up\s+to\s+you|leave\s+it\s+to\s+you|dealer'?s\s+choice|whatever\s+you\s+(?:think|prefer|recommend))(?:\s*(?:is\s+fine|works))?))(?:\s*[（(\[【]?(?:推荐|recommended)[）)\]】]?)?$/i;
-  function delegateDecisionLabel() {
+  var _delegateDecisionPref = null;
+  function cleanDelegateDecisionRaw(raw) {
+    return String(raw ?? "")
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]+/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  function validateDelegateDecisionLabel(raw) {
+    const value = cleanDelegateDecisionRaw(raw);
+    const runes = Array.from(value).length;
+    return { ok: runes <= DELEGATE_DECISION_MAX_RUNES, value, runes };
+  }
+  function sanitizeDelegateDecisionLabel(raw) {
+    const clean = cleanDelegateDecisionRaw(raw);
+    if (!clean) return "";
+    const chars = Array.from(clean);
+    return chars.length <= DELEGATE_DECISION_MAX_RUNES
+      ? clean
+      : chars.slice(0, DELEGATE_DECISION_MAX_RUNES).join("").trim();
+  }
+  function getDelegateDecisionPref() {
+    if (!_delegateDecisionPref) {
+      const enabled = typeof store !== "undefined" ? store.get("delegateDecisionEnabled", true) !== false : true;
+      const label = typeof store !== "undefined" ? sanitizeDelegateDecisionLabel(store.get("delegateDecisionLabel", "")) : "";
+      _delegateDecisionPref = { enabled, label };
+    }
+    return _delegateDecisionPref;
+  }
+  function delegateDecisionEnabled() {
+    return getDelegateDecisionPref().enabled !== false;
+  }
+  function delegateDecisionCustomLabel() {
+    return getDelegateDecisionPref().label || "";
+  }
+  function delegateDecisionPrefSig() {
+    const p = getDelegateDecisionPref();
+    return `${p.enabled ? 1 : 0}:${p.label || ""}`;
+  }
+  function applyDelegateDecisionPref(next, opts = {}) {
+    if (!next || typeof next !== "object") return false;
+    const cur = getDelegateDecisionPref();
+    const enabled = Object.prototype.hasOwnProperty.call(next, "enabled")
+      ? next.enabled !== false
+      : cur.enabled;
+    const label = Object.prototype.hasOwnProperty.call(next, "label")
+      ? sanitizeDelegateDecisionLabel(next.label)
+      : cur.label;
+    const changed = cur.enabled !== enabled || cur.label !== label;
+    _delegateDecisionPref = { enabled, label };
+    if (opts.persist !== false && typeof store !== "undefined") {
+      store.set("delegateDecisionEnabled", enabled);
+      store.set("delegateDecisionLabel", label);
+    }
+    if (changed && opts.rerender) {
+      if (typeof renderSuper === "function" && typeof view !== "undefined" && view === "collie") {
+        renderSuper({ force: true, noEnterAnim: true });
+      }
+      if (typeof renderThreadDrawer === "function" && typeof activeThreadRoot !== "undefined" && activeThreadRoot) {
+        renderThreadDrawer();
+      }
+      if (typeof renderPrefs === "function" && typeof view !== "undefined" && view === "prefs" && document.activeElement?.id !== "prefs-delegate-label") {
+        renderPrefs();
+      }
+    }
+    return changed;
+  }
+  function delegateDecisionDefaultLabel() {
     const fallback = curLang() === "en" ? DELEGATE_DECISION_COPY.en : DELEGATE_DECISION_COPY.zh;
     return tx(DELEGATE_DECISION_COPY.key, fallback);
+  }
+  function delegateDecisionLabel() {
+    return delegateDecisionCustomLabel() || delegateDecisionDefaultLabel();
   }
   function normalizeDecisionOptionText(raw) {
     return String(raw || "")
@@ -1310,6 +1381,7 @@
     if (!norm) return false;
     if (norm === normalizeDecisionOptionText(DELEGATE_DECISION_COPY.zh)
       || norm === normalizeDecisionOptionText(DELEGATE_DECISION_COPY.en)
+      || norm === normalizeDecisionOptionText(delegateDecisionDefaultLabel())
       || norm === normalizeDecisionOptionText(delegateDecisionLabel())) {
       return true;
     }
@@ -1336,6 +1408,7 @@
     return false;
   }
   function shouldShowDelegateDecisionBtn(e, optList, allEntries = null) {
+    if (!delegateDecisionEnabled()) return false;
     if (!e || e.role !== "collie" || !e.id) return false;
     if (!Array.isArray(optList) || optList.length < 2) return false;
     if (Array.isArray(e.switch_options) && e.switch_options.length > 0) return false;
@@ -1375,7 +1448,7 @@
         const filesSig = savedFiles.length
           ? savedFiles.map((f) => `${f.id || ""}:${f.uploading ? 1 : 0}:${f.pct || 0}:${f.err || ""}:${f.thumb ? 1 : 0}`).join(",")
           : "";
-        return `dec|${curLang()}|${e.id}|sw:${isSwitchCard ? 1 : 0}|del:${showDelegate ? 1 : 0}|${optList.join("\x1e")}|${isPending ? 1 : 0}|${isReceded ? 1 : 0}|${inDrawer ? 1 : 0}|${isMobileTarget ? 1 : 0}|${inlineOpen ? 1 : 0}|${hasDraft ? 1 : 0}|${filesSig}`;
+        return `dec|${curLang()}|${e.id}|sw:${isSwitchCard ? 1 : 0}|del:${showDelegate ? 1 : 0}:${showDelegate ? delegateDecisionLabel() : ""}|${optList.join("\x1e")}|${isPending ? 1 : 0}|${isReceded ? 1 : 0}|${inDrawer ? 1 : 0}|${isMobileTarget ? 1 : 0}|${inlineOpen ? 1 : 0}|${hasDraft ? 1 : 0}|${filesSig}`;
       }
       const res = resolveDecisionInfo(e, idx, allEntries);
       if (res) {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -70,13 +71,15 @@ type Worker struct {
 	LastError  string     `json:"last_error,omitempty"`
 	RetryCount int        `json:"retry_count,omitempty"`
 	LastReport string     `json:"last_report,omitempty"`
-	// LastReportClipped, LastErrorClipped, and AskSilenced are ephemeral view
-	// markers populated only on /api/super responses (never persisted onto
-	// sp.st.Workers). LastReportClipped/LastErrorClipped signal clients to fetch
+	// TaskClipped, LastReportClipped, LastErrorClipped, and AskSilenced are
+	// ephemeral view markers populated only on /api/super responses (never
+	// persisted onto sp.st.Workers). The *Clipped flags signal clients to fetch
 	// /api/super/worker/{name} for full text; AskSilenced hides orange approval
 	// chrome during the bypass-mode startup/auto-handle grace window.
+	TaskClipped       bool      `json:"task_clipped,omitempty"`
 	LastReportClipped bool      `json:"last_report_clipped,omitempty"`
 	LastErrorClipped  bool      `json:"last_error_clipped,omitempty"`
+	NoteClipped       bool      `json:"note_clipped,omitempty"`
 	AskSilenced       bool      `json:"ask_silenced,omitempty"`
 	ReportAt          time.Time `json:"report_at,omitempty"`
 	Ended             bool      `json:"ended,omitempty"`
@@ -579,13 +582,52 @@ type SearchResult struct {
 
 // A Quote is what a reply answers: a message of yours, a worker report/event, or a timer.
 type Quote struct {
-	Entry         string `json:"entry,omitempty"`  // main-chat entry (message or timeline event) to locate
-	Worker        string `json:"worker,omitempty"` // worker involved, if any
-	Who           string `json:"who"`              // 你 | Collie | the worker's name | 定时
-	Text          string `json:"text"`
+	Entry         string `json:"entry,omitempty"`          // main-chat entry (message or timeline event) to locate
+	Worker        string `json:"worker,omitempty"`         // worker involved, if any
+	Who           string `json:"who"`                      // 你 | Collie | the worker's name | 定时
+	Text          string `json:"text"`                     // quoted message text or user-selected excerpt
+	Excerpt       bool   `json:"excerpt,omitempty"`        // true when Text is a user-selected excerpt rather than the full message
 	SourceLabel   string `json:"source_label,omitempty"`   // copied from the quoted entry when it carries external origin metadata
 	SourceURL     string `json:"source_url,omitempty"`     // copied http(s):// or native app scheme:// origin link so replies keep jumpability even after parent trims
 	SourceHandoff bool   `json:"source_handoff,omitempty"` // copied app-handoff hint from the quoted entry
+}
+
+const quoteExcerptMaxRunes = 300
+
+// cleanQuoteExcerpt normalizes an optional user-selected quote excerpt: repairs
+// invalid UTF-8, replaces line breaks and tabs with spaces, strips remaining
+// control characters, collapses whitespace, trims outer spaces, and caps length
+// at quoteExcerptMaxRunes runes (appending "…" when truncated).
+func cleanQuoteExcerpt(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = strings.ToValidUTF8(s, "\ufffd")
+	s = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.Join(strings.Fields(s), " ")
+	if s == "" {
+		return ""
+	}
+	if len(s) <= quoteExcerptMaxRunes || utf8.RuneCountInString(s) <= quoteExcerptMaxRunes {
+		return s
+	}
+	limit := quoteExcerptMaxRunes - 1
+	n := 0
+	for i := range s {
+		if n == limit {
+			return strings.TrimRightFunc(s[:i], unicode.IsSpace) + "…"
+		}
+		n++
+	}
+	return s
 }
 
 const (
@@ -787,12 +829,77 @@ type Settings struct {
 	// AutoUpdate enables silent background upgrades to newer stable minor/patch
 	// releases during idle windows. Nil defaults to true.
 	AutoUpdate *bool `json:"auto_update,omitempty"`
+	// DelegateDecisionEnabled controls whether the single decision-bar delegate
+	// button ("就决定交给你了" / "Your call") is displayed. Nil defaults to true.
+	DelegateDecisionEnabled *bool `json:"delegate_decision_enabled,omitempty"`
+	// DelegateDecisionLabel overrides the delegate button copy across devices
+	// (1–24 runes, sanitized single-line text). Nil or empty falls back to the
+	// locale default copy.
+	DelegateDecisionLabel *string `json:"delegate_decision_label,omitempty"`
 }
 
-func newBool(v bool) *bool { return &v }
+const MaxDelegateDecisionLabelRunes = 24
+
+func newBool(v bool) *bool       { return &v }
+func newString(v string) *string { return &v }
 
 func (s Settings) autoUpdateEnabled() bool {
 	return s.AutoUpdate == nil || *s.AutoUpdate
+}
+
+func (s Settings) delegateDecisionEnabled() bool {
+	return s.DelegateDecisionEnabled == nil || *s.DelegateDecisionEnabled
+}
+
+func cleanDelegateDecisionLabel(raw string) string {
+	valid := strings.ToValidUTF8(raw, "")
+	var b strings.Builder
+	b.Grow(len(valid))
+	for _, r := range valid {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t':
+			b.WriteByte(' ')
+		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r):
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+// NormalizeDelegateDecisionLabel sanitizes and validates a custom delegate
+// button label. Empty/whitespace-only input normalizes to "" (locale default).
+func NormalizeDelegateDecisionLabel(raw string) (string, error) {
+	clean := cleanDelegateDecisionLabel(raw)
+	if clean == "" {
+		return "", nil
+	}
+	if utf8.RuneCountInString(clean) > MaxDelegateDecisionLabelRunes {
+		return "", fmt.Errorf("delegate decision label must be at most %d characters", MaxDelegateDecisionLabelRunes)
+	}
+	return clean, nil
+}
+
+// SanitizeDelegateDecisionLabel cleans a persisted custom delegate label and
+// clips it to MaxDelegateDecisionLabelRunes without failing.
+func SanitizeDelegateDecisionLabel(raw string) string {
+	clean := cleanDelegateDecisionLabel(raw)
+	if clean == "" {
+		return ""
+	}
+	runes := []rune(clean)
+	if len(runes) <= MaxDelegateDecisionLabelRunes {
+		return clean
+	}
+	return strings.TrimSpace(string(runes[:MaxDelegateDecisionLabelRunes]))
+}
+
+func (s Settings) delegateDecisionLabel() string {
+	if s.DelegateDecisionLabel == nil {
+		return ""
+	}
+	return SanitizeDelegateDecisionLabel(*s.DelegateDecisionLabel)
 }
 
 type State struct {
@@ -804,6 +911,7 @@ type State struct {
 	Entries         []*Entry           `json:"entries"`
 	Dismissed       map[string]bool    `json:"dismissed,omitempty"`
 	Pinned          []string           `json:"pinned,omitempty"`
+	PinnedTopics    []string           `json:"pinned_topics,omitempty"`
 	PendingIDs      []string           `json:"pending_ids,omitempty"`
 	LastReadEntryID string             `json:"last_read_entry_id,omitempty"`
 	Timers          []*Timer           `json:"timers"`
@@ -821,11 +929,12 @@ func defaultSettings(home string) Settings {
 	return Settings{
 		RouterKind: "claude", WorkerKind: "claude", WorkerCwd: home,
 		NotifyLevel: "quiet", StallMinutes: 12, ReplyChars: 200,
-		MorningBrief:     defaultMorningBriefConfig(),
-		WeeklyReview:     defaultWeeklyReviewConfig(),
-		StaleFollow:      defaultStaleFollowConfig(),
-		ProactiveCheckin: defaultProactiveCheckinConfig(),
-		AutoUpdate:       newBool(true),
+		MorningBrief:            defaultMorningBriefConfig(),
+		WeeklyReview:            defaultWeeklyReviewConfig(),
+		StaleFollow:             defaultStaleFollowConfig(),
+		ProactiveCheckin:        defaultProactiveCheckinConfig(),
+		AutoUpdate:              newBool(true),
+		DelegateDecisionEnabled: newBool(true),
 	}
 }
 
@@ -912,8 +1021,39 @@ func (st *State) nextID(prefix string) string {
 
 const (
 	maxPinned         = 200
+	maxPinnedTopics   = 50
 	maxTrackedPending = 200
 )
+
+func pinnedTopicEqual(a, b string) bool {
+	return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
+}
+
+// normalizePinnedTopics trims whitespace, drops empty entries, deduplicates
+// case-insensitively while preserving pin order and first-seen casing, and
+// keeps the most recent maxPinnedTopics items.
+func normalizePinnedTopics(raw []string) []string {
+	if len(raw) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, min(len(raw), maxPinnedTopics))
+	for _, t := range raw {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		if slices.ContainsFunc(out, func(existing string) bool {
+			return pinnedTopicEqual(existing, t)
+		}) {
+			continue
+		}
+		out = append(out, t)
+	}
+	if n := len(out); n > maxPinnedTopics {
+		out = append([]string(nil), out[n-maxPinnedTopics:]...)
+	}
+	return out
+}
 
 func (st *State) trim() {
 	const keepTriggers, keepEntries = 600, 600
@@ -925,6 +1065,9 @@ func (st *State) trim() {
 	}
 	if n := len(st.Pinned); n > maxPinned {
 		st.Pinned = append([]string(nil), st.Pinned[n-maxPinned:]...)
+	}
+	if len(st.PinnedTopics) > 0 {
+		st.PinnedTopics = normalizePinnedTopics(st.PinnedTopics)
 	}
 	if n := len(st.PendingIDs); n > maxTrackedPending {
 		st.PendingIDs = append([]string(nil), st.PendingIDs[n-maxTrackedPending:]...)

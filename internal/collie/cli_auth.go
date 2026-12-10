@@ -49,6 +49,20 @@ func cliAuthSpecFor(kind string) cliAuthSpec {
 			Bin:         "cursor-agent",
 			LoginCmd:    "cursor-agent login",
 		}
+	case "pi":
+		return cliAuthSpec{
+			WebKind:     "pi",
+			DisplayName: "Pi",
+			Bin:         "pi",
+			LoginCmd:    "pi",
+		}
+	case "omp", "oh-my-pi":
+		return cliAuthSpec{
+			WebKind:     "omp",
+			DisplayName: "Oh My Pi",
+			Bin:         "omp",
+			LoginCmd:    "omp",
+		}
 	default:
 		canon := kinds[k]
 		if canon == "" {
@@ -133,7 +147,8 @@ var (
 		`login\s+(?:reached\s+its\s+time\s+limit|timed?\s*out|expired)\b|` +
 		`(?:your\s+)?(?:login|session|oauth\s+token)\s+(?:has\s+)?(?:expired|timed?\s*out|reached\s+its\s+time\s+limit)\b|` +
 		`(?:please\s+)?(?:run|type|use)\s+/login\b|` +
-		`run\s+['"]?(?:claude\s+auth\s+login|codex\s+login|(?:cursor-)?agent\s+login)['"]?|` +
+		`run\s+['"]?(?:claude\s+auth\s+login|codex\s+login|(?:cursor-)?agent\s+login|pi\s+auth\s+login)['"]?|` +
+		`no\s+api\s+key(?:\s+(?:found|configured|for|set))\b|` +
 		`登录(?:超时|已?过期|已?失效|态已?(?:失效|过期)|状态已?(?:失效|过期))|请重新登录` +
 		`)`)
 
@@ -149,9 +164,20 @@ var (
 		`authentication\s+required\.?\s+please\s+visit\s+the\s+url\s+to\s+log\s*in` +
 		`)`)
 
-	// Paired cues for TUI login-method selectors (Antigravity, Claude Code, Codex, Gemini).
-	cliAuthSelectHeaderRe = regexp.MustCompile(`(?i)(?:select\s+(?:login|auth)\s+method|choose\s+(?:a\s+)?(?:login|auth)\s+method|choose\s+how\s+to\s+sign\s+in|how\s+would\s+you\s+like\s+to\s+sign\s+in|sign\s+in\s+to\s+(?:antigravity|claude|codex|cursor|gemini))`)
-	cliAuthSelectOptionRe = regexp.MustCompile(`(?i)(?:google\s+oauth|use\s+a\s+google\s+cloud\s+project|use\s+gemini\s+api\s+key|claude\s+account(?:\s+with\s+subscription)?|anthropic\s+console\s+account|sign\s+in\s+with\s+chatgpt|sign\s+in\s+with\s+api\s+key|device\s+code|login\s+with\s+google)`)
+	// Anchored variant used on assistant response bullets (⏺ / ● / ⎿) so a
+	// normal assistant prose bullet quoting a banner phrase mid-sentence opens
+	// inAssistantReply instead of tripping as a CLI auth banner.
+	cliAuthStrongBannerLeadRe = regexp.MustCompile(`(?i)^(?:` +
+		`welcome\s+to\s+the\s+antigravity\s+cli\.?\s+you\s+are\s+currently\s+not\s+signed\s+in|` +
+		`you\s+are\s+currently\s+not\s+signed\s+in|` +
+		`please\s+sign\s+in\s+to\s+(?:view|continue|use)|` +
+		`launch\s+the\s+cli\s+without\s+arguments\s+to\s+sign\s+in|` +
+		`authentication\s+required\.?\s+please\s+visit\s+the\s+url\s+to\s+log\s*in` +
+		`)`)
+
+	// Paired cues for TUI login-method selectors (Antigravity, Claude Code, Codex, Cursor, Gemini, Pi, Oh My Pi).
+	cliAuthSelectHeaderRe = regexp.MustCompile(`(?i)(?:select\s+(?:login|auth)\s+method|choose\s+(?:a\s+)?(?:login|auth)\s+method|choose\s+how\s+to\s+sign\s+in|how\s+would\s+you\s+like\s+to\s+sign\s+in|sign\s+in\s+to\s+(?:antigravity|claude|codex|cursor|gemini|pi|oh\s+my\s+pi|omp))`)
+	cliAuthSelectOptionRe = regexp.MustCompile(`(?i)(?:google\s+oauth|use\s+a\s+google\s+cloud\s+project|use\s+gemini\s+api\s+key|claude\s+account(?:\s+with\s+subscription)?|anthropic\s+console\s+account|sign\s+in\s+with\s+chatgpt|sign\s+in\s+with\s+api\s+key|use\s+(?:an?\s+)?api\s+key|device\s+code|login\s+with\s+google)`)
 
 	// Paired cues for Codex / Claude welcome sign-in screens without a "Select login method" title.
 	cliAuthWelcomeSignInRe = regexp.MustCompile(`(?i)(?:sign\s+in\s+with\s+chatgpt)`)
@@ -171,7 +197,7 @@ var (
 
 	// Used to classify whether an auth RouterErrorView specifically represents
 	// "underlying CLI not signed in yet" versus an expired token / 401.
-	cliAuthNotSignedInRe = regexp.MustCompile(`(?i)(?:not\s+signed\s+in|not\s+logged\s+in|select\s+login\s+method|signing\s+in\.\.\.|your\s+browser\s+should\s+open\s+automatically|launch\s+the\s+cli\s+without\s+arguments\s+to\s+sign\s+in|authentication\s+required\.?\s+please\s+visit|please\s+sign\s+in|(?:please\s+)?(?:run|type|use)\s+/login\b|login\s+(?:reached\s+its\s+time\s+limit|timed?\s*out|expired)\b|尚未登录|未登录|登录(?:超时|已?过期|已?失效)|请重新登录)`)
+	cliAuthNotSignedInRe = regexp.MustCompile(`(?i)(?:not\s+signed\s+in|not\s+logged\s+in|select\s+login\s+method|signing\s+in\.\.\.|your\s+browser\s+should\s+open\s+automatically|launch\s+the\s+cli\s+without\s+arguments\s+to\s+sign\s+in|authentication\s+required\.?\s+please\s+visit|please\s+sign\s+in|(?:please\s+)?(?:run|type|use)\s+/login\b|pi\s+auth\s+login\b|no\s+api\s+key(?:\s+(?:found|configured|for|set))\b|login\s+(?:reached\s+its\s+time\s+limit|timed?\s*out|expired)\b|尚未登录|未登录|登录(?:超时|已?过期|已?失效)|请重新登录)`)
 )
 
 var (
@@ -179,12 +205,14 @@ var (
 	cliAuthMenuChoiceRe = regexp.MustCompile(`^[❯›>]\s*\d+[.)]\s`)
 	// Matches detector/test source code lines, regex literals with metacharacters,
 	// grep/ripgrep file:line: output, and multi-alternation search patterns.
-	cliAuthRegexSourceRe = regexp.MustCompile(`(?:regexp\.MustCompile\(|\\s[+*?]|\\S[+*?]|\\b|\\d[+*?]|\\w[+*?]|\(\?[imsU-]*:|\(\?i\)|[^\s|]+\|[^\s|]+\|[^\s|]+)`)
-	cliAuthGrepLineRe    = regexp.MustCompile(`^(?:[A-Za-z0-9_./-]+\.[A-Za-z0-9_+-]+:\d+(?::\d+)?[:-]|[A-Za-z0-9_./-]+/[A-Za-z0-9_./-]+:\d+[:-])`)
-	cliAuthTriggerHdrRe  = regexp.MustCompile(`^#t\d+\s*·`)
-	cliAuthWorkerRelayRe = regexp.MustCompile(`(?i)^worker\s+\S+\s+(?:stopped\s+(?:because|on\s+an\s+)|is\s+blocked\s+on\s+a\s+dialog|failed(?:\s+to\s+start)?\s*:|finished\s+a\s+turn)`)
-	cliAuthRelayMetaRe   = regexp.MustCompile(`(?i)(?:^\s*(?:[❯›>]\s*)?\[collie\]\s+\d+\s+new\s+event|^\s*report\s+from\s+\S+\s*:|^\s*local\s+collaboration\s+notes\b|^\s*\[approval_token:|^\s*quoted\s+context:|^\s*follow-ups?\s*\(|^\s*ref\s+#t\d+\s*:|\(screen:\s|\(summary:\s*rule=|\(this\s+is\s+the\s+cli\s+(?:login|account),\s*not\s+collie\s+itself\)|do\s+not\s+retry\s+\S+\s+or\s+answer\s+|this\s+is\s+the\s+underlying\s+.+\s+cli\s+\([^)]+\)\s+(?:login|account)\s+on\s+that\s+machine|你已登录\s*Collie，但底层|底层\s+.+\s+CLI（[^）]+）尚未登录)`)
-	cliAuthRouterFootRe  = regexp.MustCompile(`(?i)(?:use\s+\x60[^\x60]*reply\x60\s+only\s+when\s+the\s+human\s+needs\s+a\s+response|only\s+when\s+the\s+human\s+needs\s+a\s+response)`)
+	cliAuthRegexSourceRe  = regexp.MustCompile(`(?:regexp\.MustCompile\(|\\s[+*?]|\\S[+*?]|\\b|\\d[+*?]|\\w[+*?]|\(\?[imsU-]*:|\(\?i\)|[^\s|]+\|[^\s|]+\|[^\s|]+)`)
+	cliAuthGrepLineRe     = regexp.MustCompile(`^(?:[A-Za-z0-9_./-]+\.[A-Za-z0-9_+-]+:\d+(?::\d+)?[:-]|[A-Za-z0-9_./-]+/[A-Za-z0-9_./-]+:\d+[:-])`)
+	cliAuthTriggerHdrRe   = regexp.MustCompile(`^#t\d+\s*·`)
+	cliAuthWorkerRelayRe  = regexp.MustCompile(`(?i)^worker\s+\S+\s+(?:stopped\s+(?:because|on\s+an\s+)|is\s+blocked\s+on\s+a\s+dialog|failed(?:\s+to\s+start)?\s*:|finished\s+a\s+turn)`)
+	cliAuthRelayMetaRe    = regexp.MustCompile(`(?i)(?:^\s*(?:[❯›>]\s*)?\[collie\]\s+\d+\s+new\s+event|^\s*report\s+from\s+\S+\s*:|^\s*local\s+collaboration\s+notes\b|^\s*\[approval_token:|^\s*quoted\s+context:|^\s*follow-ups?\s*\(|^\s*ref\s+#t\d+\s*:|\(screen:\s|\(summary:\s*rule=|\(this\s+is\s+the\s+cli\s+(?:login|account),\s*not\s+collie\s+itself\)|do\s+not\s+retry\s+\S+\s+or\s+answer\s+|this\s+is\s+the\s+underlying\s+.+\s+cli\s+\([^)]+\)\s+(?:login|account)\s+on\s+that\s+machine|你已登录\s*Collie，但底层|底层\s+.+\s+CLI（[^）]+）尚未登录)`)
+	cliAuthRouterFootRe   = regexp.MustCompile(`(?i)(?:use\s+\x60[^\x60]*reply\x60\s+only\s+when\s+the\s+human\s+needs\s+a\s+response|only\s+when\s+the\s+human\s+needs\s+a\s+response)`)
+	cliAuthStatusFooterRe = regexp.MustCompile(`(?i)^\s*(?:\?\s*for shortcuts\b|.*%\s+left\b|.*shift\+tab\s+to\s+cycle\b|.*ask\s+codex\s+to\s+do\s+anything\b)`)
+	cliAuthEscFooterRe    = regexp.MustCompile(`(?i)(?:\([^)]*\besc\s+to\s+(?:interrupt|cancel)\b|[·•]\s*esc\s+to\s+(?:interrupt|cancel)\b|^esc\s+to\s+(?:interrupt|cancel)(?:\s{2,}|\s*[·•]|$))`)
 )
 
 func isCodeOrDiffLine(s string) bool {
@@ -240,7 +268,8 @@ func isRouterPromptAnchorLine(s string) bool {
 	return cliAuthRouterFootRe.MatchString(t) ||
 		strings.Contains(t, routerRetryMark) ||
 		strings.Contains(t, "Reply with `collie reply`") ||
-		strings.Contains(t, "collie reply` only when")
+		strings.Contains(t, "collie reply` only when") ||
+		strings.HasPrefix(t, "> [collie]")
 }
 
 func isUserPromptInputLine(s string) bool {
@@ -252,6 +281,34 @@ func isUserPromptInputLine(s string) bool {
 		return false
 	}
 	return strings.HasPrefix(t, "❯ ") || strings.HasPrefix(t, "› ") || strings.HasPrefix(t, "> ") || t == "❯" || t == "›" || t == ">"
+}
+
+func isCLIAuthFooterLine(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return false
+	}
+	return cliAuthStatusFooterRe.MatchString(t) || cliAuthEscFooterRe.MatchString(t)
+}
+
+// parseCodeFenceLine parses a markdown fenced code block delimiter (``` or ~~~).
+func parseCodeFenceLine(s string) (marker byte, length int, info string, ok bool) {
+	t := strings.TrimSpace(s)
+	if len(t) < 3 {
+		return 0, 0, "", false
+	}
+	ch := t[0]
+	if ch != '`' && ch != '~' {
+		return 0, 0, "", false
+	}
+	n := 0
+	for n < len(t) && t[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, "", false
+	}
+	return ch, n, strings.TrimSpace(t[n:]), true
 }
 
 func normalizeSpanText(s string) string {
@@ -393,6 +450,17 @@ func matchCLIAuthBannerLine(line string) string {
 	return ""
 }
 
+func matchCLIAuthBulletBannerLine(line string) string {
+	cleaned := trimWorkerErrorLine(line)
+	if cleaned == "" || !cliAuthBannerRe.MatchString(cleaned) {
+		return ""
+	}
+	if workerSummaryLeadRe.MatchString(cleaned) || cliAuthStrongBannerLeadRe.MatchString(cleaned) {
+		return cleaned
+	}
+	return ""
+}
+
 // classifyCLIAuthRule maps a raw screen reason or existing rule name into a
 // stable, sanitized rule identifier so cross-session triggers never echo raw
 // terminal login banners.
@@ -462,43 +530,121 @@ func detectCLIAuthWallEx(screen string, opts cliAuthDetectOptions) (cliAuthWall,
 		return cliAuthWall{}, false
 	}
 	relayFlags := markCollieRelayLines(scanned)
-	// Scan only the active tail so stale scrolled-off output never triggers.
+	// Scan the full line stream to preserve assistant-reply and fenced-code
+	// state across long replies, while collecting visible candidates only from
+	// the active 32-line tail so stale scrolled-off output never triggers.
+	tailStart := 0
 	if len(scanned) > 32 {
-		offset := len(scanned) - 32
-		scanned = scanned[offset:]
-		relayFlags = relayFlags[offset:]
+		tailStart = len(scanned) - 32
 	}
 
 	spanMatcher := newCLIAuthSpanMatcher(opts.IgnoreSpans)
 	var visible []string
+	inAssistantReply := false
+	var fenceMarker byte
+	fenceLen := 0
 	for i, info := range scanned {
-		if info.isTool || isToolOutputLine(info.trimmed) || relayFlags[i] || isCollieRelayOrMetaLine(info.trimmed) {
+		t := info.trimmed
+		inTail := i >= tailStart
+
+		// While inside an open markdown fenced code block, only a matching
+		// closing fence delimiter (same marker, length >= opening length, no
+		// trailing info text) may exit the fence. Content lines inside the
+		// block (such as "Press Esc to cancel" or quoted TUI footers) must
+		// never terminate the fence early.
+		if fenceMarker != 0 {
+			if marker, n, rest, ok := parseCodeFenceLine(t); ok && marker == fenceMarker && n >= fenceLen && rest == "" {
+				fenceMarker = 0
+				fenceLen = 0
+			}
 			if spanMatcher != nil {
 				spanMatcher.prevHit = false
 			}
 			continue
 		}
-		if spanMatcher.matchLine(info.trimmed) {
+
+		if relayFlags[i] || isCollieRelayOrMetaLine(t) {
+			if relayFlags[i] || isCollieRelayEnvelopeStart(t) {
+				inAssistantReply = false
+			}
+			if spanMatcher != nil {
+				spanMatcher.prevHit = false
+			}
 			continue
 		}
-		if looksLikeToolJSONLine(info.trimmed) || isCodeOrDiffLine(info.trimmed) || isDetectorSourceOrGrepLine(info.trimmed) || isUserPromptInputLine(info.trimmed) {
+		if info.isTool || isToolOutputLine(t) {
+			if isToolCallHeaderLine(t) {
+				inAssistantReply = false
+			}
+			if spanMatcher != nil {
+				spanMatcher.prevHit = false
+			}
+			continue
+		}
+		// Track opening markdown fenced code blocks (``` / ~~~) before
+		// code-line filtering because isCodeOrDiffLine skips lines starting
+		// with '`'. Running after relay/tool filtering prevents truncated
+		// tool output or relayed triggers from leaving an unclosed fence that
+		// could hide a subsequent real terminal login wall.
+		if marker, n, rest, ok := parseCodeFenceLine(t); ok {
+			if marker == '~' || !strings.ContainsRune(rest, '`') {
+				fenceMarker = marker
+				fenceLen = n
+			}
+			if spanMatcher != nil {
+				spanMatcher.prevHit = false
+			}
+			continue
+		}
+		if isUserPromptInputLine(t) || isCLIAuthFooterLine(t) {
+			inAssistantReply = false
+			if spanMatcher != nil {
+				spanMatcher.prevHit = false
+			}
+			continue
+		}
+		if spanMatcher.matchLine(t) {
 			continue
 		}
 		// Assistant response bullets indicate a running, authenticated conversation
 		// rather than a startup/TUI login screen — except when the CLI itself
-		// prints a structured auth/login error line with a response bullet
-		// (e.g. "⏺ Login reached its time limit · Please run /login").
-		if strings.HasPrefix(info.trimmed, "⏺ ") || strings.HasPrefix(info.trimmed, "● ") {
-			if m := matchCLIAuthBannerLine(info.trimmed); m != "" {
-				visible = append(visible, m)
+		// prints a structured auth/login error line with a response bullet or
+		// Claude error subline (e.g. "⏺ Login reached its time limit · Please run /login").
+		if strings.HasPrefix(t, "⏺ ") || strings.HasPrefix(t, "● ") {
+			if m := matchCLIAuthBulletBannerLine(t); m != "" {
+				inAssistantReply = false
+				if inTail {
+					visible = append(visible, m)
+				}
 				continue
 			}
-			// Reset prior lines so an earlier startup banner cannot bleed past
-			// an active assistant reply.
+			// Reset prior lines and enter assistant-reply prose mode so
+			// continuation paragraphs, numbered lists, and quoted rules never
+			// masquerade as an interactive CLI login wall.
+			inAssistantReply = true
 			visible = visible[:0]
 			continue
 		}
-		visible = append(visible, info.trimmed)
+		if strings.HasPrefix(t, "⎿") {
+			if m := matchCLIAuthBulletBannerLine(t); m != "" {
+				inAssistantReply = false
+				if inTail {
+					visible = append(visible, m)
+				}
+				continue
+			}
+		}
+		if hasExplicitErrorPrefix(t) {
+			inAssistantReply = false
+		} else if inAssistantReply {
+			continue
+		}
+		if looksLikeToolJSONLine(t) || isCodeOrDiffLine(t) || isDetectorSourceOrGrepLine(t) {
+			continue
+		}
+		if inTail {
+			visible = append(visible, t)
+		}
 	}
 	if len(visible) == 0 {
 		return cliAuthWall{}, false

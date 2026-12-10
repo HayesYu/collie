@@ -437,11 +437,21 @@
   }
   function isClippedWorkerSummary(w) {
     if (!w) return false;
-    if (w.last_report_clipped || w.last_error_clipped) return true;
+    if (w.task_clipped || w.last_report_clipped || w.last_error_clipped || w.note_clipped || w._indexOnly) return true;
     const rep = String(w.last_report || "").trim();
     const err = String(w.last_error || "").trim();
     return (rep.length >= 200 && (rep.endsWith("…") || rep.endsWith("...")))
       || (err.length >= 200 && (err.endsWith("…") || err.endsWith("...")));
+  }
+  function cachedWorkerDetailByName(name) {
+    if (!name) return null;
+    const direct = wdWorkerDetailCache.get(wdDetailCacheKey(name, null));
+    if (direct?.worker) return direct;
+    const prefix = name + "|";
+    for (const [k, v] of wdWorkerDetailCache) {
+      if (k.startsWith(prefix) && v?.worker) return v;
+    }
+    return null;
   }
   function fetchWdWorkerDetail(name, supW = null) {
     if (!name) return Promise.resolve(null);
@@ -464,7 +474,7 @@
   }
   function mergeWorkerDetail(supW, detail) {
     if (!detail?.worker) return supW;
-    return { ...(supW || {}), ...detail.worker, last_report_clipped: false, last_error_clipped: false };
+    return { ...(supW || {}), ...detail.worker, task_clipped: false, last_report_clipped: false, last_error_clipped: false, note_clipped: false, _indexOnly: false };
   }
   function detailToTranscriptTarget(detail, mergedW, nameHint = "") {
     if (detail?.history?.session && detail.history.kind) {
@@ -531,7 +541,9 @@
       return { supW, livePaneId: "", livePane: null, liveAgent: null, name: name || supW?.name || "", workerName: workerName || "", past, transcriptTarget, archiveOnly: true };
     }
     const paneObj = paneHint ? find(paneHint) : null;
-    const supW = (workerName ? byName.get(workerName) : null) || (paneHint ? findWorkerForPane(paneHint, paneObj) : null) || null;
+    const rawSupW = (workerName ? byName.get(workerName) : null) || (paneHint ? findWorkerForPane(paneHint, paneObj) : null) || null;
+    const cachedDet = (!rawSupW && workerName) ? cachedWorkerDetailByName(workerName) : null;
+    const supW = rawSupW || (cachedDet?.worker ? mergeWorkerDetail(null, cachedDet) : null);
     const livePaneId = supW?.ended
       ? (paneHint && paneObj && !paneObj.is_agent ? paneHint : "")
       : ((paneHint && paneObj ? paneHint : "")
@@ -1179,6 +1191,7 @@
       if (!buf || buf.viewportY !== buf.baseY) wdTerm.scrollToBottom?.();
       if (wdJumpBtn) wdJumpBtn.hidden = true;
     }
+    syncScreenOverflowX(wdScreenEl);
   }
   function ensureWdTerm(initCols = 0, initPaneRows = 0) {
     if (wdTerm || !window.Terminal || !wdScreenEl) return;
@@ -1190,7 +1203,7 @@
     wdTerm = new Terminal({
       cols, rows: initRows,
       fontFamily: css.getPropertyValue("--mono"), fontSize: initFs, lineHeight: 1.15,
-      cursorBlink: termCursorBlink(), scrollback: TERM_SCROLLBACK, allowTransparency: true, theme: termTheme(),
+      cursorBlink: termCursorBlink(), scrollback: TERM_SCROLLBACK, allowTransparency: false, minimumContrastRatio: 4.5, theme: termTheme(),
       linkHandler: {
         activate(ev, url) {
           if (ev && typeof ev.button === "number" && ev.button !== 0) return;
@@ -1199,11 +1212,10 @@
         },
       },
     });
-    wdTerm.attachCustomWheelEventHandler((e) => {
-      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return false;
-      if (!wdTerm?.buffer?.active?.baseY) return false;
-      return true;
-    });
+    bindTermScrollUX(wdTerm, wdScreenEl);
+    wdScreenEl.addEventListener("scroll", () => {
+      syncScreenOverflowX(wdScreenEl);
+    }, { passive: true });
     wdTerm.open(wdScreenEl);
     // Measure real cell height right after open so initial row count matches the first frame cleanly.
     try { wdTerm._core?._charSizeService?.measure?.(); } catch {}
@@ -1231,7 +1243,7 @@
       },
     });
     wdScreenEl.addEventListener("click", () => { if (!wdTerm.hasSelection()) wdTerm.focus(); });
-    matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (wdTerm) wdTerm.options.theme = termTheme(); });
+    darkMQ?.addEventListener?.("change", () => { if (wdTerm) wdTerm.options.theme = termTheme(); });
     addEventListener("collie:theme", () => { if (wdTerm) wdTerm.options.theme = termTheme(); });
     if (typeof ResizeObserver === "function") {
       let fitRAF = 0, lastW = 0, lastH = 0;
@@ -1339,6 +1351,7 @@
       if (seq !== wdScreenSeq) return;
       wdScreenWriting = false;
       applyScroll();
+      syncScreenOverflowX(wdScreenEl);
       if (wdScreenQueuedFrame) {
         const nextF = wdScreenQueuedFrame;
         wdScreenQueuedFrame = null;
@@ -2152,6 +2165,7 @@
           if (!alive()) return;
           const curCtx = resolveWorkerContext();
           const mergedW = mergeWorkerDetail(curCtx.supW || effW, detail);
+          if (detail?.worker && !effW) syncWorkerDrawerMeta({ skipThreadRedraw: true });
           const fastTarget = curCtx.transcriptTarget || detailToTranscriptTarget(detail, mergedW, wdWorkerName || mergedW?.name || "");
           if (fastTarget) {
             if (curCtx.past?.id) wdHistId = curCtx.past.id;
@@ -2327,17 +2341,18 @@
       const nextMsgs = r.messages || [];
       const nextEarlier = r.earlier || 0;
       const nextPlan = r.plan || null;
-      if (!nextMsgs.length && !nextEarlier && (supW?.last_report || supW?.last_error || (wdArchiveOnly && (wdWorkerName || target?.name)))) {
+      if (!nextMsgs.length && !nextEarlier && (supW?.last_report || supW?.last_error || isClippedWorkerSummary(supW) || (!supW && (wdWorkerName || target?.name)) || (wdArchiveOnly && (wdWorkerName || target?.name)))) {
         let effW = supW;
         const detailName = wdWorkerName || supW?.name || target?.name || "";
-        if (detailName && !opts._afterDetailRefresh && (isClippedWorkerSummary(effW) || effW?.ended || (wdArchiveOnly && !effW))) {
+        if (detailName && !opts._afterDetailRefresh && (isClippedWorkerSummary(effW) || !effW || effW?.ended || (wdArchiveOnly && !effW))) {
           const detail = await fetchWdWorkerDetail(detailName, effW);
           if (!alive()) return;
           if (detailMatchesTarget(detail, target, wdArchiveOnly)) {
             effW = mergeWorkerDetail(effW, detail);
+            if (!supW && detail?.worker && !wdArchiveOnly) syncWorkerDrawerMeta({ skipThreadRedraw: true });
           }
         }
-        if (effW?.last_report || effW?.last_error) {
+        if (effW?.last_report || effW?.last_error || effW?.task) {
           const hadSkel = !!wdThreadEl.querySelector?.(".thread-skel");
           const skelOpacity = hadSkel ? captureWdSkelOpacity(wdThreadEl) : "";
           const hadCold = hadSkel || !!wdThreadEl._awaitingLoad || !!wdThreadEl.classList?.contains?.("is-switching-load");
@@ -2396,6 +2411,7 @@
         if (!alive()) return;
         if (detail && detailMatchesTarget(detail, target, wdArchiveOnly)) {
           effW = mergeWorkerDetail(effW, detail);
+          if (!supW && detail?.worker && !wdArchiveOnly) syncWorkerDrawerMeta({ skipThreadRedraw: true });
           const altTarget = !wdArchiveOnly ? detailToTranscriptTarget(detail, effW, detailName) : null;
           const altKey = wdTranscriptCacheKey(altTarget);
           if (altTarget && altKey && altKey !== cacheKey && altTarget.session !== target.session && !opts._retriedDetailSession) {
@@ -2995,7 +3011,8 @@
     const handoffScrim = (wasAnyDrawer || closingNotesOverlay) && !desktopMode;
     if (wdScrim && !handoffScrim) {
       clearMobileSheetOpen(wdScrim);
-      wdScrim.classList.remove("is-dragging", "is-scrim-closing");
+      wdScrim.classList.remove("is-dragging", "is-scrim-closing", "is-drag-dismissing");
+      clearSheetDismissMotion(wdScrim);
       wdScrim.style.opacity = "";
       if (desktopMode) {
         wdScrim.hidden = true;
@@ -3109,6 +3126,8 @@
     const lockSnap = preM ? preM.lockSnap : (sc ? (collieLayoutLock?.snap || captureColliePos(sc)) : null);
     const startOffset = desktopMode && !switching && hadWorker ? captureCollieVisualShift(true, closingW, preSideW, preGutter) : 0;
     if (switching) finishDrawerGlide(true);
+    const dragMotion = wdDrawer._pendingDismissMotion || null;
+    wdDrawer._pendingDismissMotion = null;
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     const wasPreppingOffscreen = !desktopMode && !!wdDrawer.classList?.contains("is-sheet-prep");
     const desktopCloseAnim = !opts.immediate && !switching && !reduced && hadWorker && desktopMode && !wdDrawer.hidden;
@@ -3198,7 +3217,8 @@
     }
     if (wdScrim) {
       clearMobileSheetOpen(wdScrim);
-      wdScrim.classList.remove("is-dragging", "is-scrim-closing");
+      wdScrim.classList.remove("is-dragging", "is-scrim-closing", "is-drag-dismissing");
+      clearSheetDismissMotion(wdScrim);
       wdScrim.style.opacity = "";
       if (overlayCloseAnim) {
         wdScrim.classList.add("is-scrim-closing");
@@ -3236,7 +3256,8 @@
       wdDrawer.hidden = true;
       if ("inert" in wdDrawer) wdDrawer.inert = true;
       if (wdScrim) {
-        wdScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-closing", "is-scrim-hold");
+        wdScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-closing", "is-scrim-hold", "is-drag-dismissing");
+        clearSheetDismissMotion(wdScrim);
         clearSheetWillChange(wdScrim);
         wdScrim.style.opacity = "";
         wdScrim.hidden = true;
@@ -3259,7 +3280,7 @@
       });
       if (!glided && !wdDrawer.hidden) { wdHideTimer = setTimeout(hideNow, 170); if (wdDrawer) wdDrawer._sdHideTimer = wdHideTimer; }
     } else if (overlayCloseAnim) {
-      wdHideTimer = playOverlaySheetClose(wdDrawer, wdScrim, hideNow);
+      wdHideTimer = playOverlaySheetClose(wdDrawer, wdScrim, hideNow, dragMotion);
     } else {
       hideNow();
     }

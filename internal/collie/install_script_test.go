@@ -1052,3 +1052,331 @@ exit 0
 		}
 	})
 }
+
+func TestInstallScriptDarwinWorkingDirectoryAndCodeSign(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("POSIX shell test")
+	}
+	scriptPath, err := filepath.Abs(filepath.Join("..", "..", "docs", "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("sh", "-n", scriptPath).CombinedOutput(); err != nil {
+		t.Fatalf("sh -n docs/install.sh failed: %v\n%s", err, string(out))
+	}
+
+	writeDarwinUname := func(t *testing.T, mockDir string) {
+		t.Helper()
+		unameStub := "#!/bin/sh\ncase \"${1:-}\" in\n  -s) echo Darwin ;;\n  -m) echo arm64 ;;\n  *) echo Darwin ;;\nesac\n"
+		if err := os.WriteFile(filepath.Join(mockDir, "uname"), []byte(unameStub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("darwin_node_plist_working_directory_is_dot_collie_and_created", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		homeDir := filepath.Join(tmp, "home")
+		binDir := filepath.Join(tmp, "bin")
+		mockDir := filepath.Join(tmp, "mock")
+		stubBin := filepath.Join(tmp, "collie-stub")
+		herdrSock := guardInstallTestHerdrLeak(t, tmp, homeDir)
+		for _, d := range []string{homeDir, mockDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(stubBin, []byte("#!/bin/sh\necho 'collie v0.4.8-test'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeDarwinUname(t, mockDir)
+		// Mock launchctl so non-dry `install.sh node` writes plist & creates WorkingDirectory.
+		launchctlStub := "#!/bin/sh\nif [ \"${1:-}\" = \"print\" ]; then exit 113; fi\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(mockDir, "launchctl"), []byte(launchctlStub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Dry-run node plist (with --code so node.json isn't required yet; stub handles `--pair-only`).
+		wantWorkDirTag := "<key>WorkingDirectory</key><string>" + filepath.Join(homeDir, ".collie") + "</string>"
+		wrongWorkDirTag := "<key>WorkingDirectory</key><string>" + homeDir + "</string>"
+
+		nodeArgs := []string{scriptPath, "node", "--hub", "http://127.0.0.1:7788", "--code", "TESTCODE"}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		dryCmd := exec.CommandContext(ctx, "sh", nodeArgs...)
+		dryCmd.Env = []string{
+			"PATH=" + mockDir + ":" + os.Getenv("PATH"),
+			"HOME=" + homeDir,
+			"HERDR_SOCKET_PATH=" + herdrSock,
+			"COLLIE_BIN_DIR=" + binDir,
+			"COLLIE_BINARY=" + stubBin,
+			"COLLIE_DRY_SERVICE=1",
+			"COLLIE_NO_HERDR=1",
+			"COLLIE_NO_OPEN=1",
+		}
+		dryOut, err := dryCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("dry darwin node install.sh failed: %v\n%s", err, string(dryOut))
+		}
+		if !strings.Contains(string(dryOut), wantWorkDirTag) {
+			t.Fatalf("dry node plist missing %q:\n%s", wantWorkDirTag, string(dryOut))
+		}
+		if strings.Contains(string(dryOut), wrongWorkDirTag) {
+			t.Fatalf("dry node plist still uses $HOME WorkingDirectory:\n%s", string(dryOut))
+		}
+
+		// Full darwin node service install must create $HOME/.collie and write the narrowed plist.
+		collieDir := filepath.Join(homeDir, ".collie")
+		if _, err := os.Stat(collieDir); err == nil {
+			t.Fatalf("expected %s to not exist before non-dry install", collieDir)
+		}
+		fullCmd := exec.CommandContext(ctx, "sh", nodeArgs...)
+		fullCmd.Env = []string{
+			"PATH=" + mockDir + ":" + os.Getenv("PATH"),
+			"HOME=" + homeDir,
+			"HERDR_SOCKET_PATH=" + herdrSock,
+			"COLLIE_BIN_DIR=" + binDir,
+			"COLLIE_BINARY=" + stubBin,
+			"COLLIE_NO_HERDR=1",
+			"COLLIE_NO_OPEN=1",
+		}
+		fullOut, err := fullCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("full darwin node install.sh failed: %v\n%s", err, string(fullOut))
+		}
+		fi, err := os.Stat(collieDir)
+		if err != nil || !fi.IsDir() {
+			t.Fatalf("expected %s directory to be created by install.sh, stat err=%v", collieDir, err)
+		}
+		plistBytes, err := os.ReadFile(filepath.Join(homeDir, "Library", "LaunchAgents", "com.collie.node.plist"))
+		if err != nil {
+			t.Fatalf("read node plist: %v", err)
+		}
+		if !strings.Contains(string(plistBytes), wantWorkDirTag) {
+			t.Fatalf("written node plist missing %q:\n%s", wantWorkDirTag, string(plistBytes))
+		}
+	})
+
+	t.Run("darwin_codesign_cert_chain_preserved_before_replace", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		homeDir := filepath.Join(tmp, "home")
+		binDir := filepath.Join(tmp, "bin")
+		mockDir := filepath.Join(tmp, "mock")
+		stubBin := filepath.Join(tmp, "collie-new")
+		csLog := filepath.Join(tmp, "codesign.log")
+		herdrSock := guardInstallTestHerdrLeak(t, tmp, homeDir)
+		for _, d := range []string{homeDir, binDir, mockDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		oldContent := "#!/bin/sh\necho 'collie v0.4.6-old'\n"
+		newContent := "#!/bin/sh\necho 'collie v0.4.8-new'\n"
+		targetBin := filepath.Join(binDir, "collie")
+		if err := os.WriteFile(targetBin, []byte(oldContent), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stubBin, []byte(newContent), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeDarwinUname(t, mockDir)
+
+		// Mock codesign: -dvv writes metadata to stderr (matching macOS); --force --sign
+		// verifies targetBin is still the old binary (re-sign occurs before mv -f).
+		codesignStub := fmt.Sprintf(`#!/bin/sh
+set -eu
+for a in "$@"; do printf '[%%s]' "${a}"; done >> %q
+printf '\n' >> %q
+if [ "${1:-}" = "-dvv" ]; then
+  cat >&2 <<'EOF'
+Executable=%s
+Identifier=com.collie.node
+Signature size=4781
+Authority=Collie Local Sign
+Authority=Local Root CA
+EOF
+  exit 0
+fi
+if ! grep -q 'v0.4.6-old' %q; then
+  echo "target already overwritten before codesign!" >&2
+  exit 99
+fi
+exit 0
+`, csLog, csLog, targetBin, targetBin)
+		if err := os.WriteFile(filepath.Join(mockDir, "codesign"), []byte(codesignStub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "sh", scriptPath)
+		cmd.Env = []string{
+			"PATH=" + mockDir + ":" + os.Getenv("PATH"),
+			"HOME=" + homeDir,
+			"HERDR_SOCKET_PATH=" + herdrSock,
+			"COLLIE_BIN_DIR=" + binDir,
+			"COLLIE_BINARY=" + stubBin,
+			"COLLIE_NO_HERDR=1",
+			"COLLIE_NO_OPEN=1",
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("darwin install.sh with codesign failed: %v\n%s", err, string(out))
+		}
+		callsBytes, err := os.ReadFile(csLog)
+		if err != nil {
+			t.Fatalf("read codesign log: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(callsBytes)), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("expected 2 codesign calls (-dvv + --force --sign), got %d:\n%s", len(lines), string(callsBytes))
+		}
+		if lines[0] != "[-dvv]["+targetBin+"]" {
+			t.Fatalf("call 1 = %q, want %q", lines[0], "[-dvv]["+targetBin+"]")
+		}
+		wantPrefix := "[--force][--sign][Collie Local Sign][--identifier][com.collie.node]["
+		if !strings.HasPrefix(lines[1], wantPrefix) {
+			t.Fatalf("call 2 = %q, want prefix %q", lines[1], wantPrefix)
+		}
+		if strings.Contains(lines[1], "Local Root CA") {
+			t.Fatalf("must only use first leaf Authority, got %q", lines[1])
+		}
+		if got, _ := os.ReadFile(targetBin); string(got) != newContent {
+			t.Fatalf("target binary not replaced after codesign: %q", string(got))
+		}
+	})
+
+	t.Run("darwin_codesign_adhoc_skips_resign", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		homeDir := filepath.Join(tmp, "home")
+		binDir := filepath.Join(tmp, "bin")
+		mockDir := filepath.Join(tmp, "mock")
+		stubBin := filepath.Join(tmp, "collie-new")
+		csLog := filepath.Join(tmp, "codesign.log")
+		herdrSock := guardInstallTestHerdrLeak(t, tmp, homeDir)
+		for _, d := range []string{homeDir, binDir, mockDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		targetBin := filepath.Join(binDir, "collie")
+		newContent := "#!/bin/sh\necho 'collie v0.4.8-adhoc'\n"
+		if err := os.WriteFile(targetBin, []byte("#!/bin/sh\necho 'collie v0.4.6-old'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stubBin, []byte(newContent), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeDarwinUname(t, mockDir)
+
+		codesignStub := fmt.Sprintf(`#!/bin/sh
+set -eu
+printf '%%s\n' "$*" >> %q
+if [ "${1:-}" = "-dvv" ]; then
+  printf 'Identifier=collie-adhoc\nSignature=adhoc\n' >&2
+  exit 0
+fi
+echo "must not re-sign adhoc binary" >&2
+exit 99
+`, csLog)
+		if err := os.WriteFile(filepath.Join(mockDir, "codesign"), []byte(codesignStub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "sh", scriptPath)
+		cmd.Env = []string{
+			"PATH=" + mockDir + ":" + os.Getenv("PATH"),
+			"HOME=" + homeDir,
+			"HERDR_SOCKET_PATH=" + herdrSock,
+			"COLLIE_BIN_DIR=" + binDir,
+			"COLLIE_BINARY=" + stubBin,
+			"COLLIE_NO_HERDR=1",
+			"COLLIE_NO_OPEN=1",
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("darwin install.sh adhoc failed: %v\n%s", err, string(out))
+		}
+		callsBytes, err := os.ReadFile(csLog)
+		if err != nil {
+			t.Fatalf("read codesign log: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(callsBytes)), "\n")
+		if len(lines) != 1 || lines[0] != "-dvv "+targetBin {
+			t.Fatalf("adhoc binary should only inspect -dvv and never re-sign; calls:\n%s", string(callsBytes))
+		}
+		if got, _ := os.ReadFile(targetBin); string(got) != newContent {
+			t.Fatalf("target binary not replaced for adhoc: %q", string(got))
+		}
+	})
+
+	t.Run("darwin_codesign_failure_aborts_without_overwriting_existing_binary", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		homeDir := filepath.Join(tmp, "home")
+		binDir := filepath.Join(tmp, "bin")
+		mockDir := filepath.Join(tmp, "mock")
+		stubBin := filepath.Join(tmp, "collie-new")
+		herdrSock := guardInstallTestHerdrLeak(t, tmp, homeDir)
+		for _, d := range []string{homeDir, binDir, mockDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		oldContent := "#!/bin/sh\necho 'collie v0.4.6-signed'\n"
+		targetBin := filepath.Join(binDir, "collie")
+		if err := os.WriteFile(targetBin, []byte(oldContent), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stubBin, []byte("#!/bin/sh\necho 'collie v0.4.8-new'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeDarwinUname(t, mockDir)
+
+		codesignStub := `#!/bin/sh
+if [ "${1:-}" = "-dvv" ]; then
+  printf 'Identifier=com.collie.cli\nAuthority=Collie Local Sign\n' >&2
+  exit 0
+fi
+echo "errSecInternalComponent: User interaction is not allowed." >&2
+exit 1
+`
+		if err := os.WriteFile(filepath.Join(mockDir, "codesign"), []byte(codesignStub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "sh", scriptPath)
+		cmd.Env = []string{
+			"PATH=" + mockDir + ":" + os.Getenv("PATH"),
+			"HOME=" + homeDir,
+			"HERDR_SOCKET_PATH=" + herdrSock,
+			"COLLIE_BIN_DIR=" + binDir,
+			"COLLIE_BINARY=" + stubBin,
+			"COLLIE_NO_HERDR=1",
+			"COLLIE_NO_OPEN=1",
+		}
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected non-zero exit when codesign fails; output:\n%s", string(out))
+		}
+		for _, want := range []string{"重签新版本失败", "Collie Local Sign", "User interaction is not allowed", "已中止覆盖"} {
+			if !strings.Contains(string(out), want) {
+				t.Fatalf("failure output missing %q:\n%s", want, string(out))
+			}
+		}
+		if got, _ := os.ReadFile(targetBin); string(got) != oldContent {
+			t.Fatalf("existing signed binary was overwritten on codesign failure: %q", string(got))
+		}
+		if _, err := os.Stat(targetBin + ".new"); !os.IsNotExist(err) {
+			t.Fatalf("leftover %s.new should not exist after codesign failure", targetBin)
+		}
+	})
+}

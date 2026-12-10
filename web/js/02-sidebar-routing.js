@@ -14,7 +14,7 @@
     const html = cur ? `<span class="sub-todo-ratio">${esc(ratio)}</span> · ${esc(cur)}` : `<span class="sub-todo-ratio">${esc(ratio)}</span>`;
     return { text, html };
   }
-  function itemSpec(v, workerThreadMap = null, allEntries = null, seenMap = null) {
+  function itemSpec(v, workerThreadMap = null, allEntries = null, seenMap = null, opts = null) {
     const isRealAgent = v.is_agent && v.name !== ROUTER;
     const supW = isRealAgent ? findWorkerForAgent(v) : null;
     const effKind = isRealAgent
@@ -54,8 +54,17 @@
     const nmTitle = sumFull ? `${nameTip} — ${sumFull}` : nameTip;
     const todoInfo = (isRealAgent && (effStatus === "working" || isAutoRetrying)) ? formatSidebarTodo(v.todo) : null;
     const tipMeta = isRealAgent ? [engBadge.tip, locTail].filter(Boolean).join(" · ") : sub;
+    const isRunningLive = isRealAgent && !(opts && opts.inRecent) && (effStatus === "working" || effStatus === "blocked" || effStatus === "waiting" || effStatus === "starting" || effStatus === "retrying");
+    const startedMs = isRunningLive ? liveCreatedMs(v) : 0;
+    const ageText = startedMs ? formatCompactElapsed(startedMs) : "";
+    const ageTip = startedMs ? tx("side.startedAtTip", "启动于 {time}", { time: fullTime(startedMs) }) : "";
+    const endMs = (opts && opts.inRecent) ? (toValidTs(supW?.ended_at) || toValidTs(v.updated) || liveCreatedMs(v)) : 0;
+    const timeText = endMs ? formatHHMM24(endMs) : "";
+    const timeTip = endMs ? fullTime(endMs) : "";
+    const timeIso = endMs ? new Date(endMs).toISOString() : "";
     const baseCardTitle = tipMeta && tipMeta !== sumFull ? `${nmTitle} · ${tipMeta}` : nmTitle;
-    const cardTitle = lastErr ? `${baseCardTitle} · ${stBadgeText}: ${lastErr}` : todoInfo ? `${baseCardTitle} · ${todoInfo.text}` : baseCardTitle;
+    const baseCardWithState = lastErr ? `${baseCardTitle} · ${stBadgeText}: ${lastErr}` : todoInfo ? `${baseCardTitle} · ${todoInfo.text}` : baseCardTitle;
+    const cardTitle = ageTip ? `${baseCardWithState} · ${ageTip}` : timeTip ? `${baseCardWithState} · ${timeTip}` : baseCardWithState;
     const herd = herdStateOf(v, seenMap);
     const herdCls = herd ? ` is-${herd}` : "";
     let dotCls = isAutoRetrying ? "dot working" : `dot ${effStatus || ""}`;
@@ -106,13 +115,15 @@
         ? `<div class="${subCls}" title="${esc(subTitle)}">${esc(subText)}</div>`
         : `<div class="${subCls}">${esc(subText)}</div>`;
     const isCollieWorker = isCollieOwned(v) && v.name !== ROUTER;
-    const itemCls = `item${sumText || isTerminalErr || todoInfo ? " has-sum" : ""}${herdCls}`;
+    const itemCls = `item${sumText || isTerminalErr || todoInfo ? " has-sum" : ""}${ageText ? " has-age" : ""}${timeText ? " has-time" : ""}${herdCls}`;
     const href = `#/p/${encodeURIComponent(v.pane_id)}`;
     const workerAttr = isCollieWorker ? ` data-side-worker="${esc(v.name)}"` : "";
     const paneAttr = v.pane_id ? ` data-pane-id="${esc(v.pane_id)}"` : "";
+    const ageHtml = ageText ? `<span class="item-age" title="${esc(ageTip)}">${esc(ageText)}</span>` : "";
+    const timeHtml = !ageHtml && timeText ? `<time class="item-time" datetime="${esc(timeIso)}" title="${esc(timeTip)}">${esc(timeText)}</time>` : "";
     const nameInner = hasStBadge
-      ? `<span class="nm" title="${esc(nmTitle)}">${esc(label)}</span><span class="item-st-badge is-${esc(effStatus)}">${esc(stBadgeText)}</span>`
-      : `<span class="nm" title="${esc(nmTitle)}">${esc(label)}</span>`;
+      ? `<span class="nm" title="${esc(nmTitle)}">${esc(label)}</span><span class="item-st-badge is-${esc(effStatus)}">${esc(stBadgeText)}</span>${timeHtml}`
+      : `<span class="nm" title="${esc(nmTitle)}">${esc(label)}</span>${ageHtml}${timeHtml}`;
     const glyphHtml = isRealAgent ? engineGlyph(effKind) : glyph(v);
     const glyphTitle = isRealAgent ? (engBadge.engineName || "") : "";
     const card = `<a class="${itemCls}" href="${href}"${workerAttr}${paneAttr} title="${esc(cardTitle)}">
@@ -129,6 +140,7 @@
         sideWorker: isCollieWorker ? v.name : "",
         paneId: v.pane_id || "",
         isCollieWorker, hasStBadge, stBadgeText, label, nmTitle, sub, sumText, sumFull,
+        ageText, ageTip, timeText, timeTip, timeIso,
         subCls, subText, subTitle,
         status: effStatus || "", statusTitle,
         dotCls, subHtml, glyphHtml, glyphTitle,
@@ -394,7 +406,8 @@
     setText($("#shell-count"), (state.shells || []).length || "");
     $("#shell-group").hidden = false;
 
-    const online = machines.filter((m) => m.local ? state.ok : m.online).length;
+    const hydratingLocalState = !state.ok && !state.error && !!$(".side-scroll")?.classList?.contains("is-side-hydrating");
+    const online = hydratingLocalState ? 1 : machines.filter((m) => m.local ? state.ok : m.online).length;
     setConnDotState(online > 0);
     const devStatusLong = !online
       ? tx("side.herdrUnavailable", "herdr 不可用")
@@ -514,10 +527,10 @@
     programmaticScrollSeq++;
     programmaticScrollUntil = Math.max(programmaticScrollUntil, performance.now() + ms);
   };
-  const noteCollieProgScrollPos = (sc, atBottom = false) => {
+  const noteCollieProgScrollPos = (sc, atBottom = false, knownTop = null) => {
     if (!sc) return;
     collieProgScrollExpect = {
-      top: typeof sc.scrollTop === "number" ? sc.scrollTop : 0,
+      top: typeof knownTop === "number" ? knownTop : (typeof sc.scrollTop === "number" ? sc.scrollTop : 0),
       atBottom: !!atBottom,
     };
   };
@@ -654,14 +667,15 @@
       this.cancelRestoreRAF();
     },
     markProgrammatic(ms = 90) { markProgrammaticScroll(ms); },
-    noteProgPos(sc, atBottom = false) { noteCollieProgScrollPos(sc, atBottom); },
+    noteProgPos(sc, atBottom = false, knownTop = null) { noteCollieProgScrollPos(sc, atBottom, knownTop); },
     setProgExpect(top, atBottom = false) { collieProgScrollExpect = { top, atBottom: !!atBottom }; },
     clearProgExpect() { collieProgScrollExpect = null; },
     consumeProgrammatic(sc) { return consumeCollieProgrammaticScroll(sc); },
-    snapToBottom(sc, markMs = 90) {
+    snapToBottom(sc, markMs = 90, knownSH = -1, knownCH = -1) {
       markProgrammaticScroll(markMs);
-      sc.scrollTop = sc.scrollHeight;
-      noteCollieProgScrollPos(sc, true);
+      const sh = knownSH >= 0 ? knownSH : sc.scrollHeight;
+      sc.scrollTop = sh;
+      noteCollieProgScrollPos(sc, true, knownSH >= 0 && knownCH >= 0 ? Math.max(0, sh - knownCH) : null);
     },
     cancelLayoutLock() { cancelCollieLayoutLock(); },
     captureInPlaceSnap(sc, anchorId = "") {
@@ -1389,7 +1403,7 @@
       if (v && isCollieOwned(v)) return "#/collie";
     } else if (view === "ext" && extCur?.startsWith("h:")) {
       const h = hist.find((x) => x.id === extCur.slice(2));
-      if (h && (h.name === ROUTER || sup.workers.some((w) => w.name === h.name))) return "#/collie";
+      if (h && (h.name === ROUTER || getWorkerLookup().byName.has(h.name))) return "#/collie";
     }
     return "#/";
   }
@@ -1479,6 +1493,8 @@
       (state.agents || []).filter(isAgentPendingAskVisible).map((a) => a.pane_id || a.id || "").join(","),
       clapLocalFingerprint(),
       downvoteLocalFingerprint(),
+      pendingChatDeleteSig(),
+      delegateDecisionPrefSig(),
       readCursorId || "",
       sessionUnreadMarkerId || "",
       olderShowRow ? 1 : 0,
@@ -1491,6 +1507,96 @@
   }
 
   let pendingJumpEntry = null;
+
+  var _collieLayoutRAF = 0;
+  var _collieLayoutPending = { topHeight: false, unreadAnchor: null, focusInput: false };
+  function cancelCollieLayoutBatch() {
+    if (_collieLayoutRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(_collieLayoutRAF);
+    }
+    _collieLayoutRAF = 0;
+    _collieLayoutPending.topHeight = false;
+    _collieLayoutPending.unreadAnchor = null;
+    _collieLayoutPending.focusInput = false;
+  }
+  function flushCollieLayoutBatch() {
+    const needTopH = _collieLayoutPending.topHeight;
+    const anchorJob = _collieLayoutPending.unreadAnchor;
+    const needFocus = _collieLayoutPending.focusInput;
+    _collieLayoutPending.topHeight = false;
+    _collieLayoutPending.unreadAnchor = null;
+    _collieLayoutPending.focusInput = false;
+
+    // ── READ PHASE: gather all layout metrics before any DOM write ──
+    let topH = 0;
+    if (needTopH) {
+      topH = Math.round($("#v-collie .collie-top")?.offsetHeight || 0);
+    }
+    let preRead = null;
+    if (anchorJob && view === "collie" && anchorJob.scroller) {
+      const sc = anchorJob.scroller;
+      const box = anchorJob.box;
+      const ch = sc.clientHeight;
+      const sepEl = ch > 0 && sessionUnreadMarkerId ? $("#unread-sep", box) : null;
+      const firstEl = ch > 0 && sessionUnreadMarkerId ? findUnreadRowEl(box, sessionUnreadMarkerId) : null;
+      preRead = {
+        clientHeight: ch,
+        clientWidth: ch > 0 ? sc.clientWidth : 0,
+        scrollHeight: ch > 0 ? sc.scrollHeight : 0,
+        scrollTop: ch > 0 ? sc.scrollTop : 0,
+        scRect: ch > 0 && typeof sc.getBoundingClientRect === "function" ? sc.getBoundingClientRect() : null,
+        contentH: ch > 0 && box ? (box.offsetHeight || 0) : 0,
+        sepEl,
+        firstEl,
+        sepRect: (sepEl && firstEl && typeof sepEl.getBoundingClientRect === "function") ? sepEl.getBoundingClientRect() : null,
+      };
+    }
+
+    // ── WRITE PHASE: apply style & scroll updates without interleaved reads ──
+    if (needTopH && topH > 0 && typeof syncCollieTopHeight === "function") {
+      syncCollieTopHeight(topH);
+    }
+    if (anchorJob && view === "collie" && typeof applySuperUnreadAnchorScrollNow === "function") {
+      applySuperUnreadAnchorScrollNow(anchorJob.scroller, anchorJob.box, anchorJob.allEntries, anchorJob.forceBottom, preRead);
+    }
+    if (needFocus && view === "collie" && shouldAutoFocusInput()
+      && ($("#super-search")?.hidden ?? true)
+      && !activeThreadRoot && !activeWorkerKey && !openInlineDecisionId
+      && !document.querySelector?.("dialog[open]")
+      && $("#login")?.hidden !== false) {
+      const ae = document.activeElement;
+      const inp = $("#super-input");
+      if (inp && ae !== inp && !isEditableActiveElement(ae)) {
+        inp.focus?.({ preventScroll: true });
+      }
+    }
+  }
+  function isEditableActiveElement(el) {
+    if (!el || el === document.body || el === document.documentElement) return false;
+    const tag = String(el.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (el.isContentEditable) return true;
+    const ce = el.getAttribute?.("contenteditable");
+    return ce === "" || ce === "true" || ce === "plaintext-only";
+  }
+  function scheduleCollieLayoutBatch(job = {}) {
+    if (job.topHeight) _collieLayoutPending.topHeight = true;
+    if (job.unreadAnchor) _collieLayoutPending.unreadAnchor = job.unreadAnchor;
+    if (job.focusInput) _collieLayoutPending.focusInput = true;
+    if (typeof requestAnimationFrame === "function") {
+      if (!_collieLayoutRAF) {
+        let fired = false;
+        const id = requestAnimationFrame(() => {
+          fired = true;
+          _collieLayoutRAF = 0;
+          flushCollieLayoutBatch();
+        });
+        if (!fired) _collieLayoutRAF = id;
+      }
+      return;
+    }
+    flushCollieLayoutBatch();
+  }
 
   function route() {
     closePick();
@@ -1569,9 +1675,9 @@
     if (view === "ext" && (next !== "ext" || id !== extCur)) { closeExt(); extCur = null; }
     if (view === "pane" && (next !== "pane" || id !== current)) { detailPeekMode = ""; closeStream(); }
     if (view === "auto" && next !== "auto") { clearInterval(autoTimer); clearMemoryHighlights(); disconnectInboxObserver(); }
-    if (view === "devices" && next !== "devices") { clearInterval(devTimer); disconnectDevAgentsObserver(); }
+    if (view === "devices" && next !== "devices") { clearInterval(devTimer); devTimer = 0; disconnectDevAgentsObserver(); }
     if (prevView === "collie" && next !== "collie") {
-      if (replyTo && isSuperComposerEmpty()) setReply(null);
+      if (replyTo?.mode === "supplement" && isSuperComposerEmpty()) setReply(null);
       if (activeThreadRoot) {
         threadByIdx.set(prevIdx, {
           rootId: activeThreadRoot,
@@ -1583,6 +1689,7 @@
       }
     }
     if (next !== "collie") {
+      cancelCollieLayoutBatch();
       if (collieBgRAF && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(collieBgRAF);
         collieBgRAF = 0;
@@ -1630,7 +1737,10 @@
     const colEl = $("#v-collie");
     const wasCollieParked = !!colEl?.classList?.contains("is-parked");
     // Sync notebook state before showing #v-collie to avoid layout flash.
-    if (next === "collie") syncNotebookVisibility({ immediate: true });
+    if (next === "collie") {
+      if (typeof armNotebookColdLoad === "function") armNotebookColdLoad();
+      syncNotebookVisibility({ immediate: true });
+    }
     setCollieParked(next !== "collie");
     syncDrawerScrimsForViewport({ force: next === "collie" && !drawerShell().isAnyRightOpen() });
     $("#v-auto").hidden = next !== "auto";
@@ -1644,7 +1754,7 @@
       renderSide();
     }
     if (next === "collie") {
-      if (_lastCollieTopH <= 0) syncCollieTopHeight();
+      if (_lastCollieTopH <= 0) scheduleCollieLayoutBatch({ topHeight: true });
       const wantWorker = pendingOpenWorker;
       pendingOpenWorker = null;
       const wantThread = pendingOpenThread;
@@ -1723,7 +1833,9 @@
           immediate: true,
         });
       }
-      if (!narrow() && ($("#super-search")?.hidden ?? true) && !activeThreadRoot && !activeWorkerKey && !openInlineDecisionId && !wantEntry) $("#super-input").focus({ preventScroll: true });
+      if (shouldAutoFocusInput() && ($("#super-search")?.hidden ?? true) && !activeThreadRoot && !activeWorkerKey && !openInlineDecisionId && !wantEntry) {
+        scheduleCollieLayoutBatch({ focusInput: true });
+      }
     }
     if (!cachePreAuth) {
       if (next === "auto") openAuto(saved);
@@ -1756,7 +1868,7 @@
         };
         if (typeof requestAnimationFrame === "function") requestAnimationFrame(startPane);
         else startPane();
-        if (!narrow()) $("#input").focus({ preventScroll: true });
+        if (shouldAutoFocusInput()) $("#input").focus({ preventScroll: true });
       }
     }
     syncQuotaContext();

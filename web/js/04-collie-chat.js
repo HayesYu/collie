@@ -21,8 +21,23 @@
     e && e.role === "event" && e.tone === "info" && !isPeerEventRef(e.ref) &&
     INTERNAL_MAINT_EVENT.test(String(e.text || ""))
   );
+  var pendingChatDelete = null;
+  var committingChatDeleteIds = new Set();
+  function isPendingChatDelete(id) {
+    if (!id) return false;
+    if (pendingChatDelete?.idSet?.has(id)) return true;
+    if (committingChatDeleteIds && committingChatDeleteIds.has(id)) return true;
+    return false;
+  }
+  function pendingChatDeleteSig() {
+    const a = pendingChatDelete?.ids?.length ? pendingChatDelete.ids.join(",") : "";
+    const b = committingChatDeleteIds?.size ? [...committingChatDeleteIds].sort().join(",") : "";
+    if (!a && !b) return "";
+    return `${a}|${b}`;
+  }
   const isHiddenSuperEntry = (e) => {
     if (!e) return true;
+    if (e.id && isPendingChatDelete(e.id)) return true;
     if (e.role === "user" && e.in_place && e.re?.entry) return true;
     if (e.ref === ROUTER && e.tone === "info" && e.role !== "user" && e.role !== "collie") return true;
     if (e.role === "event" && (workerChatter(e) || workerReportEvent(e) || internalMaintEvent(e))) return true;
@@ -91,6 +106,23 @@
   let activeThreadRoot = null;
   let activeThreadAnchor = "";
   let drawerReplyTarget = null;
+  let drawerReplyExcerpt = "";
+  const SEL_QUOTE_MAX_RUNES = 300;
+  function cleanSelectionQuoteText(raw) {
+    const s = String(raw ?? "")
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/[\u0000-\u001F\u007F]+/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!s) return "";
+    const chars = Array.from(s);
+    if (chars.length <= SEL_QUOTE_MAX_RUNES) return s;
+    return chars.slice(0, SEL_QUOTE_MAX_RUNES - 1).join("").trimEnd() + "…";
+  }
+  function formatExcerptQuotes(text) {
+    const s = String(text || "").trim();
+    return s ? `“${s}”` : "";
+  }
   let pendingOpenThread = null;
   let pendingOpenWorker = null;
   let tdLastSig = "";
@@ -776,9 +808,24 @@
     const parts = String(inner || "").split(/[\s·•\/,|｜\-—–+]+/).filter(Boolean);
     return !parts.length || parts.every((p) => META_PAREN_TOKEN_RE.test(p));
   }
+  var _allKnownWorkersCache = null;
+  function allKnownWorkers() {
+    const ws = Array.isArray(sup?.workers) ? sup.workers : [];
+    const idx = Array.isArray(sup?.ended_worker_index) ? sup.ended_worker_index : [];
+    if (!idx.length) return ws;
+    if (_allKnownWorkersCache && _allKnownWorkersCache.wRef === ws && _allKnownWorkersCache.wLen === ws.length
+      && _allKnownWorkersCache.iRef === idx && _allKnownWorkersCache.iLen === idx.length) {
+      return _allKnownWorkersCache.list;
+    }
+    const list = ws.concat(idx.map((e) => (e && typeof e === "object"
+      ? { ...e, ended: true, task_clipped: true, _indexOnly: true }
+      : null)).filter(Boolean));
+    _allKnownWorkersCache = { wRef: ws, wLen: ws.length, iRef: idx, iLen: idx.length, list };
+    return list;
+  }
   let _workerLookupCache = { ref: null, len: -1, byPane: new Map(), byName: new Map() };
   function getWorkerLookup() {
-    const workers = sup.workers || [];
+    const workers = allKnownWorkers();
     if (_workerLookupCache.ref === workers && _workerLookupCache.len === workers.length) {
       return _workerLookupCache;
     }
@@ -792,7 +839,10 @@
       }
       if (w.name) {
         const prevN = byName.get(w.name);
-        if (!prevN || (prevN.ended && !w.ended) || (!!prevN.ended === !!w.ended && (+new Date(w.created_at) || 0) >= (+new Date(prevN.created_at) || 0))) {
+        if (!prevN
+          || (prevN.ended && !w.ended)
+          || (!!prevN.ended === !!w.ended && !!prevN._indexOnly && !w._indexOnly)
+          || (!!prevN.ended === !!w.ended && !!prevN._indexOnly === !!w._indexOnly && (+new Date(w.created_at) || 0) >= (+new Date(prevN.created_at) || 0))) {
           byName.set(w.name, w);
         }
       }

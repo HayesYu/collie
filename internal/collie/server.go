@@ -57,7 +57,8 @@ type Server struct {
 	liveHerdrSess      map[string]livePaneSession  // local pane → explicit herdr agent_session snapshot
 	customCommandPanes map[string]bool             // pane → started via shell custom command / TUI plugin override
 
-	agyResuming sync.Map // CLI history IDs currently starting in herdr
+	agyResuming    sync.Map // CLI history IDs currently starting in herdr
+	cursorResuming sync.Map // Cursor CLI history IDs currently starting in herdr
 
 	quotaOnce sync.Once
 	quota     *quotaManager
@@ -1372,8 +1373,14 @@ func (s *Server) startAgentWithAnchor(ctx context.Context, machine, herdrKind, n
 		if pollEvery <= 0 {
 			pollEvery = 1500 * time.Millisecond
 		}
+		confirmWait := coldStartAuthWallConfirmDelay
+		if s.authWatchPollInterval > 0 {
+			confirmWait = pollEvery
+		}
 		timer := time.NewTimer(initDelay)
 		defer timer.Stop()
+		var firstRule string
+		var firstAt time.Time
 		for {
 			select {
 			case <-watchCtx.Done():
@@ -1385,12 +1392,22 @@ func (s *Server) startAgentWithAnchor(ctx context.Context, machine, herdrKind, n
 			rcancel()
 			if rerr == nil {
 				if wall, ok := detectCLIAuthWall(rr.Text); ok {
-					authMu.Lock()
-					wcopy := wall
-					detectedAuth = &wcopy
-					authMu.Unlock()
-					cancelStart()
-					return
+					rule := firstNonEmpty(wall.Rule, classifyCLIAuthRule(wall.Reason))
+					now := time.Now()
+					if firstRule == "" || firstRule != rule {
+						firstRule = rule
+						firstAt = now
+					} else if now.Sub(firstAt) >= confirmWait {
+						authMu.Lock()
+						wcopy := wall
+						detectedAuth = &wcopy
+						authMu.Unlock()
+						cancelStart()
+						return
+					}
+				} else {
+					firstRule = ""
+					firstAt = time.Time{}
 				}
 			}
 			timer.Reset(pollEvery)
@@ -1457,7 +1474,7 @@ func (s *Server) startAgentWithAnchor(ctx context.Context, machine, herdrKind, n
 		}
 	}
 	he = nil
-	if err != nil && errors.As(err, &he) && he.Code == "agent_not_ready" && ctx.Err() == nil {
+	if err != nil && errors.As(err, &he) && he.Code == "agent_not_ready" && ctx.Err() == nil && s.sup == nil {
 		rctx, rcancel := context.WithTimeout(ctx, 2*time.Second)
 		rr, rerr := s.herdr.Read(rctx, paneID, "detection", "text", 0)
 		rcancel()

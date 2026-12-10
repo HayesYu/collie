@@ -235,6 +235,10 @@ func (sp *Super) countDoneMemFiles() (count int, dirMod int64, namesHash string)
 }
 
 func (sp *Super) memSummaryFiles(includeDone bool) (files []*memFile, doneCount int, doneSig string) {
+	return sp.memSummaryFilesWithMode(includeDone, false)
+}
+
+func (sp *Super) memSummaryFilesWithMode(includeDone, metaOnly bool) (files []*memFile, doneCount int, doneSig string) {
 	root := sp.memDir()
 	files = []*memFile{}
 	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
@@ -265,7 +269,7 @@ func (sp *Super) memSummaryFiles(includeDone bool) (files []*memFile, doneCount 
 		if strings.HasPrefix(rel, "tasks/done/") {
 			doneCount++
 		}
-		if isUpFrontMemPath(rel) {
+		if !metaOnly && isUpFrontMemPath(rel) {
 			if f := readMemFile(p); f != nil {
 				f.Name = rel
 				files = append(files, f)
@@ -288,7 +292,23 @@ func (sp *Super) memSummaryFiles(includeDone bool) (files []*memFile, doneCount 
 		return nil
 	})
 	for _, name := range []string{"memory.md", "memory-archive.md"} {
-		if f := readMemFile(filepath.Join(sp.routerDir(), name)); f != nil {
+		p := filepath.Join(sp.routerDir(), name)
+		if metaOnly {
+			if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+				title, preview := sp.memMetaFor(p, fi)
+				files = append(files, &memFile{
+					Name:        name,
+					Title:       title,
+					Preview:     preview,
+					SummaryOnly: true,
+					Size:        fi.Size(),
+					Mod:         fi.ModTime(),
+					Legacy:      true,
+				})
+			}
+			continue
+		}
+		if f := readMemFile(p); f != nil {
 			f.Name, f.Legacy = name, true
 			files = append(files, f)
 		}
@@ -311,10 +331,18 @@ func (s *Server) superMemory(w http.ResponseWriter, r *http.Request) {
 	sp := s.sup
 	dir := sp.routerDir()
 	q := r.URL.Query()
-	summaryMode := q.Get("summary") == "1" || q.Get("summary") == "true"
-	includeDone := true
-	if raw := strings.TrimSpace(q.Get("include_done")); raw == "0" || raw == "false" {
-		includeDone = false
+	if rawFile := strings.TrimSpace(q.Get("file")); rawFile != "" {
+		s.serveMemoryFile(w, r, rawFile)
+		return
+	}
+	metaMode := q.Get("meta") == "1" || q.Get("meta") == "true"
+	fullExplicit := q.Get("full") == "1" || q.Get("full") == "true" ||
+		q.Get("summary") == "0" || q.Get("summary") == "false" ||
+		q.Get("meta") == "0" || q.Get("meta") == "false"
+	summaryMode := metaMode || !fullExplicit
+	includeDone := fullExplicit
+	if raw := strings.TrimSpace(q.Get("include_done")); raw != "" {
+		includeDone = raw != "0" && raw != "false"
 	}
 
 	sp.refreshTasksIndex()
@@ -329,7 +357,7 @@ func (s *Server) superMemory(w http.ResponseWriter, r *http.Request) {
 	var doneCount int
 	var doneSig string
 	if summaryMode {
-		files, doneCount, doneSig = sp.memSummaryFiles(includeDone)
+		files, doneCount, doneSig = sp.memSummaryFilesWithMode(includeDone, metaMode)
 	} else {
 		files = sp.memFiles()
 		if files == nil {
@@ -344,8 +372,8 @@ func (s *Server) superMemory(w http.ResponseWriter, r *http.Request) {
 
 	// Build a fast deterministic version tag before reading deferred dream bodies.
 	h := sha256.New()
-	fmt.Fprintf(h, "v3|s=%v|d=%v|g=%d|u=%d|m=%d|dr=%v|ld=%d|nd=%d|dc=%d|ds=%s\n",
-		summaryMode, includeDone, sp.memoryGeneration(), upFront, msgs, dreaming,
+	fmt.Fprintf(h, "v4|s=%v|meta=%v|d=%v|g=%d|u=%d|m=%d|dr=%v|ld=%d|nd=%d|dc=%d|ds=%s\n",
+		summaryMode, metaMode, includeDone, sp.memoryGeneration(), upFront, msgs, dreaming,
 		lastDream.UnixNano(), nextDream.UnixNano(), doneCount, doneSig)
 	for _, f := range files {
 		fmt.Fprintf(h, "f|%s|%d|%d|%v\n", f.Name, f.Size, f.Mod.UnixNano(), f.SummaryOnly)
@@ -372,7 +400,7 @@ func (s *Server) superMemory(w http.ResponseWriter, r *http.Request) {
 		if fi == nil {
 			continue
 		}
-		if summaryMode && i > 0 {
+		if metaMode || (summaryMode && i > 0) {
 			title, preview := sp.memMetaFor(p, fi)
 			dreams = append(dreams, &memFile{
 				Name:        filepath.Base(p),
@@ -405,6 +433,9 @@ func (s *Server) superMemory(w http.ResponseWriter, r *http.Request) {
 	}
 	if summaryMode {
 		out["summary_mode"] = true
+	}
+	if metaMode {
+		out["meta_mode"] = true
 	}
 	if !lastDream.IsZero() {
 		out["last_dream"] = lastDream
@@ -477,8 +508,7 @@ func pathWithinDir(root, target string) bool {
 	return true
 }
 
-func (s *Server) superMemoryFile(w http.ResponseWriter, r *http.Request) {
-	rawPath := r.URL.Query().Get("path")
+func (s *Server) serveMemoryFile(w http.ResponseWriter, r *http.Request, rawPath string) {
 	absPath, normName, legacy, ok := s.sup.resolveMemoryReadPath(rawPath)
 	if !ok {
 		writeJSON(w, 400, map[string]any{"error": "invalid memory path"})
@@ -492,7 +522,11 @@ func (s *Server) superMemoryFile(w http.ResponseWriter, r *http.Request) {
 	f.Name = normName
 	f.Legacy = legacy
 	f.Preview = memPreviewFromText(f.Text)
-	writeJSON(w, 200, map[string]any{"file": f})
+	writeJSONETag(w, r, map[string]any{"file": f})
+}
+
+func (s *Server) superMemoryFile(w http.ResponseWriter, r *http.Request) {
+	s.serveMemoryFile(w, r, r.URL.Query().Get("path"))
 }
 
 func (s *Server) superMemoryDone(w http.ResponseWriter, r *http.Request) {

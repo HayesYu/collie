@@ -536,6 +536,92 @@ func (sp *Super) Later(id string, on bool) error {
 	return sp.Pin(id, on)
 }
 
+var errTopicRequired = errors.New("topic is required")
+
+// PinTopic sets or toggles a pinned topic in state, persists it to SQLite, and
+// triggers an SSE broadcast when the pinned list changes. Passing nil for
+// pinned toggles the topic's current pinned state. Matching is case-insensitive
+// over trimmed topic names; on persistence error the in-memory state is kept
+// unchanged and no SSE broadcast is emitted.
+func (sp *Super) PinTopic(topic string, pinned *bool) (bool, []string, error) {
+	topic = strings.TrimSpace(topic)
+	if topic == "" {
+		return false, nil, errTopicRequired
+	}
+	if sp == nil {
+		return false, nil, errors.New("super unavailable")
+	}
+
+	sp.flushMu.Lock()
+	defer sp.flushMu.Unlock()
+
+	sp.mu.Lock()
+	if sp.st == nil {
+		sp.mu.Unlock()
+		return false, nil, errors.New("state unavailable")
+	}
+	cur := normalizePinnedTopics(sp.st.PinnedTopics)
+	exists := slices.ContainsFunc(cur, func(existing string) bool {
+		return pinnedTopicEqual(existing, topic)
+	})
+	want := !exists
+	if pinned != nil {
+		want = *pinned
+	}
+	changed := false
+	next := cur
+	if want {
+		if !exists {
+			next = append(slices.Clone(cur), topic)
+			if n := len(next); n > maxPinnedTopics {
+				next = append([]string(nil), next[n-maxPinnedTopics:]...)
+			}
+			changed = true
+		}
+	} else if exists {
+		next = slices.DeleteFunc(slices.Clone(cur), func(existing string) bool {
+			return pinnedTopicEqual(existing, topic)
+		})
+		changed = true
+	}
+	if !changed {
+		out := slices.Clone(cur)
+		if out == nil {
+			out = []string{}
+		}
+		sp.mu.Unlock()
+		return want, out, nil
+	}
+	if sp.db == nil {
+		sp.st.PinnedTopics = next
+		out := sp.pinnedTopicsLocked()
+		sp.changedLocked()
+		sp.mu.Unlock()
+		return want, out, nil
+	}
+	sp.mu.Unlock()
+
+	var out []string
+	err := sp.flushLocked(true, func(snap *State) {
+		snap.PinnedTopics = slices.Clone(next)
+	}, func() {
+		sp.st.PinnedTopics = slices.Clone(next)
+		out = sp.pinnedTopicsLocked()
+		sp.broadcastSSELocked()
+	})
+	if err != nil {
+		return false, nil, err
+	}
+	return want, out, nil
+}
+
+func (sp *Super) pinnedTopicsLocked() []string {
+	if sp == nil || sp.st == nil || len(sp.st.PinnedTopics) == 0 {
+		return []string{}
+	}
+	return normalizePinnedTopics(sp.st.PinnedTopics)
+}
+
 func (sp *Super) pinnedLocked() []PinnedItem {
 	return sp.pinnedWithIndexLocked(nil)
 }

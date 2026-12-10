@@ -76,10 +76,10 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
       && src.includes("@media (min-width: 1001px) {\n  .app:is(.is-side-opening, .is-side-closing, .is-drawer-opening, .is-drawer-widening, .is-drawer-narrowing) #v-collie .viewer.chatbg,"),
     name + " sidebar collapse must stage --side-w on .app.is-side-closing and pre-promote #v-collie GPU layers from 1001px+",
   );
-  const notesMediaIdx = src.indexOf("@media (max-width: 1359px), (hover: none), (pointer: coarse) {");
+  const notesMediaIdx = src.indexOf("@media (max-width: 1279px), (hover: none), (pointer: coarse) {");
   assert.ok(
     notesMediaIdx > 0 && !src.slice(notesMediaIdx, notesMediaIdx + 900).includes("height: var(--side-full-h"),
-    name + " <=1359px/touch fixed .notepane must track layout viewport (bottom: 0) rather than --side-full-h",
+    name + " <=1279px/touch fixed .notepane must track layout viewport (bottom: 0) rather than --side-full-h",
   );
   assert.ok(
     notesMediaIdx > 0
@@ -107,7 +107,7 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
   );
   // Touch 44px hit-target extensions remain intact
   assert.ok(
-    src.includes("@media (pointer: coarse) {\n  .brand-toggle::after { content: \"\"; position: absolute; inset: -5px; }\n  .sr-btn::after { content: \"\"; position: absolute; inset: -2px -5px; }\n}"),
+    src.includes("@media (pointer: coarse) {\n  .brand-toggle::after { content: \"\"; position: absolute; inset: -5px; }\n  .sr-btn::after { content: \"\"; position: absolute; inset: -5px; }\n  .sr-agent::after { content: \"\"; position: absolute; inset: -5px; }\n}"),
     name + " must preserve pointer: coarse 44px hit-target extensions",
   );
   assert.ok(

@@ -180,7 +180,7 @@ func shouldFallbackNoProxy(err error) bool {
 	if errors.As(err, &fe) {
 		return false
 	}
-	if errors.Is(err, errBadChecksum) || errors.Is(err, errExecVerifyFailed) {
+	if errors.Is(err, errBadChecksum) || errors.Is(err, errExecVerifyFailed) || errors.Is(err, errCodeSignFailed) {
 		return false
 	}
 	var he *httpStatusError
@@ -263,7 +263,7 @@ func isRetryableUpdateErr(parentCtx context.Context, err error) bool {
 	if errors.As(err, &fe) {
 		return false
 	}
-	if errors.Is(err, errBadChecksum) {
+	if errors.Is(err, errBadChecksum) || errors.Is(err, errCodeSignFailed) {
 		return false
 	}
 	var he *httpStatusError
@@ -345,6 +345,11 @@ func formatUpdateError(err error) string {
 
 	if errors.Is(err, errBadChecksum) {
 		return "下载的文件校验失败（SHA-256 不匹配），请重试"
+	}
+
+	var ce *updateCodeSignError
+	if errors.As(err, &ce) {
+		return sanitizeUpdateErr(ce.Error())
 	}
 
 	var he *httpStatusError
@@ -1585,10 +1590,14 @@ func (s *Server) waitAndApplyPendingUpdate(waitCtx context.Context, pu *pendingU
 			}
 			return
 		}
-		if err := os.Rename(staged, exe); err != nil {
+		cutTimeout := max(30*time.Second, 2*darwinCodeSignTimeout)
+		cutCtx, cutCancel := context.WithTimeout(context.Background(), cutTimeout)
+		replaceErr := replaceExecutable(cutCtx, staged, exe)
+		cutCancel()
+		if replaceErr != nil {
 			_ = os.Remove(staged)
 			selfUpdateMu.Unlock()
-			msg := formatUpdateError(&updateFileError{dir: filepath.Dir(exe), err: err})
+			msg := formatUpdateError(replaceErr)
 			sp.mu.Lock()
 			sp.hubUpdating = false
 			if sp.pendingUpdate == pu {
@@ -1596,15 +1605,15 @@ func (s *Server) waitAndApplyPendingUpdate(waitCtx context.Context, pu *pendingU
 			}
 			if src == "auto" {
 				delay := sp.recordAutoUpdateFailureLocked(toVer, sp.now())
-				log.Printf("hub auto-update rename failed (target=%s attempt=%d/%d next_retry_in=%s): %v",
-					toVer, sp.autoUpdFailures, autoUpdateMaxFailures, formatRetryDelay(delay), err)
+				log.Printf("hub auto-update replace failed (target=%s attempt=%d/%d next_retry_in=%s): %v",
+					toVer, sp.autoUpdFailures, autoUpdateMaxFailures, formatRetryDelay(delay), replaceErr)
 			} else {
 				sp.lastUpdateErr = &UpdateErrorView{
 					Version: toVer,
 					Error:   "更新失败：" + msg,
 					At:      sp.now(),
 				}
-				log.Printf("hub queued-update rename failed (target=%s): %v", toVer, err)
+				log.Printf("hub queued-update replace failed (target=%s): %v", toVer, replaceErr)
 			}
 			sp.broadcastSSELocked()
 			sp.mu.Unlock()
@@ -1932,7 +1941,7 @@ func (s *Server) selfUpdate(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		msg := formatUpdateError(err)
 		var fe *updateFileError
-		relayable := !errors.As(err, &fe) && !errors.Is(err, errExecVerifyFailed)
+		relayable := !errors.As(err, &fe) && !errors.Is(err, errExecVerifyFailed) && !errors.Is(err, errCodeSignFailed)
 		log.Printf("self-update failed (stage=download current=%s target=%s dur=%s): %s", version, latest, time.Since(start).Round(time.Millisecond), sanitizeUpdateErr(err.Error()))
 		writeJSON(w, 502, map[string]any{"error": "更新失败：" + msg, "relayable": relayable})
 		return
@@ -2110,8 +2119,8 @@ func installRelayedBinary(ctx context.Context, body io.Reader, expectedLen int64
 	if err := verifyBinaryVersion(ctx, tmp, tag); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, exe); err != nil {
-		return &updateFileError{dir: dir, err: err}
+	if err := replaceExecutable(ctx, tmp, exe); err != nil {
+		return err
 	}
 	tmp = ""
 	return nil
@@ -2324,6 +2333,7 @@ func isLocalNodeUpdateError(msg string) bool {
 		"磁盘空间不足",
 		"写入新版本文件失败",
 		"跑不起来",
+		"代码签名失败",
 		"源码编译",
 		"升级已在进行中",
 		"找不到自己的程序文件",
@@ -2626,9 +2636,9 @@ func downloadReleaseOpts(ctx context.Context, tag, exe string, preferIPv4, disab
 	if err != nil {
 		return err
 	}
-	if err := os.Rename(staged, exe); err != nil {
+	if err := replaceExecutable(ctx, staged, exe); err != nil {
 		_ = os.Remove(staged)
-		return &updateFileError{dir: filepath.Dir(exe), err: err}
+		return err
 	}
 	return nil
 }

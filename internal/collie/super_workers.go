@@ -511,9 +511,12 @@ func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machin
 			rr, rerr := sp.s.herdr.Read(rctx, pane, "detection", "text", 0)
 			rcancel()
 			if rerr == nil {
-				if wall, ok := detectCLIAuthWall(rr.Text); ok {
+				switch wall, res := sp.evaluateWorkerAuthWall(w, pane, rr.Text, sp.now()); res {
+				case workerAuthConfirmed:
 					err = &CLIAuthRequiredError{Kind: canon, Reason: wall.Reason, Rule: wall.Rule, Waiting: wall.Waiting}
 					blocked = false
+				case workerAuthNone:
+					sp.clearAuthWallPending(w.Name)
 				}
 			}
 		}

@@ -320,6 +320,11 @@ func TestRouterEffortPreservedAcrossAllSwitchAndFallbackPaths(t *testing.T) {
 		{"cursor", "composer-1", "high", ""},
 		{"pi", "openai/gpt-5", "minimal", "minimal"},
 		{"pi", "openai/gpt-5:high", "minimal", ""},
+		{"pi", "openai/gpt-5", "auto", ""},
+		{"omp", "openai/gpt-5", "auto", "auto"},
+		{"omp", "openai/gpt-5", "minimal", "minimal"},
+		{"oh-my-pi", "openai/gpt-5", "auto", "auto"},
+		{"oh-my-pi", "openai/gpt-5:high", "auto", ""},
 	} {
 		if got := fallbackRouterEffort(tc.kind, tc.model, tc.prev); got != tc.want {
 			t.Errorf("fallbackRouterEffort(%q, %q, %q) = %q, want %q", tc.kind, tc.model, tc.prev, got, tc.want)

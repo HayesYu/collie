@@ -271,7 +271,7 @@ for (const [name, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
   assert.ok(/\.toasts\s*\{[^}]*transform:\s*translateX\(-50%\);[^}]*align-items:\s*center;/s.test(css), name + ": desktop .toasts must center via translateX(-50%) and align-items: center");
   assert.ok(!css.includes("body.collie-has-notes .toasts"), name + ": .toasts must not split anchors between top-right and body.collie-has-notes");
   assert.ok(!css.includes("body.side-collapsed .toasts"), name + ": .toasts must not jump when sidebar collapses");
-  assert.ok(css.includes("inset: max(var(--toast-top, 0px), calc(72px + env(safe-area-inset-top))) 12px auto 12px;\n    transform: none;"), name + ": mobile .toasts must honor --toast-top + safe-area and reset translateX");
+  assert.ok(css.includes("inset: max(var(--toast-top, 0px), calc(72px + env(safe-area-inset-top))) max(12px, env(safe-area-inset-right, 0px)) auto max(12px, env(safe-area-inset-left, 0px));\n    transform: none;"), name + ": mobile .toasts must honor --toast-top + safe-area and reset translateX");
   assert.match(css, /\.toasts\[popover\]\s*\{[^}]*transition:\s*opacity \.16s ease, top \.16s ease, display \.16s ease;\s*transition-behavior:\s*allow-discrete;/, name + ": .toasts[popover] must declare transition-behavior separately after transition");
   assert.ok(css.includes(".router-pending-bar.is-handover"), name + ": handover pending bar skin must exist");
   assert.ok(css.includes(".router-pending-bar.is-handover .dot.working::after"), name + ": handover pending bar must render concentric spinner");

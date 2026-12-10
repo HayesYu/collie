@@ -21,11 +21,18 @@ func TestWebI18nEmbeddedAndDemoSynced(t *testing.T) {
 	if len(embedded) < 1024 {
 		t.Fatalf("embedded web/i18n.js unexpectedly small (%d bytes)", len(embedded))
 	}
+	rawWeb, err := os.ReadFile(filepath.Join("..", "..", "web", "i18n.js"))
+	if err != nil {
+		t.Fatalf("read web/i18n.js: %v", err)
+	}
+	if len(embedded) >= len(rawWeb) {
+		t.Fatalf("served web.FS i18n.js (%d B) should be stripped smaller than raw web/i18n.js (%d B)", len(embedded), len(rawWeb))
+	}
 	demoCopy, err := os.ReadFile(filepath.Join("..", "..", "docs", "demo", "i18n.js"))
 	if err != nil {
 		t.Fatalf("docs/demo/i18n.js must exist (run scripts/demo.sh): %v", err)
 	}
-	if !bytes.Equal(embedded, demoCopy) {
+	if !bytes.Equal(rawWeb, demoCopy) {
 		t.Fatalf("docs/demo/i18n.js is out of sync with web/i18n.js; run `sh scripts/demo.sh`")
 	}
 }

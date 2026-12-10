@@ -1894,7 +1894,7 @@
   function downvoteNoteBtn(id, show = false) {
     return `<button type="button" class="dv-note-btn" data-dv-note="${esc(id)}" title="${esc(tx("downvote.addNoteTitle", "引用这条回复补充说明"))}"${show ? "" : " hidden"}>${esc(tx("downvote.addNote", "补一句"))}</button>`;
   }
-  const pinActBtn = (id, on) => `<button type="button" class="pin-btn${on ? " on" : ""}" data-pin="${esc(id)}" aria-pressed="${!!on}" title="${esc(on ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住"))}" aria-label="${esc(on ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住"))}">${ICON_PIN}</button>`;
+  const pinActBtn = (id, on) => `<button type="button" class="pin-btn${on ? " on" : ""}" data-pin="${esc(id)}" aria-pressed="${!!on}" title="${esc(on ? tx("collie.unpin", "取消书签") : tx("collie.pin", "加入书签"))}" aria-label="${esc(on ? tx("collie.unpin", "取消书签") : tx("collie.pin", "加入书签"))}">${ICON_PIN}</button>`;
   const shareActBtn = (id) => `<button type="button" class="share-btn" data-share="${esc(id)}" title="${esc(tx("share.btnTitle", "生成分享图"))}" aria-label="${esc(tx("share.btnTitle", "生成分享图"))}">${ICON_SHARE}</button>`;
   const focusActBtn = (id, rootId) => rootId ? `<button type="button" class="focus-btn" data-open-thread="${esc(rootId)}" data-focus-msg="${esc(id)}" aria-expanded="false" title="${esc(tx("collie.focusThread", "话题专注"))}" aria-label="${esc(tx("collie.focusThread", "话题专注"))}">${ICON_TOPIC}</button>` : "";
   // A deleted message may still be in an earlier page, a quoted reply or a
@@ -1905,6 +1905,13 @@
     _lastRenderedSuperEntries = null;
     const contiguous = (sup.chat_revision || 0) + 1 === s.chat_revision && s.deleted_entries?.length;
     const gone = new Set(s.deleted_entries || []);
+    if (typeof committingChatDeleteIds !== "undefined" && committingChatDeleteIds?.size) {
+      if (contiguous) {
+        for (const id of gone) committingChatDeleteIds.delete(id);
+      } else {
+        committingChatDeleteIds.clear();
+      }
+    }
     if (!contiguous) {
       exitAnchorWindowToTail();
       olderMore = null;
@@ -1920,7 +1927,8 @@
       }
       invalidateEntryCaches();
     }
-    if (replyTo && (!contiguous || gone.has(replyTo.entry))) setReply(null);
+    const replySurvived = !!(replyTo && !gone.has(replyTo.entry) && Array.isArray(s.entries) && s.entries.some((e) => e && e.id === replyTo.entry));
+    if (replyTo && (gone.has(replyTo.entry) || (!contiguous && !replySurvived))) setReply(null);
     if (activeThreadRoot && (!contiguous || gone.has(activeThreadRoot))) closeThreadDrawer({ dismissAll: true });
     closeSuperSearchFn?.(false);
     hideSearchPanel();
@@ -1950,7 +1958,7 @@
     dialog.innerHTML = `<h2 id="chat-delete-title">${esc(tx("collie.deleteTitle", "从主对话删除"))}</h2>
       <label><input type="radio" name="scope" value="message" checked> ${esc(tx("collie.deleteMessage", "删除此消息"))}</label>
       <label hidden><input type="radio" name="scope" value="turn"> <span></span></label>
-      <ul></ul><p>${esc(tx("collie.deleteNote", "所有设备的主对话都会同步删除，无法撤销。尚未投递的消息将取消发送，已派发的任务会继续运行。文件、记忆和原始会话会保留。"))}</p>
+      <ul></ul><p>${esc(tx("collie.deleteNote", "确认后有 5 秒撤销期，超时后所有设备的主对话将永久删除。尚未投递的消息会暂缓并在超时后取消发送，已派发的任务会继续运行。文件、记忆和原始会话会保留。"))}</p>
       <footer><button type="button" autofocus>${esc(tx("common.cancel", "取消"))}</button>
       <button type="button" class="confirm" disabled>${esc(tx("collie.deleteConfirm", "确认删除"))}</button></footer>`;
     dialog.addEventListener("close", () => dialog.remove(), { once: true });
@@ -1962,8 +1970,9 @@
     const list = dialog.querySelector("ul");
     const remove = body => api("/api/chat/delete", { body });
     try {
-      const { ids, items } = await remove({ id, scope: "preview" });
+      const { ids, items, queued_ids } = await remove({ id, scope: "preview" });
       if (!dialog.open) return;
+      const queuedSet = new Set(Array.isArray(queued_ids) ? queued_ids : []);
       if (ids.length > 1) {
         turn.parentElement.hidden = false;
         turn.nextElementSibling.textContent = tx("collie.deleteTurn", "删除本轮对话（{n} 条）", { n: ids.length });
@@ -1982,21 +1991,256 @@
       preview();
       confirm.disabled = false;
       confirm.onclick = async () => {
-        for (const control of dialog.querySelectorAll("button, input")) control.disabled = true;
-        dialog.oncancel = ev => ev.preventDefault();
-        try {
-          await remove(turn.checked ? { id, scope: "turn", ids } : { id, scope: "message" });
-          dialog.close();
-          // SSE usually arrives first. Reconcile immediately on a quiet connection too.
-          try { applyLiveSuper(await api("/api/super")); } catch {}
-        } catch (err) {
-          dialog.close();
-          toast(chatDeleteError(err), "attn");
+        const scope = turn.checked ? "turn" : "message";
+        const targetIds = turn.checked ? ids.slice() : [id];
+        const hasQueued = targetIds.some((eid) => queuedSet.has(eid) || sup.msg_states?.[eid]?.state === "queued");
+        if (hasQueued) {
+          for (const control of dialog.querySelectorAll("button, input")) control.disabled = true;
+          dialog.oncancel = ev => ev.preventDefault();
+          try {
+            await remove({ id, scope: "hold", ids: targetIds });
+          } catch (err) {
+            dialog.close();
+            toast(chatDeleteError(err), "attn");
+            return;
+          }
         }
+        dialog.close();
+        schedulePendingChatDelete({ id, scope, ids: targetIds, held: hasQueued });
       };
     } catch (err) {
       if (dialog.open) { dialog.close(); toast(chatDeleteError(err), "attn"); }
     }
+  }
+  const CHAT_DELETE_UNDO_MS = 5000;
+  let chatDeleteUndoToken = 0;
+  function findChatEntryRowEl(id) {
+    const box = $("#super-thread");
+    if (!box || !id || typeof box.querySelector !== "function") return null;
+    const eid = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(id) : String(id).replace(/"/g, '\\"');
+    const el = box.querySelector(`.msg[data-id="${eid}"], .event[data-id="${eid}"]`);
+    if (!el) return null;
+    return el.closest?.(".say, .mine") || el;
+  }
+  function captureChatDeleteFoldStates(ids) {
+    const snap = new Map();
+    if (!Array.isArray(ids) || !ids.length) return snap;
+    for (const id of ids) {
+      const row = findChatEntryRowEl(id);
+      if (!row || typeof row.querySelectorAll !== "function") continue;
+      const detailsOpen = [...row.querySelectorAll("details")].map((d) => !!d.open);
+      const codeCollapsed = [...row.querySelectorAll(".md-code[data-foldable]")].map((b) => !!b.classList?.contains("is-collapsed"));
+      if (detailsOpen.length || codeCollapsed.length) {
+        snap.set(id, { detailsOpen, codeCollapsed });
+      }
+    }
+    return snap;
+  }
+  function restoreChatDeleteFoldStates(snap) {
+    if (!snap || !snap.size) return;
+    for (const [id, st] of snap.entries()) {
+      const row = findChatEntryRowEl(id);
+      if (!row || typeof row.querySelectorAll !== "function") continue;
+      if (st.detailsOpen?.length) {
+        const details = [...row.querySelectorAll("details")];
+        for (let i = 0; i < details.length && i < st.detailsOpen.length; i++) {
+          details[i].open = !!st.detailsOpen[i];
+          if (st.detailsOpen[i]) details[i].setAttribute?.("open", "");
+          else details[i].removeAttribute?.("open");
+        }
+      }
+      if (st.codeCollapsed?.length) {
+        const blocks = [...row.querySelectorAll(".md-code[data-foldable]")];
+        for (let i = 0; i < blocks.length && i < st.codeCollapsed.length; i++) {
+          const wantExpanded = !st.codeCollapsed[i];
+          if (typeof setCodeBlockExpanded === "function") setCodeBlockExpanded(blocks[i], wantExpanded, false);
+          else blocks[i].classList?.toggle("is-collapsed", !wantExpanded);
+        }
+      }
+    }
+  }
+  function renderChatUndoBar() {
+    const bar = $("#chat-undo-bar");
+    const msg = $("#chat-undo-msg");
+    const btn = $("#chat-undo-btn");
+    if (!bar) return;
+    const item = pendingChatDelete;
+    if (!item) {
+      bar.classList?.remove("is-open");
+      bar.setAttribute?.("aria-hidden", "true");
+      if (btn) btn.tabIndex = -1;
+      return;
+    }
+    const secs = Math.max(1, Math.ceil((item.deadline - Date.now()) / 1000));
+    const n = item.ids.length;
+    if (msg) {
+      msg.textContent = n > 1
+        ? tx("collie.deleteUndoCount", "已删除 {n} 条消息 · {s}s", { n, s: secs })
+        : tx("collie.deleteUndoSingle", "已删除此消息 · {s}s", { s: secs });
+    }
+    if (btn) {
+      btn.textContent = tx("collie.deleteUndo", "撤销");
+      btn.tabIndex = 0;
+    }
+    bar.setAttribute?.("aria-hidden", "false");
+    bar.classList?.add("is-open");
+  }
+  function hideChatUndoBar() {
+    const bar = $("#chat-undo-bar");
+    const btn = $("#chat-undo-btn");
+    if (!bar) return;
+    bar.classList?.remove("is-open");
+    bar.setAttribute?.("aria-hidden", "true");
+    if (btn) btn.tabIndex = -1;
+  }
+  function rerenderAfterPendingChatDelete(foldSnap = null) {
+    invalidateEntryCaches();
+    _lastRenderedSuperEntries = null;
+    renderSuper({ force: true, noEnterAnim: true });
+    renderPendingBar();
+    if (typeof renderPinsUI === "function") renderPinsUI();
+    if (activeThreadRoot) renderThreadDrawer();
+    if (foldSnap) restoreChatDeleteFoldStates(foldSnap);
+  }
+  function chatDeletePayload(item) {
+    return item.scope === "turn"
+      ? { id: item.id, scope: "turn", ids: item.ids }
+      : { id: item.id, scope: "message" };
+  }
+  function schedulePendingChatDelete({ id, scope, ids, held = false }) {
+    if (pendingChatDelete) {
+      void flushPendingChatDelete({ immediate: true });
+    }
+    const cleanIds = Array.isArray(ids) && ids.length ? ids.slice() : [id];
+    const idSet = new Set(cleanIds);
+    const foldSnap = captureChatDeleteFoldStates(cleanIds);
+    for (const eid of cleanIds) markSuperAnimatedKey(eid);
+    let prevReplyTo = null;
+    if (replyTo && idSet.has(replyTo.entry)) {
+      prevReplyTo = { ...replyTo };
+      setReply(null);
+    }
+    const token = ++chatDeleteUndoToken;
+    const item = {
+      token,
+      id,
+      scope: scope === "turn" ? "turn" : "message",
+      ids: cleanIds,
+      idSet,
+      held: !!held,
+      prevReplyTo,
+      foldSnap,
+      deadline: Date.now() + CHAT_DELETE_UNDO_MS,
+      timer: 0,
+      tickTimer: 0,
+      committed: false,
+    };
+    pendingChatDelete = item;
+    item.timer = setTimeout(() => {
+      void flushPendingChatDelete({ token });
+    }, CHAT_DELETE_UNDO_MS);
+    item.tickTimer = setInterval(() => {
+      if (pendingChatDelete !== item) {
+        clearInterval(item.tickTimer);
+        return;
+      }
+      renderChatUndoBar();
+    }, 500);
+    rerenderAfterPendingChatDelete();
+    renderChatUndoBar();
+    return item;
+  }
+  function restoreReplySnapshot(prev) {
+    if (!prev?.entry || replyTo) return;
+    const hit = findChatEntryById(prev.entry) || {
+      id: prev.entry,
+      role: prev.who === tx("common.you", "你") ? "user" : "collie",
+      text: prev.text || "",
+    };
+    setReply(hit, {
+      focus: false,
+      mode: prev.mode,
+      ...(prev.excerpt ? { excerptText: prev.text } : {}),
+      ...(prev.topic ? { topic: prev.topic } : {}),
+    });
+  }
+  function undoPendingChatDelete() {
+    const item = pendingChatDelete;
+    if (!item || item.committed) return false;
+    clearTimeout(item.timer);
+    clearInterval(item.tickTimer);
+    pendingChatDelete = null;
+    hideChatUndoBar();
+    if (item.held) {
+      api("/api/chat/delete", { body: { id: item.id, scope: "release", ids: item.ids } }).catch(() => {});
+    }
+    restoreReplySnapshot(item.prevReplyTo);
+    rerenderAfterPendingChatDelete(item.foldSnap);
+    return true;
+  }
+  async function commitChatDeleteItem(item, { keepalive = false } = {}) {
+    if (!item || item.committed) return;
+    item.committed = true;
+    const payload = chatDeletePayload(item);
+    if (keepalive) {
+      if (typeof fetch === "function") {
+        try {
+          const r = routeReq("/api/chat/delete", payload);
+          const headers = { "Content-Type": "application/json" };
+          if (r.hub) headers.Authorization = "Bearer " + r.hub.token;
+          fetch(r.url, {
+            method: "POST",
+            headers,
+            body: r.body,
+            credentials: r.hub ? "omit" : "same-origin",
+            keepalive: true,
+          }).catch(() => {});
+        } catch {}
+      }
+      return;
+    }
+    for (const eid of item.ids) committingChatDeleteIds.add(eid);
+    try {
+      await api("/api/chat/delete", { body: payload });
+      let refreshed = false;
+      try {
+        applyLiveSuper(await api("/api/super"));
+        refreshed = true;
+      } catch {}
+      if (refreshed) {
+        for (const eid of item.ids) committingChatDeleteIds.delete(eid);
+      } else {
+        setTimeout(() => {
+          let changed = false;
+          for (const eid of item.ids) {
+            if (committingChatDeleteIds.delete(eid)) changed = true;
+          }
+          if (changed) rerenderAfterPendingChatDelete();
+        }, 4000);
+      }
+    } catch (err) {
+      for (const eid of item.ids) committingChatDeleteIds.delete(eid);
+      if (err?.status === 404) {
+        try { applyLiveSuper(await api("/api/super")); } catch {}
+        return;
+      }
+      if (item.held) {
+        api("/api/chat/delete", { body: { id: item.id, scope: "release", ids: item.ids } }).catch(() => {});
+      }
+      restoreReplySnapshot(item.prevReplyTo);
+      rerenderAfterPendingChatDelete(item.foldSnap);
+      toast(chatDeleteError(err), "attn");
+    }
+  }
+  function flushPendingChatDelete(opts = {}) {
+    const item = pendingChatDelete;
+    if (!item) return null;
+    if (opts.token && item.token !== opts.token) return null;
+    clearTimeout(item.timer);
+    clearInterval(item.tickTimer);
+    pendingChatDelete = null;
+    hideChatUndoBar();
+    return commitChatDeleteItem(item, { keepalive: !!opts.keepalive });
   }
   const msgActs = (e, at, pinned = false, focusRoot = "", claps = 0, copyOpenTarget = null, downvoted = false, dvNote = false, includeGrounding = false) => e.id ? `<div class="msg-acts">
       ${includeGrounding && typeof renderGroundingHintBtnHtml === "function" ? renderGroundingHintBtnHtml(e, "main") : ""}
@@ -2018,6 +2262,20 @@
       <button type="button" class="copy-btn" data-copy="${esc(e.id)}" title="${esc(tx("common.copy", "复制"))}" aria-label="${esc(tx("common.copy", "复制"))}">${ICON_COPY}${ICON_COPY_OK}</button>
       ${pinActBtn(e.id, pinned)}
       ${deleteChatBtn(e)}</div>` : "";
+  if (typeof $ === "function") {
+    $("#chat-undo-btn")?.addEventListener?.("click", (ev) => {
+      ev.preventDefault();
+      undoPendingChatDelete();
+    });
+  }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pagehide", () => {
+      flushPendingChatDelete({ keepalive: true });
+    });
+    window.addEventListener("collie:lang", () => {
+      if (pendingChatDelete) renderChatUndoBar();
+    });
+  }
   function copyTextSync(t) {
     // Sync textarea fallback (works on HTTP LAN & inside showModal dialogs).
     const ta = Object.assign(document.createElement("textarea"), { value: t });
@@ -2307,7 +2565,7 @@
     const sb = ev.target.closest("[data-share]");
     if (sb) {
       ev.preventDefault();
-      window.__collieShareCard?.open?.(sb.dataset.share || "");
+      openShareCardForEntry(sb.dataset.share || "");
       return;
     }
     const b = ev.target.closest("[data-copy]");

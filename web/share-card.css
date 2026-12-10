@@ -188,7 +188,7 @@ dialog.sc-sheet[data-closing]::backdrop {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 18px;
+  padding: 14px max(18px, env(safe-area-inset-right, 0px)) 14px max(18px, env(safe-area-inset-left, 0px));
   border-bottom: 1px solid var(--line);
   flex: none;
 }
@@ -455,14 +455,14 @@ dialog.sc-sheet[data-closing]::backdrop {
 /* ── Right Paper Preview Stage ── */
 .sc-stage {
   background: var(--sc-stage-bg);
-  padding: 20px 22px 24px;
+  padding: 16px 22px 0;
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 14px;
+  gap: 10px;
   scrollbar-width: thin;
 }
 .sc-stage-bar {
@@ -493,6 +493,7 @@ dialog.sc-sheet[data-closing]::backdrop {
 .sc-card {
   width: 100%;
   max-width: 600px;
+  margin-bottom: 24px;
   background: var(--sc-card-bg);
   border: 1px solid var(--line);
   border-radius: 16px;
@@ -571,6 +572,7 @@ dialog.sc-sheet[data-closing]::backdrop {
 }
 .sc-user-meta {
   font-size: 11px;
+  line-height: 1.35;
   color: var(--fg-3);
   display: inline-flex;
   align-items: center;
@@ -578,7 +580,8 @@ dialog.sc-sheet[data-closing]::backdrop {
 }
 .sc-user-meta .sc-mono { font-family: var(--mono); }
 .sc-user-bubble {
-  max-width: 88%;
+  max-width: 86%;
+  min-width: 48px;
   padding: 10px 14px;
   border-radius: 16px 16px 4px 16px;
   background: var(--user-bubble-bg, var(--human-bg));
@@ -839,39 +842,143 @@ dialog.sc-sheet[data-closing]::backdrop {
   padding: 11px 0;
   border-top: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
+  container-type: inline-size;
+  max-inline-size: 100%;
 }
 .sc-metrics-grid {
   display: grid;
   grid-template-columns: repeat(var(--sc-mcols, 3), minmax(0, 1fr));
-  row-gap: 10px;
+  row-gap: 12px;
+  column-gap: 0;
 }
 .sc-metric {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 0 12px;
+  padding: 0 14px;
   border-inline-start: 1px solid var(--line);
+  min-inline-size: 0;
   min-width: 0;
+  box-sizing: border-box;
 }
-.sc-metric:first-child { padding-inline-start: 0; border-inline-start: 0; }
-.sc-metric:last-child { padding-inline-end: 0; }
-.sc-metric-label { font-size: 11px; color: var(--fg-3); font-weight: 500; }
+.sc-metric:first-child,
+.sc-metrics[data-cols="1"] .sc-metric,
+.sc-metrics[data-cols="2"] .sc-metric:nth-child(2n + 1),
+.sc-metrics[data-cols="3"] .sc-metric:nth-child(3n + 1) {
+  padding-inline-start: 0;
+  border-inline-start: 0;
+}
+.sc-metrics[data-cols="1"] .sc-metric,
+.sc-metrics[data-cols="2"] .sc-metric:nth-child(2n),
+.sc-metrics[data-cols="3"] .sc-metric:nth-child(3n),
+.sc-metric:last-child {
+  padding-inline-end: 0;
+}
+.sc-metrics[data-cols="2"] .sc-metric:nth-child(n + 3),
+.sc-metrics[data-cols="3"] .sc-metric:nth-child(n + 4) {
+  padding-top: 10px;
+  border-top: 1px solid color-mix(in oklab, var(--line) 76%, transparent);
+}
+.sc-metric-label {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--fg-3);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
 .sc-metric-val {
   font-size: 20px;
+  font-size: clamp(1rem, 3.8cqi, 1.25rem);
   font-weight: 650;
-  line-height: 1.18;
+  line-height: 1.22;
   letter-spacing: -.02em;
   color: var(--fg);
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  text-wrap: pretty;
 }
 .sc-metric-delta {
   font-size: 11px;
+  line-height: 1.35;
   font-weight: 500;
   color: var(--fg-3);
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 .sc-metric-delta.is-pos { color: var(--ok); }
 .sc-metric-delta.is-neg { color: var(--danger); }
+
+@supports not (container-type: inline-size) {
+  @media (max-width: 600px) {
+    .sc-metrics[data-cols="3"] .sc-metrics-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .sc-metrics[data-cols="3"] .sc-metric {
+      padding: 0 12px;
+      border-top: 0;
+      border-inline-start: 1px solid var(--line);
+    }
+    .sc-metrics[data-cols="3"] .sc-metric:nth-child(2n + 1) {
+      padding-inline-start: 0;
+      padding-inline-end: 12px;
+      border-inline-start: 0;
+    }
+    .sc-metrics[data-cols="3"] .sc-metric:nth-child(2n) {
+      padding-inline-start: 12px;
+      padding-inline-end: 0;
+      border-inline-start: 1px solid var(--line);
+    }
+    .sc-metrics[data-cols="3"] .sc-metric:nth-child(n + 3) {
+      padding-top: 10px;
+      border-top: 1px solid color-mix(in oklab, var(--line) 76%, transparent);
+    }
+  }
+}
+@supports (container-type: inline-size) {
+  @container (max-width: 440px) {
+    .sc-metrics:is([data-cols="2"], [data-cols="3"]) .sc-metrics-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .sc-metrics:is([data-cols="2"], [data-cols="3"]) .sc-metric {
+      padding: 0 12px;
+      border-top: 0;
+      border-inline-start: 1px solid var(--line);
+    }
+    .sc-metrics:is([data-cols="2"], [data-cols="3"]) .sc-metric:nth-child(2n + 1) {
+      padding-inline-start: 0;
+      padding-inline-end: 12px;
+      border-inline-start: 0;
+    }
+    .sc-metrics:is([data-cols="2"], [data-cols="3"]) .sc-metric:nth-child(2n) {
+      padding-inline-start: 12px;
+      padding-inline-end: 0;
+      border-inline-start: 1px solid var(--line);
+    }
+    .sc-metrics:is([data-cols="2"], [data-cols="3"]) .sc-metric:nth-child(n + 3) {
+      padding-top: 10px;
+      border-top: 1px solid color-mix(in oklab, var(--line) 76%, transparent);
+    }
+  }
+  @container (max-width: 280px) {
+    .sc-metrics:is([data-cols="2"], [data-cols="3"]) .sc-metrics-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .sc-metrics:is([data-cols="2"], [data-cols="3"]) .sc-metric,
+    .sc-metrics:is([data-cols="2"], [data-cols="3"]) .sc-metric:nth-child(2n + 1),
+    .sc-metrics:is([data-cols="2"], [data-cols="3"]) .sc-metric:nth-child(2n) {
+      padding: 0;
+      border-inline-start: 0;
+      border-top: 0;
+    }
+    .sc-metrics:is([data-cols="2"], [data-cols="3"]) .sc-metric:nth-child(n + 2) {
+      padding-top: 10px;
+      border-top: 1px solid color-mix(in oklab, var(--line) 76%, transparent);
+    }
+  }
+}
 
 /* Native Steps Timeline inside Share Card */
 .sc-steps {
@@ -1053,11 +1160,31 @@ dialog.sc-sheet[data-closing]::backdrop {
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: 0 6px;
+  overflow: hidden;
+  white-space: nowrap;
   font-family: var(--mono);
   font-size: 10.5px;
   letter-spacing: .04em;
   color: var(--sc-redact-fg);
   pointer-events: none;
+}
+.sc-user-bubble.sc-redactable {
+  border-radius: 16px 16px 4px 16px;
+}
+.sc-user-bubble.is-redacted {
+  min-width: 124px;
+  border-radius: 16px 16px 4px 16px;
+}
+.sc-user-bubble .sc-user-p.is-redacted {
+  min-width: 108px;
+  min-height: 21px;
+}
+:root[lang^="en"] .sc-user-bubble.is-redacted {
+  min-width: 212px;
+}
+:root[lang^="en"] .sc-user-bubble .sc-user-p.is-redacted {
+  min-width: 196px;
 }
 
 .sc-sens-mask {
@@ -1219,10 +1346,12 @@ dialog.sc-sheet[data-closing]::backdrop {
 .sc-png-view {
   width: 100%;
   max-width: 600px;
+  flex: 0 0 auto;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
+  padding-bottom: 4px;
 }
 .sc-png-img {
   width: 100%;
@@ -1236,13 +1365,19 @@ dialog.sc-sheet[data-closing]::backdrop {
   user-select: auto;
 }
 .sc-png-meta {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
   width: 100%;
+  padding: 8px 2px 12px;
+  background: linear-gradient(to bottom, color-mix(in oklab, var(--sc-stage-bg) 0%, transparent), var(--sc-stage-bg) 28%);
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
   font-size: 11.5px;
+  line-height: 1.45;
   color: var(--fg-3);
   font-family: var(--mono);
 }
@@ -1264,7 +1399,7 @@ dialog.sc-sheet[data-closing]::backdrop {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 12px 18px;
+  padding: 12px max(18px, env(safe-area-inset-right, 0px)) 12px max(18px, env(safe-area-inset-left, 0px));
   border-top: 1px solid var(--line);
   background: var(--bg);
   flex: none;
@@ -1337,6 +1472,11 @@ dialog.sc-sheet[data-closing]::backdrop {
     overflow: visible;
     padding: 16px 14px 20px;
   }
+  .sc-png-meta {
+    position: static;
+    padding: 4px 0 8px;
+    background: transparent;
+  }
 }
 
 @media (max-width: 600px) {
@@ -1349,8 +1489,16 @@ dialog.sc-sheet[data-closing]::backdrop {
     border-radius: 0;
     border: 0;
   }
-  .sc-head { padding: 12px 14px; }
-  .sc-controls { padding: 14px; gap: 14px; }
+  .sc-head {
+    padding: max(12px, env(safe-area-inset-top, 0px)) max(14px, env(safe-area-inset-right, 0px)) 12px max(14px, env(safe-area-inset-left, 0px));
+  }
+  .sc-controls {
+    padding: 14px max(14px, env(safe-area-inset-right, 0px)) 14px max(14px, env(safe-area-inset-left, 0px));
+    gap: 14px;
+  }
+  .sc-stage {
+    padding: 16px max(14px, env(safe-area-inset-right, 0px)) 20px max(14px, env(safe-area-inset-left, 0px));
+  }
   .sc-card { padding: 20px 18px 18px; }
   .sc-colophon {
     flex-direction: column;
@@ -1363,10 +1511,36 @@ dialog.sc-sheet[data-closing]::backdrop {
   }
   .sc-colophon-url-wrap { align-items: flex-start; text-align: left; }
   .sc-foot {
-    padding: 10px 14px calc(10px + env(safe-area-inset-bottom));
+    padding: 10px max(14px, env(safe-area-inset-right, 0px)) calc(10px + env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left, 0px));
     flex-wrap: wrap;
   }
   .sc-foot-acts {
     margin-left: auto;
+  }
+}
+
+@media (max-height: 440px) {
+  dialog.sc-sheet {
+    box-sizing: border-box;
+    max-height: min(100dvh, var(--vh, 100dvh));
+  }
+  .sc-head {
+    padding-top: max(8px, env(safe-area-inset-top, 0px));
+    padding-bottom: 8px;
+  }
+  .sc-foot {
+    flex-wrap: nowrap;
+    padding-top: 7px;
+    padding-bottom: max(7px, env(safe-area-inset-bottom, 0px));
+    gap: 8px;
+  }
+  .sc-foot-left { overflow: hidden; }
+  .sc-foot-acts { gap: 6px; }
+  .sc-foot .btn { height: 30px; padding: 0 10px; font-size: 12px; }
+}
+@media (min-width: 601px) and (max-height: 440px) {
+  dialog.sc-sheet {
+    height: min(94dvh, calc(var(--vh, 100dvh) - 10px));
+    max-height: min(94dvh, calc(var(--vh, 100dvh) - 10px));
   }
 }

@@ -13,6 +13,23 @@
     return ["memory", "timers", "inbox", "integrations", "settings"].includes(t) ? t : "memory";
   }
   let autoTab = normalizeAutoTab(store.get("autoTab", "memory"));
+  var pendingFocusTimerId = "";
+  function focusPendingTimerRow(body) {
+    const id = String(pendingFocusTimerId || "").trim();
+    if (!id || !body) return false;
+    const escId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(id) : id.replace(/["\\]/g, "\\$&");
+    const row = body.querySelector?.(`.tm-row[data-timer-id="${escId}"]`)
+      || body.querySelector?.(`[data-del-timer="${escId}"]`)?.closest?.(".tm-row");
+    if (!row) return false;
+    pendingFocusTimerId = "";
+    const reduced = typeof prefersReducedMotion === "function" && prefersReducedMotion();
+    row.scrollIntoView?.({ behavior: reduced ? "auto" : "smooth", block: "center" });
+    row.classList?.remove("is-timer-focus");
+    void row.offsetWidth;
+    row.classList?.add("is-timer-focus");
+    setTimeout(() => row.classList?.remove("is-timer-focus"), 1550);
+    return true;
+  }
   let inboxThread = "";
   let inboxRoutesOpen = false;
   const inboxExpanded = new Set();
@@ -220,10 +237,10 @@
     if (intWarmPromise) return intWarmPromise;
     intWarmPromise = Promise.all([
       api("/api/super/integrations", { etagKey: "integrations" }).catch(() => null),
-      api("/api/super/peers", { etagKey: "peers" }).catch(() => null),
+      fetchSuperPeers({ maxAgeMs: 5000 }).catch(() => null),
     ]).then(([r, pr]) => {
       const nextInt = r && !r._notModified ? r : intPayload;
-      const nextPeers = pr && !pr._notModified ? pr : peersPayload;
+      const nextPeers = pr && !pr._notModified ? pr : (peersPayload || superPeersCache);
       if (nextInt) {
         intPayload = nextInt;
         if (nextPeers) peersPayload = nextPeers;
@@ -271,9 +288,11 @@
   }
 
   function scheduleAutoWarmup() {
-    if ((autoCache.integrations || intWarmPromise) && (autoCache.settings || settingsWarmPromise)) return;
+    const nbNeedsWarm = typeof needsNotebookWarmup === "function" && needsNotebookWarmup();
+    if (!nbNeedsWarm && (autoCache.integrations || intWarmPromise) && (autoCache.settings || settingsWarmPromise)) return;
     const run = () => {
       if (document.hidden || isLoginVisible()) return;
+      if (typeof warmNotebook === "function") warmNotebook();
       if (!autoCache.integrations) warmAutoIntegrations();
       if (!autoCache.settings) fetchSettingsCached().catch(() => null);
     };
@@ -434,6 +453,7 @@
       applyAutoBodyMode(body, autoTab);
       restoreAutoScroll(body, restore);
       if (autoTab === "inbox") setupInboxInfiniteScroll(body);
+      if (autoTab === "timers") focusPendingTimerRow(body);
       if (typeof requestAnimationFrame === "function") {
         autoOpenRAF = requestAnimationFrame(() => {
           autoOpenRAF = 0;
@@ -443,6 +463,7 @@
         loadAuto(null);
       }
     } else if (renderAutoTabFromCache(body, autoTab, restore)) {
+      if (autoTab === "timers") focusPendingTimerRow(body);
       if (typeof requestAnimationFrame === "function") {
         autoOpenRAF = requestAnimationFrame(() => {
           autoOpenRAF = 0;
@@ -846,13 +867,14 @@
   function ensureInboxPeersLoaded(triggers, threads) {
     if (peersPayload || autoCache.integrations?.peersData || inboxPeersPromise) return;
     if (!hasPeerInboxRef(triggers, threads)) return;
-    inboxPeersPromise = api("/api/super/peers", { etagKey: "peers" }).then((pr) => {
-      if (pr && !pr._notModified) {
-        peersPayload = pr;
-        if (autoCache.integrations) autoCache.integrations.peersData = pr;
+    inboxPeersPromise = fetchSuperPeers({ maxAgeMs: 5000 }).then((pr) => {
+      const resolved = pr && !pr._notModified ? pr : superPeersCache;
+      if (resolved) {
+        peersPayload = resolved;
+        if (autoCache.integrations) autoCache.integrations.peersData = resolved;
         refreshInboxIfStale();
       }
-      return pr;
+      return resolved || pr;
     }).catch(() => null).finally(() => {
       inboxPeersPromise = null;
     });
@@ -872,7 +894,8 @@
     });
   }
   function computeMemoryWorkerSig() {
-    return (sup.workers || []).map((w) => w.name + ":" + (w.label || "") + ":" + workerStatus(w)).join("|");
+    const ws = typeof allKnownWorkers === "function" ? allKnownWorkers() : (sup.workers || []);
+    return ws.map((w) => w.name + ":" + (w.label || "") + ":" + workerStatus(w)).join("|");
   }
   function computeMemorySig(r) {
     const base = r?.version ? `${r.version}|dc=${r.done_count || 0}` : JSON.stringify(r);
@@ -1087,6 +1110,7 @@
         const sig = computeTimersSig(cacheObj);
         if (sig === body._timersSig && body._renderedTab === "timers" && body._tabRendered) {
           restoreAutoScroll(body, restore);
+          focusPendingTimerRow(body);
           return;
         }
         const sameTimers = body._renderedTab === "timers" && !!body._tabRendered;
@@ -1111,17 +1135,20 @@
           if (endedOpen) { const d = body.querySelector("details[data-ended-timers]"); if (d) d.open = true; }
         }, sameTimers, ".tm-row-meta");
         applyAfter(keepTop);
+        focusPendingTimerRow(body);
       } else if (targetTab === "integrations") {
         fetchAutoPlugins();
         const [r, pr] = intWarmPromise
-          ? await intWarmPromise.then((c) => [c?.intData || API_NOT_MODIFIED, c?.peersData || API_NOT_MODIFIED])
+          ? await intWarmPromise.then((c) => [c?.intData || API_NOT_MODIFIED, c?.peersData || superPeersCache || API_NOT_MODIFIED])
           : await Promise.all([
               api("/api/super/integrations", { etagKey: "integrations" }),
-              api("/api/super/peers", { etagKey: "peers" }).catch(() => null),
+              fetchSuperPeers().catch(() => null),
             ]);
         if (seq !== autoLoadSeq || view !== "auto" || autoTab !== "integrations") return;
         const nextInt = r?._notModified ? (autoCache.integrations?.intData || intPayload) : r;
-        const nextPeers = pr?._notModified ? (autoCache.integrations?.peersData || peersPayload) : (pr || peersPayload);
+        const nextPeers = pr?._notModified
+          ? (autoCache.integrations?.peersData || peersPayload || superPeersCache)
+          : (pr || peersPayload || superPeersCache);
         if (!nextInt) return;
         const advOpen = body._renderedTab === "integrations" && !!body.querySelector("#int-adv-fold[open]");
         const focusedWebhook = document.activeElement?.id === "int-adv-webhook";
@@ -1313,13 +1340,13 @@
       const outboxPending = Number(p.outbox_pending) || 0;
       const stDot = isIn || isRevoked ? "paused" : isOut ? "connecting" : p.status === "active" ? (peerInfo.enabled ? (isPullOffline ? "disabled" : "connected") : "disabled") : p.status === "paused" ? "paused" : "disabled";
       const stLbl = isIn ? tx("peer.row.pendingIn", "待你审批") : isOut ? tx("peer.row.pendingOut", "等待对方通过") : p.status === "active" ? (peerInfo.enabled ? (isPullOffline ? tx("peer.row.offline", "离线") : tx("int.st.connected", "已连通")) : tx("peer.row.globalPaused", "总开关已暂停")) : p.status === "paused" ? tx("int.st.disabled", "已暂停") : tx("peer.row.revoked", "已失效 · 需重配");
+      const note = String(p.note || "").trim();
       return `<li class="peer-ov-row">
             <div class="peer-ov-main">
-              <div class="peer-ov-name"><span class="sdot ${stDot}" aria-hidden="true"></span><span>${esc(p.name)}</span><span class="mono">@${esc(p.id)}</span></div>
+              <div class="peer-ov-name"><span class="sdot ${stDot}" aria-hidden="true"></span><span>${esc(p.name)}</span>${note ? `<span class="peer-ov-note" title="${esc(note)}">${esc(note)}</span>` : ""}<span class="mono">@${esc(p.id)}</span></div>
               <div class="peer-ov-meta">
                 <span class="peer-ov-mode">${esc(PEER_MODE_TEXT[p.mode] || p.mode)}</span>
                 <span>${esc(stLbl)}</span>
-                ${p.primary_addr ? `<span class="mono">${esc(p.primary_addr)}</span>` : ""}
                 ${!isIn && !isOut && !isRevoked ? `<span>${esc(tx("peer.row.todayCount", "今日 {n} 条", { n: Number(p.today_count) || 0 }))}</span>` : ""}
                 ${!isIn && !isOut && !isRevoked && outboxPending > 0 ? `<span>${esc(tx("peer.outboxPending", "暂存 {n} 条", { n: outboxPending }))}</span>` : ""}
               </div>
@@ -1509,7 +1536,7 @@
           <span class="int-logo">${INT_ICONS.peers}</span>
           <div class="int-head">
             <h3 class="int-title"><button type="button" class="int-card-hit" data-peer-open="auto" aria-label="${esc(tx("peer.cardConfigAria", "配置 Collie 的好狗友"))}">${esc(tx("peer.title", "Collie 的好狗友"))}</button></h3>
-            <p class="int-sub">${esc(tx("peer.cardSub", "受控点对点收件箱 · 扫码加狗友"))}</p>
+            <p class="int-sub">${esc(tx("peer.cardSub", "点对点收件箱 · 扫码加狗友"))}</p>
           </div>
           <div class="int-switch-wrap">
             <button type="button" class="switch" role="switch" aria-checked="${peerInfo.enabled ? "true" : "false"}" aria-label="${esc(tx("peer.cardToggleAria", "开关 狗友收件箱"))}" data-peer-global-toggle></button>
@@ -2422,6 +2449,26 @@
     finally { d.logLoad = false; if (isPlgModal("plugin", d)) renderPluginModal(); }
   }
 
+  function normalizePluginStringListItem(raw, preserveTrailingSpace) {
+    const s = String(raw ?? "");
+    if (preserveTrailingSpace) {
+      return s.replace(/^\s+/, "").replace(/[^\S ]+$/, "");
+    }
+    return s.trim();
+  }
+
+  function normalizePluginStringListValue(raw, preserveTrailingSpace) {
+    const src = Array.isArray(raw)
+      ? raw
+      : (typeof raw === "string" ? raw.replace(/\r\n/g, "\n").split(/[\n,]/) : []);
+    const out = [];
+    for (const item of src) {
+      const v = normalizePluginStringListItem(item, preserveTrailingSpace);
+      if (v && !out.includes(v)) out.push(v);
+    }
+    return out;
+  }
+
   function validatePluginField(f, d) {
     if (!f || f.type === "secret" || f.type === "boolean") return "";
     const raw = d.val[f.key], v = { label: f.label };
@@ -2434,7 +2481,10 @@
       if (f.max != null && n > f.max) return tx("plg.cfgMaxErr", "", { ...v, max: f.max });
       return "";
     }
-    if (f.type === "string_list") return f.required && (!Array.isArray(raw) || !raw.length) ? tx("plg.cfgRequiredErr", "", v) : "";
+    if (f.type === "string_list") {
+      const arr = normalizePluginStringListValue(raw, Boolean(f.preserve_trailing_space));
+      return f.required && !arr.length ? tx("plg.cfgRequiredErr", "", v) : "";
+    }
     return f.required && !String(raw ?? "").trim() ? tx("plg.cfgRequiredErr", "", v) : "";
   }
 
@@ -2669,8 +2719,12 @@
       }
       if (f.type === "number") return wrap(f.min != null && f.max != null ? `<span class="opt tnum">${f.min}–${f.max}</span>` : "", `<input class="tnum" id="${esc(fid)}" name="${esc(f.key)}" type="number" inputmode="decimal" ${f.min != null ? `min="${f.min}"` : ""} ${f.max != null ? `max="${f.max}"` : ""} value="${esc(d.val[f.key] ?? "")}" data-plg-val="${esc(f.key)}" ${a11y}>`);
       if (f.type === "string_list") {
-        const arr = Array.isArray(d.val[f.key]) ? d.val[f.key] : [];
-        return wrap(`<span class="opt tnum">${esc(tx("plg.cfgItemsCount", "", { n: arr.length }))}</span>`, `${arr.length ? `<div class="plg-chip-list">${arr.map((item, idx) => `<span class="plg-chip-item"><span>${esc(item)}</span><button type="button" aria-label="${esc(tx("plg.cfgChipRmAria", "", { item }))}" data-plg-chip-rm="${esc(f.key)}" data-plg-chip-idx="${idx}">×</button></span>`).join("")}</div>` : ""}<div class="int-input-row"><input class="mono" id="${esc(fid)}" type="text" placeholder="${esc(tx("plg.cfgChipPh"))}" data-plg-chip-in="${esc(f.key)}" ${noAuto} enterkeyhint="done" ${fe ? 'aria-invalid="true"' : ""} ${descBy ? `aria-describedby="${esc(descBy)}"` : ""}><button type="button" class="btn small" data-plg-chip-add="${esc(f.key)}">${esc(tx("plg.cfgChipAdd"))}</button></div>`);
+        const preserve = Boolean(f.preserve_trailing_space);
+        const arr = Array.isArray(d.val[f.key])
+          ? d.val[f.key]
+          : (typeof d.val[f.key] === "string" ? normalizePluginStringListValue(d.val[f.key], preserve) : []);
+        const chipCls = preserve ? "plg-chip-item has-preserve-space" : "plg-chip-item";
+        return wrap(`<span class="opt tnum">${esc(tx("plg.cfgItemsCount", "", { n: arr.length }))}</span>`, `${arr.length ? `<div class="plg-chip-list">${arr.map((item, idx) => `<span class="${chipCls}"${preserve ? ' data-preserve-trailing-space="true"' : ""}><span>${esc(item)}</span><button type="button" aria-label="${esc(tx("plg.cfgChipRmAria", "", { item }))}" data-plg-chip-rm="${esc(f.key)}" data-plg-chip-idx="${idx}">×</button></span>`).join("")}</div>` : ""}<div class="int-input-row"><input class="mono" id="${esc(fid)}" type="text" placeholder="${esc(tx("plg.cfgChipPh"))}" data-plg-chip-in="${esc(f.key)}"${preserve ? ' data-preserve-trailing-space="true"' : ""} ${noAuto} enterkeyhint="done" ${fe ? 'aria-invalid="true"' : ""} ${descBy ? `aria-describedby="${esc(descBy)}"` : ""}><button type="button" class="btn small" data-plg-chip-add="${esc(f.key)}">${esc(tx("plg.cfgChipAdd"))}</button></div>`);
       }
       if (f.type === "secret") {
         const isSet = Boolean(d.secSet[f.key]) && !d.clr.has(f.key), nv = d.sec[f.key] || "", rv = d.rev.has(f.key);
@@ -2686,11 +2740,21 @@
     $("#plg-cfg-cancel").onclick = () => closeIntModal("cancel");
 
     const form = $("#plg-config-form");
+    const ensureList = (k) => {
+      const fld = schema.find((x) => x.key === k);
+      if (!Array.isArray(d.val[k])) {
+        d.val[k] = typeof d.val[k] === "string" ? normalizePluginStringListValue(d.val[k], Boolean(fld?.preserve_trailing_space)) : [];
+      }
+      return d.val[k];
+    };
     const addChip = (k) => {
-      const inp = form?.querySelector(`[data-plg-chip-in="${CSS.escape(k)}"]`), v = (inp?.value || "").trim();
+      const fld = schema.find((x) => x.key === k);
+      const preserve = Boolean(fld?.preserve_trailing_space);
+      const inp = form?.querySelector(`[data-plg-chip-in="${CSS.escape(k)}"]`);
+      const v = normalizePluginStringListItem(inp?.value || "", preserve);
       if (!v) return;
-      if (!Array.isArray(d.val[k])) d.val[k] = [];
-      if (!d.val[k].includes(v)) d.val[k].push(v);
+      const list = ensureList(k);
+      if (!list.includes(v)) list.push(v);
       delete d.ferr[k]; renderPluginModal();
       try { $(`[data-plg-chip-in="${CSS.escape(k)}"]`, intModal)?.focus?.({ preventScroll: true }); } catch {}
     };
@@ -2699,7 +2763,7 @@
       if (!b) return;
       if (b.dataset.plgBool) { d.val[b.dataset.plgBool] = !d.val[b.dataset.plgBool]; renderPluginModal(); }
       else if (b.dataset.plgChipAdd) addChip(b.dataset.plgChipAdd);
-      else if (b.dataset.plgChipRm) { d.val[b.dataset.plgChipRm]?.splice(Number(b.dataset.plgChipIdx), 1); renderPluginModal(); }
+      else if (b.dataset.plgChipRm) { ensureList(b.dataset.plgChipRm).splice(Number(b.dataset.plgChipIdx), 1); renderPluginModal(); }
       else if (b.dataset.plgSecretEye) { const k = b.dataset.plgSecretEye; d.rev.has(k) ? d.rev.delete(k) : d.rev.add(k); renderPluginModal(); }
       else if (b.dataset.plgSecretClear) { const k = b.dataset.plgSecretClear; d.clr.add(k); delete d.sec[k]; d.rev.delete(k); renderPluginModal(); toast(tx("plg.cfgSecretWillClear")); }
     };
@@ -2740,6 +2804,7 @@
       for (const f of schema) {
         if (f.type === "secret") continue;
         if (f.type === "number") { const s = String(d.val[f.key] ?? "").trim(); if (s !== "") values[f.key] = Number(s); }
+        else if (f.type === "string_list") values[f.key] = normalizePluginStringListValue(d.val[f.key], Boolean(f.preserve_trailing_space));
         else values[f.key] = d.val[f.key];
       }
       for (const [k, v] of Object.entries(d.sec)) { if (String(v || "").trim()) secrets[k] = String(v).trim(); }
@@ -2747,6 +2812,7 @@
       try {
         const r = await api(`/api/super/plugins/${encodeURIComponent(p.id)}/config`, { body: { values, secrets, clear_secrets: Array.from(d.clr), apply_restart: willRestart } });
         if (!isPlgModal("plugin", d)) return;
+        if (Array.isArray(r.schema)) d.schema = r.schema;
         d.val = r.values || values; d.secSet = r.secret_set || d.secSet;
         d.sec = {}; d.clr = new Set(); d.rev = new Set();
         if (r.plugin) d.p = r.plugin;

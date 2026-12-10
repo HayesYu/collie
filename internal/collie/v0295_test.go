@@ -293,7 +293,7 @@ assert.ok(cssSrc.includes("wait-halo 2.8s ease-in-out infinite"), "preserve acti
 assert.ok(!htmlSrc.includes('id="collie-threads-btn"') && !htmlSrc.includes('id="collie-threads-pop"') && !htmlSrc.includes('id="np-threads-body"') && htmlSrc.includes('id="np-panel-threads"') && htmlSrc.includes('id="np-tabs"'), "threads list lives inside section-1 #np-panel-threads of #notes-pane with inline #np-tabs and no duplicate top-bar button");
 assert.ok(!htmlSrc.includes('id="dk-tablist"') && !htmlSrc.includes('id="dk-tab-notes"') && !htmlSrc.includes('id="dk-tab-threads"'), "legacy #dk-tablist markup stays removed");
 assert.ok(!htmlSrc.includes("展开详情"), "notebook card must never include a bottom 展开详情 text bar");
-assert.ok(htmlSrc.includes('id="np-tasks-more"') && htmlSrc.includes('id="np-files-more"') && htmlSrc.includes('id="np-timers-more"'), "notebook must restore +N overflow pills");
+assert.ok(htmlSrc.includes('id="np-threads-more"') && htmlSrc.includes('id="np-files-more"') && htmlSrc.includes('id="np-timers-more"'), "notebook must restore +N overflow pills");
 const notesBtnHtml = htmlSrc.match(/<button[^>]*id="open-notes-btn"[\s\S]*?<\/button>/)?.[0] || "";
 const thTabHtml = htmlSrc.match(/<button[^>]*id="np-tab-threads"[\s\S]*?<\/button>/)?.[0] || "";
 assert.ok(notesBtnHtml.includes("小本本") && !notesBtnHtml.includes("<svg") && notesBtnHtml.includes('id="open-notes-dot"'), "notebook trigger must be plain-text 小本本 button with subtle pending dot and no SVG icon");
@@ -302,7 +302,7 @@ assert.ok(!htmlSrc.includes('id="td-back"'), "thread focus drawer header must om
 assert.ok(!cssSrc.includes(".collie-top::after") && !cssSrc.includes(".collie-top.is-scrolled"), ".collie-top must stay seamless without bottom hairline or fog veil");
 assert.ok(!appSrc.includes("+ 添加好友边牧"), "integrations top status row must not render redundant + 添加好友边牧 CTA button");
 assert.ok(cssSrc.includes("--notes-reserve: calc(var(--notes-w) + var(--notes-gap))"), "wide desktop must preserve v0.2.94 left-biased --notes-reserve layout");
-assert.ok(cssSrc.includes(".notepane.is-hidden") && cssSrc.includes("transform-origin: right top") && cssSrc.includes("translate3d(12px, 0, 0) scale(.985)"), "desktop notebook open/close must use silky compositor transform+opacity");
+assert.ok(cssSrc.includes(".notepane.is-hidden") && cssSrc.includes("transform-origin: right top") && cssSrc.includes("translate3d(10px, 0, 0) scale(.988)"), "desktop notebook open/close must use silky compositor transform+opacity");
 assert.ok(cssSrc.includes("transform: translate3d(var(--notes-shift), 0, 0)"), "main chat yield for notebook must use pure GPU transform translate3d without column-width rewrap");
 assert.ok(cssSrc.includes(".np-fold") && cssSrc.includes("grid-template-rows: 0fr") && cssSrc.includes("grid-template-rows: 1fr"), "notebook compact<->expand must use isolated 0fr->1fr grid-row disclosure");
 assert.ok(cssSrc.includes("#v-collie.is-parked") && cssSrc.includes("contain: strict"), "#v-collie must use parked layer with strict containment instead of display:none churn");
@@ -514,31 +514,31 @@ assert.equal(T.getNotesExpanded(), false);
 
 // Expand via blank click, collapse via Escape
 getEl("#notes-pane").dispatch("click", { target: makeEl("blank") });
-assert.equal(T.getNotesExpanded(), true);
+assert.equal(T.getNotesExpanded(), true, "blank click expands floating notebook");
 assert.equal(getEl("#notes-pane").classList.contains("is-expanded"), true);
 doc.dispatch("keydown", { key: "Escape" });
 assert.equal(T.getNotesExpanded(), false, "Escape collapses expanded floating notebook back to compact");
 assert.equal(getEl("#notes-pane").classList.contains("is-hidden"), false, "Escape from expanded stays open in compact state");
 
-// Switch section 1 in-place to 进行中 -> persists "notes" while keeping #np-body (files & timers) visible; click 小本本 -> closes & persists "none"; reopen -> restores tab; switch back -> persists "threads"
-getEl("#np-tab-notes").dispatch("click");
+// Switch section 1 in-place to 书签 -> persists "pins" while keeping #np-body (files & timers) visible; click 小本本 -> closes & persists "none"; reopen -> restores tab; switch back -> persists "threads"
+getEl("#np-tab-pins").dispatch("click");
 assert.equal(getEl("#notes-pane").classList.contains("is-hidden"), false);
-assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "notes");
-assert.equal(getEl("#np-panel-tasks").hidden, false);
+assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "pins");
+assert.equal(getEl("#np-panel-pins").hidden, false);
 assert.equal(getEl("#np-panel-threads").hidden, true);
-assert.equal(getEl("#np-body").hidden, false, "switching section 1 to 进行中 must leave #np-body visible");
-assert.equal(JSON.parse(storage.get("collie.sidePane")), "notes", "switching to notes persists collie.sidePane = notes");
+assert.equal(getEl("#np-body").hidden, false, "switching section 1 to 书签 must leave #np-body visible");
+assert.equal(JSON.parse(storage.get("collie.sidePane")), "pins", "switching to pins persists collie.sidePane = pins");
 getEl("#open-notes-btn").dispatch("click");
 assert.equal(getEl("#notes-pane").classList.contains("is-hidden"), true);
 assert.equal(getEl("#notes-pane").inert, true);
 assert.equal(JSON.parse(storage.get("collie.sidePane")), "none", "closing side card persists collie.sidePane = none");
 getEl("#open-notes-btn").dispatch("click");
 assert.equal(getEl("#notes-pane").classList.contains("is-hidden"), false);
-assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "notes", "reopening restores last active tab");
+assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "pins", "reopening restores last active tab");
 getEl("#np-tab-threads").dispatch("click");
 assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "threads");
 assert.equal(getEl("#np-panel-threads").hidden, false);
-assert.equal(getEl("#np-panel-tasks").hidden, true);
+assert.equal(getEl("#np-panel-pins").hidden, true);
 assert.equal(JSON.parse(storage.get("collie.sidePane")), "threads", "switching back to 话题 persists collie.sidePane = threads");
 
 // Close & reopen notebook via card close × button

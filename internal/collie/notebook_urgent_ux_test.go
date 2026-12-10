@@ -384,17 +384,27 @@ function createHarness(label, appSrc) {
     getEl("#collie-threads-list").dispatch("click", { target: fakeBtn });
   };
   const clickTaskRow = (taskId) => {
-    const html = getEl("#np-tasks-list").innerHTML;
-    const rows = html.match(/<button[^>]*class="np-item[\s\S]*?<\/button>/g) || [];
+    const html = getEl("#collie-threads-list").innerHTML;
+    const rows = html.match(/<button[^>]*class="th-pop-item[\s\S]*?<\/button>/g) || [];
     const hit = rows.find((r) => r.includes('data-np-task="' + taskId + '"'));
-    assert.ok(hit, label + ": task row " + taskId + " not found");
+    assert.ok(hit, label + ": fused task row " + taskId + " not found");
     const fakeBtn = makeEl("BUTTON");
     fakeBtn.dataset = parseBtnAttrs(hit);
     fakeBtn.closest = (sel) => (sel === "[data-np-task-toggle]" || sel === "[data-np-task]" ? fakeBtn : null);
-    getEl("#notes-pane").dispatch("click", { target: fakeBtn });
+    getEl("#collie-threads-list").dispatch("click", { target: fakeBtn });
+  };
+  const clickTaskContinue = (rootId) => {
+    const html = getEl("#collie-threads-list").innerHTML;
+    const btns = html.match(/<button[^>]*data-th-continue="[^"]*"[\s\S]*?<\/button>/g) || [];
+    const hit = btns.find((r) => r.includes('data-th-continue="' + rootId + '"'));
+    assert.ok(hit, label + ": fused task continue link for " + rootId + " not found");
+    const fakeBtn = makeEl("BUTTON");
+    fakeBtn.dataset = parseBtnAttrs(hit);
+    fakeBtn.closest = (sel) => (sel === "[data-th-continue]" ? fakeBtn : null);
+    getEl("#collie-threads-list").dispatch("click", { target: fakeBtn });
   };
   const clickTaskJump = (taskId) => {
-    const html = getEl("#np-tasks-list").innerHTML;
+    const html = getEl("#collie-threads-list").innerHTML;
     const btns = html.match(/<button[^>]*data-np-task-jump="[^"]*"[\s\S]*?<\/button>/g) || [];
     const hit = btns.find((r) => r.includes('data-np-task-jump="' + taskId + '"'));
     assert.ok(hit, label + ": task jump link for " + taskId + " not found");
@@ -404,7 +414,7 @@ function createHarness(label, appSrc) {
     getEl("#notes-pane").dispatch("click", { target: fakeBtn });
   };
   const clickTaskWorker = (workerName) => {
-    const html = getEl("#np-tasks-list").innerHTML;
+    const html = getEl("#collie-threads-list").innerHTML;
     const btns = html.match(/<button[^>]*data-np-task-worker="[^"]*"[\s\S]*?<\/button>/g) || [];
     const hit = btns.find((r) => r.includes('data-np-task-worker="' + workerName + '"'));
     assert.ok(hit, label + ": task worker link " + workerName + " not found");
@@ -420,9 +430,9 @@ function createHarness(label, appSrc) {
     setFetchHandler: (fn) => { fetchHandler = fn; },
     getTdNode: (id) => tdNodes.get(id) || null,
     getMsgNode: (id) => msgNodes.get(id) || null,
-    clickThreadRow, clickTaskRow, clickTaskJump, clickTaskWorker,
+    clickThreadRow, clickTaskRow, clickTaskContinue, clickTaskJump, clickTaskWorker,
     threadRows: () => getEl("#collie-threads-list").innerHTML.match(/<button[^>]*class="th-pop-item[\s\S]*?<\/button>/g) || [],
-    taskRows: () => getEl("#np-tasks-list").innerHTML.match(/<button[^>]*class="np-item[\s\S]*?<\/button>/g) || [],
+    taskRows: () => (getEl("#collie-threads-list").innerHTML.match(/<button[^>]*class="th-pop-item[\s\S]*?<\/button>/g) || []).filter((h) => h.includes('data-np-task="')),
   };
 }
 
@@ -557,7 +567,7 @@ async function runSuite(label, appSrc) {
   const msgE40 = H.getMsgNode("e40");
   assert.ok(msgE40 && msgE40.classList.contains("flash"), label + ": main chat flashes original standalone pending entry e40");
 
-  // ── 5) Tab 2 (进行中): Red stuck > Amber pending > Colorless active > Colorless idle + click routing ──
+  // ── 5) Cross-day tasks fused into 话题: Red stuck > Amber pending > Colorless active > Colorless idle + click routing ──
   ctx.innerWidth = 1440;
   T.syncNotebookVisibility({ immediate: true });
   T.setNotebookData({
@@ -573,73 +583,71 @@ async function runSuite(label, appSrc) {
     artifacts: [],
     timers: [],
   });
-  T.switchNotebookTab("notes");
   T.renderNotebook();
+  T.renderCollieThreadsMenu();
 
   const tkRows = H.taskRows();
   const tkOrder = tkRows.map((h) => (h.match(/data-np-task="([^"]+)"/) || [])[1]);
   assert.deepEqual(
     tkOrder,
     ["tk-stuck-topic", "tk-stuck-solo", "tk-opt-topic", "tk-opt-solo", "tk-run", "tk-idle"],
-    label + ": Tab 2 must auto-sort stuck (red) > attn (amber) > active (colorless) > idle (colorless); got " + JSON.stringify(tkOrder),
+    label + ": fused task cards must auto-sort stuck (red) > attn (amber) > active (colorless) > idle (colorless); got " + JSON.stringify(tkOrder),
   );
   const tkRowOf = (id) => tkRows.find((h) => h.includes('data-np-task="' + id + '"')) || "";
   assert.ok(
-    tkRowOf("tk-stuck-topic").includes('class="np-dot is-stuck"') &&
-    tkRowOf("tk-stuck-topic").includes('class="np-item-cue is-stuck"') &&
-    tkRowOf("tk-stuck-topic").includes('data-np-thread-root="e10"') &&
-    tkRowOf("tk-stuck-topic").includes('data-np-target-entry="e11"'),
-    label + ": live blocked worker elevates active task to red stuck & binds topic e10/e11: " + tkRowOf("tk-stuck-topic"),
+    tkRowOf("tk-stuck-topic").includes('class="th-pop-dot is-stuck"') &&
+    tkRowOf("tk-stuck-topic").includes('class="th-pop-cue is-stuck"') &&
+    tkRowOf("tk-stuck-topic").includes('data-th-pick="e10"') &&
+    tkRowOf("tk-stuck-topic").includes('data-th-focus="e11"'),
+    label + ": live blocked worker elevates fused task to red stuck & binds topic e10/e11: " + tkRowOf("tk-stuck-topic"),
   );
   assert.ok(
-    tkRowOf("tk-opt-topic").includes('class="np-dot is-attn"') &&
-    tkRowOf("tk-opt-topic").includes('class="np-item-cue is-opt"') &&
-    tkRowOf("tk-opt-topic").includes('data-np-thread-root="e30"') &&
-    tkRowOf("tk-opt-topic").includes('data-np-target-entry="e31"'),
-    label + ": pending task binds amber dot + owning topic e30/e31: " + tkRowOf("tk-opt-topic"),
+    tkRowOf("tk-opt-topic").includes('class="th-pop-dot is-attn"') &&
+    tkRowOf("tk-opt-topic").includes('class="th-pop-cue is-opt"') &&
+    tkRowOf("tk-opt-topic").includes('data-th-pick="e30"') &&
+    tkRowOf("tk-opt-topic").includes('data-th-focus="e31"'),
+    label + ": pending fused task binds amber dot + owning topic e30/e31: " + tkRowOf("tk-opt-topic"),
   );
   assert.ok(
-    tkRowOf("tk-run").includes('class="np-dot"') && !tkRowOf("tk-run").includes("np-item-cue"),
-    label + ": active task stays colorless with zero cue: " + tkRowOf("tk-run"),
+    tkRowOf("tk-run").includes('class="th-pop-dot"') && !tkRowOf("tk-run").includes("th-pop-cue"),
+    label + ": active fused task stays colorless with zero cue: " + tkRowOf("tk-run"),
   );
   assert.ok(
-    tkRowOf("tk-idle").includes('class="np-dot is-idle"') && !tkRowOf("tk-idle").includes("np-item-cue"),
-    label + ": idle task stays colorless hollow ring with zero cue: " + tkRowOf("tk-idle"),
+    tkRowOf("tk-idle").includes('class="th-pop-dot is-idle"') && !tkRowOf("tk-idle").includes("th-pop-cue"),
+    label + ": standalone idle task stays colorless hollow ring with zero cue: " + tkRowOf("tk-idle"),
   );
 
-  // 5a) Clicking Tab 2 pending task row expands in-place (NOT hijacked by worker drawer), then jump link opens thread drawer at e31
+  // 5a) Clicking fused pending task row expands in-place (NOT hijacked by worker drawer), then 续聊 opens thread drawer at e31
   H.clickTaskRow("tk-opt-topic");
   assert.equal(Boolean(T.getActiveWorkerKey()), false, label + ": clicking task row expands in-place and must NOT hijack into worker drawer");
   assert.equal(Boolean(T.getActiveThreadRoot()), false, label + ": clicking task row toggles in-place disclosure first");
-  assert.ok(H.taskRows().find((h) => h.includes('data-np-task="tk-opt-topic"')).includes('aria-expanded="true"'),
-    label + ": clicked Tab 2 task row expands in-place");
-  H.clickTaskJump("tk-opt-topic");
-  assert.equal(T.getActiveThreadRoot(), "e30", label + ": Tab 2 pending task jump link opens thread drawer e30");
-  assert.equal(Boolean(T.getActiveWorkerKey()), false, label + ": Tab 2 pending task jump must NOT hijack into worker drawer");
+  H.clickTaskContinue("e30");
+  assert.equal(T.getActiveThreadRoot(), "e30", label + ": fused pending task 续聊 opens thread drawer e30");
+  assert.equal(Boolean(T.getActiveWorkerKey()), false, label + ": fused pending task 续聊 must NOT hijack into worker drawer");
   const tdTaskE31 = H.getTdNode("e31");
   assert.ok(Boolean(tdTaskE31 && tdTaskE31.classList.contains("is-focused") && tdTaskE31.classList.contains("is-focus-attn")),
-    label + ": Tab 2 pending task jump focuses & amber-pulses e31 inside topic");
+    label + ": fused pending task 续聊 focuses & amber-pulses e31 inside topic");
   T.closeThreadDrawer({ immediate: true });
 
-  // 5b) Expanding Tab 2 stuck task WITHOUT topic on mobile and clicking its jump link closes sheet & flashes blocked event e70
+  // 5b) Standalone stuck task WITHOUT topic on mobile: clicking its jump link closes sheet & flashes blocked event e70
   ctx.innerWidth = 390;
-  T.openNotesOverlay("notes");
+  T.openNotesOverlay("threads");
   H.clickTaskRow("tk-stuck-solo");
   H.clickTaskJump("tk-stuck-solo");
   await new Promise((r) => setTimeout(r, 0));
-  assert.equal(T.getActiveThreadRoot(), null, label + ": Tab 2 topicless stuck task must NOT open thread drawer");
-  assert.equal(T.getNotesOpen(), false, label + ": mobile notebook sheet closes on Tab 2 main-chat fallback jump");
+  assert.equal(T.getActiveThreadRoot(), null, label + ": topicless stuck task must NOT open thread drawer");
+  assert.equal(T.getNotesOpen(), false, label + ": mobile notebook sheet closes on main-chat fallback jump");
   const msgE70 = H.getMsgNode("e70");
   assert.ok(Boolean(msgE70 && msgE70.classList.contains("flash") && msgE70.classList.contains("is-flash-stuck")),
     label + ": main chat flashes & red-pulses blocked event e70");
 
-  // 5c) Normal non-urgent active task expands in-place and its worker link opens worker drawer
+  // 5c) Normal non-urgent active fused task expands in-place and its 运行详情 link opens worker drawer
   ctx.innerWidth = 1440;
   T.syncNotebookVisibility({ immediate: true });
   H.clickTaskRow("tk-run");
   assert.equal(Boolean(T.getActiveWorkerKey()), false, label + ": clicking normal task row expands in-place first");
   H.clickTaskWorker("wk-run");
-  assert.equal(T.getActiveWorkerKey(), "wk-run", label + ": clicking worker short link inside expanded task opens worker drawer");
+  assert.equal(T.getActiveWorkerKey(), "wk-run", label + ": clicking 运行详情 inside expanded task opens worker drawer");
   T.closeWorkerDrawer({ immediate: true });
 
   // ── 6) Far off-window pending entry in split-boundary topic fetches anchor window into thread drawer ──

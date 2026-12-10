@@ -30,6 +30,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/apply-recommended", s.superApplyRecommended)
 	api("POST /api/super/later", s.superLater)
 	api("POST /api/super/pin", s.superPin)
+	api("POST /api/super/topics/pin", s.superTopicPin)
 	api("POST /api/chat/read", s.superMarkRead)
 	api("POST /api/chat/delete", s.superDeleteChat)
 	api("POST /api/chat/clap", s.superClap)
@@ -151,6 +152,8 @@ func (sp *Super) settingsSnapshotLocked() Settings {
 	st.EngineOverrides = cloneEngineOverrides(st.EngineOverrides)
 	st.MorningBrief, st.WeeklyReview, st.StaleFollow, st.ProactiveCheckin = st.effectiveRoutines()
 	st.AutoUpdate = newBool(st.autoUpdateEnabled())
+	st.DelegateDecisionEnabled = newBool(st.delegateDecisionEnabled())
+	st.DelegateDecisionLabel = newString(st.delegateDecisionLabel())
 	return st
 }
 
@@ -227,6 +230,8 @@ type superView struct {
 	Pending []PendingItem `json:"pending"`
 	// Pinned: messages in chat:main manually pinned by the human (separate from Pending).
 	Pinned []PinnedItem `json:"pinned"`
+	// PinnedTopics: topic titles/keys manually pinned by the human, preserving pin order.
+	PinnedTopics []string `json:"pinned_topics"`
 	// Topics: compact summaries for recent chat:main topics extending before Entries[0].
 	Topics []SuperTopicView `json:"topics,omitempty"`
 	// WaitingTimers: earliest next_run per topic for active one-shot main-chat timers.
@@ -235,9 +240,12 @@ type superView struct {
 	// for unclosed active human chat:main messages. Replied messages are omitted.
 	MsgStates map[string]MsgStateView `json:"msg_states,omitempty"`
 	// LastReadEntryID: persisted main-chat read watermark shared across devices.
-	LastReadEntryID string    `json:"last_read_entry_id,omitempty"`
-	Workers         []*Worker `json:"workers"`
-	Queued          int       `json:"queued"`
+	LastReadEntryID     string                  `json:"last_read_entry_id,omitempty"`
+	Workers             []*Worker               `json:"workers"`
+	EndedWorkerIndex    []EndedWorkerIndexEntry `json:"ended_worker_index,omitempty"`
+	EndedWorkersTotal   int                     `json:"ended_workers_total,omitempty"`
+	EndedWorkersOmitted int                     `json:"ended_workers_omitted,omitempty"`
+	Queued              int                     `json:"queued"`
 	// QueuedRouter: those waiting for Collie itself, not for a worker.
 	QueuedRouter int  `json:"queued_router"`
 	Paused       bool `json:"paused"`
@@ -262,6 +270,14 @@ type superView struct {
 	// TasksSig is a lightweight signature (count + mtime hash) of memory/tasks/*.md
 	// so live clients refresh the notebook automatically on background task edits.
 	TasksSig string `json:"tasks_sig,omitempty"`
+	// DelegateDecision carries cross-device preference for the single
+	// decision-bar delegate button (enabled flag + optional custom copy).
+	DelegateDecision *DelegateDecisionPrefView `json:"delegate_decision,omitempty"`
+}
+
+type DelegateDecisionPrefView struct {
+	Enabled bool   `json:"enabled"`
+	Label   string `json:"label,omitempty"`
 }
 
 type followView struct {
@@ -269,15 +285,65 @@ type followView struct {
 	NextText string    `json:"next_text"` // what it will look at then
 }
 
+// EndedWorkerIndexEntry carries minimal metadata for ended workers within the
+// 12h snapshot window that fall beyond superDefaultEndedWorkersCap. Heavy text
+// fields (task, last_report, last_error, note, workspace_history) are omitted
+// so /api/super stays compact while sidebar session filtering, task search,
+// inline worker chips, and memory crew links retain 100% fidelity.
+type EndedWorkerIndexEntry struct {
+	Name       string    `json:"name"`
+	Label      string    `json:"label,omitempty"`
+	Kind       string    `json:"kind,omitempty"`
+	Machine    string    `json:"machine,omitempty"`
+	Status     string    `json:"status"`
+	Ended      bool      `json:"ended"`
+	Session    string    `json:"session,omitempty"`
+	SessionKey string    `json:"session_key,omitempty"`
+	CreatedBy  string    `json:"created_by,omitempty"`
+	CreatedAt  time.Time `json:"created_at,omitempty"`
+	EndedAt    time.Time `json:"ended_at,omitzero"`
+	Topic      string    `json:"topic,omitempty"`
+}
+
+func workerSessionKey(machine, session string) string {
+	if session == "" {
+		return ""
+	}
+	b, _ := json.Marshal([3]string{"", machine, session})
+	return string(b)
+}
+
+func endedWorkerIndexEntry(cp *Worker) EndedWorkerIndexEntry {
+	return EndedWorkerIndexEntry{
+		Name:       cp.Name,
+		Label:      cp.Label,
+		Kind:       cp.Kind,
+		Machine:    cp.Machine,
+		Status:     cp.Status,
+		Ended:      true,
+		Session:    cp.Session,
+		SessionKey: workerSessionKey(cp.Machine, cp.Session),
+		CreatedBy:  cp.CreatedBy,
+		CreatedAt:  cp.CreatedAt,
+		EndedAt:    cp.EndedAt,
+		Topic:      cp.Topic,
+	}
+}
+
 const (
 	// Ended workers stay in superView for 12h so sidebar/thread links keep their
 	// short task summaries without shipping multi-kilobyte historical prompts or
-	// final reports on every SSE tick. Full details remain in store and
-	// `/api/super/worker/{name}` / `collie show`.
+	// final reports on every SSE tick. Default /api/super + SSE caps ended
+	// workers to the 15 most recently active within the 12h window; callers can
+	// opt in to all ended workers via GET /api/super?workers=all, and full
+	// unslimmed details always remain in store and `/api/super/worker/{name}` /
+	// `collie show`.
+	superDefaultEndedWorkersCap   = 15
 	endedWorkerTaskMaxRunes       = 400
 	endedWorkerOldTaskMaxRunes    = 120
 	endedWorkerOldTaskAge         = time.Hour
 	endedWorkerLastReportMaxRunes = 160
+	endedWorkerNoteMaxRunes       = 160
 )
 
 func clipWorkerSummaryRunes(s string, maxRunes int) string {
@@ -321,33 +387,55 @@ func endedWorkerRefTime(cp *Worker) time.Time {
 	return ref
 }
 
+func isEndedWorkerView(cp *Worker) bool {
+	return cp != nil && (cp.Ended || cp.Status == "gone" || cp.Status == "stopped")
+}
+
 func slimEndedWorkerView(cp *Worker, now time.Time) {
-	if cp == nil {
+	if !isEndedWorkerView(cp) {
 		return
 	}
-	if cp.Ended || cp.Status == "gone" || cp.Status == "stopped" {
-		taskMax := endedWorkerTaskMaxRunes
-		if ref := endedWorkerRefTime(cp); !ref.IsZero() && now.Sub(ref) > endedWorkerOldTaskAge {
-			taskMax = endedWorkerOldTaskMaxRunes
-		}
-		cp.Task = clipWorkerSummaryRunes(cp.Task, taskMax)
-		if rep := clipWorkerSummaryRunes(cp.LastReport, endedWorkerLastReportMaxRunes); rep != cp.LastReport {
-			cp.LastReport = rep
-			cp.LastReportClipped = true
-		}
-		if errTxt := clipWorkerSummaryRunes(cp.LastError, endedWorkerLastReportMaxRunes); errTxt != cp.LastError {
-			cp.LastError = errTxt
-			cp.LastErrorClipped = true
-		}
+	taskMax := endedWorkerTaskMaxRunes
+	if ref := endedWorkerRefTime(cp); !ref.IsZero() && now.Sub(ref) > endedWorkerOldTaskAge {
+		taskMax = endedWorkerOldTaskMaxRunes
 	}
+	if task := clipWorkerSummaryRunes(cp.Task, taskMax); task != cp.Task {
+		cp.Task = task
+		cp.TaskClipped = true
+	}
+	if rep := clipWorkerSummaryRunes(cp.LastReport, endedWorkerLastReportMaxRunes); rep != cp.LastReport {
+		cp.LastReport = rep
+		cp.LastReportClipped = true
+	}
+	if errTxt := clipWorkerSummaryRunes(cp.LastError, endedWorkerLastReportMaxRunes); errTxt != cp.LastError {
+		cp.LastError = errTxt
+		cp.LastErrorClipped = true
+	}
+	if note := clipWorkerSummaryRunes(cp.Note, endedWorkerNoteMaxRunes); note != cp.Note {
+		cp.Note = note
+		cp.NoteClipped = true
+	}
+	cp.WorkspaceHistory = nil
+}
+
+type superStateOpts struct {
+	allWorkers bool
 }
 
 func (s *Server) superState(ctx context.Context) superView {
+	return s.superStateWithOpts(ctx, superStateOpts{})
+}
+
+func (s *Server) superStateWithOpts(ctx context.Context, opts superStateOpts) superView {
 	live, _ := s.sup.liveAgents(ctx)
-	return s.superStateWithLive(live)
+	return s.superStateWithLiveOpts(live, opts)
 }
 
 func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
+	return s.superStateWithLiveOpts(live, superStateOpts{})
+}
+
+func (s *Server) superStateWithLiveOpts(live map[string]liveAgent, opts superStateOpts) superView {
 	sp := s.sup
 	var pluginsSum *LocalPluginsSummary
 	if sp.plugins != nil {
@@ -444,6 +532,7 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 	if v.Pinned == nil {
 		v.Pinned = []PinnedItem{}
 	}
+	v.PinnedTopics = sp.pinnedTopicsLocked()
 	v.LastReadEntryID = sp.st.LastReadEntryID
 	v.ChatRevision = sp.st.ChatRevision
 	if now.Before(sp.lastChatDeleteUntil) {
@@ -452,20 +541,55 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 		sp.lastChatDelete = nil
 	}
 	silencedByPane, silencedByName := sp.workerBlockedSilencedSetLocked(now)
-	v.Workers = []*Worker{}
+	activeWorkers := make([]*Worker, 0, len(sp.st.Workers))
+	endedWorkers := make([]*Worker, 0, len(sp.st.Workers))
 	for _, w := range sp.st.Workers {
+		if w == nil {
+			continue
+		}
 		last := w.EndedAt
 		if last.IsZero() {
 			last = w.CreatedAt // legacy worker without an end timestamp
 		}
-		if !w.Ended || now.Sub(last) < 12*time.Hour {
-			cp := cloneWorker(w)
-			normalizeWorkerViewMeta(cp)
-			cp.AskSilenced = !cp.Ended && cp.Status == "blocked" && (silencedByPane[cp.PaneID] || silencedByName[cp.Name])
+		if !opts.allWorkers && w.Ended && now.Sub(last) >= 12*time.Hour {
+			continue
+		}
+		cp := cloneWorker(w)
+		normalizeWorkerViewMeta(cp)
+		cp.AskSilenced = !cp.Ended && cp.Status == "blocked" && (silencedByPane[cp.PaneID] || silencedByName[cp.Name])
+		if isEndedWorkerView(cp) {
 			slimEndedWorkerView(cp, now)
-			v.Workers = append(v.Workers, cp)
+			endedWorkers = append(endedWorkers, cp)
+		} else {
+			activeWorkers = append(activeWorkers, cp)
 		}
 	}
+	v.EndedWorkersTotal = len(endedWorkers)
+	if !opts.allWorkers && len(endedWorkers) > superDefaultEndedWorkersCap {
+		sort.Slice(endedWorkers, func(i, j int) bool {
+			ri, rj := endedWorkerRefTime(endedWorkers[i]), endedWorkerRefTime(endedWorkers[j])
+			if !ri.Equal(rj) {
+				return ri.After(rj)
+			}
+			if !endedWorkers[i].CreatedAt.Equal(endedWorkers[j].CreatedAt) {
+				return endedWorkers[i].CreatedAt.After(endedWorkers[j].CreatedAt)
+			}
+			if endedWorkers[i].Name != endedWorkers[j].Name {
+				return endedWorkers[i].Name < endedWorkers[j].Name
+			}
+			return endedWorkers[i].PaneID < endedWorkers[j].PaneID
+		})
+		v.EndedWorkersOmitted = len(endedWorkers) - superDefaultEndedWorkersCap
+		omitted := endedWorkers[superDefaultEndedWorkersCap:]
+		v.EndedWorkerIndex = make([]EndedWorkerIndexEntry, 0, len(omitted))
+		for _, ow := range omitted {
+			v.EndedWorkerIndex = append(v.EndedWorkerIndex, endedWorkerIndexEntry(ow))
+		}
+		endedWorkers = endedWorkers[:superDefaultEndedWorkersCap]
+	}
+	v.Workers = make([]*Worker, 0, len(activeWorkers)+len(endedWorkers))
+	v.Workers = append(v.Workers, activeWorkers...)
+	v.Workers = append(v.Workers, endedWorkers...)
 	sort.Slice(v.Workers, func(i, j int) bool {
 		if !v.Workers[i].CreatedAt.Equal(v.Workers[j].CreatedAt) {
 			return v.Workers[i].CreatedAt.After(v.Workers[j].CreatedAt)
@@ -540,6 +664,10 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 	v.MsgStates, processingEntries = sp.computeMsgStatesLocked(v.Router, retrying, now)
 	v.PendingUpdate = sp.pendingUpdateViewLocked()
 	v.UpdateError = sp.lastUpdateErrorViewLocked(now)
+	v.DelegateDecision = &DelegateDecisionPrefView{
+		Enabled: sp.st.Settings.delegateDecisionEnabled(),
+		Label:   sp.st.Settings.delegateDecisionLabel(),
+	}
 	if start > 0 {
 		v.Topics = sp.superTopicsWithIndexLocked(now, start, v.Pending, processingEntries, entryIdx)
 	}
@@ -555,7 +683,8 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 }
 
 func (s *Server) superSnapshot(w http.ResponseWriter, r *http.Request) {
-	writeJSONETag(w, r, s.superState(r.Context()))
+	allWorkers := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("workers")), "all")
+	writeJSONETag(w, r, s.superStateWithOpts(r.Context(), superStateOpts{allWorkers: allWorkers}))
 }
 
 func (s *Server) superEvents(w http.ResponseWriter, r *http.Request) {

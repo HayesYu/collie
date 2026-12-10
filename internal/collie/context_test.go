@@ -60,6 +60,22 @@ func TestContextUsage(t *testing.T) {
 	if u := contextUsage(plain, "cursor", 200000); u.Used != 0 || u.Window != 0 || u.Pct() != 0 {
 		t.Fatalf("plain acp transcript must stay zero: %+v", u)
 	}
+
+	// 4) Pi and Oh My Pi bridge JSONL transcripts carry forward contextWindow
+	// and parse camelCase cacheRead/cacheWrite fields as well as used/window.
+	piLog := filepath.Join(dir, "pi.jsonl")
+	os.WriteFile(piLog, []byte(`{"type":"usage","used":90000,"window":256000,"input_tokens":8000,"output_tokens":1200}
+{"type":"usage","usage":{"inputTokens":12000,"cacheRead":140000,"cacheWrite":2000,"outputTokens":1000}}
+`), 0o600)
+	if u := contextUsage(piLog, "pi", 200000); u.Used != 155000 || u.Window != 256000 || u.Pct() != 60 {
+		t.Fatalf("pi usage carry-forward: %+v", u)
+	}
+	ompLog := filepath.Join(dir, "omp.jsonl")
+	os.WriteFile(ompLog, []byte(`{"type":"usage","used":154000,"window":200000}
+`), 0o600)
+	if u := contextUsage(ompLog, "omp", 128000); u.Used != 154000 || u.Window != 200000 || u.Pct() != 77 {
+		t.Fatalf("omp explicit window usage: %+v", u)
+	}
 }
 
 func TestClaudeContextUsageCacheTTL(t *testing.T) {

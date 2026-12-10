@@ -535,22 +535,20 @@ async function runSuite(label, appSrc) {
   getEl("#file-view").hidden = true;
   getEl("#worker-drawer").hidden = true;
 
-  // Live DOM mirror for #np-tasks-list so syncNotebookExpanded() & single-item toggles
-  // mutate .np-task-card and .np-adhoc-row in-place without rebuilding innerHTML.
-  const tasksListEl = getEl("#np-tasks-list");
+  // Live DOM mirror for #collie-threads-list so syncNotebookExpanded() & single-item toggles
+  // mutate .th-card[data-np-task-card] in-place without rebuilding innerHTML.
+  const tasksListEl = getEl("#collie-threads-list");
   const secTasksEl = getEl("#np-sec-tasks");
   let liveCards = new Map();
-  let liveAdHoc = null;
   let tasksListInnerSetCount = 0;
   const rebuildTasksDomMirror = (html) => {
     liveCards = new Map();
-    liveAdHoc = null;
-    const cardRe = /<li class="(np-task-card[^"]*)" data-np-task-card="([^"]+)" data-np-has-exp="([01])">/g;
+    const cardRe = /<div class="(th-card[^"]*)" role="listitem" data-np-task-card="([^"]+)" data-np-has-exp="([01])">/g;
     let m;
     while ((m = cardRe.exec(html)) !== null) {
       const clsStr = m[1], id = m[2], hasExp = m[3];
       const open = clsStr.includes("is-open");
-      const card = makeEl("card:" + id, "LI");
+      const card = makeEl("card:" + id, "DIV");
       card.dataset.npTaskCard = id;
       card.dataset.npHasExp = hasExp;
       if (open) card.classList.add("is-open");
@@ -570,24 +568,7 @@ async function runSuite(label, appSrc) {
       }
       liveCards.set(id, card);
     }
-    const adHocM = html.match(/<li class="(np-adhoc-row[^"]*)" data-np-adhoc-wrap>/);
-    if (adHocM) {
-      const open = adHocM[1].includes("is-open");
-      const wrap = makeEl("adhoc-wrap", "LI");
-      wrap.dataset.npAdhocWrap = "";
-      if (open) wrap.classList.add("is-open");
-      const btn = makeEl("adhoc-toggle", "BUTTON");
-      btn.setAttribute("aria-expanded", open ? "true" : "false");
-      const body = makeEl("adhoc-body", "DIV");
-      body.setAttribute("aria-hidden", open ? "false" : "true");
-      body.inert = !open;
-      const inner = makeEl("adhoc-inner", "DIV");
-      wrap._qs["[data-np-adhoc-toggle]"] = btn;
-      wrap._qs[".np-adhoc-body"] = body;
-      wrap._qs[".np-adhoc-body-inner"] = inner;
-      liveAdHoc = wrap;
-    }
-    secTasksEl._qsa[".np-task-card"] = [...liveCards.values()];
+    secTasksEl._qsa["[data-np-task-card]"] = [...liveCards.values()];
   };
   Object.defineProperty(tasksListEl, "innerHTML", {
     get() { return tasksListEl._innerHTML; },
@@ -596,15 +577,15 @@ async function runSuite(label, appSrc) {
   tasksListEl.querySelector = (sel) => {
     const cm = /data-np-task-card="([^"]+)"/.exec(sel || "");
     if (cm) return liveCards.get(cm[1].replace(/\\/g, "")) || null;
-    if (sel === "[data-np-adhoc-wrap]") return liveAdHoc;
     return null;
   };
-  secTasksEl.querySelector = (sel) => {
-    if (sel === "[data-np-adhoc-wrap]") return liveAdHoc;
-    return secTasksEl._qs[sel] || null;
+  tasksListEl.querySelectorAll = (sel) => {
+    if (sel === "[data-np-task-card]") return [...liveCards.values()];
+    return tasksListEl._qsa[sel] || [];
   };
+  secTasksEl.querySelector = (sel) => secTasksEl._qs[sel] || null;
   secTasksEl.querySelectorAll = (sel) => {
-    if (sel === ".np-task-card") return [...liveCards.values()];
+    if (sel === "[data-np-task-card]") return [...liveCards.values()];
     return secTasksEl._qsa[sel] || [];
   };
 
@@ -672,8 +653,8 @@ async function runSuite(label, appSrc) {
     "    setState: (st) => { localState = Object.assign({ agents: [], shells: [], workspaces: [], panes: [], ok: true }, st); state = mergedState(); },",
     "    setSup: (s) => { sup = normSup(s); },",
     "    setNotebookData: (d) => { notebookData = d; },",
-    "    syncNotebookVisibility, switchNotebookTab, renderNotebook, renderSuper, setNotesExpanded,",
-    "    isTaskOpen, isAdHocOpen, taskProgressRatio,",
+    "    syncNotebookVisibility, switchNotebookTab, renderNotebook, renderCollieThreadsMenu, renderSuper, setNotesExpanded,",
+    "    isTaskOpen, taskProgressRatio,",
     "    getNotesExpanded: () => notesExpanded,",
     "    getNotebookRefreshSig: () => notebookLastRefreshSig,",
     "  };",
@@ -693,33 +674,28 @@ async function runSuite(label, appSrc) {
     return ds;
   };
   const clickAttrInTasks = (attrName, attrVal) => {
-    const html = getEl("#np-tasks-list").innerHTML;
+    const html = getEl("#collie-threads-list").innerHTML;
     const re = new RegExp('<button[^>]*' + attrName + '="' + attrVal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + '"[^>]*>[\\s\\S]*?<\\/button>');
     const m = html.match(re);
-    assert.equal(Boolean(m), true, label + ": expected button " + attrName + "=" + attrVal + " in #np-tasks-list");
+    assert.equal(Boolean(m), true, label + ": expected button " + attrName + "=" + attrVal + " in #collie-threads-list");
     const btn = makeEl("btn", "BUTTON");
     btn.dataset = parseAttrs(m[0]);
-    btn.closest = (sel) => (sel === "[" + attrName + "]" ? btn : null);
-    getEl("#notes-pane").dispatch("click", { target: btn });
-  };
-  const clickAdHocToggle = () => {
-    const html = getEl("#np-tasks-list").innerHTML;
-    const m = html.match(/<button[^>]*data-np-adhoc-toggle[^>]*>[\s\S]*?<\/button>/);
-    assert.equal(Boolean(m), true, label + ": expected ad-hoc toggle button");
-    const btn = makeEl("adhoc", "BUTTON");
-    btn.dataset = parseAttrs(m[0]);
-    btn.closest = (sel) => (sel === "[data-np-adhoc-toggle]" ? btn : null);
-    getEl("#notes-pane").dispatch("click", { target: btn });
+    btn.closest = (sel) => {
+      if (sel && sel.includes(attrName)) return btn;
+      return null;
+    };
+    const targetPane = attrName === "data-np-task-toggle" || attrName === "data-th-standalone-worker" ? "#collie-threads-list" : "#notes-pane";
+    getEl(targetPane).dispatch("click", { target: btn });
   };
   const cardHtmlOf = (taskId) => {
-    const html = getEl("#np-tasks-list").innerHTML;
-    const parts = html.split('<li class="np-task-card');
-    for (const p of parts) if (p.includes('data-np-task-card="' + taskId + '"')) return '<li class="np-task-card' + p;
+    const html = getEl("#collie-threads-list").innerHTML;
+    const parts = html.split('<div class="th-card');
+    for (const p of parts) if (p.includes('data-np-task-card="' + taskId + '"')) return '<div class="th-card' + p;
     return "";
   };
   const mainBtnOf = (taskId) => {
     const card = cardHtmlOf(taskId);
-    const m = card.match(/<button[^>]*class="np-item[\s\S]*?<\/button>/);
+    const m = card.match(/<button[^>]*class="th-pop-item[\s\S]*?<\/button>/);
     return m ? m[0] : "";
   };
   const cardOpenState = (taskId) => {
@@ -738,9 +714,6 @@ async function runSuite(label, appSrc) {
     const c = liveCards.get(taskId);
     return c && c._qs[".np-task-exp"] ? c._qs[".np-task-exp"].getAttribute("aria-hidden") : "";
   };
-  const adHocOpenState = () => Boolean(liveAdHoc && liveAdHoc.classList.contains("is-open"));
-  const adHocAriaExpanded = () => (liveAdHoc ? liveAdHoc._qs["[data-np-adhoc-toggle]"].getAttribute("aria-expanded") : "");
-  const adHocBodyInert = () => Boolean(liveAdHoc && liveAdHoc._qs[".np-adhoc-body"].inert);
 
   // ── 2a) 0/N progress ring ratio checks ──
   assert.equal(T.taskProgressRatio(0, 1, 4, "idle", false) >= 0.22, true, label + ": 0/4 with doing phase renders >=22% advancing arc");
@@ -863,22 +836,22 @@ async function runSuite(label, appSrc) {
     timers: [{ id: "tm1", spec: "daily 09:00", text: "每日巡检", next_run: "2026-12-08T09:00:00Z" }],
   });
   T.syncNotebookVisibility({ immediate: true });
-  T.switchNotebookTab("notes");
   T.renderNotebook();
+  T.renderCollieThreadsMenu();
 
-  // Badge reflects 4 main tasks (not inflated by 2 ad-hoc workers)
-  assert.equal(getEl("#np-tasks-cnt").textContent, "4", label + ": tab badge shows 4 main tasks only");
-  assert.equal(getEl("#np-tasks-more").hidden, false, label + ": 4 main tasks exposes +1 compact pill");
+  // Unified 话题 badge reflects all 6 active items (4 cross-day tasks + 2 standalone ad-hoc running workers)
+  assert.equal(getEl("#np-threads-cnt").textContent, "6", label + ": unified 话题 tab badge shows 6 active items");
+  assert.equal(getEl("#np-threads-more").hidden, false, label + ": 6 active items exposes +3 compact pill");
 
-  // Single-signal tail & 12px np-ring vs .np-dot degradation & 0/N running arc vs 0/N idle empty ring
+  // Concise max-2-item tail & 12px np-ring vs .th-pop-dot degradation & 0/N running arc vs 0/N idle empty ring
   const bStuck = mainBtnOf("t-stuck-ring");
   assert.equal(bStuck.includes('class="np-ring np-task-ring is-stuck"'), true, label + ": stuck checklist task renders red 12px np-ring");
-  assert.equal(bStuck.includes('class="np-item-cue is-stuck"') && bStuck.includes(">卡住<"), true, label + ": stuck priority tail is 卡住");
-  assert.equal(bStuck.includes("np-item-stat"), false, label + ": stuck row must NOT stack second tail");
+  assert.equal(bStuck.includes('class="th-pop-cue is-stuck"') && bStuck.includes(">卡住<"), true, label + ": stuck priority tail includes 卡住");
+  assert.equal(bStuck.includes('class="th-pop-cue is-stat"') && bStuck.includes(">2/3<"), true, label + ": stuck checklist task keeps concise 2-item tail (卡住 + 2/3)");
 
   const bZeroRun = mainBtnOf("t-zero-running");
   assert.equal(bZeroRun.includes('class="np-ring np-task-ring"'), true, label + ": 0/4 running task renders monochrome 12px np-ring");
-  assert.equal(bZeroRun.includes('class="np-item-stat"') && bZeroRun.includes(">0/4<"), true, label + ": 0/4 running task tail shows 0/4");
+  assert.equal(bZeroRun.includes('class="th-pop-cue is-stat"') && bZeroRun.includes(">0/4<"), true, label + ": 0/4 running task tail shows 0/4");
   const zeroRunDash = bZeroRun.match(/stroke-dasharray="([\d.]+)\s+([\d.]+)"/);
   assert.equal(Boolean(zeroRunDash && Number(zeroRunDash[1]) >= 6.5), true, label + ": 0/4 running task ring renders visible >=22% arc");
   assert.equal(bZeroRun.includes('stroke-opacity="0"'), false, label + ": 0/4 running task ring arc is visible");
@@ -887,8 +860,8 @@ async function runSuite(label, appSrc) {
   assert.equal(bZeroIdle.includes('stroke-dasharray="0.00 ') && bZeroIdle.includes('stroke-opacity="0"'), true, label + ": 0/3 idle unstarted task ring stays clean empty circle");
 
   const bWorkers = mainBtnOf("t-workers-only");
-  assert.equal(bWorkers.includes('class="np-dot"'), true, label + ": task without checklist degrades to .np-dot");
-  assert.equal(bWorkers.includes('class="np-item-stat"') && bWorkers.includes(">3 在跑<"), true, label + ": non-checklist multi-worker task shows 3 在跑");
+  assert.equal(bWorkers.includes('class="th-pop-dot"'), true, label + ": task without checklist degrades to .th-pop-dot");
+  assert.equal(bWorkers.includes('class="th-pop-cue is-stat"') && bWorkers.includes(">3 在跑<"), true, label + ": non-checklist multi-worker task shows 3 在跑");
 
   // Human-readable phases rendered cleanly; NO truncated goal/note stacked above phases & NO raw worker long titles dumped
   const visibleText = (h) => String(h || "").replace(/<[^>]*>/g, "");
@@ -899,14 +872,14 @@ async function runSuite(label, appSrc) {
   assert.equal(stuckCardHtml.includes('class="np-phase is-doing"') && stuckCardHtml.includes("排查审批权限阻塞"), true, label + ": renders doing phase row");
   assert.equal(stuckCardHtml.includes("np-task-stage"), false, label + ": task with phases omits redundant truncated stage note");
   assert.equal(stuckVisible.includes("集成验收长名称不应堆砌到正文里"), false, label + ": expanded visible body omits raw worker long label text");
-  assert.equal(stuckCardHtml.includes(">1 项卡住<") && stuckCardHtml.includes(">详情<"), true, label + ": renders lightweight single-line footer with stuck count and 详情 entry");
+  assert.equal(stuckCardHtml.includes(">详情<") && stuckCardHtml.includes(">任务<") && stuckCardHtml.includes('class="np-task-foot-ico"'), true, label + ": renders lightweight single-line micro-icon footer with 详情 and 任务");
   assert.equal(stuckCardHtml.includes("每日巡检"), false, label + ": expanded card must NOT duplicate timer rows");
   assert.equal(stuckCardHtml.includes("归档"), false, label + ": expanded card must NOT contain archive buttons");
 
   const zeroRunCardHtml = cardHtmlOf("t-zero-running");
   const zeroRunVisible = visibleText(zeroRunCardHtml);
   assert.equal(zeroRunCardHtml.includes('class="np-phase is-todo"') && zeroRunCardHtml.includes("核对抽样精度"), true, label + ": renders todo phase row");
-  assert.equal(zeroRunCardHtml.includes(">2 项运行中<") && zeroRunCardHtml.includes(">详情<"), true, label + ": active multi-worker card shows calm 2 项运行中 + 详情");
+  assert.equal(zeroRunCardHtml.includes(">详情<") && zeroRunCardHtml.includes(">任务<") && zeroRunCardHtml.includes('class="np-task-foot-ico"'), true, label + ": active multi-worker card shows micro-icon 详情 + 任务");
   assert.equal(zeroRunVisible.includes("写入切片长标题"), false, label + ": active multi-worker visible body does not dump raw worker long titles");
 
   const workersOnlyCardHtml = cardHtmlOf("t-workers-only");
@@ -915,7 +888,6 @@ async function runSuite(label, appSrc) {
   // ── 2b) Bidirectional sync with global expand/collapse + single-item reverse override + ZERO innerHTML rebuild ──
   assert.equal(cardOpenState("t-stuck-ring"), false, label + ": compact mode starts with cards closed");
   assert.equal(cardOpenState("t-zero-running"), false, label + ": compact mode starts with t-zero-running closed");
-  assert.equal(adHocOpenState(), false, label + ": compact mode starts with ad-hoc collapsed when main tasks exist");
 
   const rendersBeforeToggle = tasksListInnerSetCount;
   const htmlBeforeToggle = tasksListEl.innerHTML;
@@ -931,31 +903,28 @@ async function runSuite(label, appSrc) {
   assert.equal(cardExpInert("t-stuck-ring"), false, label + ": opened card clears inert");
   assert.equal(cardOpenState("t-zero-running"), false, label + ": sibling card stays closed in compact mode");
 
-  // Clicking footer worker & 详情 links still opens worker drawer & markdown preview with returnTo
+  // Clicking footer worker & 任务文件 links opens worker drawer & markdown preview with returnTo
   clickAttrInTasks("data-np-task-worker", "wk-ver");
-  assert.equal(openedWorkers.length, 1, label + ": footer worker summary opens primary worker drawer");
+  assert.equal(openedWorkers.length, 1, label + ": footer 运行详情 opens primary worker drawer");
   assert.equal(openedWorkers[0].worker, "wk-ver", label + ": opens prioritized stuck worker wk-ver");
   assert.equal(openedWorkers[0].hasReturn, true, label + ": preserves notebook returnTo");
 
   clickAttrInTasks("data-np-task-doc", "~/.collie/router/memory/tasks/t-stuck-ring.md");
-  assert.equal(openedFiles.length, 1, label + ": 详情 opens task markdown preview");
+  assert.equal(openedFiles.length, 1, label + ": 任务文件 opens task markdown preview");
   assert.equal(openedFiles[0].path, "~/.collie/router/memory/tasks/t-stuck-ring.md");
   assert.equal(openedFiles[0].hasReturn, true);
 
-  // Global expand -> opens ALL cards + ad-hoc row in-place WITHOUT rebuilding #np-tasks-list.innerHTML
+  // Global expand -> opens ALL fused task cards in-place WITHOUT rebuilding #collie-threads-list.innerHTML
   T.setNotesExpanded(true);
   assert.equal(T.getNotesExpanded(), true, label + ": global expand active");
-  assert.equal(tasksListInnerSetCount, rendersBeforeToggle, label + ": global expand must NOT rebuild #np-tasks-list.innerHTML");
-  assert.equal(tasksListEl.innerHTML, htmlBeforeToggle, label + ": #np-tasks-list.innerHTML string stays byte-identical on global expand");
+  assert.equal(tasksListInnerSetCount, rendersBeforeToggle, label + ": global expand must NOT rebuild #collie-threads-list.innerHTML");
+  assert.equal(tasksListEl.innerHTML, htmlBeforeToggle, label + ": #collie-threads-list.innerHTML string stays byte-identical on global expand");
   for (const tid of ["t-stuck-ring", "t-zero-running", "t-workers-only", "t-zero-idle"]) {
     assert.equal(cardOpenState(tid), true, label + ": global expand opens " + tid);
     assert.equal(cardAriaExpanded(tid), "true", label + ": global expand sets aria-expanded=true on " + tid);
     assert.equal(cardExpAriaHidden(tid), "false", label + ": global expand sets aria-hidden=false on " + tid);
     assert.equal(cardExpInert(tid), false, label + ": global expand clears inert on " + tid);
   }
-  assert.equal(adHocOpenState(), true, label + ": global expand opens bottom ad-hoc section");
-  assert.equal(adHocAriaExpanded(), "true", label + ": global expand sets ad-hoc aria-expanded=true");
-  assert.equal(adHocBodyInert(), false, label + ": global expand clears ad-hoc inert");
 
   // Single-item reverse collapse while globally expanded
   clickAttrInTasks("data-np-task-toggle", "t-zero-running");
@@ -966,52 +935,37 @@ async function runSuite(label, appSrc) {
   assert.equal(cardExpInert("t-zero-running"), true, label + ": reverse collapsed card sets inert=true");
   assert.equal(cardOpenState("t-stuck-ring"), true, label + ": other cards stay open while one is reverse-collapsed");
 
-  // Reverse collapse ad-hoc while globally expanded
-  clickAdHocToggle();
-  assert.equal(T.isAdHocOpen(), false, label + ": ad-hoc reverse click overrides to collapsed while expanded");
-  assert.equal(adHocOpenState(), false, label + ": ad-hoc reverse collapse drops .is-open");
-  assert.equal(adHocBodyInert(), true, label + ": ad-hoc reverse collapse sets inert=true");
-  assert.equal(cardOpenState("t-stuck-ring"), true, label + ": main cards stay open when ad-hoc is reverse-collapsed");
-
   // Re-open single task while globally expanded
   clickAttrInTasks("data-np-task-toggle", "t-zero-running");
   assert.equal(T.isTaskOpen("t-zero-running"), true, label + ": clicking reverse-collapsed card again re-opens it");
   assert.equal(cardOpenState("t-zero-running"), true);
 
-  // Global collapse -> clears ALL single-item & ad-hoc overrides and closes all cards in-place (zero innerHTML rebuild)
+  // Global collapse -> clears ALL single-item overrides and closes all cards in-place (zero innerHTML rebuild)
   T.setNotesExpanded(false);
   assert.equal(T.getNotesExpanded(), false, label + ": global collapse active");
-  assert.equal(tasksListInnerSetCount, rendersBeforeToggle, label + ": global collapse must NOT rebuild #np-tasks-list.innerHTML");
+  assert.equal(tasksListInnerSetCount, rendersBeforeToggle, label + ": global collapse must NOT rebuild #collie-threads-list.innerHTML");
   for (const tid of ["t-stuck-ring", "t-zero-running", "t-workers-only", "t-zero-idle"]) {
     assert.equal(T.isTaskOpen(tid), false, label + ": global collapse resets " + tid);
     assert.equal(cardOpenState(tid), false, label + ": global collapse removes .is-open from " + tid);
     assert.equal(cardAriaExpanded(tid), "false", label + ": global collapse sets aria-expanded=false on " + tid);
     assert.equal(cardExpInert(tid), true, label + ": global collapse restores inert on " + tid);
   }
-  assert.equal(T.isAdHocOpen(), false, label + ": global collapse resets ad-hoc override");
-  assert.equal(adHocOpenState(), false, label + ": global collapse closes ad-hoc row");
-  assert.equal(adHocBodyInert(), true, label + ": global collapse restores ad-hoc inert");
 
-  // Ad-hoc toggle & click in compact mode
-  const listHtml = getEl("#np-tasks-list").innerHTML;
-  assert.equal(listHtml.includes("另有 2 个临时任务在跑"), true, label + ": bottom fold shows 另有 2 个临时任务在跑");
-  assert.equal(listHtml.includes('class="np-adhoc-link" data-np-task-worker="wk-quick-1"') && listHtml.includes('class="np-adhoc-link is-stuck" data-np-task-worker="wk-quick-2"'), true, label + ": ad-hoc items use .np-adhoc-link and highlight stuck only");
-  clickAdHocToggle();
-  assert.equal(adHocOpenState(), true, label + ": clicking ad-hoc row expands in-place");
-  clickAttrInTasks("data-np-task-worker", "wk-quick-2");
-  assert.equal(openedWorkers.length, 2, label + ": clicking ad-hoc link opens worker drawer");
+  // Unowned standalone ad-hoc workers surface directly in active zone without losing work
+  const listHtml = getEl("#collie-threads-list").innerHTML;
+  assert.equal(listHtml.includes('data-th-standalone-worker="wk-quick-1"') && listHtml.includes('data-th-standalone-worker="wk-quick-2"'), true, label + ": unowned ad-hoc workers surface directly in active zone");
+  clickAttrInTasks("data-th-standalone-worker", "wk-quick-2");
+  assert.equal(openedWorkers.length, 2, label + ": clicking standalone ad-hoc worker opens worker drawer");
   assert.equal(openedWorkers[1].worker, "wk-quick-2");
-  clickAdHocToggle();
-  assert.equal(adHocOpenState(), false, label + ": clicking ad-hoc row again collapses");
 
-  // Bilingual switch to English updates tail, 详情 -> Details, running footer & ad-hoc copy cleanly
+  // Bilingual switch to English updates tail, 详情 -> Details, 任务 -> Task cleanly
   ctx.window.CollieI18n.setLang("en");
-  T.renderNotebook();
-  const enHtml = getEl("#np-tasks-list").innerHTML;
+  T.renderCollieThreadsMenu();
+  const enHtml = getEl("#collie-threads-list").innerHTML;
   assert.equal(enHtml.includes(">3 live<"), true, label + ": English running count tail renders 3 live");
-  assert.equal(enHtml.includes(">Details<"), true, label + ": English details link renders Details");
-  assert.equal(enHtml.includes(">2 running<"), true, label + ": English footer renders 2 running");
-  assert.equal(enHtml.includes("2 more ad-hoc running"), true, label + ": English ad-hoc fold renders 2 more ad-hoc running");
+  assert.equal(enHtml.includes(">Task<"), true, label + ": English task file link renders Task");
+  assert.equal(enHtml.includes(">Details<"), true, label + ": English worker link renders Details");
+  assert.equal(enHtml.includes(">Running<"), true, label + ": English standalone worker cue renders Running");
   ctx.window.CollieI18n.setLang("zh");
 
   // ── 2c) tasks_sig change inside /api/super snapshot triggers notebook refresh via nbSig ──
@@ -1036,7 +990,7 @@ async function runSuite(label, appSrc) {
   const fetchesAfterSigChange = fetchUrls.filter((u) => u === "/api/super/notebook").length;
   assert.equal(fetchesAfterSigChange > fetchesAfterFirst, true, label + ": tasks_sig change triggers fresh /api/super/notebook fetch");
 
-  // Ad-hoc only (0 main tasks): badge shows ad-hoc count, omits empty placeholder, defaults open
+  // Standalone ad-hoc worker only (0 topics, 0 tasks): badge shows 1, renders directly without empty placeholder
   T.setNotesExpanded(false);
   T.setNotebookData({
     date: "2026-12-07",
@@ -1046,10 +1000,10 @@ async function runSuite(label, appSrc) {
     plans: [], artifacts: [], timers: [],
   });
   T.renderNotebook();
-  assert.equal(getEl("#np-tasks-cnt").textContent, "1", label + ": ad-hoc-only state shows badge count 1");
-  assert.equal(getEl("#np-tasks-list").innerHTML.includes("1 个临时任务在跑"), true, label + ": ad-hoc-only state renders concise ad-hoc row");
-  assert.equal(getEl("#np-tasks-list").innerHTML.includes("暂无进行中事项"), false, label + ": ad-hoc-only state must not show empty placeholder");
-  assert.equal(adHocOpenState(), true, label + ": ad-hoc-only state opens ad-hoc list by default");
+  T.renderCollieThreadsMenu();
+  assert.equal(getEl("#np-threads-cnt").textContent, "1", label + ": ad-hoc-only state shows badge count 1");
+  assert.equal(getEl("#collie-threads-list").innerHTML.includes('data-th-standalone-worker="wk-solo"'), true, label + ": ad-hoc-only state renders standalone worker row");
+  assert.equal(getEl("#collie-threads-list").innerHTML.includes("暂无多轮话题线"), false, label + ": ad-hoc-only state must not show empty placeholder");
 }
 
 (async () => {

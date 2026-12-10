@@ -38,10 +38,10 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
     name + " tablet/iPad open curve must be 270ms cubic-bezier(.22, 1, .36, 1) with backface-visibility: hidden");
   assert.ok(/\.drawer-scrim\.is-scrim-opening:not\(\.is-scrim-prep\)\s*\{\s*transition:\s*opacity 250ms cubic-bezier\(\.22, 1, \.36, 1\);\s*\}/.test(tabletBlock),
     name + " tablet/iPad scrim open fade must be coupled 250ms cubic-bezier(.22, 1, .36, 1)");
-  assert.ok(/\.side-drawer\.is-sheet-closing\s*\{[^}]*backface-visibility:\s*hidden;[^}]*pointer-events:\s*none;[^}]*transition:\s*transform 250ms cubic-bezier\(\.32, \.72, 0, 1\);/.test(tabletBlock),
-    name + " tablet/iPad close curve must be 250ms cubic-bezier(.32, .72, 0, 1)");
-  assert.ok(/\.drawer-scrim\.is-scrim-closing\s*\{\s*pointer-events:\s*none;\s*transition:\s*opacity 220ms cubic-bezier\(\.32, \.72, 0, 1\);\s*\}/.test(tabletBlock),
-    name + " tablet/iPad scrim close fade must be 220ms cubic-bezier(.32, .72, 0, 1)");
+  assert.ok(/\.side-drawer\.is-sheet-closing\s*\{[^}]*backface-visibility:\s*hidden;[^}]*pointer-events:\s*none;[^}]*transition:\s*transform var\(--sheet-dismiss-dur, 195ms\) var\(--sheet-dismiss-ease, cubic-bezier\(\.36, 0, \.66, 1\)\);/.test(tabletBlock),
+    name + " tablet/iPad close curve must use crisp exit transition with dynamic dismiss var hooks");
+  assert.ok(/\.drawer-scrim\.is-scrim-closing\s*\{\s*pointer-events:\s*none;\s*transition:\s*opacity var\(--sheet-dismiss-dur, 190ms\) var\(--sheet-dismiss-ease, cubic-bezier\(\.36, 0, \.66, 1\)\);\s*\}/.test(tabletBlock),
+    name + " tablet/iPad scrim close fade must use crisp exit transition with dynamic dismiss var hooks");
 
   // 1c) Ambient animation pausing during both open & close on tablet/iPad + anchor-name suspension on close
   assert.ok(tabletBlock.includes(".side-drawer.is-sheet-opening .thread-skel .sk")

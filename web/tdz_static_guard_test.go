@@ -1776,7 +1776,6 @@ var knownAuditedBootCallLateSymbols = map[string]map[string]bool{
 	},
 	"js/15-drawer-shell-sidebar-dock.js|setSideCollapsed": {
 		"_collieShiftCur": true,
-		"_collieShiftRAF": true,
 		"_lastCollieTopH": true,
 		"_lastThreadW":    true,
 		"htmlCardFrames":  true,
@@ -2006,7 +2005,6 @@ var knownCrossFileLexicalForwardRefs = map[string]bool{
 	"js/14-files-lightbox.js -> js/18-worker-drawer.js : wdMoreState":                            true,
 	"js/14-files-lightbox.js -> js/20-input-menus-boot.js : fmtSize":                             true,
 	"js/15-drawer-shell-sidebar-dock.js -> js/16-notebook.js : _collieShiftCur":                  true,
-	"js/15-drawer-shell-sidebar-dock.js -> js/16-notebook.js : _collieShiftRAF":                  true,
 	"js/15-drawer-shell-sidebar-dock.js -> js/16-notebook.js : notesPane":                        true,
 	"js/15-drawer-shell-sidebar-dock.js -> js/16-notebook.js : notesScrim":                       true,
 	"js/15-drawer-shell-sidebar-dock.js -> js/16-notebook.js : npBodyEl":                         true,

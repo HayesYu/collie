@@ -1279,11 +1279,12 @@ func (pm *PeerManager) consumePollEvents(peerID string, events []PeerOutboxEvent
 			_, code := pm.handleInboundWithOpts(cur, msg, inboundOpts{fromPull: true})
 			switch {
 			case code == http.StatusOK || code == http.StatusAccepted:
+				// The inbox handler confirms a durable duplicate or a committed receipt.
 				acked = append(acked, ev.ID)
 			case code == http.StatusTooManyRequests:
 				hit429 = true
 				return
-			case code == http.StatusBadRequest || code == http.StatusRequestEntityTooLarge:
+			case code == http.StatusBadRequest || code == http.StatusRequestEntityTooLarge || code == http.StatusConflict:
 				// Deterministic poison pill: log and ACK so it never wedges the queue.
 				log.Printf("peer pull %s: skip poison inbox event %s (HTTP %d)", peerID, ev.ID, code)
 				acked = append(acked, ev.ID)

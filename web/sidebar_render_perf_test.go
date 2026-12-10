@@ -516,7 +516,9 @@ const hrefIds = (html) => Array.from(String(html || "").matchAll(/href="#\/[pxh]
   T.renderSessions();
   // Simulate keyed DOM map populated by patchKeyedList in browser.
   const recentBox = getEl("#recent-list");
-  recentBox._keyedMap = T.makeMap([["rc:h:rh0", {}], ["rc:h:rh1", {}], ["rc:h:rh2", {}], ["__recent_more__", {}]]);
+  const dRecent = new Date(ts(1));
+  const recentDayKey = "__rday:" + dRecent.getFullYear() + "-" + String(dRecent.getMonth() + 1).padStart(2, "0") + "-" + String(dRecent.getDate()).padStart(2, "0");
+  recentBox._keyedMap = T.makeMap([[recentDayKey, {}], ["rc:h:rh0", {}], ["rc:h:rh1", {}], ["rc:h:rh2", {}], ["__recent_more__", {}]]);
   T.setExtAll(true);
   E.resetTrackers();
   T.renderSessions();
@@ -527,8 +529,9 @@ const hrefIds = (html) => Array.from(String(html || "").matchAll(/href="#\/[pxh]
   assert.ok(expReadIdx >= 0 && expWriteIdx > expReadIdx,
     "recent expand snaps #shell-group strictly before DOM writes: " + JSON.stringify(ops));
 
-  // Render 16: text-only update inside Recent (same keys, e.g. ago() minute tick) skips group gmSnap.
+  // Render 16: text-only update inside Recent (same keys) skips group gmSnap.
   recentBox._keyedMap = T.makeMap([
+    [recentDayKey, {}],
     ["rc:h:rh0", {}], ["rc:h:rh1", {}], ["rc:h:rh2", {}],
     ["rc:h:rh3", {}], ["rc:h:rh4", {}], ["rc:h:rh5", {}], ["__recent_more__", {}],
   ]);

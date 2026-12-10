@@ -33,10 +33,10 @@ assert.ok(cssSrc.includes(".app.has-drawer.is-drawer-opening"), "desktop drawer 
 assert.ok(cssSrc.includes("#v-collie.has-drawer-col-cap"), "narrow desktop open caps column width once on frame 0 for 0px handoff jump");
 assert.ok(appSrc.includes("function easeOutSilk(") && appSrc.includes("function runDesktopDrawerGlide("), "JS lockstep cubic-bezier(0.22, 1, 0.36, 1) GPU glide engine must exist");
 
-// 1c) Minimalist sticky-note header (小本本 + date + ×) + section-1 inline slash toggle 进行中 / 话题 (#t12746)
+// 1c) Minimalist sticky-note header (小本本 + date + ×) + section-1 inline slash toggle 话题 / 书签
 assert.ok(!htmlSrc.includes('id="collie-threads-btn"'), "drops duplicate top-bar 话题线 button");
 assert.ok(htmlSrc.includes('id="np-title">小本本</h2>') && htmlSrc.includes('id="np-date"') && !htmlSrc.includes('id="np-tab-ink"') && !htmlSrc.includes('id="np-threads-body"'), "notebook header restores minimalist 小本本 + date without top tab bar or ink slider");
-assert.ok(htmlSrc.includes('class="np-slash-tabs" id="np-tabs"') && htmlSrc.includes('id="np-tab-notes"') && htmlSrc.includes('id="np-tab-threads"') && htmlSrc.includes('id="np-panel-tasks"') && htmlSrc.includes('id="np-panel-threads"') && htmlSrc.includes('id="np-threads-more"'), "section-1 inline slash switcher 进行中 / 话题 and in-place panels must exist");
+assert.ok(htmlSrc.includes('class="np-slash-tabs" id="np-tabs"') && htmlSrc.includes('id="np-tab-threads"') && htmlSrc.includes('id="np-tab-pins"') && htmlSrc.includes('id="np-panel-threads"') && htmlSrc.includes('id="np-panel-pins"') && htmlSrc.includes('id="np-threads-more"'), "section-1 inline slash switcher 话题 / 书签 and in-place panels must exist");
 assert.ok(cssSrc.includes("@keyframes np-mode-enter") && cssSrc.includes(".np-sec-panel.is-mode-entering"), "first-group panel switch uses restrained 130ms compositor enter");
 
 // 1d) Worker drawer ultra-slim header by default + Developer Mode toggle for frameless tabs (#t12601, #t12760, #t12833)
@@ -159,8 +159,8 @@ getEl("#file-view").hidden = true;
 getEl("#thread-drawer").hidden = true;
 getEl("#worker-drawer").hidden = true;
 getEl(".side").offsetWidth = 300;
-getEl("#np-tab-notes").offsetLeft = 0; getEl("#np-tab-notes").offsetWidth = 26;
-getEl("#np-tab-threads").offsetLeft = 40; getEl("#np-tab-threads").offsetWidth = 26;
+getEl("#np-tab-threads").offsetLeft = 0; getEl("#np-tab-threads").offsetWidth = 26;
+getEl("#np-tab-pins").offsetLeft = 40; getEl("#np-tab-pins").offsetWidth = 36;
 
 const docListeners = new Map();
 const storage = new Map();
@@ -299,24 +299,24 @@ const filesBefore = getEl("#np-files-list").innerHTML;
 const timersBefore = getEl("#np-timers-list").innerHTML;
 assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "threads", "defaults to 话题 tab");
 assert.equal(getEl("#np-panel-threads").hidden, false);
-assert.equal(getEl("#np-panel-tasks").hidden, true);
-assert.equal(getEl("#np-tasks-more").hidden, true, "进行中 +N pill stays hidden in default 话题 mode");
+assert.equal(getEl("#np-panel-pins").hidden, true);
+assert.equal(getEl("#np-threads-more").hidden, false, "话题 shows +1 pill when > 3 fused task/topic rows");
+assert.equal(getEl("#np-pins-more").hidden, true, "书签 +N pill stays hidden in default 话题 mode");
 assert.equal(getEl("#np-body").hidden, false, "#np-body stays visible so 今日产物 & 下一条定时 never disappear");
 assert.equal(getEl("#np-date").hidden, false, "minimalist header date stays visible in 话题 mode");
-T.switchNotebookTab("notes");
-assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "notes");
-assert.equal(getEl("#np-panel-tasks").hidden, false);
+T.switchNotebookTab("pins");
+assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "pins");
+assert.equal(getEl("#np-panel-pins").hidden, false);
 assert.equal(getEl("#np-panel-threads").hidden, true);
-assert.equal(getEl("#np-tasks-more").hidden, false, "进行中 shows +1 pill when > 3 tasks");
-assert.equal(getEl("#np-threads-more").hidden, true, "话题 +N pill stays hidden in 进行中 mode");
-assert.equal(getEl("#np-panel-tasks").classList.contains("is-mode-entering"), true, "switching section-1 plays restrained compositor enter");
+assert.equal(getEl("#np-threads-more").hidden, true, "话题 +N pill stays hidden in 书签 mode");
+assert.equal(getEl("#np-panel-pins").classList.contains("is-mode-entering"), true, "switching section-1 plays restrained compositor enter");
 assert.equal(getEl("#np-files-list").innerHTML, filesBefore, "今日产物 DOM stays completely untouched");
 assert.equal(getEl("#np-timers-list").innerHTML, timersBefore, "下一条定时 DOM stays completely untouched");
 // ArrowLeft keyboard nav on #np-tabs switches back to 话题
 getEl("#np-tabs").dispatch("keydown", { key: "ArrowLeft" });
 assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "threads");
 assert.equal(getEl("#np-panel-threads").hidden, false);
-assert.equal(getEl("#np-panel-tasks").hidden, true);
+assert.equal(getEl("#np-panel-pins").hidden, true);
 
 // 2d) Centered command search backdrop mousedown & Escape close
 getEl("#super-search-btn").dispatch("click");

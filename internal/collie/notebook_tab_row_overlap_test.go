@@ -62,10 +62,10 @@ for (const [label, html] of [["web/index.html", htmlSrc], ["docs/demo/index.html
   const actsMatch = headHtml.match(/<div class="np-sec-acts">([\s\S]*?)<\/div>/);
   assert.ok(actsMatch, label + ": .np-sec-acts exists inside section-1 .np-sec-head");
   assert.ok(
-    actsMatch[1].includes('id="np-tasks-more"') &&
+    !actsMatch[1].includes('id="np-tasks-more"') &&
       actsMatch[1].includes('id="np-threads-more"') &&
       actsMatch[1].includes('id="np-pins-more"'),
-    label + ": .np-sec-acts keeps all 3 +N expand pills",
+    label + ": .np-sec-acts keeps both upper +N expand pills (#np-threads-more and #np-pins-more)",
   );
 
   const idxTabs = headHtml.indexOf('id="np-tabs"');
@@ -260,7 +260,7 @@ function runSuite(label, src) {
         if (q === "(min-width: 1px)") return true;
         if (q.includes("prefers-reduced-motion: reduce")) return true;
         if (q.includes("hover: none") || q.includes("pointer: coarse")) return ctx.innerWidth <= 760;
-        if (q.includes("min-width: 1360px") && q.includes("hover: hover")) return ctx.innerWidth >= 1360;
+        if (q.includes("min-width: 1280px") && q.includes("hover: hover")) return ctx.innerWidth >= 1280;
         if (q.includes("max-width: 760px")) return ctx.innerWidth <= 760;
         return false;
       },
@@ -339,57 +339,54 @@ function runSuite(label, src) {
   T.renderNotebook();
   T.renderNotebookPins({ force: true });
 
-  // Compact desktop (1440px): 话题 10 / 进行中 3 / 钉住 2 + "+26" (no read-all bar)
-  assert.equal(getEl("#np-threads-cnt").textContent, "10", label + ": active topics count = 10");
-  assert.equal(getEl("#np-tasks-cnt").textContent, "3", label + ": active tasks count = 3");
-  assert.equal(getEl("#np-pins-cnt").textContent, "2", label + ": pins count = 2");
-  assert.equal(getEl("#np-threads-more").hidden, false, label + ": compact shows +26 pill");
-  assert.equal(getEl("#np-threads-more").textContent, "+26", label + ": compact pill renders +26");
+  // Compact desktop (1440px): 话题 13 (10 topics + 3 fused tasks) / 书签 2 + "+10" (3 shown + 10 more active = 13)
+  assert.equal(getEl("#np-threads-cnt").textContent, "13", label + ": active topics + fused tasks count = 13");
+  assert.equal(getEl("#np-pins-cnt").textContent, "2", label + ": bookmarks count = 2");
+  assert.equal(getEl("#np-threads-more").hidden, false, label + ": compact shows +10 pill");
+  assert.equal(getEl("#np-threads-more").textContent, "+10", label + ": compact pill renders +10 matching active count (3+10=13)");
   assert.equal(getEl("#collie-threads-dot").hidden, false, label + ": pending/unread indicator dot stays active");
 
   // English locale render check (zero errors when read-all elements are absent)
   ctx.window.CollieI18n.setLang("en");
   T.renderCollieThreadsMenu();
-  assert.equal(getEl("#np-threads-more").hidden, false, label + ": en compact keeps +26 pill");
+  assert.equal(getEl("#np-threads-more").hidden, false, label + ": en compact keeps +10 pill");
+  assert.equal(getEl("#np-threads-more").textContent, "+10", label + ": en compact pill renders +10");
   ctx.window.CollieI18n.setLang("zh");
   T.renderCollieThreadsMenu();
 
-  // Wide desktop expanded: +26 hides cleanly
+  // Wide desktop expanded: +10 hides cleanly
   T.setNotesExpanded(true);
-  assert.equal(getEl("#np-threads-more").hidden, true, label + ": expanded hides +26 pill");
+  assert.equal(getEl("#np-threads-more").hidden, true, label + ": expanded hides +10 pill");
   T.setNotesExpanded(false);
-  assert.equal(getEl("#np-threads-more").hidden, false, label + ": collapsing back restores +26 pill");
+  assert.equal(getEl("#np-threads-more").hidden, false, label + ": collapsing back restores +10 pill");
 
-  // Tab switching toggles only the active tab's +N pill
-  T.switchNotebookTab("notes");
-  assert.equal(getEl("#np-threads-more").hidden, true, label + ": notes tab hides #np-threads-more");
+  // Tab switching toggles only the active tab's +N pill (legacy "notes" normalizes cleanly to "threads")
   T.switchNotebookTab("pins");
   assert.equal(getEl("#np-threads-more").hidden, true, label + ": pins tab hides #np-threads-more");
   T.switchNotebookTab("threads");
-  assert.equal(getEl("#np-threads-more").hidden, false, label + ": returning to threads restores +26 pill");
+  assert.equal(getEl("#np-threads-more").hidden, false, label + ": returning to threads restores +10 pill");
 
-  // Drawer (1280px) & Mobile (390px, 320px): +N pills hidden cleanly
-  for (const w of [1280, 390, 320]) {
+  // Drawer (<1280px: 1200px) & Mobile (390px, 320px): +N pills hidden cleanly
+  for (const w of [1200, 390, 320]) {
     ctx.innerWidth = w;
     T.setSidePaneOverlay("threads");
     T.syncNotebookVisibility({ immediate: true });
     assert.equal(getEl("#np-threads-more").hidden, true, label + ": " + w + "px drawer hides +N pill");
   }
 
-  // Return to 1440px compact and verify 3-digit counts + +128 pills
+  // Return to 1440px compact and verify 3-digit counts + +130 pills
   ctx.innerWidth = 1440;
   T.syncNotebookVisibility({ immediate: true });
   const manyTasks = Array.from({ length: 131 }, (_, i) => ({ id: "mt" + i, title: "任务 " + i, tone: "active" }));
-  const manyPins = Array.from({ length: 133 }, (_, i) => ({ id: "mp" + i, at: isoAgo(i + 1), summary: "钉住 " + i, role: "collie" }));
+  const manyPins = Array.from({ length: 133 }, (_, i) => ({ id: "mp" + i, at: isoAgo(i + 1), summary: "书签 " + i, role: "collie" }));
   T.setSup({ router: { status: "idle", alive: true }, entries, topics: srvTopics, workers: [], pending, pinned: manyPins });
   T.setNotebookData({ date: "2026-12-04", tasks: manyTasks, plans: [], artifacts: [], timers: [] });
   T.renderNotebook();
   T.renderNotebookPins({ force: true });
   T.renderCollieThreadsMenu();
-  assert.equal(getEl("#np-tasks-cnt").textContent, "131", label + ": 3-digit tasks count");
-  assert.equal(getEl("#np-tasks-more").textContent, "+128", label + ": 3-digit +128 pill for tasks");
-  assert.equal(getEl("#np-pins-cnt").textContent, "133", label + ": 3-digit pins count");
-  assert.equal(getEl("#np-pins-more").textContent, "+128", label + ": 3-digit +128 pill for pins");
+  assert.equal(getEl("#np-threads-cnt").textContent, "141", label + ": 3-digit active topics + tasks count");
+  assert.equal(getEl("#np-pins-cnt").textContent, "133", label + ": 3-digit bookmarks count");
+  assert.equal(getEl("#np-pins-more").textContent, "+130", label + ": 3-digit +130 pill for bookmarks (compact 3)");
 }
 
 runSuite("web/app.js", appSrc);

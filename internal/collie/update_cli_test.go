@@ -557,6 +557,59 @@ func TestCLIUpdateServiceRestartLinuxAndDarwin(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("darwin path mismatch prints diagnostic and skips restart", func(t *testing.T) {
+		saveUpdateCLIHooks(t)
+		updateGOOS = func() string { return "darwin" }
+		home := t.TempDir()
+		updateHomeDir = func() (string, error) { return home, nil }
+		updateUID = func() string { return "501" }
+
+		exe := filepath.Join(home, ".local", "bin", "collie")
+		plistBin := filepath.Join(home, "alt", "bin", "collie")
+		_ = os.MkdirAll(filepath.Dir(exe), 0o755)
+		_ = os.MkdirAll(filepath.Dir(plistBin), 0o755)
+		_ = os.WriteFile(exe, []byte("x"), 0o755)
+		_ = os.WriteFile(plistBin, []byte("x"), 0o755)
+
+		plistDir := filepath.Join(home, "Library", "LaunchAgents")
+		_ = os.MkdirAll(plistDir, 0o755)
+		plist := filepath.Join(plistDir, "com.collie.node.plist")
+		_ = os.WriteFile(plist, []byte("<plist><dict><key>ProgramArguments</key><array><string>"+plistBin+"</string><string>node</string></array></dict></plist>"), 0o644)
+
+		var calls []string
+		updateRunCmd = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			cmd := name + " " + strings.Join(args, " ")
+			calls = append(calls, cmd)
+			switch cmd {
+			case "launchctl print gui/501/com.collie.node":
+				return []byte("gui/501/com.collie.node = {\n state = running\n}\n"), nil
+			case "launchctl print gui/501/com.collie.hub":
+				return []byte("Could not find service"), errors.New("exit status 113")
+			default:
+				return nil, fmt.Errorf("unexpected cmd: %s", cmd)
+			}
+		}
+
+		var out bytes.Buffer
+		restarted, err := restartLocalServices(context.Background(), exe, &out)
+		if err != nil {
+			t.Fatalf("restartLocalServices failed: %v", err)
+		}
+		if len(restarted) != 0 {
+			t.Fatalf("restarted = %v, want empty when plist path differs", restarted)
+		}
+		for _, want := range []string{"Skipped service com.collie.node", plistBin, exe, plist} {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("mismatch diagnostic missing %q:\n%s", want, out.String())
+			}
+		}
+		for _, c := range calls {
+			if strings.Contains(c, "kickstart") || strings.Contains(c, "bootout") || strings.Contains(c, "bootstrap") {
+				t.Fatalf("must not restart mismatched launchd service; calls=%v", calls)
+			}
+		}
+	})
 }
 
 func TestCLIUpdateAllFleetOrderRelayAndSummary(t *testing.T) {

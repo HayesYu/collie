@@ -904,7 +904,14 @@ func AssetBuildHash(fsys fs.FS) string {
 }
 
 // BundleFS wraps an embedded web filesystem and exposes virtual app.js,
-// app.css, and content-hashed index.html files assembled lazily in memory.
+// app.css, stripped static assets (i18n.js, quota.js, cache.js, quota.css),
+// and content-hashed index.html files assembled lazily in memory.
+type strippedAsset struct {
+	once  sync.Once
+	bytes []byte
+	err   error
+}
+
 type BundleFS struct {
 	raw embed.FS
 
@@ -919,6 +926,11 @@ type BundleFS struct {
 	htmlOnce  sync.Once
 	htmlBytes []byte
 	htmlErr   error
+
+	i18nJS   strippedAsset
+	quotaJS  strippedAsset
+	cacheJS  strippedAsset
+	quotaCSS strippedAsset
 }
 
 var (
@@ -952,6 +964,18 @@ func (b *BundleFS) buildVersionedIndexHTML() ([]byte, error) {
 	return out, nil
 }
 
+func (b *BundleFS) loadStrippedAsset(slot *strippedAsset, name string, strip func([]byte) []byte) ([]byte, bool, error) {
+	slot.once.Do(func() {
+		raw, err := b.raw.ReadFile(name)
+		if err != nil {
+			slot.err = err
+			return
+		}
+		slot.bytes = strip(raw)
+	})
+	return slot.bytes, true, slot.err
+}
+
 func (b *BundleFS) loadVirtual(name string) ([]byte, bool, error) {
 	switch name {
 	case "app.js":
@@ -969,6 +993,14 @@ func (b *BundleFS) loadVirtual(name string) ([]byte, bool, error) {
 			b.htmlBytes, b.htmlErr = b.buildVersionedIndexHTML()
 		})
 		return b.htmlBytes, true, b.htmlErr
+	case "i18n.js":
+		return b.loadStrippedAsset(&b.i18nJS, name, stripJSCommentLines)
+	case "quota.js":
+		return b.loadStrippedAsset(&b.quotaJS, name, stripJSCommentLines)
+	case "cache.js":
+		return b.loadStrippedAsset(&b.cacheJS, name, stripJSCommentLines)
+	case "quota.css":
+		return b.loadStrippedAsset(&b.quotaCSS, name, stripServedCSS)
 	default:
 		return nil, false, nil
 	}
@@ -1044,13 +1076,12 @@ func (b *BundleFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	merged := make([]fs.DirEntry, 0, len(entries)+2)
 	has := map[string]bool{}
 	for _, e := range entries {
-		if e.Name() == "index.html" {
-			data, _, err := b.loadVirtual("index.html")
+		if data, ok, err := b.loadVirtual(e.Name()); ok {
 			if err != nil {
 				return nil, err
 			}
-			merged = append(merged, bundleFileInfo{name: "index.html", size: int64(len(data))})
-			has["index.html"] = true
+			merged = append(merged, bundleFileInfo{name: e.Name(), size: int64(len(data))})
+			has[e.Name()] = true
 			continue
 		}
 		merged = append(merged, e)

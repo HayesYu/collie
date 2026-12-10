@@ -1,6 +1,6 @@
   // ───────────────────────────── Collie conversation search
   let searchTimer = 0, searchAbort = null, searchSeq = 0;
-  let superSearchOpen = false, collieMenuOpen = false, closeSuperSearchFn = null;
+  let superSearchOpen = false, collieMenuOpen = false, closeSuperSearchFn = null, openSuperSearchWithQueryFn = null;
   const hasTopRightOverlay = () => !!(superSearchOpen || collieMenuOpen);
   function closeCollieMenus() {
     collieMenuOpen = false;
@@ -94,15 +94,15 @@
         input?.removeAttribute("aria-activedescendant");
         return;
       }
+      const partial = !opts.pendingRemote && (searchHasMore || shownTasks.length < searchTasks.length);
+      const shownCount = opts.pendingRemote ? shownTasks.length : shownCombined;
+      const totalCount = opts.pendingRemote ? searchTasks.length : totalCombined;
       if (metaEl) {
         if (isEmptyQuery) {
           metaEl.hidden = true;
           metaEl.textContent = "";
         } else {
           metaEl.hidden = false;
-          const partial = !opts.pendingRemote && (searchHasMore || shownTasks.length < searchTasks.length);
-          const shownCount = opts.pendingRemote ? shownTasks.length : shownCombined;
-          const totalCount = opts.pendingRemote ? searchTasks.length : totalCombined;
           metaEl.textContent = partial
             ? tx("search.countMore", "{shown}/{total} 条", { shown: shownCount, total: totalCount })
             : tx("search.countTotal", "{total} 条", { total: totalCount });
@@ -111,8 +111,8 @@
       if (hintEl) {
         hintEl.textContent = isEmptyQuery
           ? tx("search.hintArchived", "输入关键词搜索对话或任务 · 回车打开只读归档")
-          : searchHasMore
-            ? tx("search.hintMore", "共 {total} 条命中，展示最近 {shown} 条", { total: chatTotal, shown: searchHits.length })
+          : partial
+            ? tx("search.hintMore", "共 {total} 条命中，当前展示 {shown} 条", { total: totalCount, shown: shownCount })
             : tx("search.hintJump", "回车或点击打开任务或定位消息");
       }
       searchFlat = [];
@@ -144,14 +144,35 @@
           ? tx("search.groupArchived", "已归档任务")
           : tx("search.groupTasks", "任务");
         parts.push(`<div class="ss-group-head${searchHits.length ? " has-sep" : ""}" role="presentation"><span>${esc(groupTitle)}</span>${moreBtn}</div>`);
+        const parsedTaskQ = isEmptyQuery ? { statusFilter: "archived", textQuery: "" } : parseTaskStatusPrefix(q);
+        const groupTasksByDay = isEmptyQuery || (!parsedTaskQ.textQuery && (parsedTaskQ.statusFilter === "archived" || parsedTaskQ.statusFilter === "ended"));
+        let lastTaskDayKey = "";
         shownTasks.forEach((t, ti) => {
           const idx = optIdx++;
           searchFlat.push({ kind: "task", key: "t:" + t.key, task: t });
-          const whenStr = t.timeMs ? ago(t.timeMs) : "";
+          if (groupTasksByDay) {
+            const dk = localCalendarDayKey(t.timeMs) || "unknown";
+            if (dk !== lastTaskDayKey) {
+              lastTaskDayKey = dk;
+              const dLabel = formatSubtleDayLabel(t.timeMs) || tx("mem.bucketEarlier", "更早");
+              parts.push(`<div class="ss-day-head" role="presentation" data-day="${esc(dk)}">${esc(dLabel)}</div>`);
+            }
+          }
+          const isLiveTask = t.stateBucket === "active" || t.stateBucket === "blocked";
+          let whenStr = "", whenTip = "";
+          if (isLiveTask) {
+            const stMs = toValidTs(t.startedMs) || toValidTs(t.timeMs);
+            whenStr = stMs ? formatCompactElapsed(stMs) : "";
+            whenTip = stMs ? tx("side.startedAtTip", "启动于 {time}", { time: fullTime(stMs) }) : "";
+          } else {
+            const ts = toValidTs(t.timeMs);
+            whenStr = ts ? (groupTasksByDay ? formatHHMM24(ts) : formatCalendarTimeCompact(ts)) : "";
+            whenTip = ts ? fullTime(ts) : "";
+          }
           const snipHtml = t.briefSnippet ? `<div class="ss-snip">${highlightTermsHTML(t.briefSnippet, t.highlightQuery)}</div>` : "";
           const stateCls = t.isAttn ? " is-attn" : t.isArchivedWorker ? " is-archived" : "";
           parts.push(`<button type="button" class="ss-item" id="ss-opt-${idx}" role="option" aria-selected="false" data-task-idx="${ti}">
-          <div class="ss-top"><span class="ss-dot ${esc(t.dotCls)}" aria-hidden="true"></span><span class="ss-who task">${highlightTermsHTML(t.displayTitle, t.highlightQuery)}</span><span class="ss-state-txt${stateCls}">${esc(t.stateLabel)}</span><span class="ss-when"${t.timeMs ? ` title="${esc(fullTime(t.timeMs))}"` : ""}>${esc(whenStr)}</span></div>
+          <div class="ss-top"><span class="ss-dot ${esc(t.dotCls)}" aria-hidden="true"></span><span class="ss-who task">${highlightTermsHTML(t.displayTitle, t.highlightQuery)}</span><span class="ss-state-txt${stateCls}">${esc(t.stateLabel)}</span><span class="ss-when"${whenTip ? ` title="${esc(whenTip)}"` : ""}>${esc(whenStr)}</span></div>
           ${snipHtml}
         </button>`);
         });
@@ -253,7 +274,7 @@
       input.removeAttribute("aria-activedescendant");
       syncNotebookVisibility();
       if (refocus && view === "collie") {
-        if (!narrow()) $("#super-input")?.focus({ preventScroll: true });
+        if (shouldAutoFocusInput()) $("#super-input")?.focus({ preventScroll: true });
         else btn.focus({ preventScroll: true });
       } else if (document.activeElement === input) {
         input.blur();
@@ -317,6 +338,35 @@
       Promise.allSettled(anims.map((a) => a.finished)).then(finishClose);
     };
     closeSuperSearchFn = closeSuperSearch;
+    openSuperSearchWithQueryFn = (rawQ, preloaded = null) => {
+      const q = String(rawQ || "").trim();
+      if (!wrap || !input || !btn) return false;
+      input.value = q;
+      if (clearBtn) clearBtn.hidden = !q.length;
+      if (q && preloaded && Array.isArray(preloaded.results)) {
+        const wasHidden = !superSearchOpen || wrap.hidden || wrap.hasAttribute?.("data-closing");
+        cancelPendingSearchClose();
+        closeCollieThreadsPop({ sync: false });
+        closeCollieMenus();
+        clearDrawerReturnStack({ syncHistory: false });
+        superSearchOpen = true;
+        if (typeof flushParkedSuperRows === "function") flushParkedSuperRows();
+        wrap.hidden = false;
+        btn.classList.add("on");
+        btn.setAttribute("aria-expanded", "true");
+        syncNotebookVisibility();
+        input.focus({ preventScroll: true });
+        if (wasHidden) searchTasksExpanded = false;
+        clearTimeout(searchTimer);
+        searchAbort?.abort();
+        searchSeq++;
+        renderSearchResults(q, preloaded.results, preloaded.total || preloaded.results.length, !!preloaded.has_more);
+        ensureHistoryLoaded();
+        return true;
+      }
+      openSuperSearch(false);
+      return true;
+    };
     const selectSearchTask = (task) => {
       if (!task?.action) return;
       closeSuperSearch(false);
@@ -520,11 +570,14 @@
     }
     return false;
   }
-  function placeUnreadAnchor(scroller, sepEl) {
-    const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-    const sr = scroller.getBoundingClientRect();
-    const sepRect = sepEl.getBoundingClientRect();
-    const sepTop = scroller.scrollTop + (sepRect.top - sr.top);
+  function placeUnreadAnchor(scroller, sepEl, preRead = null) {
+    const sh = preRead ? preRead.scrollHeight : scroller.scrollHeight;
+    const ch = preRead ? preRead.clientHeight : scroller.clientHeight;
+    const curST = preRead ? preRead.scrollTop : scroller.scrollTop;
+    const maxTop = Math.max(0, sh - ch);
+    const sr = preRead?.scRect || scroller.getBoundingClientRect();
+    const sepRect = preRead?.sepRect || sepEl.getBoundingClientRect();
+    const sepTop = curST + (sepRect.top - sr.top);
     const wantTop = Math.max(0, Math.min(maxTop, sepTop - UNREAD_TOP_PAD));
     // Whenever scrolling all the way to bottom already keeps #unread-sep
     // completely inside the viewport, all unread messages fit in one screen.
@@ -532,13 +585,13 @@
     if (fitsAtBottom) {
       ScrollController.clearRestore();
       ScrollController.setBottomStick(true);
-      ScrollController.snapToBottom(scroller, 120);
+      ScrollController.snapToBottom(scroller, 120, preRead ? sh : -1, preRead ? ch : -1);
       return { fitsAtBottom: true, wantTop: maxTop };
     }
     ScrollController.markProgrammatic(240);
     ScrollController.setBottomStick(false);
     scroller.scrollTop = wantTop;
-    ScrollController.noteProgPos(scroller, false);
+    ScrollController.noteProgPos(scroller, false, preRead ? wantTop : null);
     return { fitsAtBottom: false, wantTop };
   }
   function applyInitialAnchor(fromResize = false) {
@@ -638,7 +691,7 @@
   }
   const PIN_EYEBROW_FALLBACK_MS = 260;
   function renderPinEyebrowHtml(open = true) {
-    const lbl = esc(tx("collie.pinned", "已钉住"));
+    const lbl = esc(tx("collie.pinned", "书签"));
     return `<div class="pin-eyebrow${open ? " is-open" : ""}"${open ? "" : ' aria-hidden="true"'}><div class="pin-eyebrow-inner"><div class="pin-ind">${ICON_PIN}<span>${lbl}</span></div></div></div>`;
   }
   function findDirectPinEyebrow(hostEl) {
@@ -667,7 +720,7 @@
   function syncPinEyebrowLabel(pinEl) {
     const span = pinEl?.querySelector?.(".pin-ind span");
     if (!span) return;
-    const want = tx("collie.pinned", "已钉住");
+    const want = tx("collie.pinned", "书签");
     if (span.textContent !== want) span.textContent = want;
   }
   function patchPinEyebrowInPlace(hostEl, wantPinned, opts = null) {
@@ -919,7 +972,7 @@
         const wantPin = !!item.pinned;
         pinBtn.classList?.toggle?.("on", wantPin);
         pinBtn.setAttribute?.("aria-pressed", String(wantPin));
-        const pinLbl = wantPin ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住");
+        const pinLbl = wantPin ? tx("collie.unpin", "取消书签") : tx("collie.pin", "加入书签");
         if (pinBtn.getAttribute?.("title") !== pinLbl) {
           pinBtn.setAttribute?.("title", pinLbl);
           pinBtn.setAttribute?.("aria-label", pinLbl);
@@ -1049,7 +1102,7 @@
       oldPinBtn.classList?.toggle?.("on", wantPinned);
       const wantPressed = String(wantPinned);
       if (oldPinBtn.getAttribute?.("aria-pressed") !== wantPressed) oldPinBtn.setAttribute?.("aria-pressed", wantPressed);
-      const pinLbl = wantPinned ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住");
+      const pinLbl = wantPinned ? tx("collie.unpin", "取消书签") : tx("collie.pin", "加入书签");
       if (oldPinBtn.getAttribute?.("title") !== pinLbl) {
         oldPinBtn.setAttribute?.("title", pinLbl);
         oldPinBtn.setAttribute?.("aria-label", pinLbl);

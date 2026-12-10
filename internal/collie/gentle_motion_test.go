@@ -583,7 +583,7 @@ function makeItem(key, sub = "working") {
   rectTopByEl.set(npSecFiles, 290);
   rectTopByEl.set(npSecTimers, 370);
   doneNotes();
-  assert.equal(npTasksList.classList.contains("is-gm-swap"), true, "changed notebook list softly swaps");
+  assert.equal(npTasksList.classList.contains("is-gm-swap"), false, "background notebook list update stays at opacity 1 without is-gm-swap flash");
   assert.equal(npFilesList.classList.contains("is-gm-swap"), false, "unchanged notebook list must not flash");
   assert.equal(npSecPlans.style.transition, "transform 190ms var(--ease-out-expo)", "lower notebook sections smoothly FLIP");
   flushTimers(260);

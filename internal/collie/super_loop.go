@@ -79,6 +79,7 @@ func (sp *Super) Run(ctx context.Context) {
 				sp.plugins.Stop(2 * time.Second)
 			}
 			sp.flush()
+			sp.waitDBMaintenance()
 			if sp.db != nil {
 				_, _ = walCheckpoint(sp.db, "TRUNCATE")
 			}
@@ -87,7 +88,9 @@ func (sp *Super) Run(ctx context.Context) {
 			sp.flush()
 			sp.sendNotifications()
 		case <-walTick.C:
-			sp.maybeCheckpointWAL(sp.now())
+			now := sp.now()
+			sp.maybeCheckpointWAL(now)
+			sp.maybeRunScheduledDBMaintenance(now)
 		case tag := <-latestCh:
 			if sp.s != nil && !sp.s.node {
 				sp.s.maybeAutoUpdate(ctx, tag)
@@ -1117,8 +1120,12 @@ func (sp *Super) reconcileWorkerSteadyStateLocked(w *Worker, a liveAgent, now ti
 
 func (sp *Super) routeQueuedTriggersLocked(plan *tickPlan) {
 	// Route queued triggers to sessions: subscribed workers first (fast path), router otherwise.
+	now := sp.now()
 	for _, t := range sp.st.Triggers {
 		if t.Status != "queued" {
+			continue
+		}
+		if sp.isChatDeleteHeldLocked(t, now) {
 			continue
 		}
 		if len(t.Targets) == 0 {
@@ -1208,10 +1215,7 @@ func (sp *Super) processBlockedTickPanes(ctx context.Context, live map[string]li
 			continue
 		}
 		if rr, rerr := sp.s.herdr.Read(ctx, w.PaneID, "detection", "text", 0); rerr == nil {
-			if wall, ok := detectCLIAuthWallEx(rr.Text, sp.workerAuthDetectOptions(w)); ok {
-				if sp.confirmAuthWall(w.Name, w.PaneID, wall, now) {
-					sp.failWorkerCLIAuthWall(ctx, w, wall)
-				}
+			if matched, _ := sp.handleWorkerScreenAuthWall(ctx, w, w.PaneID, rr.Text, now); matched {
 				authStoppedWorkers[w.Name] = true
 			} else {
 				sp.clearAuthWallPending(w.Name)

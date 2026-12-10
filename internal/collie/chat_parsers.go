@@ -817,3 +817,83 @@ func (t *transcript) acpLine(line []byte) bool {
 	}
 	return false
 }
+
+// cursorTranscriptLine parses Cursor's native JSONL transcripts under
+// ~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl.
+func (t *transcript) cursorTranscriptLine(line []byte) bool {
+	var e struct {
+		Role    string `json:"role"`
+		Type    string `json:"type"`
+		Status  string `json:"status"`
+		Error   string `json:"error"`
+		Message struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(line, &e) != nil {
+		return false
+	}
+	if e.Type == "turn_ended" {
+		if strings.EqualFold(e.Status, "error") && strings.TrimSpace(e.Error) != "" {
+			t.finishRunningThoughts(0)
+			t.add(&Message{Kind: "assistant", Text: "⚠ " + strings.TrimSpace(e.Error), Error: true})
+			return true
+		}
+		return false
+	}
+	switch e.Role {
+	case "user":
+		txt := cleanCursorUserText(cursorBlobContentText(e.Message.Content))
+		if txt == "" || noise(txt) {
+			return false
+		}
+		t.finishRunningThoughts(0)
+		t.add(&Message{Kind: "user", Text: txt})
+		t.lastID = ""
+		return true
+	case "assistant":
+		t.noteRawAssistant(0)
+		var s string
+		if json.Unmarshal(e.Message.Content, &s) == nil {
+			if strings.TrimSpace(s) == "" {
+				return false
+			}
+			t.finishRunningThoughts(0)
+			t.add(&Message{Kind: "assistant", Text: s})
+			return true
+		}
+		var blocks []struct {
+			Type  string          `json:"type"`
+			Text  string          `json:"text"`
+			Name  string          `json:"name"`
+			Input json.RawMessage `json:"input"`
+		}
+		if json.Unmarshal(e.Message.Content, &blocks) != nil {
+			return false
+		}
+		changed := false
+		for i, b := range blocks {
+			switch b.Type {
+			case "text":
+				if strings.TrimSpace(b.Text) == "" {
+					continue
+				}
+				t.finishRunningThoughts(0)
+				t.add(&Message{Kind: "assistant", Text: b.Text})
+				changed = true
+			case "tool_use":
+				t.finishRunningThoughts(0)
+				t.markTurnAssistantsInterim()
+				m := buildToolMessage(b.Name, b.Input)
+				m.StepID = fmt.Sprintf("tool:%d:%d", t.lineAt, i)
+				// Cursor's agent-transcripts JSONL records tool invocations
+				// without separate tool_result entries, so mark them done.
+				m.Status = "done"
+				t.add(m)
+				changed = true
+			}
+		}
+		return changed
+	}
+	return false
+}

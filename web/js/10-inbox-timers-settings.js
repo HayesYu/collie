@@ -530,7 +530,6 @@
       default: return spec;
     }
   }
-  const pad2 = (n) => String(n).padStart(2, "0");
   const localStamp = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
   // The spec the timer form describes, or an error to show.
   function timerSpec(f) {
@@ -783,7 +782,7 @@
       t.owner ? (t.owner === "you" ? tx("timer.ownerYou", "你设的") : tx("timer.ownerOther", "{owner} 设的", { owner: t.owner })) : "",
     ].filter(Boolean);
     const runsHTML = renderTimerRunsHTML(t.runs, "timer:" + t.id);
-    return `<li class="tm-row${t.enabled ? "" : " is-ended"}">
+    return `<li class="tm-row${t.enabled ? "" : " is-ended"}" data-timer-id="${esc(t.id)}">
       <div class="tm-row-head">
         <span class="sdot ${t.enabled ? "connected" : "disabled"}" aria-hidden="true"></span>
         <b class="tm-spec" title="${esc(t.spec)}">${esc(describeSpec(t.spec))}</b>
@@ -1287,6 +1286,7 @@
     const s = String(k || "").trim();
     if (s === "agy") return "antigravity";
     if (s === "cursor-agent") return "cursor";
+    if (s === "oh-my-pi") return "omp";
     return s;
   }
   function encodeRouterFallback(kind, model) {
@@ -1305,7 +1305,7 @@
   }
   function routerFallbackEngineLabel(kind) {
     const k = normRouterFallbackKind(kind);
-    const map = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", cursor: "Cursor" };
+    const map = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", cursor: "Cursor", pi: "Pi", omp: "Oh My Pi" };
     if (map[k]) return map[k];
     const eng = (chpEngines || []).find((e) => e && normRouterFallbackKind(e.kind) === k);
     if (eng && eng.label) return eng.label;
@@ -1314,7 +1314,7 @@
   function routerFallbackGlyph(kind) {
     const k = normRouterFallbackKind(kind);
     if (k === "antigravity") return "agy";
-    if (k === "claude" || k === "codex" || k === "cursor") return k;
+    if (k === "claude" || k === "codex" || k === "cursor" || k === "pi" || k === "omp") return k;
     const p = standalonePluginsFor("").find((x) => x.id === k);
     return p ? pluginGlyphKey(p) : "plugin";
   }
@@ -1602,7 +1602,7 @@
   // lands in another panel would then be silently written back by the next autosave of an
   // untouched field, so every successful settings write pushes the notification keys into
   // all live bases.
-  const NOTIFY_BASE_KEYS = ["notify_level", "notify_lark", "notify_webhook", "always_notify", "auto_update"];
+  const NOTIFY_BASE_KEYS = ["notify_level", "notify_lark", "notify_webhook", "always_notify", "auto_update", "delegate_decision_enabled", "delegate_decision_label"];
   const notifyBaseSync = new Set();
   function absorbNotifySettings(target, settings) {
     if (!target || !settings || typeof settings !== "object") return;
@@ -1986,8 +1986,8 @@
   }
 
   function settingsRouterKindOptsHTML(v) {
-    const cur = v === "cursor-agent" ? "cursor" : v;
-    const builtins = [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"], ["cursor", "Cursor", "cursor"]];
+    const cur = v === "oh-my-pi" ? "omp" : v === "cursor-agent" ? "cursor" : v;
+    const builtins = [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"], ["cursor", "Cursor", "cursor"], ["pi", "Pi", "pi"], ["omp", "Oh My Pi", "omp"]];
     const plugins = standalonePluginsFor("").filter((p) => p.installed || p.id === cur);
     const out = builtins.map(([k, l, g]) => `<option value="${k}" data-glyph="${g}" ${cur === k ? "selected" : ""}>${l}</option>`);
     for (const p of plugins) {

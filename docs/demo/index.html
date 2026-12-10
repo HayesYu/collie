@@ -92,7 +92,6 @@
   <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
   <link rel="stylesheet" href="app.css">
   <link rel="stylesheet" href="quota.css">
-  <link rel="stylesheet" href="share-card.css">
 </head>
 <body>
 
@@ -302,6 +301,7 @@
 
       <div class="notes-scrim" id="notes-scrim" aria-hidden="true"></div>
       <aside class="notepane is-hidden" id="notes-pane" data-side-mode="notes" data-i18n-aria="notes.title" aria-label="小本本" aria-hidden="true" inert>
+        <div class="np-morph-shadow" id="np-morph-shadow" aria-hidden="true" hidden><div class="np-ms-top"></div><div class="np-ms-mid"><div class="np-ms-mid-box"></div></div><div class="np-ms-btm"></div></div>
         <div class="np-inner">
           <button type="button" class="np-handle" id="np-handle" data-i18n-aria="notes.handleAria" data-i18n-title="notes.handleTitle" aria-label="下滑或轻点收起小本本" title="收起小本本">
             <span class="np-handle-pill" aria-hidden="true"></span>
@@ -323,24 +323,18 @@
           <div class="np-body" id="np-body">
             <section class="np-sec np-sec-primary" id="np-sec-tasks" aria-labelledby="np-tab-threads">
               <div class="np-sec-head">
-                <div class="np-slash-tabs" id="np-tabs" role="tablist" data-i18n-aria="notes.tabsAria" aria-label="话题、进行中与钉住">
+                <div class="np-slash-tabs" id="np-tabs" role="tablist" data-i18n-aria="notes.tabsAria" aria-label="话题与书签">
                   <button type="button" class="np-slash-tab on" id="np-tab-threads" role="tab" aria-selected="true" tabindex="0" data-np-tab="threads"><span data-i18n="notes.tabThreads">话题</span><span class="np-tab-dot" id="collie-threads-dot" aria-hidden="true" hidden></span><span class="np-tab-cnt" id="np-threads-cnt" aria-hidden="true"></span></button>
                   <span class="np-slash-sep" aria-hidden="true">/</span>
-                  <button type="button" class="np-slash-tab" id="np-tab-notes" role="tab" aria-selected="false" tabindex="-1" data-np-tab="notes"><span data-i18n="notes.tabActive">进行中</span><span class="np-tab-cnt" id="np-tasks-cnt" aria-hidden="true"></span></button>
-                  <span class="np-slash-sep" aria-hidden="true">/</span>
-                  <button type="button" class="np-slash-tab" id="np-tab-pins" role="tab" aria-selected="false" tabindex="-1" data-np-tab="pins"><span data-i18n="notes.tabPins">钉住</span><span class="np-tab-cnt" id="np-pins-cnt" aria-hidden="true"></span></button>
+                  <button type="button" class="np-slash-tab" id="np-tab-pins" role="tab" aria-selected="false" tabindex="-1" data-np-tab="pins"><svg class="np-tab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h9l3 3v13l-6-4-6 4V4z"/><path d="M15 4v3h3"/></svg><span data-i18n="notes.tabPins">书签</span><span class="np-tab-cnt" id="np-pins-cnt" aria-hidden="true"></span></button>
                 </div>
                 <div class="np-sec-acts">
-                  <button type="button" class="np-more-pill" id="np-tasks-more" data-np-expand hidden></button>
                   <button type="button" class="np-more-pill" id="np-threads-more" data-np-expand hidden></button>
                   <button type="button" class="np-more-pill" id="np-pins-more" data-np-expand hidden></button>
                 </div>
               </div>
               <div class="np-sec-panel" id="np-panel-threads" role="tabpanel" aria-labelledby="np-tab-threads">
                 <div class="np-th-list th-pop-list" id="collie-threads-list" role="list"></div>
-              </div>
-              <div class="np-sec-panel" id="np-panel-tasks" role="tabpanel" aria-labelledby="np-tab-notes" hidden>
-                <ul class="np-list" id="np-tasks-list" role="list"></ul>
               </div>
               <div class="np-sec-panel" id="np-panel-pins" role="tabpanel" aria-labelledby="np-tab-pins" hidden>
                 <div class="np-pins-list" id="np-pins-list" role="list"></div>
@@ -393,6 +387,7 @@
             </div>
           </div>
         </div>
+        <div class="np-morph-cap" id="np-morph-cap" aria-hidden="true" hidden></div>
       </aside>
 
       <form class="composer" id="super-composer">
@@ -401,8 +396,16 @@
           <div class="pending-list" id="pending-list" hidden></div>
           <div class="pending-bar" id="pending-bar"></div>
         </div>
+        <div class="sel-quote-bar" id="sel-quote-bar" role="region" data-i18n-aria="collie.selQuoteBarAria" aria-label="选区引用操作" aria-hidden="true">
+          <span class="sqb-preview"><span class="sqb-lbl" data-i18n="collie.selQuoteSelected">引用所选：</span><span class="sqb-text" id="sel-quote-bar-text"></span></span>
+          <button type="button" class="sqb-act" id="sel-quote-bar-btn" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/></svg><span data-i18n="collie.quoteReply">引用回复</span></button>
+        </div>
+        <div class="chat-undo-bar" id="chat-undo-bar" role="status" aria-live="polite" aria-atomic="true" aria-hidden="true">
+          <span class="cub-msg" id="chat-undo-msg"></span>
+          <button type="button" class="cub-undo" id="chat-undo-btn" tabindex="-1" data-i18n="collie.deleteUndo">撤销</button>
+        </div>
         <div class="cbox">
-          <div class="re-draft" id="re-draft" hidden><span class="re-who">Collie</span><span class="re-t"></span><button type="button" data-i18n-title="collie.unquote" title="不引用了">×</button></div>
+          <div class="re-draft" id="re-draft" hidden><span class="re-who">Collie</span><span class="re-topic" hidden></span><span class="re-t"></span><button type="button" data-i18n-title="collie.unquote" title="不引用了">×</button></div>
           <div class="files" hidden></div>
           <textarea id="super-input" rows="1" data-i18n-placeholder="collie.inputPlaceholder" placeholder="告诉 Collie 你要做什么…" enterkeyhint="send"></textarea>
           <div class="cbar">
@@ -694,6 +697,10 @@
         <div class="td-list" id="td-list"></div>
       </div>
       <form class="td-foot" id="td-composer">
+        <div class="sel-quote-bar" id="td-sel-quote-bar" role="region" data-i18n-aria="collie.selQuoteBarAria" aria-label="选区引用操作" aria-hidden="true">
+          <span class="sqb-preview"><span class="sqb-lbl" data-i18n="collie.selQuoteSelected">引用所选：</span><span class="sqb-text" id="td-sel-quote-bar-text"></span></span>
+          <button type="button" class="sqb-act" id="td-sel-quote-bar-btn" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/></svg><span data-i18n="collie.quoteReply">引用回复</span></button>
+        </div>
         <div class="td-cbox">
           <div class="td-target" id="td-target">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5v8a3 3 0 0 0 3 3h9"/><path d="M15 13l3 3-3 3"/></svg>
@@ -1296,6 +1303,10 @@
   </footer>
 </dialog>
 
+<div class="sel-quote-pop" id="sel-quote-pop" role="group" data-i18n-aria="collie.selQuoteBarAria" aria-label="选区引用操作" aria-hidden="true">
+  <button type="button" class="sel-quote-btn" id="sel-quote-btn" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/></svg><span data-i18n="collie.quoteReply">引用回复</span></button>
+</div>
+
 <div class="toasts" id="toasts" popover="manual" role="region" data-i18n-aria="common.notifRegion" aria-label="通知" aria-live="polite" aria-atomic="false"></div>
 
 <!-- #t16637 ultra-light boot watchdog: if /app.js never executes (hub restart
@@ -1406,7 +1417,6 @@
 <script src="i18n.js"></script>
 <script src="cache.js"></script>
 <script src="quota.js"></script>
-<script src="share-card.js"></script>
 <script src="demo.js"></script>
 <script src="app.js"></script>
 </body>

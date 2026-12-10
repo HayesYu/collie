@@ -358,7 +358,7 @@
         watchEl.removeEventListener?.("transitioncancel", onEnd);
       };
     }
-    _collieShiftTimer = setTimeout(settle, 340);
+    _collieShiftTimer = setTimeout(settle, 270);
   }
   function persistSidePanePref(next) {
     sidePanePref = normalizeSidePanePref(next) || "none";
@@ -919,7 +919,7 @@
     } else if (hadNotes && !keepSlot && !wideNotes) {
       if (_notesClosingTimer) clearTimeout(_notesClosingTimer);
       col.classList.add("is-notes-closing");
-      _notesClosingTimer = setTimeout(() => { _notesClosingTimer = 0; col.classList.remove("is-notes-closing"); }, 320);
+      _notesClosingTimer = setTimeout(() => { _notesClosingTimer = 0; col.classList.remove("is-notes-closing"); }, 270);
     }
     const wantBodyNotes = keepSlot && wideNotes;
     if (document.body?.classList?.contains("collie-has-notes") !== wantBodyNotes) {
@@ -932,11 +932,11 @@
       _collieShiftTarget = shiftMode === "notes" && wideNotes ? computeCollieShiftPx(280, preSideW) : 0;
     } else syncCollieLeftShift(shiftMode, { immediate: immediate || view !== "collie" || blockedByDrawer, sideW: preSideW });
     if (wasHidden !== !wantOpen) {
-      const openSettleMs = opts.fromDrawerClose ? 400 : (wideNotes ? 340 : 360);
+      const openSettleMs = opts.fromDrawerClose ? 330 : (wideNotes ? 280 : 290);
       notesPane._slideSettleAt = (!immediate && wantOpen) ? performance.now() + openSettleMs : 0;
       if (innerWidth <= 760) {
         if (immediate) { clearSheetWillChange(notesPane); if (notesScrim) clearSheetWillChange(notesScrim); }
-        else { promoteSheetWillChange(notesPane, "transform", 380); if (notesScrim) promoteSheetWillChange(notesScrim, "opacity", 380); }
+        else { promoteSheetWillChange(notesPane, "transform", 300); if (notesScrim) promoteSheetWillChange(notesScrim, "opacity", 300); }
       }
       notesPane.classList.toggle("is-handoff-in", !!(wantOpen && opts.fromDrawerClose && !immediate));
       notesPane.classList.toggle("is-hidden", !wantOpen);
@@ -994,7 +994,7 @@
         if (incoming) {
           clearTimeout(_npModeAnimTimer);
           incoming.classList.remove("is-mode-entering"); void incoming.offsetWidth; incoming.classList.add("is-mode-entering");
-          _npModeAnimTimer = setTimeout(() => { _npModeAnimTimer = 0; incoming.classList.remove("is-mode-entering"); }, 260);
+          _npModeAnimTimer = setTimeout(() => { _npModeAnimTimer = 0; incoming.classList.remove("is-mode-entering"); }, 200);
         }
         if (swapDone) swapDone();
       }

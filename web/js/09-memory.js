@@ -547,16 +547,21 @@
   }
 
   let _crewIdxWorkers = null;
+  let _crewIdxLen = -1;
   let _crewIdxCache = null;
   function getCrewIndex() {
-    const ws = sup.workers || [];
-    if (_crewIdxWorkers === ws && _crewIdxCache) return _crewIdxCache;
+    const ws = typeof allKnownWorkers === "function" ? allKnownWorkers() : (sup.workers || []);
+    if (_crewIdxWorkers === ws && _crewIdxLen === ws.length && _crewIdxCache) return _crewIdxCache;
     const latest = new Map();
     const latestTs = new Map();
     for (const w of ws) {
       if (!w?.name) continue;
       const ts = Date.parse(w.created_at) || 0;
-      if (!latest.has(w.name) || ts > (latestTs.get(w.name) || 0)) {
+      const prev = latest.get(w.name);
+      if (!prev
+        || (prev.ended && !w.ended)
+        || (!!prev.ended === !!w.ended && !!prev._indexOnly && !w._indexOnly)
+        || (!!prev.ended === !!w.ended && !!prev._indexOnly === !!w._indexOnly && ts > (latestTs.get(w.name) || 0))) {
         latest.set(w.name, w);
         latestTs.set(w.name, ts);
       }
@@ -571,6 +576,7 @@
       }
     }
     _crewIdxWorkers = ws;
+    _crewIdxLen = ws.length;
     _crewIdxCache = { wordMap, special };
     return _crewIdxCache;
   }

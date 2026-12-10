@@ -171,6 +171,11 @@
     hideBootOfflineOverlay();
     clearSnapCache();
     resetCachedHydration();
+    superPeersCache = null;
+    superPeersFetchedAt = 0;
+    apiEtags.delete("peers");
+    if (typeof clearSideHydrating === "function") clearSideHydrating();
+    if (typeof clearNotebookColdHydrating === "function") clearNotebookColdHydrating(false);
     liveSuperSynced = false;
     if (msgStateRevealTimer) { clearTimeout(msgStateRevealTimer); msgStateRevealTimer = 0; }
     msgStateFirstQueued.clear();
@@ -3160,7 +3165,7 @@
     } else {
       delete s.pinned_topics;
     }
-    s.entries ||= []; s.workers ||= []; s.pending ||= []; s.pinned = Array.isArray(s.pinned) ? s.pinned : []; s.topics = Array.isArray(s.topics) ? s.topics : []; s.router ||= { status: "asleep" };
+    s.entries ||= []; s.workers ||= []; s.ended_worker_index = Array.isArray(s.ended_worker_index) ? s.ended_worker_index : []; s.pending ||= []; s.pinned = Array.isArray(s.pinned) ? s.pinned : []; s.topics = Array.isArray(s.topics) ? s.topics : []; s.router ||= { status: "asleep" };
     s.msg_states = (s.msg_states && typeof s.msg_states === "object" && !Array.isArray(s.msg_states)) ? s.msg_states : {};
     // Migrate legacy kind="later" pending items into pinned.
     if (s.pending.some((p) => p?.kind === "later")) {

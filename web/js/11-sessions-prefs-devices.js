@@ -379,10 +379,11 @@
     const sessionKey = (s) => (s && s.session ? JSON.stringify([s.hub || "", s.machine || "", s.session]) : "");
     const ownedSessions = new Set();
     const addSess = (s) => {
-      const k = sessionKey(s);
+      const k = sessionKey(s) || (s && typeof s.session_key === "string" ? s.session_key : "");
       if (k) ownedSessions.add(k);
     };
-    for (const w of (sup?.workers || [])) addSess(w);
+    const knownWorkers = typeof allKnownWorkers === "function" ? allKnownWorkers() : (sup?.workers || []);
+    for (const w of knownWorkers) addSess(w);
     for (const a of (state?.agents || [])) {
       if (a && isCollieOwned(a)) addSess(a);
     }
@@ -403,7 +404,7 @@
   function collectSearchableTasks(wtMap = null, allEntries = null) {
     const entries = allEntries || chatEntries();
     const agents = Array.isArray(state?.agents) ? state.agents : [];
-    const workers = Array.isArray(sup?.workers) ? sup.workers : [];
+    const workers = typeof allKnownWorkers === "function" ? allKnownWorkers() : (Array.isArray(sup?.workers) ? sup.workers : []);
     const extList = Array.isArray(ext) ? ext : [];
     const histList = Array.isArray(hist) ? hist : [];
     const many = (state?.machines || []).length > 1;

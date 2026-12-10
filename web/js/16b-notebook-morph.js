@@ -1,13 +1,13 @@
   // ───────────────────────────── Notebook Pure-WAAPI Compositor Morph & FLIP Controller
   var _npMorph = null;
   var _inNotebookMorph = false;
-  var NP_MORPH_EASE_OPEN = "cubic-bezier(0.20, 0.88, 0.28, 1)";
-  var NP_MORPH_EASE_CLOSE = "cubic-bezier(0.26, 0.82, 0.32, 1)";
-  var NP_SWAP_FADE_OPEN_DUR = 260;
-  var NP_SWAP_FADE_CLOSE_DUR = 230;
-  var NP_SWAP_STAGGER_STEP = 16;
-  var NP_SWAP_STAGGER_MAX = 80;
-  var NP_FOLD_FADE_DUR = 160;
+  var NP_MORPH_EASE_OPEN = "cubic-bezier(0.24, 0.82, 0.30, 1)";
+  var NP_MORPH_EASE_CLOSE = "cubic-bezier(0.28, 0.76, 0.28, 1)";
+  var NP_SWAP_FADE_OPEN_DUR = 180;
+  var NP_SWAP_FADE_CLOSE_DUR = 160;
+  var NP_SWAP_STAGGER_STEP = 12;
+  var NP_SWAP_STAGGER_MAX = 56;
+  var NP_FOLD_FADE_DUR = 140;
   function stopNotebookMorph() {
     const m = _npMorph;
     if (!m) return;
@@ -31,7 +31,7 @@
     let i = 0;
     for (const el of els || []) {
       if (!el?.classList || el.hidden) continue;
-      el.style?.setProperty("--stagger", Math.min(55, i++ * 14) + "ms");
+      el.style?.setProperty("--stagger", Math.min(48, i++ * 12) + "ms");
       gmIn(el, "is-np-reveal");
     }
   }
@@ -52,7 +52,7 @@
     const canWAAPI = typeof notesPane.animate === "function";
     const wide = isWideNotesViewport(), stBefore = npBodyEl?.scrollTop || 0, wasScrolled = stBefore > 2;
     const swapBody = !!opts.swapBody, swapTab = !!opts.swapTab;
-    const skipFlip = !canWAAPI || swapBody || (wasScrolled && !!opts.resetScrollTop);
+    const skipFlip = !canWAAPI || (wasScrolled && !!opts.resetScrollTop);
     const snapY = (el) => { const r = el && !el.hidden && el.isConnected && el.getBoundingClientRect?.(); return (r && r.top != null && r.height > 0) ? r.top : null; };
     const clamp = (v, lim) => Math.max(-lim, Math.min(lim, v));
     const liveH = () => {
@@ -63,17 +63,48 @@
       return m.fromH + (m.toH - m.fromH) * t;
     };
     const fromH = (wide && canWAAPI) ? (liveH() || (notesPane.getBoundingClientRect?.()?.height || 0)) : 0;
-    const bodyRectBefore = swapTab ? (npBodyEl?.getBoundingClientRect?.() || null) : null;
+    const bodyRectBefore = (swapTab || swapBody) ? (npBodyEl?.getBoundingClientRect?.() || null) : null;
     const refSecs = [npSecPlansEl, $("#np-sec-files"), $("#np-sec-timers")].filter(Boolean);
-    const refBefore = skipFlip ? null : snapY(npRefEl);
+    let refBefore = skipFlip ? null : snapY(npRefEl);
     const refSecBefore = new Map(), rowBefore = new Map();
     const targetEl = opts.targetEl || null;
     const targetTopBefore = targetEl ? snapY(targetEl) : null;
+
+    // Snapshot already-visible items before whole-card expand so existing visible rows
+    // stay anchored at opacity: 1 while only newly revealed folded items gently fade in.
+    const preOpenTasks = new Set();
+    const preOpenRefSecs = new Set();
+    const preVisiblePinIds = new Set();
+    const prePlansTreeHidden = !!(npPlansTreeEl && npPlansTreeEl.hidden);
+    if (swapBody && !opts.isCollapse) {
+      if (sidePaneActiveMode === "pins") {
+        for (const el of $("#np-pins-list")?.children || []) {
+          if (!el.hidden && el.classList?.contains("np-pin-row") && el.dataset?.gotoPin) {
+            preVisiblePinIds.add(el.dataset.gotoPin);
+          }
+        }
+      } else if (thPopList) {
+        for (const ch of thPopList.children || []) {
+          if (!ch.hidden && ch.classList?.contains("is-open")) preOpenTasks.add(ch);
+        }
+      }
+      for (const s of refSecs) {
+        if (s && s.classList?.contains("is-ref-open")) preOpenRefSecs.add(s);
+      }
+    }
+
     if (!skipFlip) {
-      if (!swapTab) {
+      if (swapBody && refBefore !== null && bodyRectBefore && bodyRectBefore.height > 0) {
+        if (!opts.isCollapse && refBefore >= bodyRectBefore.bottom - 4) {
+          refBefore = null;
+        } else if (opts.isCollapse && refBefore > bodyRectBefore.bottom) {
+          refBefore = bodyRectBefore.bottom;
+        }
+      }
+      if (!swapTab && refBefore !== null) {
         for (const s of refSecs) { const y = snapY(s); if (y !== null) refSecBefore.set(s, y); }
       }
-      if (!opts.skipRowFlip && !swapTab && sidePaneActiveMode === "threads" && thPopList) {
+      if (!swapBody && !opts.skipRowFlip && !swapTab && sidePaneActiveMode === "threads" && thPopList) {
         const afterTarget = (el, y) => el !== targetEl && (targetTopBefore === null || y > targetTopBefore + 1);
         for (const r of thPopList.children || []) {
           if (r.classList?.contains("th-card") || r.classList?.contains("th-pop-item") || r.classList?.contains("np-fold-more")) {
@@ -147,50 +178,68 @@
     for (const it of items) maxD = Math.max(maxD, Math.abs(it.en - it.st));
     const closing = opts.isCollapse != null ? !!opts.isCollapse : deltaH < -0.5;
     const dur = closing
-      ? Math.round(Math.min(325, Math.max(280, 260 + maxD * 0.17)))
-      : Math.round(Math.min(360, Math.max(305, 280 + maxD * 0.22)));
+      ? Math.round(Math.min(255, Math.max(210, 195 + maxD * 0.16)))
+      : Math.round(Math.min(290, Math.max(240, 220 + maxD * 0.19)));
     const ease = closing ? NP_MORPH_EASE_CLOSE : NP_MORPH_EASE_OPEN;
 
-    const collectSwapOpenEls = () => {
+    // Collect ONLY newly revealed folded elements on whole-card expand.
+    // Already-visible top rows and #np-ref stay steady at opacity: 1 (zero blank flash).
+    const collectExpandRevealEls = () => {
       const out = [];
+      const seen = new Set();
+      const push = (el) => {
+        if (!el || el.hidden || seen.has(el) || out.length >= 10) return;
+        seen.add(el);
+        out.push(el);
+      };
       if (sidePaneActiveMode === "pins") {
         for (const el of $("#np-pins-list")?.children || []) {
-          if (!el.hidden) out.push(el);
-          if (out.length >= 12) break;
+          if (el.hidden) continue;
+          if (el.classList?.contains("np-pin-row") && el.dataset?.gotoPin && preVisiblePinIds.has(el.dataset.gotoPin)) continue;
+          push(el);
         }
       } else if (thPopList) {
         for (const ch of thPopList.children || []) {
           if (ch.hidden) continue;
           if (ch.classList?.contains("np-fold-more")) {
             if (ch.classList.contains("np-th-inactive-fold")) {
-              out.push(ch);
+              push(ch);
             } else {
               const sub = ch.querySelector?.(".np-th-sublist");
               if (sub?.children?.length) {
-                for (const sc of sub.children) {
-                  if (!sc.hidden) out.push(sc);
-                  if (out.length >= 12) break;
-                }
-              } else out.push(ch);
+                for (const sc of sub.children) push(sc);
+              } else {
+                push(ch);
+              }
             }
           } else {
-            out.push(ch);
+            if (ch.classList?.contains("is-open") && !preOpenTasks.has(ch) && ch.dataset?.npHasExp !== "0") {
+              const expInner = ch.querySelector?.(".np-task-exp-inner");
+              if (expInner) push(expInner);
+            }
+            for (const foldPreview of ch.querySelectorAll?.(".th-pop-item > .np-fold > .np-fold-inner") || []) {
+              push(foldPreview);
+            }
           }
-          if (out.length >= 12) break;
         }
       }
-      if (!out.length) {
-        const activePanel = sidePaneActiveMode === "pins" ? npPanelPinsEl : npPanelThreadsEl;
-        if (activePanel && !activePanel.hidden) out.push(activePanel);
+      if (npRefEl && !npRefEl.hidden) {
+        if (npSecPlansEl && !npSecPlansEl.hidden && !npSecPlansEl.classList?.contains("is-folded")
+          && prePlansTreeHidden && npPlansTreeEl && !npPlansTreeEl.hidden) {
+          push(npPlansTreeEl);
+        }
+        for (const sec of [$("#np-sec-files"), $("#np-sec-timers")]) {
+          if (!sec || sec.hidden || sec.classList?.contains("is-folded") || preOpenRefSecs.has(sec)) continue;
+          for (const inner of sec.querySelectorAll?.(".np-fold > .np-fold-inner") || []) push(inner);
+        }
       }
-      if (npRefEl && !npRefEl.hidden) out.push(npRefEl);
       return out;
     };
 
     const fadeOutEl = holdEl ? (opts.fadeOutEl || null) : null;
     const fadeInPlans = [];
     if (swapBody && !closing) {
-      const els = collectSwapOpenEls();
+      const els = collectExpandRevealEls();
       for (let i = 0; i < els.length; i++) {
         fadeInPlans.push({
           el: els[i],
@@ -198,11 +247,7 @@
           dur: NP_SWAP_FADE_OPEN_DUR,
         });
       }
-    } else if (swapBody) {
-      const activePanel = sidePaneActiveMode === "pins" ? npPanelPinsEl : npPanelThreadsEl;
-      if (activePanel && !activePanel.hidden) fadeInPlans.push({ el: activePanel, delay: 0, dur: NP_SWAP_FADE_CLOSE_DUR });
-      if (npRefEl && !npRefEl.hidden) fadeInPlans.push({ el: npRefEl, delay: 0, dur: NP_SWAP_FADE_CLOSE_DUR });
-    } else if (fadeRefOnTab && npRefEl && !npRefEl.hidden) {
+    } else if (!swapBody && fadeRefOnTab && npRefEl && !npRefEl.hidden) {
       fadeInPlans.push({ el: npRefEl, delay: 0, dur: closing ? NP_SWAP_FADE_CLOSE_DUR : NP_SWAP_FADE_OPEN_DUR });
     }
     if (!morphCard && !items.length && !fadeOutEl && !fadeInPlans.length) {
@@ -262,5 +307,5 @@
     _npMorph = stObj;
     const finish = () => { if (_npMorph === stObj) stopNotebookMorph(); };
     if (lead) lead.onfinish = finish;
-    stObj.timer = setTimeout(finish, Math.max(dur, maxEnd) + 90);
+    stObj.timer = setTimeout(finish, Math.max(dur, maxEnd) + 80);
   }

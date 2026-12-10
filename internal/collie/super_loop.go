@@ -79,6 +79,7 @@ func (sp *Super) Run(ctx context.Context) {
 				sp.plugins.Stop(2 * time.Second)
 			}
 			sp.flush()
+			sp.waitDBMaintenance()
 			if sp.db != nil {
 				_, _ = walCheckpoint(sp.db, "TRUNCATE")
 			}

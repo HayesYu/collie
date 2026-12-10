@@ -563,10 +563,12 @@ func (sp *Super) maybeCheckpointWAL(now time.Time) (string, walCheckpointResult,
 }
 
 func (sp *Super) maybeCheckpointWALWith(now time.Time, minTruncateBytes, urgentTruncateBytes int64) (string, walCheckpointResult, bool) {
-	if sp == nil || sp.db == nil {
+	if sp == nil || sp.db == nil || sp.dbMaintRunning.Load() {
 		return "", walCheckpointResult{}, false
 	}
-	sp.walCheckpointMu.Lock()
+	if !sp.walCheckpointMu.TryLock() {
+		return "", walCheckpointResult{}, false
+	}
 	defer sp.walCheckpointMu.Unlock()
 
 	dbPath := ""

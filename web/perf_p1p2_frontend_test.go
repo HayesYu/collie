@@ -318,16 +318,27 @@ function buildSandbox(opts = {}) {
     "  const _origToast = toast;",
     "  toast = (m, t) => { globalThis.__toastLog.push(String(m || '')); return _origToast(m, t); };",
     "  globalThis.__T = {",
-    "    boot, route, renderSuper, renderSide, renderNotebook, syncNotebookVisibility, setNotesExpanded,",
+    "    boot, route, renderSuper, renderSide, renderNotebook, syncNotebookVisibility, setNotesExpanded, showLogin, snapCacheOpts,",
     "    armNotebookColdLoad, isNotebookColdLoading, applySuperUnreadAnchorScroll, scheduleCollieLayoutBatch,",
-    "    fetchSuperPeers, loadPeerAvatarMap, warmAutoIntegrations, ensureInboxPeersLoaded,",
+    "    fetchSuperPeers, loadPeerAvatarMap, warmAutoIntegrations, ensureInboxPeersLoaded, loadAuto,",
+    "    buildCollieSessionFilter, collectSearchableTasks, currentMdWorkerState, resolveInlineWorker, getCrewIndex,",
     "    openDevices, loadDevices, ensureShareCardLoaded, openShareCardForEntry, shareCardAssetUrl,",
     "    setView: (v) => { view = v; },",
+    "    setAutoTab: (t) => { autoTab = t; },",
     "    setBooted: (v) => { booted = !!v; },",
     "    setSup: (s) => { sup = normSup(s); },",
+    "    setState: (s) => { state = s; localState = s; },",
+    "    setHist: (h) => { hist = h; },",
+    "    setExt: (x) => { ext = x; },",
+    "    setReadCursorId: (id) => { readCursorId = id; },",
+    "    setUnreadAnchorApplied: (v) => { unreadAnchorApplied = !!v; },",
     "    setNotebookData: (d) => { notebookData = d; _nbLoadSettled = !!d; },",
     "    getDevTimer: () => devTimer || 0,",
     "    getUnreadAnchorApplied: () => unreadAnchorApplied,",
+    "    getLastMsgNearBottom: () => lastMsgNearBottom,",
+    "    getSessionUnreadMarkerId: () => sessionUnreadMarkerId,",
+    "    getPeersPayload: () => peersPayload,",
+    "    getSuperPeersCache: () => superPeersCache,",
     "  };",
     "})();",
   ].join("\n");
@@ -557,6 +568,199 @@ function buildSandbox(opts = {}) {
     const demoEnv = buildSandbox({ appCssHref: "app.css", appJsSrc: "app.js" });
     assert.equal(demoEnv.T.shareCardAssetUrl("share-card.css", 'link[rel="stylesheet"][href*="app.css"]', "app.css"), "share-card.css", "P2a: demo derives relative share-card.css");
     assert.equal(demoEnv.T.shareCardAssetUrl("share-card.js", 'script[src*="app.js"]', "app.js"), "share-card.js", "P2a: demo derives relative share-card.js");
+  }
+
+  // ─── P1-1: fetchSuperPeers() 304 cache fallback across integrations & inbox ───
+  {
+    let peerReq = 0;
+    const env = buildSandbox({
+      fetch: (url, init) => {
+        const hdrs = init?.headers || {};
+        const mk = (obj, etag = "") => ({
+          ok: true, status: 200,
+          headers: { get: (k) => (String(k).toLowerCase() === "etag" ? etag : "application/json") },
+          text: async () => JSON.stringify(obj), json: async () => obj,
+        });
+        if (url === "/api/super/peers") {
+          peerReq++;
+          if (peerReq === 1) return Promise.resolve(mk({ enabled: true, peers: [{ id: "peer-1", name: "GoodDog", online: true }] }, '"peers-v1"'));
+          if (hdrs["If-None-Match"] === '"peers-v1"') {
+            return Promise.resolve({ ok: false, status: 304, headers: { get: () => '"peers-v1"' }, text: async () => "" });
+          }
+          return Promise.resolve(mk({ enabled: true, peers: [{ id: "peer-1", name: "GoodDog", online: true }] }, '"peers-v1"'));
+        }
+        if (url === "/api/super/integrations") return Promise.resolve(mk({ integrations: [] }, '"int-v1"'));
+        if (url === "/api/super/plugins") return Promise.resolve(mk({ plugins: [] }, '"plg-v1"'));
+        return Promise.resolve(mk({ ok: true }));
+      },
+    });
+    // Cold boot seeds superPeersCache & ETag
+    const seeded = await env.T.loadPeerAvatarMap();
+    assert.equal(seeded?.peers?.length, 1, "P1-1: initial peer fetch returns peer list");
+    // Force a fresh ETag check that hits HTTP 304 -> MUST return cached payload, NOT _notModified
+    const after304 = await env.T.fetchSuperPeers({ force: true });
+    assert.equal(Boolean(after304?._notModified), false, "P1-1: fetchSuperPeers must reuse superPeersCache on 304");
+    assert.equal(after304?.peers?.[0]?.name, "GoodDog", "P1-1: cached peer list preserved across 304");
+    // Open Integrations page -> renders GoodDog even when /api/super/peers returns 304
+    env.T.setView("auto");
+    env.T.setAutoTab("integrations");
+    await env.T.loadAuto("integrations");
+    assert.equal(env.T.getPeersPayload()?.peers?.[0]?.name, "GoodDog", "P1-1: integrations page retains peersPayload after 304");
+    // Inbox peer loader also resolves cleanly from cache on 304
+    env.T.ensureInboxPeersLoaded([{ id: "tr1", source: "peer:peer-1", text: "hi" }], []);
+    await env.flushMicrotasks(10);
+    assert.equal(env.T.getPeersPayload()?.peers?.[0]?.name, "GoodDog", "P1-1: inbox peers loader preserves cached peers after 304");
+  }
+
+  // ─── P1-2: >20 ended workers (top-15 workers + ended_worker_index) preserve sidebar filter, search, md chips & memory crew ───
+  {
+    const env = buildSandbox();
+    const nowIso = new Date().toISOString();
+    const top15 = [];
+    for (let i = 1; i <= 15; i++) {
+      top15.push({
+        name: "wk-top-" + i, label: "近期任务 " + i, kind: "codex", status: "done", ended: true,
+        session: "sess-top-" + i, created_by: "collie", created_at: nowIso, ended_at: nowIso,
+      });
+    }
+    const extraIndex = [];
+    for (let i = 16; i <= 25; i++) {
+      extraIndex.push({
+        name: "wk-idx-" + i,
+        label: i === 22 ? "编译回归排查" : ("归档任务 " + i),
+        kind: "claude",
+        status: i === 22 ? "failed" : "done",
+        ended: true,
+        session: "sess-idx-" + i,
+        session_key: JSON.stringify(["", "", "sess-idx-" + i]),
+        created_by: "collie",
+        created_at: nowIso,
+        ended_at: nowIso,
+      });
+    }
+    env.T.setState({ agents: [], shells: [], machines: [{ id: "", name: "local", local: true, online: true }] });
+    env.T.setExt([{ id: "ext-leak", session: "sess-idx-22", title: "ordinary title", live: false }]);
+    env.T.setHist([{ id: "h-22", name: "wk-idx-22", session: "sess-idx-22", kind: "claude", ended: nowIso }]);
+    env.T.setSup({
+      router: { status: "idle", alive: true },
+      entries: [],
+      workers: top15,
+      ended_worker_index: extraIndex,
+      ended_workers_total: 25,
+      ended_workers_omitted: 10,
+      pending: [], pinned: [],
+    });
+
+    const filter = env.T.buildCollieSessionFilter();
+    assert.equal(filter.isCollieExternal({ id: "ext-leak", session: "sess-idx-22", title: "ordinary title" }), true, "P1-2: buildCollieSessionFilter recognizes omitted >15 ended worker session");
+    assert.equal(filter.isCollieHist({ id: "h-22", name: "wk-idx-22" }), true, "P1-2: buildCollieSessionFilter recognizes omitted >15 ended worker history");
+
+    const tasks = env.T.collectSearchableTasks();
+    const t22 = tasks.find((x) => x.matchSlug === "wk-idx-22");
+    assert.equal(Boolean(t22), true, "P1-2: collectSearchableTasks retains >15 ended worker");
+    assert.equal(t22?.displayTitle, "编译回归排查", "P1-2: collectSearchableTasks preserves Chinese label for >15 ended worker");
+    assert.equal(t22?.stateLabel.includes("失败") || t22?.stateLabel.toLowerCase().includes("fail"), true, "P1-2: collectSearchableTasks preserves failed status for >15 ended worker");
+
+    const mdState = env.T.currentMdWorkerState();
+    assert.equal(mdState.has("wk-idx-22"), true, "P1-2: currentMdWorkerState includes >15 ended worker");
+    assert.equal(String(mdState.get("wk-idx-22") || "").includes("编译回归排查|error"), true, "P1-2: inline worker chip retains Chinese label and error status for failed >15 ended worker");
+    const resolved = env.T.resolveInlineWorker("wk-idx-22");
+    assert.equal(resolved?.label, "编译回归排查", "P1-2: resolveInlineWorker keeps Chinese label");
+    assert.equal(resolved?.status, "error", "P1-2: resolveInlineWorker keeps failed->error chip tone");
+
+    const crew = env.T.getCrewIndex();
+    assert.equal(crew.wordMap.get("wk-idx-22")?.label, "编译回归排查", "P1-2: getCrewIndex preserves Chinese label for >15 ended worker");
+    assert.equal(crew.wordMap.get("wk-idx-22")?.status, "failed", "P1-2: getCrewIndex preserves failed status for >15 ended worker");
+  }
+
+  // ─── P1-3: Switching back to #/collie focuses #super-input when activeElement is #nav-collie button (but protects editable inputs) ───
+  {
+    const env = buildSandbox();
+    env.T.setView("collie");
+    env.ctx.document.getElementById("super-search").hidden = true;
+    const navBtn = env.ctx.document.createElement("button");
+    navBtn.id = "nav-collie";
+    env.doc.activeElement = navBtn;
+    env.ops.length = 0;
+    env.T.scheduleCollieLayoutBatch({ focusInput: true });
+    env.flushRAF();
+    assert.equal(env.ops.includes("write:focus:#super-input"), true, "P1-3: focus on #nav-collie button allows auto-focusing #super-input");
+
+    // Protect real text input
+    const textInp = env.ctx.document.createElement("input");
+    env.doc.activeElement = textInp;
+    env.ops.length = 0;
+    env.T.scheduleCollieLayoutBatch({ focusInput: true });
+    env.flushRAF();
+    assert.equal(env.ops.includes("write:focus:#super-input"), false, "P1-3: real <input> keeps focus without theft");
+
+    // Protect contenteditable element
+    const ceDiv = env.ctx.document.createElement("div");
+    ceDiv.isContentEditable = true;
+    env.doc.activeElement = ceDiv;
+    env.ops.length = 0;
+    env.T.scheduleCollieLayoutBatch({ focusInput: true });
+    env.flushRAF();
+    assert.equal(env.ops.includes("write:focus:#super-input"), false, "P1-3: contenteditable element keeps focus without theft");
+  }
+
+  // ─── P2-2: renderSuper unread anchor frame must not force mainAtBottomForMsg=true when unread divider is present ───
+  {
+    const env = buildSandbox();
+    env.T.setView("collie");
+    env.T.setBooted(true);
+    env.T.setReadCursorId("e1");
+    env.T.setUnreadAnchorApplied(false);
+    env.T.setSup({
+      router: { status: "working", alive: true, turn_kind: "chat" },
+      last_read_entry_id: "e1",
+      entries: [
+        { id: "e1", role: "collie", text: "Read message", at: "2026-12-10T09:00:00Z" },
+        { id: "e2", role: "collie", text: "Unread 1", at: "2026-12-10T09:05:00Z" },
+        { id: "e3", role: "user", text: "Follow up question", at: "2026-12-10T09:06:00Z" },
+      ],
+      msg_states: { e3: { state: "processing", updated_at: "2026-12-10T09:06:01Z" } },
+      workers: [], pending: [], pinned: [],
+    });
+    env.T.renderSuper({ force: true, unreadAnchor: true });
+    assert.equal(Boolean(env.T.getSessionUnreadMarkerId()), true, "P2-2: unread divider marker is active on unread anchor frame");
+    assert.equal(env.T.getLastMsgNearBottom(), false, "P2-2: unread anchor frame with divider must NOT force mainAtBottomForMsg=true");
+
+    // Contrast: no unread divider -> bottom snap keeps mainAtBottomForMsg=true
+    env.T.setReadCursorId("e3");
+    env.T.setUnreadAnchorApplied(false);
+    env.T.renderSuper({ force: true, unreadAnchor: true });
+    assert.equal(env.T.getSessionUnreadMarkerId(), "", "P2-2: no unread divider when cursor is at latest");
+    assert.equal(env.T.getLastMsgNearBottom(), true, "P2-2: bottom anchor without unread divider keeps mainAtBottomForMsg=true");
+  }
+
+  // ─── P2-4: .side-scroll.is-side-hydrating & .is-np-cold-hydrating cleared on showLogin, boot entry, and paintedFromCache ───
+  {
+    const env = buildSandbox({
+      fetch: (url) => {
+        const mk = (obj) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, text: async () => JSON.stringify(obj), json: async () => obj });
+        if (url === "/api/super") return Promise.resolve(mk({ router: { status: "idle", alive: true }, entries: [{ id: "e1", role: "collie", text: "Hi", at: "2026-12-10T10:00:00Z" }], last_read_entry_id: "e1", workers: [], pending: [], pinned: [] }));
+        if (url === "/api/state") return Promise.resolve(mk({ ok: true, agents: [], shells: [], machines: [{ id: "", name: "local", local: true, online: true }] }));
+        if (url === "/api/external" || url === "/api/history") return Promise.resolve(mk({ sessions: [] }));
+        return Promise.resolve(mk({ ok: true }));
+      },
+    });
+    env.sideScroll.classList.add("is-side-hydrating");
+    env.notesPane.classList.add("is-np-cold-hydrating");
+    env.T.showLogin();
+    assert.equal(env.sideScroll.classList.contains("is-side-hydrating"), false, "P2-4: showLogin clears residual .is-side-hydrating");
+    assert.equal(env.notesPane.classList.contains("is-np-cold-hydrating"), false, "P2-4: showLogin clears residual .is-np-cold-hydrating");
+
+    // Residual hydrating classes before boot() with cached snapshot (paintedFromCache) are unconditionally cleared
+    env.ctx.window.__collieCache.writeNow({
+      sup: { router: { status: "idle", alive: true }, entries: [{ id: "e1", role: "collie", text: "Cached", at: "2026-12-10T10:00:00Z" }], workers: [], pending: [], pinned: [] },
+      state: { ok: true, agents: [], shells: [], machines: [{ id: "", name: "local", local: true, online: true }] },
+    }, env.T.snapCacheOpts());
+    env.sideScroll.classList.add("is-side-hydrating");
+    env.notesPane.classList.add("is-np-cold-hydrating");
+    await env.T.boot();
+    assert.equal(env.sideScroll.classList.contains("is-side-hydrating"), false, "P2-4: boot() / paintedFromCache clears .is-side-hydrating");
+    assert.equal(env.notesPane.classList.contains("is-np-cold-hydrating"), false, "P2-4: boot() / paintedFromCache clears .is-np-cold-hydrating");
   }
 
   console.log("OK_PERF_P1P2_FRONTEND");

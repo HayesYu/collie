@@ -1391,7 +1391,7 @@
       if (v && isCollieOwned(v)) return "#/collie";
     } else if (view === "ext" && extCur?.startsWith("h:")) {
       const h = hist.find((x) => x.id === extCur.slice(2));
-      if (h && (h.name === ROUTER || sup.workers.some((w) => w.name === h.name))) return "#/collie";
+      if (h && (h.name === ROUTER || getWorkerLookup().byName.has(h.name))) return "#/collie";
     }
     return "#/";
   }
@@ -1548,9 +1548,22 @@
     if (needFocus && view === "collie" && !narrow()
       && ($("#super-search")?.hidden ?? true)
       && !activeThreadRoot && !activeWorkerKey && !openInlineDecisionId
-      && (!document.activeElement || document.activeElement === document.body)) {
-      $("#super-input")?.focus?.({ preventScroll: true });
+      && !document.querySelector?.("dialog[open]")
+      && $("#login")?.hidden !== false) {
+      const ae = document.activeElement;
+      const inp = $("#super-input");
+      if (inp && ae !== inp && !isEditableActiveElement(ae)) {
+        inp.focus?.({ preventScroll: true });
+      }
     }
+  }
+  function isEditableActiveElement(el) {
+    if (!el || el === document.body || el === document.documentElement) return false;
+    const tag = String(el.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (el.isContentEditable) return true;
+    const ce = el.getAttribute?.("contenteditable");
+    return ce === "" || ce === "true" || ce === "plaintext-only";
   }
   function scheduleCollieLayoutBatch(job = {}) {
     if (job.topHeight) _collieLayoutPending.topHeight = true;

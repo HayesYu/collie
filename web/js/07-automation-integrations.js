@@ -240,7 +240,7 @@
       fetchSuperPeers({ maxAgeMs: 5000 }).catch(() => null),
     ]).then(([r, pr]) => {
       const nextInt = r && !r._notModified ? r : intPayload;
-      const nextPeers = pr && !pr._notModified ? pr : peersPayload;
+      const nextPeers = pr && !pr._notModified ? pr : (peersPayload || superPeersCache);
       if (nextInt) {
         intPayload = nextInt;
         if (nextPeers) peersPayload = nextPeers;
@@ -868,12 +868,13 @@
     if (peersPayload || autoCache.integrations?.peersData || inboxPeersPromise) return;
     if (!hasPeerInboxRef(triggers, threads)) return;
     inboxPeersPromise = fetchSuperPeers({ maxAgeMs: 5000 }).then((pr) => {
-      if (pr && !pr._notModified) {
-        peersPayload = pr;
-        if (autoCache.integrations) autoCache.integrations.peersData = pr;
+      const resolved = pr && !pr._notModified ? pr : superPeersCache;
+      if (resolved) {
+        peersPayload = resolved;
+        if (autoCache.integrations) autoCache.integrations.peersData = resolved;
         refreshInboxIfStale();
       }
-      return pr;
+      return resolved || pr;
     }).catch(() => null).finally(() => {
       inboxPeersPromise = null;
     });
@@ -893,7 +894,8 @@
     });
   }
   function computeMemoryWorkerSig() {
-    return (sup.workers || []).map((w) => w.name + ":" + (w.label || "") + ":" + workerStatus(w)).join("|");
+    const ws = typeof allKnownWorkers === "function" ? allKnownWorkers() : (sup.workers || []);
+    return ws.map((w) => w.name + ":" + (w.label || "") + ":" + workerStatus(w)).join("|");
   }
   function computeMemorySig(r) {
     const base = r?.version ? `${r.version}|dc=${r.done_count || 0}` : JSON.stringify(r);
@@ -1137,14 +1139,16 @@
       } else if (targetTab === "integrations") {
         fetchAutoPlugins();
         const [r, pr] = intWarmPromise
-          ? await intWarmPromise.then((c) => [c?.intData || API_NOT_MODIFIED, c?.peersData || API_NOT_MODIFIED])
+          ? await intWarmPromise.then((c) => [c?.intData || API_NOT_MODIFIED, c?.peersData || superPeersCache || API_NOT_MODIFIED])
           : await Promise.all([
               api("/api/super/integrations", { etagKey: "integrations" }),
               fetchSuperPeers().catch(() => null),
             ]);
         if (seq !== autoLoadSeq || view !== "auto" || autoTab !== "integrations") return;
         const nextInt = r?._notModified ? (autoCache.integrations?.intData || intPayload) : r;
-        const nextPeers = pr?._notModified ? (autoCache.integrations?.peersData || peersPayload) : (pr || peersPayload);
+        const nextPeers = pr?._notModified
+          ? (autoCache.integrations?.peersData || peersPayload || superPeersCache)
+          : (pr || peersPayload || superPeersCache);
         if (!nextInt) return;
         const advOpen = body._renderedTab === "integrations" && !!body.querySelector("#int-adv-fold[open]");
         const focusedWebhook = document.activeElement?.id === "int-adv-webhook";

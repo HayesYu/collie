@@ -3,6 +3,7 @@ package collie
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -29,6 +30,7 @@ const (
 	dbMaintIncrementalMaxPasses = 16
 	dbMaintFullVacuumFragPct    = 20.0
 	dbMaintMinInterval          = 20 * time.Hour
+	dbMaintLastRunKVKey         = "last_db_maint"
 
 	// Low-peak local-time window for fallback scheduled maintenance when Dream
 	// is disabled or did not run.
@@ -184,11 +186,19 @@ func timerLastActivity(t *Timer) time.Time {
 	return latest
 }
 
-// isStaleDisabledTimer reports whether a timer is disabled and has had no fire
-// or scheduled activity since cutoff. Enabled timers and timers with no
+// isStaleDisabledTimer reports whether a timer is a completed one-shot
+// ("in"/"at") timer that is disabled, has actually fired, and has had no
+// activity since cutoff. Enabled timers, user-paused recurring timers
+// (daily/weekdays/weekly/every/cron), unfired timers, and timers without
 // timestamp evidence are always preserved.
 func isStaleDisabledTimer(t *Timer, cutoff time.Time) bool {
 	if t == nil || t.Enabled {
+		return false
+	}
+	if !isOneShotSpec(strings.ToLower(t.Spec)) {
+		return false
+	}
+	if t.LastRun == nil && t.FireCount <= 0 && len(t.Runs) == 0 {
 		return false
 	}
 	ref := timerLastActivity(t)
@@ -196,6 +206,67 @@ func isStaleDisabledTimer(t *Timer, cutoff time.Time) bool {
 		return false
 	}
 	return ref.Before(cutoff)
+}
+
+func loadLastDBMaintFromDB(db *sql.DB) time.Time {
+	if db == nil {
+		return time.Time{}
+	}
+	var raw string
+	if err := db.QueryRow(`SELECT v FROM kv WHERE k = ?`, dbMaintLastRunKVKey).Scan(&raw); err != nil {
+		return time.Time{}
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return ts
+	}
+	if ts, err := time.Parse(time.RFC3339, raw); err == nil {
+		return ts
+	}
+	return time.Time{}
+}
+
+func persistLastDBMaintOnDB(db *sql.DB, at time.Time) error {
+	if db == nil || at.IsZero() {
+		return nil
+	}
+	_, err := db.Exec(
+		`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
+		dbMaintLastRunKVKey, at.UTC().Format(time.RFC3339),
+	)
+	return err
+}
+
+func (sp *Super) loadLastDBMaint() time.Time {
+	if sp == nil || sp.db == nil {
+		return time.Time{}
+	}
+	ts := loadLastDBMaintFromDB(sp.db)
+	sp.mu.Lock()
+	if !ts.IsZero() && ts.After(sp.lastDBMaint) {
+		sp.lastDBMaint = ts
+	}
+	sp.lastDBMaintLoaded = true
+	out := sp.lastDBMaint
+	sp.mu.Unlock()
+	return out
+}
+
+func (sp *Super) lastDBMaintTime() time.Time {
+	if sp == nil {
+		return time.Time{}
+	}
+	sp.mu.Lock()
+	last := sp.lastDBMaint
+	loaded := sp.lastDBMaintLoaded
+	sp.mu.Unlock()
+	if !loaded && last.IsZero() && sp.db != nil {
+		return sp.loadLastDBMaint()
+	}
+	return last
 }
 
 // pruneExpiredTriggersBatched deletes terminal ('delivered', 'ignored')
@@ -573,6 +644,12 @@ func runDBMaintenanceWithHook(db *sql.DB, dbPath string, now time.Time, opts dbM
 		}
 	}
 
+	// 3b. Persist last maintenance timestamp in kv before the final WAL truncate
+	//     so restarts within 02:00-05:00 do not repeat full VACUUM and WAL stays at 0B.
+	if err := persistLastDBMaintOnDB(db, now); err != nil {
+		log.Printf("db maintenance: persist %s: %v", dbMaintLastRunKVKey, err)
+	}
+
 	// 4. Truncate WAL to release accumulated journal frames back to disk.
 	walRes, err := walCheckpoint(db, "TRUNCATE")
 	if err != nil {
@@ -680,6 +757,7 @@ func (sp *Super) runDBMaintenance(now time.Time, opts dbMaintenanceOpts) (dbMain
 
 	sp.mu.Lock()
 	sp.lastDBMaint = now
+	sp.lastDBMaintLoaded = true
 	sp.lastWALPassive = now
 	if rep.WALResult.Busy == 0 {
 		sp.lastWALTruncate = now
@@ -697,45 +775,65 @@ func (sp *Super) runDBMaintenance(now time.Time, opts dbMaintenanceOpts) (dbMain
 	return rep, nil
 }
 
-// maybeRunNightlyDBMaintenance runs database maintenance at the end of a
-// nightly Dream (throttled to at most once per dbMaintMinInterval).
-func (sp *Super) maybeRunNightlyDBMaintenance(now time.Time) (dbMaintenanceReport, bool) {
+// startDBMaintenanceAsync runs runDBMaintenance in a non-blocking background
+// goroutine protected by an atomic re-entrancy guard so Super.Run and
+// post-Dream ensureRouter never block on SQLite pruning or VACUUM.
+func (sp *Super) startDBMaintenanceAsync(reason string, now time.Time, opts dbMaintenanceOpts) bool {
 	if sp == nil || sp.db == nil {
-		return dbMaintenanceReport{}, false
+		return false
 	}
-	sp.mu.Lock()
-	last := sp.lastDBMaint
-	sp.mu.Unlock()
-	if !last.IsZero() && now.Sub(last) < dbMaintMinInterval {
-		return dbMaintenanceReport{}, false
+	if !sp.dbMaintRunning.CompareAndSwap(false, true) {
+		return false
 	}
-	rep, err := sp.runDBMaintenance(now, defaultDBMaintenanceOpts())
-	if err != nil {
-		log.Printf("db maintenance (nightly): %v", err)
-		return rep, false
-	}
-	return rep, true
+	sp.dbMaintWG.Add(1)
+	go func() {
+		defer sp.dbMaintWG.Done()
+		defer sp.dbMaintRunning.Store(false)
+		if _, err := sp.runDBMaintenance(now, opts); err != nil && !errors.Is(err, sql.ErrConnDone) && !strings.Contains(err.Error(), "database is closed") {
+			log.Printf("db maintenance (%s): %v", reason, err)
+		}
+	}()
+	return true
 }
 
-// maybeRunScheduledDBMaintenance provides a low-peak (02:00-05:00 local time)
-// idle fallback for hubs where nightly Dream is disabled or skipped.
-func (sp *Super) maybeRunScheduledDBMaintenance(now time.Time) (dbMaintenanceReport, bool) {
+func (sp *Super) waitDBMaintenance() {
+	if sp != nil {
+		sp.dbMaintWG.Wait()
+	}
+}
+
+// maybeRunNightlyDBMaintenance triggers asynchronous database maintenance at
+// the end of a nightly Dream (throttled to at most once per dbMaintMinInterval
+// and persisted across restarts via kv).
+func (sp *Super) maybeRunNightlyDBMaintenance(now time.Time) bool {
+	if sp == nil || sp.db == nil {
+		return false
+	}
+	last := sp.lastDBMaintTime()
+	if !last.IsZero() && now.Sub(last) < dbMaintMinInterval {
+		return false
+	}
+	return sp.startDBMaintenanceAsync("nightly", now, defaultDBMaintenanceOpts())
+}
+
+// maybeRunScheduledDBMaintenance triggers asynchronous low-peak (02:00-05:00
+// local time) idle maintenance for hubs where nightly Dream is disabled or
+// skipped without blocking Super.Run.
+func (sp *Super) maybeRunScheduledDBMaintenance(now time.Time) bool {
 	if sp == nil || sp.db == nil || !isDBLowPeakHour(now) {
-		return dbMaintenanceReport{}, false
+		return false
 	}
 	sp.mu.Lock()
 	idle := !sp.dirty && !sp.routerLaunching && sp.handover == nil && sp.dream == nil && sp.searchBackfillIdle()
-	last := sp.lastDBMaint
 	sp.mu.Unlock()
-	if !idle || (!last.IsZero() && now.Sub(last) < dbMaintMinInterval) {
-		return dbMaintenanceReport{}, false
+	if !idle {
+		return false
 	}
-	rep, err := sp.runDBMaintenance(now, defaultDBMaintenanceOpts())
-	if err != nil {
-		log.Printf("db maintenance (low-peak): %v", err)
-		return rep, false
+	last := sp.lastDBMaintTime()
+	if !last.IsZero() && now.Sub(last) < dbMaintMinInterval {
+		return false
 	}
-	return rep, true
+	return sp.startDBMaintenanceAsync("low-peak", now, defaultDBMaintenanceOpts())
 }
 
 func formatDBHealthSummary(h DBHealthStats) string {

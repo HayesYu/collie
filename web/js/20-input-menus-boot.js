@@ -3507,7 +3507,15 @@
       openPeerModal("add", { sub: "scan", inviteRaw: inv, refresh: true });
     }
   });
+  var _sideHydrateRevealTimer = 0;
+  function clearSideHydrating() {
+    if (_sideHydrateRevealTimer) { clearTimeout(_sideHydrateRevealTimer); _sideHydrateRevealTimer = 0; }
+    const sc = $(".side-scroll");
+    if (sc?.classList) sc.classList.remove("is-side-hydrating", "is-side-reveal");
+  }
   async function boot() {
+    clearSideHydrating();
+    if (typeof clearNotebookColdHydrating === "function") clearNotebookColdHydrating(false);
     stripLarkJumpParams();
     capturePeerInviteFromURL();
     const q = new URLSearchParams(location.search);
@@ -3612,6 +3620,8 @@
     }
 
     if (paintedFromCache) {
+      clearSideHydrating();
+      if (typeof clearNotebookColdHydrating === "function") clearNotebookColdHydrating(false);
       if (liveSup) {
         applyLiveSuper(liveSup, { fromCacheReconcile: true, allowNotify: false, liveState: liveSt });
       } else if (liveSt) {
@@ -3661,6 +3671,8 @@
       const sideScrollEl = $(".side-scroll");
       if (sideScrollEl && (!stateSettled || (!ext.length && !hist.length))) {
         sideScrollEl.classList.add("is-side-hydrating");
+      } else {
+        clearSideHydrating();
       }
       $("#login").hidden = true;
       $("#app").hidden = false;
@@ -3678,9 +3690,9 @@
     clearInterval(extTimer);
     const histBootP = loadHistory();
     if ($(".side-scroll")?.classList?.contains("is-side-hydrating")) {
-      let sideRevealTimer = 0;
+      if (_sideHydrateRevealTimer) { clearTimeout(_sideHydrateRevealTimer); _sideHydrateRevealTimer = 0; }
       const finishSideHydration = () => {
-        if (sideRevealTimer) { clearTimeout(sideRevealTimer); sideRevealTimer = 0; }
+        if (_sideHydrateRevealTimer) { clearTimeout(_sideHydrateRevealTimer); _sideHydrateRevealTimer = 0; }
         if (loginSeq !== seqBeforeFetch) return;
         const sc = $(".side-scroll");
         if (!sc || !sc.classList?.contains("is-side-hydrating")) return;
@@ -3691,7 +3703,7 @@
           setTimeout(() => { sc.classList?.remove("is-side-reveal"); }, 220);
         }
       };
-      sideRevealTimer = setTimeout(finishSideHydration, 450);
+      _sideHydrateRevealTimer = setTimeout(finishSideHydration, 450);
       Promise.allSettled([stateP, extBootP, histBootP]).then(() => {
         if (loginSeq !== seqBeforeFetch) return;
         if (typeof requestAnimationFrame === "function") requestAnimationFrame(finishSideHydration);

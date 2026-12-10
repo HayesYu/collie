@@ -613,7 +613,7 @@ func (sp *Super) quoteLocked(id string) *Quote {
 			return &Quote{Who: "定时", Text: routineQuoteLabel(t.Ref)}
 		}
 	case "webhook:feishu":
-		if strings.HasPrefix(strings.TrimSpace(t.Text), feishuGroupFeedbackTag) {
+		if isFeishuGroupFeedbackText(t.Text) {
 			who := "群反馈"
 			if from := strings.TrimSpace(t.From); from != "" {
 				who = "群反馈·" + from

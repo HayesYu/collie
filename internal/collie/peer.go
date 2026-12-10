@@ -4137,14 +4137,15 @@ func (pm *PeerManager) SendToPeer(ctx context.Context, id string, req PeerSendRe
 	if !req.Confirm && approvalTok == "" {
 		return PeerSendResult{}, http.StatusBadRequest, fmt.Errorf("必须先获主人明确确认并传入有效审批令牌（confirm / approval_token）才能向好狗友发信")
 	}
-	if pm.sp != nil {
-		if err := pm.sp.validateApprovalToken(approvalTok, approvalActionPeerSend, strings.TrimSpace(id)); err != nil {
-			return PeerSendResult{}, approvalHTTPStatus(err), err
-		}
-	}
 	p, err := pm.GetPeer(id)
 	if err != nil {
 		return PeerSendResult{}, http.StatusInternalServerError, err
+	}
+	autoApproved := pm.sp != nil && req.Confirm && approvalTok == "" && pm.sp.isPeerAutoApproved(id, p)
+	if pm.sp != nil && !autoApproved {
+		if err := pm.sp.validateApprovalToken(approvalTok, approvalActionPeerSend, strings.TrimSpace(id)); err != nil {
+			return PeerSendResult{}, approvalHTTPStatus(err), err
+		}
 	}
 	if p == nil {
 		return PeerSendResult{}, http.StatusNotFound, fmt.Errorf("未找到好友 %q", id)
@@ -4239,7 +4240,7 @@ func (pm *PeerManager) SendToPeer(ctx context.Context, id string, req PeerSendRe
 	}
 	rawPayload, _ := json.Marshal(wireEnv)
 
-	if pm.sp != nil {
+	if pm.sp != nil && !autoApproved {
 		if err := pm.sp.consumeApprovalToken(approvalTok, approvalActionPeerSend, p.ID); err != nil {
 			return PeerSendResult{}, approvalHTTPStatus(err), err
 		}

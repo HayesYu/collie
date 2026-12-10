@@ -1020,13 +1020,20 @@
       if (oldGroundingBtn && oldGroundingBtn.parentNode === actsEl) actsEl.removeChild(oldGroundingBtn);
     } else if (!oldGroundingBtn || oldGroundingBtn.parentNode !== actsEl || (oldGroundingBtn.dataset?.groundingSig || "") !== wantGroundingSig) {
       const grEntry = item.entry || findChatEntryById(item.entryId);
-      const nextGrHtml = grEntry && typeof renderGroundingHintBtnHtml === "function" ? renderGroundingHintBtnHtml(grEntry, "main") : "";
-      const nextGrBtn = nextGrHtml ? parseSuperNode(nextGrHtml) : null;
-      if (nextGrBtn) {
-        if (oldGroundingBtn && oldGroundingBtn.parentNode === actsEl) actsEl.replaceChild(nextGrBtn, oldGroundingBtn);
-        else actsEl.insertBefore(nextGrBtn, actsEl.firstElementChild || clapBtn);
-      } else if (oldGroundingBtn && oldGroundingBtn.parentNode === actsEl) {
-        actsEl.removeChild(oldGroundingBtn);
+      if (oldGroundingBtn && oldGroundingBtn.parentNode === actsEl
+        && (oldGroundingBtn.dataset?.groundingVerify || "") === (item.entryId || "")
+        && grEntry && typeof applyGroundingHintBtnState === "function"
+        && applyGroundingHintBtnState(oldGroundingBtn, grEntry)) {
+        // Updated in-place to preserve keyboard focus and CSS transitions.
+      } else {
+        const nextGrHtml = grEntry && typeof renderGroundingHintBtnHtml === "function" ? renderGroundingHintBtnHtml(grEntry, "main") : "";
+        const nextGrBtn = nextGrHtml ? parseSuperNode(nextGrHtml) : null;
+        if (nextGrBtn) {
+          if (oldGroundingBtn && oldGroundingBtn.parentNode === actsEl) actsEl.replaceChild(nextGrBtn, oldGroundingBtn);
+          else actsEl.insertBefore(nextGrBtn, actsEl.firstElementChild || clapBtn);
+        } else if (oldGroundingBtn && oldGroundingBtn.parentNode === actsEl) {
+          actsEl.removeChild(oldGroundingBtn);
+        }
       }
     }
 
@@ -1457,20 +1464,28 @@
         }
       } else {
         const grEntry = item.entry || findChatEntryById(item.entryId);
-        const nextMetaHtml = grEntry && typeof renderGroundingMetaHtml === "function" ? renderGroundingMetaHtml(grEntry) : "";
-        const nextMetaEl = nextMetaHtml ? parseSuperNode(nextMetaHtml) : null;
-        if (nextMetaEl) {
-          if (oldMeta && oldMeta.parentNode === msgEl) {
-            msgEl.replaceChild(nextMetaEl, oldMeta);
-          } else {
-            const beforeMetaEl = msgEl.querySelector?.(":scope > .decision-wrap, :scope > .reply-opts, :scope > .reply-receipt, :scope > .reply-receipt-wrap, :scope > .inplace-receipts") || oldFoot;
-            if (beforeMetaEl && beforeMetaEl.parentNode === msgEl) msgEl.insertBefore(nextMetaEl, beforeMetaEl);
-            else msgEl.appendChild(nextMetaEl);
+        const oldMetaBtn = oldMeta?.querySelector?.(":scope > .grounding-btn") || oldMeta?.querySelector?.(".grounding-btn");
+        if (oldMeta && oldMeta.parentNode === msgEl && oldMetaBtn
+          && (oldMetaBtn.dataset?.groundingVerify || "") === (item.entryId || "")
+          && grEntry && typeof applyGroundingHintBtnState === "function"
+          && applyGroundingHintBtnState(oldMetaBtn, grEntry)) {
+          // Updated in-place to preserve keyboard focus and CSS transitions.
+        } else {
+          const nextMetaHtml = grEntry && typeof renderGroundingMetaHtml === "function" ? renderGroundingMetaHtml(grEntry) : "";
+          const nextMetaEl = nextMetaHtml ? parseSuperNode(nextMetaHtml) : null;
+          if (nextMetaEl) {
+            if (oldMeta && oldMeta.parentNode === msgEl) {
+              msgEl.replaceChild(nextMetaEl, oldMeta);
+            } else {
+              const beforeMetaEl = msgEl.querySelector?.(":scope > .decision-wrap, :scope > .reply-opts, :scope > .reply-receipt, :scope > .reply-receipt-wrap, :scope > .inplace-receipts") || oldFoot;
+              if (beforeMetaEl && beforeMetaEl.parentNode === msgEl) msgEl.insertBefore(nextMetaEl, beforeMetaEl);
+              else msgEl.appendChild(nextMetaEl);
+              layoutChanged = true;
+            }
+          } else if (oldMeta && oldMeta.parentNode === msgEl) {
+            msgEl.removeChild(oldMeta);
             layoutChanged = true;
           }
-        } else if (oldMeta && oldMeta.parentNode === msgEl) {
-          msgEl.removeChild(oldMeta);
-          layoutChanged = true;
         }
       }
       el._collieGroundingMetaSig = nextGroundingMetaSig;

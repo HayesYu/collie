@@ -3869,10 +3869,10 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
   .chat-undo-bar .cub-undo:focus-visible { outline-color: Highlight; }
 }
 
-/* Grounding Hint: restrained text-only warning for unverified Collie replies
-   (no popover, no pill fill, opacity-only state transitions). Sits at .msg-acts
-   left edge (0px shift) on regular messages, in .grounding-meta tightly above
-   decision buttons/receipts, and inline in .td-node-top inside thread drawer. */
+/* Grounding Hint: restrained warning for unverified Collie replies with
+   in-place 3s double-tap confirmation (no popover, no modal, zero layout reflow).
+   Sits at .msg-acts left edge (0px shift) on regular messages, in .grounding-meta
+   tightly above decision buttons/receipts, and inline in .td-node-top in drawer. */
 .grounding-meta {
   display: flex;
   align-items: center;
@@ -3907,6 +3907,7 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
   border: 0;
   border-radius: 4px;
   background: transparent;
+  box-shadow: inset 0 0 0 1px transparent;
   font: 450 11px/1 var(--sans);
   letter-spacing: -.005em;
   white-space: nowrap;
@@ -3916,6 +3917,7 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
   -webkit-user-select: none;
   touch-action: manipulation;
   transition: opacity 150ms ease;
+  transition-property: opacity, background-color, color, box-shadow;
 }
 .grounding-meta > button.grounding-btn {
   margin: 0 0 0 -4px;
@@ -3960,6 +3962,31 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
   color: var(--attn);
   opacity: .72;
   background: transparent;
+}
+.msg-acts button.grounding-btn.is-confirming,
+.grounding-meta > button.grounding-btn.is-confirming,
+.td-node-top > button.td-grounding-btn.is-confirming {
+  color: var(--collie-attn, var(--attn));
+  opacity: 1;
+  background: var(--attn-soft);
+  box-shadow: inset 0 0 0 1px var(--attn-line);
+  font-weight: 500;
+}
+.msg-acts button.grounding-btn.is-confirming:is(:hover, :focus-visible),
+.grounding-meta > button.grounding-btn.is-confirming:is(:hover, :focus-visible),
+.td-node-top > button.td-grounding-btn.is-confirming:is(:hover, :focus-visible) {
+  color: var(--collie-attn, var(--attn));
+  opacity: 1;
+  background: color-mix(in oklab, var(--collie-attn, var(--attn)) 16%, var(--collie-bg, var(--bg)));
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--collie-attn, var(--attn)) 52%, var(--collie-line-2, var(--line-2)));
+}
+.msg-acts button.grounding-btn.is-confirming:active,
+.grounding-meta > button.grounding-btn.is-confirming:active,
+.td-node-top > button.td-grounding-btn.is-confirming:active {
+  color: var(--collie-attn, var(--attn));
+  opacity: .82;
+  background: color-mix(in oklab, var(--collie-attn, var(--attn)) 18%, var(--collie-bg, var(--bg)));
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--collie-attn, var(--attn)) 58%, var(--collie-line-2, var(--line-2)));
 }
 .msg-acts button.grounding-btn.is-verifying,
 .grounding-meta > button.grounding-btn.is-verifying,
@@ -4008,6 +4035,10 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
   opacity: .88;
   pointer-events: auto;
 }
+#v-collie .say.has-grounding .msg-acts > .grounding-btn.is-confirming {
+  opacity: 1;
+  pointer-events: auto;
+}
 #v-collie .say.has-grounding .msg-acts > .grounding-btn.is-verifying {
   opacity: .72;
   pointer-events: auto;
@@ -4050,6 +4081,10 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
   }
   #v-collie .viewer.chatbg.is-scrolling .say.has-grounding:hover .msg:not(.show-time) .msg-acts:not(:has(:focus-visible)) > .grounding-btn.is-warn {
     opacity: .88;
+    pointer-events: auto;
+  }
+  #v-collie .viewer.chatbg.is-scrolling .say.has-grounding:hover .msg:not(.show-time) .msg-acts:not(:has(:focus-visible)) > .grounding-btn.is-confirming {
+    opacity: 1;
     pointer-events: auto;
   }
   #v-collie .viewer.chatbg.is-scrolling .say.has-grounding:hover .msg:not(.show-time) .msg-acts:not(:has(:focus-visible)) > .grounding-btn.is-verifying {
@@ -4113,6 +4148,12 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
     pointer-events: auto;
     transform: none;
   }
+  #v-collie .say.has-grounding .msg:not(.show-time) .msg-acts > .grounding-btn.is-confirming {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: none;
+  }
   #v-collie .say.has-grounding .msg:not(.show-time) .msg-acts > .grounding-btn.is-verifying {
     opacity: .72;
     visibility: visible;
@@ -4146,7 +4187,7 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
     pointer-events: auto;
     transform: none;
   }
-  .msg-acts button.grounding-btn:is(:hover, :active, :focus-visible) {
+  .msg-acts button.grounding-btn:not(.is-confirming):is(:hover, :active, :focus-visible) {
     background: transparent;
   }
 }
@@ -4159,13 +4200,24 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .grounding-btn {
-    transition: none;
+  .msg-acts button.grounding-btn,
+  .grounding-meta > button.grounding-btn,
+  .td-node-top > button.td-grounding-btn {
+    transition: color 150ms ease, background-color 150ms ease;
   }
 }
 @media (forced-colors: active) {
   .grounding-btn { color: ButtonText; opacity: 1; }
   .grounding-btn.is-warn { color: Highlight; }
+  .grounding-btn.is-confirming {
+    color: HighlightText;
+    background: Highlight;
+    box-shadow: none;
+  }
+  .grounding-btn.is-confirming:not(:focus-visible) {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
   .grounding-btn.is-verifying,
   .grounding-btn.is-verified-req { color: GrayText; }
   .grounding-btn:focus-visible { outline-color: Highlight; }

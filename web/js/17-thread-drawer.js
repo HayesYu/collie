@@ -2110,16 +2110,23 @@
       if (!wantGrSig) {
         if (oldGrBtn && oldGrBtn.parentNode === topEl) topEl.removeChild(oldGrBtn);
       } else if (!oldGrBtn || oldGrBtn.parentNode !== topEl || (oldGrBtn.dataset?.groundingSig || "") !== wantGrSig) {
-        const grHtml = it.groundingEntry && typeof renderGroundingHintBtnHtml === "function" ? renderGroundingHintBtnHtml(it.groundingEntry, "drawer") : "";
-        const nextGr = grHtml ? parseSuperNode(grHtml) : null;
-        if (nextGr) {
-          if (oldGrBtn && oldGrBtn.parentNode === topEl) topEl.replaceChild(nextGr, oldGrBtn);
-          else {
-            const actsRef = topEl.querySelector?.(".td-node-acts") || null;
-            topEl.insertBefore(nextGr, actsRef);
+        if (oldGrBtn && oldGrBtn.parentNode === topEl
+          && (oldGrBtn.dataset?.groundingVerify || "") === (it.entryId || "")
+          && it.groundingEntry && typeof applyGroundingHintBtnState === "function"
+          && applyGroundingHintBtnState(oldGrBtn, it.groundingEntry)) {
+          // Updated in-place to preserve keyboard focus and CSS transitions.
+        } else {
+          const grHtml = it.groundingEntry && typeof renderGroundingHintBtnHtml === "function" ? renderGroundingHintBtnHtml(it.groundingEntry, "drawer") : "";
+          const nextGr = grHtml ? parseSuperNode(grHtml) : null;
+          if (nextGr) {
+            if (oldGrBtn && oldGrBtn.parentNode === topEl) topEl.replaceChild(nextGr, oldGrBtn);
+            else {
+              const actsRef = topEl.querySelector?.(".td-node-acts") || null;
+              topEl.insertBefore(nextGr, actsRef);
+            }
+          } else if (oldGrBtn && oldGrBtn.parentNode === topEl) {
+            topEl.removeChild(oldGrBtn);
           }
-        } else if (oldGrBtn && oldGrBtn.parentNode === topEl) {
-          topEl.removeChild(oldGrBtn);
         }
       }
     }

@@ -2612,6 +2612,51 @@
       if (tb) requestAnimationFrame(() => { tb.scrollTop = tb.scrollHeight; });
     }
   }
+  function clearGroundingVerifyConfirm(onlyEntryId = "") {
+    const prevId = groundingVerifyConfirmId;
+    if (!prevId) return false;
+    if (onlyEntryId && prevId !== onlyEntryId) return false;
+    if (groundingVerifyConfirmTimer) {
+      clearTimeout(groundingVerifyConfirmTimer);
+      groundingVerifyConfirmTimer = null;
+    }
+    const prevFallbackEl = groundingVerifyConfirmFallbackEl;
+    groundingVerifyConfirmFallbackEl = null;
+    groundingVerifyConfirmId = "";
+    const wasConfirming = groundingVerifyState.get(prevId) === "confirming";
+    if (wasConfirming) groundingVerifyState.delete(prevId);
+    if (wasConfirming && typeof syncGroundingVerifyButtons === "function") {
+      syncGroundingVerifyButtons(prevId, null, prevFallbackEl);
+    }
+    return wasConfirming;
+  }
+  function armGroundingVerifyConfirm(entryId, entry, triggerEl) {
+    if (!entryId || !entry) return;
+    if (groundingVerifyConfirmId && groundingVerifyConfirmId !== entryId) {
+      clearGroundingVerifyConfirm();
+    } else if (groundingVerifyConfirmTimer) {
+      clearTimeout(groundingVerifyConfirmTimer);
+      groundingVerifyConfirmTimer = null;
+    }
+    groundingVerifyState.set(entryId, "confirming");
+    groundingVerifyConfirmId = entryId;
+    groundingVerifyConfirmFallbackEl = triggerEl || null;
+    groundingVerifyConfirmTimer = setTimeout(() => {
+      clearGroundingVerifyConfirm(entryId);
+    }, GROUNDING_VERIFY_CONFIRM_MS);
+    if (typeof syncGroundingVerifyButtons === "function") {
+      syncGroundingVerifyButtons(entryId, entry, triggerEl);
+    }
+  }
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape" || !groundingVerifyConfirmId) return;
+    const grb = ev.target?.closest?.("[data-grounding-verify]");
+    if (grb && String(grb.dataset?.groundingVerify || "").trim() === groundingVerifyConfirmId) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      clearGroundingVerifyConfirm(groundingVerifyConfirmId);
+    }
+  });
   async function requestGroundingVerify(triggerEl) {
     if (!triggerEl || triggerEl.disabled || triggerEl.getAttribute?.("aria-disabled") === "true") return;
     const entryId = String(triggerEl.dataset?.groundingVerify || "").trim();
@@ -2620,6 +2665,18 @@
     if (curState === "sending" || curState === "sent") return;
     const entry = findEntryForGrounding(entryId);
     if (!entry || !resolveEntryGrounding(entry)) return;
+    if (curState !== "confirming") {
+      armGroundingVerifyConfirm(entryId, entry, triggerEl);
+      return;
+    }
+    if (groundingVerifyConfirmId === entryId) {
+      if (groundingVerifyConfirmTimer) {
+        clearTimeout(groundingVerifyConfirmTimer);
+        groundingVerifyConfirmTimer = null;
+      }
+      groundingVerifyConfirmFallbackEl = null;
+      groundingVerifyConfirmId = "";
+    }
     const inDrawer = !!triggerEl.closest?.("#thread-drawer");
     const promptText = tx("grounding.verifyPrompt", "请实时核查上面这条回复里的关键信息，有出入直接纠正");
     const entryTopic = resolveEntryTopicForVerify(entry);
@@ -2627,6 +2684,7 @@
     const mainSc = view === "collie" ? viewScroller("collie") : null;
     const commitRead = (!anchorWin && isCollieNearBottom(mainSc)) || computeUnreadInfo().count === 0;
     groundingVerifyState.set(entryId, "sending");
+    if (typeof syncGroundingVerifyButtons === "function") syncGroundingVerifyButtons(entryId, entry, triggerEl);
     if (typeof renderThreadDrawer === "function" && activeThreadRoot) renderThreadDrawer();
     try {
       await sendSuper(promptText, reObj, false, undefined, {
@@ -2636,9 +2694,11 @@
         commitRead,
       });
       groundingVerifyState.set(entryId, "sent");
+      if (typeof syncGroundingVerifyButtons === "function") syncGroundingVerifyButtons(entryId, entry, triggerEl);
       refreshGroundingVerifyUi(inDrawer);
     } catch (err) {
       groundingVerifyState.delete(entryId);
+      if (typeof syncGroundingVerifyButtons === "function") syncGroundingVerifyButtons(entryId, entry, triggerEl);
       refreshGroundingVerifyUi(false);
       toast(err?.message || tx("grounding.verifyFailed", "核查请求发送失败"), "attn");
     }

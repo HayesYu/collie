@@ -258,6 +258,7 @@ func (sp *Super) isWorkerSpawningLocked(w *Worker) bool {
 // scheduled routines, and hub self-update restart window gates. Guarded by Super.mu.
 type dreamHandover struct {
 	handover                  *handover                // set while the router writes its memory before a fresh session
+	handoverStarting          bool                     // the handover prompt and marker are being committed
 	pendingHandoverRetryAfter time.Time                // backoff gate before retrying auto-handover for pending router config
 	pendingEngineSwitch       *pendingEngineSwitch     // queued cross-engine switch waiting for active router turn to finish
 	pendingEngineSwitchSeq    uint64                   // monotonic sequence for queued cross-engine switch instances
@@ -269,10 +270,10 @@ type dreamHandover struct {
 	routineDates              map[string]string        // official routine kind → last evaluated local YYYY-MM-DD
 	routineStates             map[string]*routineState // official routine kind → cached routineState (incl. recent runs)
 	proactiveState            *routineState            // cached multi-run daytime state for proactive_checkin
-	hubUpdating               bool                     // set while Hub self-update has reserved an idle restart window
-	hubRestartWaiters         int                      // count of Hub self-update restart paths currently waiting for an active dream to finish
+	hubUpdating               bool                     // set during the guarded Hub cutover
+	hubDeliveries             int                      // delivery and acknowledgement work admitted before cutover
+	hubDeliveriesDrained      chan struct{}            // closed when those operations finish
 	pendingUpdate             *pendingUpdate           // active queued/pre-downloading/cutting-over Hub self-update
-	pendingUpdateSeq          uint64                   // monotonic sequence for pendingUpdate instances
 	pendingUpdWG              sync.WaitGroup           // tracks active pendingUpdate background goroutines (clean shutdown / tests)
 	lastUpdateErr             *UpdateErrorView         // ephemeral manual queued-update failure surfaced to UI
 	autoUpdTag                string                   // release tag tracked for auto-update failure backoff / explicit cancel skip
@@ -437,8 +438,8 @@ func (sp *Super) routerAuthDetectOptions(extraSpans ...string) cliAuthDetectOpti
 	spans := make([]string, 0, len(sp.routerLastPrompts)+len(sp.routerPendingAck)+len(extraSpans))
 	spans = append(spans, sp.routerLastPrompts...)
 	for _, p := range sp.routerPendingAck {
-		if strings.TrimSpace(p.prompt) != "" {
-			spans = append(spans, p.prompt)
+		if strings.TrimSpace(p.Prompt) != "" {
+			spans = append(spans, p.Prompt)
 		}
 	}
 	sp.mu.Unlock()
@@ -714,7 +715,9 @@ func newSuper(s *Server, dir string) (*Super, error) {
 	// state (stacks accumulated before this feature or cards written through
 	// direct entry paths) so the first snapshot after upgrade is clean.
 	sp.mu.Lock()
-	sp.loadActiveTurnCheckpointLocked()
+	if !sp.loadHubRestartCheckpointLocked() {
+		sp.loadActiveTurnCheckpointLocked()
+	}
 	reconciledIDs := sp.reconcileDuplicateOptionsLocked(time.Now())
 	sp.mu.Unlock()
 	if len(reconciledIDs) > 0 {
@@ -1070,25 +1073,26 @@ func (sp *Super) addEntryReLocked(role, thread, text, ref, tone string, re *Quot
 }
 
 func (sp *Super) addEntryReplyLocked(role, thread, text, ref, tone string, re *Quote, opts []string, check bool, files ...string) *Entry {
-	return sp.addEntryReplyWithOriginLocked(role, thread, text, ref, tone, re, opts, check, false, files...)
+	e := &Entry{ID: sp.st.nextID("e"), Role: role, Thread: thread, Text: text, At: time.Now(), Ref: ref, Tone: tone, Re: re, Options: opts, Files: files, Check: check}
+	sp.publishEntryLocked(e, false)
+	return e
 }
 
-func (sp *Super) addEntryReplyWithOriginLocked(role, thread, text, ref, tone string, re *Quote, opts []string, check, externalOrigin bool, files ...string) *Entry {
-	e := &Entry{ID: sp.st.nextID("e"), Role: role, Thread: thread, Text: text, At: time.Now(), Ref: ref, Tone: tone, Re: re, Options: opts, Files: files, Check: check}
-	if role == "event" && isWorkerEntryRef(ref) && sp.st != nil {
-		if w := sp.st.Workers[ref]; w != nil {
+func (sp *Super) publishEntryLocked(e *Entry, externalOrigin bool) {
+	if e.Role == "event" && isWorkerEntryRef(e.Ref) && sp.st != nil {
+		if w := sp.st.Workers[e.Ref]; w != nil {
 			if tp := cleanTopic(w.Topic); tp != "" {
 				e.Topic = tp
 			}
 		}
 	}
 	sp.st.Entries = append(sp.st.Entries, e)
-	if role == "collie" && e.ID != "" && (len(cleanOptions(opts)) > 0 || check) {
+	if e.Role == "collie" && e.ID != "" && (len(cleanOptions(e.Options)) > 0 || e.Check) {
 		sp.trackPendingLocked(e.ID)
 	}
-	if role == "collie" || tone == "blocked" || tone == "error" {
-		ext := externalOrigin || isExternalQuote(re)
-		if sp.queueNotifyWithOriginLocked(role, text, tone, re, check, ext, opts...) {
+	if e.Role == "collie" || e.Tone == "blocked" || e.Tone == "error" {
+		ext := externalOrigin || isExternalQuote(e.Re)
+		if sp.queueNotifyWithOriginLocked(e.Role, e.Text, e.Tone, e.Re, e.Check, ext, e.Options...) {
 			idx := len(sp.notifyBuf) - 1
 			sp.notifyBuf[idx].entryID = e.ID
 			sp.notifyBuf[idx].topic = sp.effectiveEntryTopicDisplayLocked(e)
@@ -1096,7 +1100,6 @@ func (sp *Super) addEntryReplyWithOriginLocked(role, thread, text, ref, tone str
 		}
 	}
 	sp.changedLocked()
-	return e
 }
 
 const (
@@ -1476,11 +1479,18 @@ func (sp *Super) ReplyWithTopicWorker(thread, text, reID, worker string, options
 }
 
 func (sp *Super) replyWithTopicWorkerGrounding(thread, text, reID, worker string, options []string, check bool, files []string, src SourceMeta, noCopyOpen bool, topic string, isReversible bool, scan *routerTurnScan) (*Entry, string) {
+	e, warn, err := sp.postReplyWithGrounding(thread, text, reID, worker, cleanOptions(options), check, files, src, noCopyOpen, topic, isReversible, scan, approvalScope{})
+	if err != nil {
+		return nil, err.Error()
+	}
+	return e, warn
+}
+
+func (sp *Super) postReplyWithGrounding(thread, text, reID, worker string, opts []string, check bool, files []string, src SourceMeta, noCopyOpen bool, topic string, isReversible bool, scan *routerTurnScan, scope approvalScope) (*Entry, string, error) {
 	text = strings.TrimSpace(text)
 	if thread == "" {
 		thread = mainThread
 	}
-	opts := cleanOptions(options)
 	if check && len(opts) > 0 {
 		check = false
 	}
@@ -1529,7 +1539,17 @@ func (sp *Super) replyWithTopicWorkerGrounding(thread, text, reID, worker string
 	}
 	externalOrigin := sp.isExternalReplyOriginLocked(thread, tp, re, effReID, originChain, sm, reFromFeishu, now)
 	peerRef, suppressMention := sp.peerReplyMetaLocked(effReID, re)
-	e := sp.addEntryReplyWithOriginLocked("collie", thread, text, peerRef, "", re, opts, check, externalOrigin, fs...)
+	e := &Entry{
+		ID: sp.st.nextID("e"), Role: "collie", Thread: thread, Text: text, At: now,
+		Ref: peerRef, Re: re, Options: opts, Files: fs, Check: check, ApprovalAction: scope.label,
+	}
+	if len(opts) > 0 {
+		if err := sp.issueApprovalTokenLocked(e, scope, now); err != nil {
+			sp.mu.Unlock()
+			return nil, "", err
+		}
+	}
+	sp.publishEntryLocked(e, externalOrigin)
 	if re == nil && reID == "" && thread == mainThread {
 		e.TurnOrigin = sp.captureDeliveredReplyOriginLocked(thread, tp)
 	}
@@ -1573,9 +1593,6 @@ func (sp *Super) replyWithTopicWorkerGrounding(thread, text, reID, worker string
 	}
 	if isReversible && len(opts) > 0 {
 		e.Reversible = true
-	}
-	if len(opts) > 0 {
-		sp.issueApprovalTokenLocked(e, now)
 	}
 	e.Grounding = sp.resolveReplyGroundingLocked(e, thread, effReID, worker, resolvedWorker, tp, scan)
 	if tp != "" {
@@ -1698,9 +1715,8 @@ func (sp *Super) replyWithTopicWorkerGrounding(thread, text, reID, worker string
 		link := sp.resolveJumpLink(seenURL, "")
 		go sp.integrations.SendReply(context.Background(), &eCopy, link)
 	}
-	if (len(supersededIDs) > 0 || len(topicSupersededIDs) > 0 || len(progressedRecededIDs) > 0) && sp.db != nil {
-		// Persist the supersession/recede receipts promptly (the 2s flush loop
-		// is a backstop).
+	if (scope.label != "" || len(supersededIDs) > 0 || len(topicSupersededIDs) > 0 || len(progressedRecededIDs) > 0) && sp.db != nil {
+		// Save scoped cards and supersession/recede receipts promptly.
 		sp.flush()
 	}
 	if sp.integrations != nil {
@@ -1735,7 +1751,7 @@ func (sp *Super) replyWithTopicWorkerGrounding(thread, text, reID, worker string
 			warn = lenWarn
 		}
 	}
-	return e, warn
+	return e, warn, nil
 }
 
 // notifyEventImmediate records an actionable system event on thread and,

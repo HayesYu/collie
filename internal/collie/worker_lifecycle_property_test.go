@@ -355,6 +355,7 @@ func newWLPropEnv(t *testing.T) (*Server, *Super, *wlPropMockNode, *wlPropMockNo
 	st.Settings.WorkerIdleGCMinutes = 30
 	st.Settings.WorkerMaxLivePerMachine = 4
 	st.Settings.StallMinutes = 10
+	disableRoutinesForTest(&st.Settings)
 
 	localNode := &wlPropMockNode{
 		panes: []wlPropPane{

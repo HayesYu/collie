@@ -3,15 +3,21 @@ package collie
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -24,7 +30,8 @@ var cliCommands = map[string]func([]string) error{
 	"search": cliSearch,
 	"timer":  cliTimer, "say": cliSay, "hook": cliHook, "pair": cliPair, "memory": cliMemory,
 	"feishu": cliFeishu, "forge": cliForge, "peer": cliPeer, "plugin": cliPlugin,
-	"update": cliUpdate, "upgrade": cliUpgrade,
+	"approval": cliApproval,
+	"update":   cliUpdate, "upgrade": cliUpgrade,
 	"service": cliService,
 }
 
@@ -43,18 +50,132 @@ func runCLI(cmd string, args []string) {
 	}
 }
 
+var (
+	hubDirectTransportOnce sync.Once
+	hubDirectTransport     *http.Transport
+)
+
+func getHubDirectTransport() *http.Transport {
+	hubDirectTransportOnce.Do(func() {
+		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+			tr := base.Clone()
+			tr.Proxy = nil
+			hubDirectTransport = tr
+			return
+		}
+		hubDirectTransport = &http.Transport{Proxy: nil}
+	})
+	return hubDirectTransport
+}
+
+// newHubHTTPClient returns an HTTP client for direct Collie Hub requests on
+// loopback or private networks, bypassing HTTP_PROXY/HTTPS_PROXY so container
+// or sandbox egress proxies cannot intercept Hub API calls.
+func newHubHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: getHubDirectTransport(),
+	}
+}
+
+func isHTMLResponse(resp *http.Response, body []byte) bool {
+	if resp != nil {
+		ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+		if strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml") {
+			return true
+		}
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(string(body)))
+	return strings.HasPrefix(trimmed, "<!doctype html") ||
+		strings.HasPrefix(trimmed, "<html") ||
+		strings.HasPrefix(trimmed, "<head") ||
+		strings.HasPrefix(trimmed, "<body") ||
+		strings.HasPrefix(trimmed, "<title")
+}
+
+func formatHubHTTPStatus(resp *http.Response) string {
+	if resp == nil {
+		return "unknown status"
+	}
+	if s := strings.TrimSpace(resp.Status); s != "" {
+		return s
+	}
+	if text := http.StatusText(resp.StatusCode); text != "" {
+		return fmt.Sprintf("%d %s", resp.StatusCode, text)
+	}
+	return strconv.Itoa(resp.StatusCode)
+}
+
+func sanitizeHeaderHint(v string) string {
+	v = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(v, "\r", " "), "\n", " "))
+	if len(v) > 64 {
+		v = v[:64] + "..."
+	}
+	return v
+}
+
+func formatHTMLHubError(resp *http.Response, prefix string) string {
+	detail := "received HTML error page instead of Hub API response"
+	if resp != nil {
+		if sv := sanitizeHeaderHint(resp.Header.Get("Server")); sv != "" {
+			return fmt.Sprintf("%s (%s; Server: %s; check Hub address or reverse proxy)", prefix, detail, sv)
+		}
+	}
+	return fmt.Sprintf("%s (%s; check Hub address or reverse proxy)", prefix, detail)
+}
+
+func cliHubResponseError(resp *http.Response, body []byte) error {
+	var e struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &e) == nil && strings.TrimSpace(e.Error) != "" {
+		return errors.New(strings.TrimSpace(e.Error))
+	}
+	status := formatHubHTTPStatus(resp)
+	if isHTMLResponse(resp, body) {
+		return errors.New(formatHTMLHubError(resp, "HTTP "+status))
+	}
+	msg := strings.TrimSpace(string(body))
+	if msg == "" {
+		return fmt.Errorf("HTTP %s", status)
+	}
+	return errors.New(msg)
+}
+
 func cliCall(method, path string, body any) ([]byte, error) {
 	return cliCallWithTimeout(method, path, body, 30*time.Second)
 }
 
 func cliCallWithTimeout(method, path string, body any, timeout time.Duration) ([]byte, error) {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	resp, err := cliRequest(newHubHTTPClient(timeout), method, path, body)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read Hub response: %w", err)
+	}
+	if resp.StatusCode >= 300 {
+		return nil, cliHubResponseError(resp, out)
+	}
+	return out, nil
+}
+
+func cliRequest(client *http.Client, method, path string, body any) (*http.Response, error) {
 	base, tok, err := cliTarget()
 	if err != nil {
 		return nil, err
 	}
 	var rd io.Reader
 	if body != nil {
-		b, _ := json.Marshal(body)
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
 		rd = bytes.NewReader(b)
 	}
 	req, err := http.NewRequest(method, base+path, rd)
@@ -63,23 +184,98 @@ func cliCallWithTimeout(method, path string, body any, timeout time.Duration) ([
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/json")
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	resp, err := (&http.Client{Timeout: timeout}).Do(req)
+	resp, err := doCLIRequest(client, req)
 	if err != nil {
 		return nil, fmt.Errorf("collie server unreachable: %w", err)
 	}
-	defer resp.Body.Close()
-	out, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 300 {
-		var e struct{ Error string }
-		if json.Unmarshal(out, &e) == nil && e.Error != "" {
-			return nil, fmt.Errorf("%s", e.Error)
+	return resp, nil
+}
+
+// A connection failure before the transport acquires a connection is safe
+// for writes. Once it has a connection, even an EOF before response headers
+// can mean the handler already committed the mutation.
+func doCLIRequest(client *http.Client, req *http.Request) (*http.Response, error) {
+	deadline := time.Now().Add(3500 * time.Millisecond)
+	ctx := req.Context()
+	readOnly := req.Method == http.MethodGet || req.Method == http.MethodHead
+	for delay := 100 * time.Millisecond; ; delay = min(2*delay, 800*time.Millisecond) {
+		var gotConn, gotResponse atomic.Bool
+		trace := &httptrace.ClientTrace{
+			GotConn:              func(httptrace.GotConnInfo) { gotConn.Store(true) },
+			GotFirstResponseByte: func() { gotResponse.Store(true) },
 		}
-		return nil, fmt.Errorf("%s", strings.TrimSpace(string(out)))
+		resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
+		if err == nil || resp != nil || gotResponse.Load() || (gotConn.Load() && !readOnly) ||
+			!cliReconnectError(err) || delay >= time.Until(deadline) {
+			return resp, err
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		if req.Body != nil {
+			if req.GetBody == nil {
+				return nil, err
+			}
+			req = req.Clone(ctx)
+			req.Body, err = req.GetBody()
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+}
+
+func cliReconnectError(err error) bool {
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial" && op.Net == "unix" && errors.Is(err, syscall.ENOENT)
+}
+
+func cliCallWithErrorCode(method, path string, body any) ([]byte, error) {
+	client := newHubHTTPClient(30 * time.Second)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := cliRequest(client, method, path, body)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read Hub response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		fallback := fmt.Sprintf("unexpected HTTP status %d from Hub", resp.StatusCode)
+		if isHTMLResponse(resp, out) {
+			fallback = formatHTMLHubError(resp, fallback)
+		}
+		return nil, approvalConsumeResponseError(out, fallback)
 	}
 	return out, nil
+}
+
+func approvalConsumeResponseError(body []byte, fallback string) error {
+	var response struct {
+		Code  string `json:"code"`
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &response) == nil {
+		if response.Code != "" && response.Error != "" {
+			return fmt.Errorf("%s: %s", response.Code, response.Error)
+		}
+		if message := orStr(response.Code, response.Error); message != "" {
+			return errors.New(message)
+		}
+	}
+	return errors.New(fallback)
 }
 
 // cliTarget finds the hub: on a computer joined with `collie node`, its hub
@@ -201,15 +397,16 @@ func parseReplyWithWarn(args []string, in io.Reader, tty bool) (map[string]any, 
 	sourceURL := fs.String("source-url", "", "optional http(s):// or native app scheme:// link to the original external message")
 	sourceHandoff := fs.Bool("source-handoff", false, "hint that --source-url hands off to an external app so temporary browser stub tabs auto-close")
 	noCopyOpen := fs.Bool("no-copy-open", false, "hide the Copy & open button on this reply (use for intermediate progress receipts to external chats)")
-	approvalAction := fs.String("approval-action", "", "optional external write scope bound to this --opt card (feishu_reply | forge_comment | peer_send)")
+	approvalAction := fs.String("approval-action", "", "optional external write scope bound to this --opt card (feishu_reply | forge_comment | peer_send | plugin:<id>:<verb>)")
 	approvalTarget := fs.String("approval-target", "", "optional target bound to this --opt card approval token")
+	approvalPayloadSHA256 := fs.String("approval-payload-sha256", "", "optional 64-char lowercase hex SHA-256 digest of the approved payload")
 	var approveOpts flagList
 	fs.Var(&approveOpts, "approve-opt", "optional subset of --opt labels (or 1-based indices) that activate the approval token (repeatable)")
 	reordered := reorderKnownFlagsFirst(args,
 		map[string]bool{
 			"thread": true, "re": true, "worker": true, "topic": true, "opt": true, "file": true,
 			"source-label": true, "source-url": true,
-			"approval-action": true, "approval-target": true, "approve-opt": true,
+			"approval-action": true, "approval-target": true, "approval-payload-sha256": true, "approve-opt": true,
 		},
 		map[string]bool{"check": true, "reversible": true, "source-handoff": true, "no-copy-open": true, "h": true, "help": true},
 	)
@@ -266,10 +463,20 @@ func parseReplyWithWarn(args []string, in io.Reader, tty bool) (map[string]any, 
 		body["no_copy_open"] = true
 	}
 	if aa := strings.TrimSpace(*approvalAction); aa != "" {
+		if _, ok := normalizeApprovalAction(aa); !ok {
+			return nil, "", fmt.Errorf("invalid --approval-action %q (supported: %s)", aa, supportedApprovalActionsDesc)
+		}
 		body["approval_action"] = aa
 	}
 	if at := strings.TrimSpace(*approvalTarget); at != "" {
 		body["approval_target"] = at
+	}
+	apSHA, ok := normalizeApprovalPayloadSHA256(*approvalPayloadSHA256)
+	if !ok {
+		return nil, "", fmt.Errorf("invalid --approval-payload-sha256: must be 64 lowercase hex characters")
+	}
+	if apSHA != "" {
+		body["approval_payload_sha256"] = apSHA
 	}
 	if len(approveOpts) > 0 {
 		body["approval_options"] = []string(approveOpts)
@@ -1954,6 +2161,111 @@ func cliPeer(args []string) error {
 	default:
 		return fmt.Errorf("unknown peer command %q (supported: ls, list, config, enable, disable, invite, pair, approve, reject, rename, note, ping, send, revoke)", args[0])
 	}
+}
+
+const approvalUsageText = `usage: collie approval <command> [args]
+
+Commands:
+  consume --token <token> --action <action> [--target <target>] [--payload-sha256 <64-hex>]
+                                               verify and atomically consume a human-approved token once
+`
+
+const approvalConsumeUsageLine = "usage: collie approval consume --token <token> --action <action> [--target <target>] [--payload-sha256 <64-hex>]"
+
+func parseApprovalConsume(args []string, helpOut io.Writer) (approvalConsumeRequest, error) {
+	fs := flag.NewFlagSet("approval consume", flag.ContinueOnError)
+	if helpOut != nil {
+		fs.SetOutput(helpOut)
+	}
+	token := fs.String("token", "", "required approval token (apv_...) to verify and consume")
+	action := fs.String("action", "", "required approval action scope (e.g. feishu_reply, forge_comment, peer_send, plugin:<id>:<verb>)")
+	target := fs.String("target", "", "optional target bound to the approval token")
+	payloadSHA256 := fs.String("payload-sha256", "", "optional 64-char lowercase hex SHA-256 digest of the approved payload")
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), approvalConsumeUsageLine)
+		fmt.Fprintln(fs.Output(), "")
+		fmt.Fprintln(fs.Output(), "Verify and atomically consume a single-use human approval token via the Hub API")
+		fmt.Fprintln(fs.Output(), "(POST /api/super/approvals/consume). External plugins and scripts can call this")
+		fmt.Fprintln(fs.Output(), "command right before executing an approved action.")
+		fmt.Fprintln(fs.Output(), "")
+		fs.PrintDefaults()
+	}
+	reordered := reorderKnownFlagsFirst(args,
+		map[string]bool{"token": true, "action": true, "target": true, "payload-sha256": true},
+		map[string]bool{"h": true, "help": true},
+	)
+	if err := fs.Parse(reordered); err != nil {
+		return approvalConsumeRequest{}, err
+	}
+	if fs.NArg() > 0 {
+		return approvalConsumeRequest{}, fmt.Errorf("unexpected arguments: %s\n%s", strings.Join(fs.Args(), " "), approvalConsumeUsageLine)
+	}
+	tok := strings.TrimSpace(*token)
+	if tok == "" {
+		return approvalConsumeRequest{}, fmt.Errorf("--token is required\n%s", approvalConsumeUsageLine)
+	}
+	act := strings.TrimSpace(*action)
+	if act == "" {
+		return approvalConsumeRequest{}, fmt.Errorf("--action is required\n%s", approvalConsumeUsageLine)
+	}
+	psha, ok := normalizeApprovalPayloadSHA256(*payloadSHA256)
+	if !ok {
+		return approvalConsumeRequest{}, errors.New("invalid --payload-sha256: must be 64 lowercase hex characters")
+	}
+	return approvalConsumeRequest{Token: tok, Action: act, Target: strings.TrimSpace(*target), PayloadSHA256: psha}, nil
+}
+
+func runApprovalCLI(args []string, call func(method, path string, body any) ([]byte, error), out io.Writer) error {
+	if out == nil {
+		out = os.Stdout
+	}
+	if len(args) == 0 {
+		return fmt.Errorf("%s", approvalConsumeUsageLine)
+	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		fmt.Fprint(out, approvalUsageText)
+		return nil
+	case "consume":
+		body, err := parseApprovalConsume(args[1:], out)
+		if err == flag.ErrHelp {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		b, err := call("POST", "/api/super/approvals/consume", body)
+		if err != nil {
+			return err
+		}
+		var receipt struct {
+			OK bool `json:"ok"`
+			approvalConsumeRequest
+		}
+		if err := json.Unmarshal(b, &receipt); err != nil {
+			return approvalConsumeResponseError(b, "invalid JSON approval consume receipt")
+		}
+		if !receipt.OK {
+			return approvalConsumeResponseError(b, "approval consume receipt did not confirm success")
+		}
+		if receipt.Token != body.Token || receipt.Action != body.Action ||
+			(body.Target != "" && receipt.Target != body.Target) ||
+			(body.PayloadSHA256 != "" && receipt.PayloadSHA256 != body.PayloadSHA256) {
+			return approvalConsumeResponseError(b, "approval consume receipt does not match the request")
+		}
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, b); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(out, compact.String())
+		return err
+	default:
+		return fmt.Errorf("unknown approval command %q (supported: consume)", args[0])
+	}
+}
+
+func cliApproval(args []string) error {
+	return runApprovalCLI(args, cliCallWithErrorCode, os.Stdout)
 }
 
 func orStr(a, b string) string {

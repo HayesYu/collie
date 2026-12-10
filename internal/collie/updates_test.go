@@ -34,9 +34,6 @@ func saveUpdateHooks(t *testing.T) {
 	origTimeout := selfUpdateTimeout
 	origFwdTimeout := selfUpdateForwardTimeout
 	origRelayTimeout := selfUpdateRelayTimeout
-	origHubIdleWait := hubUpdateIdleWait
-	origHubDreamWait := hubUpdateDreamWait
-	origHubIdlePoll := hubUpdateIdlePoll
 	origPendingPoll := pendingUpdatePollInterval
 	origManualErrTTL := manualUpdateErrTTL
 	origAutoInterval := autoUpdateCheckInterval
@@ -83,9 +80,6 @@ func saveUpdateHooks(t *testing.T) {
 		selfUpdateTimeout = origTimeout
 		selfUpdateForwardTimeout = origFwdTimeout
 		selfUpdateRelayTimeout = origRelayTimeout
-		hubUpdateIdleWait = origHubIdleWait
-		hubUpdateDreamWait = origHubDreamWait
-		hubUpdateIdlePoll = origHubIdlePoll
 		pendingUpdatePollInterval = origPendingPoll
 		manualUpdateErrTTL = origManualErrTTL
 		autoUpdateCheckInterval = origAutoInterval
@@ -1233,9 +1227,6 @@ func TestHubRelayChecksumRejectionAndOldNodeDegradation(t *testing.T) {
 
 func TestSelfUpdateHubIdleGuard(t *testing.T) {
 	saveUpdateHooks(t)
-	hubUpdateIdleWait = 80 * time.Millisecond
-	hubUpdateDreamWait = 80 * time.Millisecond
-	hubUpdateIdlePoll = 10 * time.Millisecond
 	pendingUpdatePollInterval = 15 * time.Millisecond
 
 	dir := t.TempDir()
@@ -1317,22 +1308,9 @@ func TestSelfUpdateHubIdleGuard(t *testing.T) {
 	sp.handover = nil
 	sp.mu.Unlock()
 
-	// 3) Active Router turn (routerAskedAt / routerPendingAck / routerDelivering) queues with HTTP 202 (reason=router_turn).
-	sp.mu.Lock()
-	sp.routerAskedAt = time.Now()
-	sp.mu.Unlock()
-	recBusy := httptest.NewRecorder()
-	srv.selfUpdate(recBusy, httptest.NewRequest("POST", "/api/update", nil))
-	if recBusy.Code != http.StatusAccepted || !strings.Contains(recBusy.Body.String(), `"reason":"router_turn"`) {
-		t.Fatalf("router busy queue status=%d body=%s, want 202 with reason=router_turn", recBusy.Code, recBusy.Body.String())
-	}
-	sp.cancelPendingUpdate(false, false)
 	sp.pendingUpdWG.Wait()
 
-	// 4) Failed immediate download when idle must cleanly release hubUpdating.
-	sp.mu.Lock()
-	sp.routerAskedAt = time.Time{}
-	sp.mu.Unlock()
+	// A failed download leaves the Router and upgrade guard available.
 	failDownload.Store(true)
 	updateMaxAttempts = 1
 	recFail := httptest.NewRecorder()
@@ -1344,12 +1322,15 @@ func TestSelfUpdateHubIdleGuard(t *testing.T) {
 		t.Fatal("hubUpdating should be released after failed download")
 	}
 
-	// 5) Idle Hub takes the immediate 200 fast path and keeps hubUpdating locked during restart.
+	// An active Router turn still takes the 200 fast path.
+	sp.mu.Lock()
+	sp.routerAskedAt = time.Now()
+	sp.mu.Unlock()
 	failDownload.Store(false)
 	recOK := httptest.NewRecorder()
 	srv.selfUpdate(recOK, httptest.NewRequest("POST", "/api/update", nil))
 	if recOK.Code != 200 {
-		t.Fatalf("expected 200 fast path when idle, got %d: %s", recOK.Code, recOK.Body.String())
+		t.Fatalf("expected 200 fast path during active turn, got %d: %s", recOK.Code, recOK.Body.String())
 	}
 	select {
 	case <-restarted:
@@ -1370,9 +1351,6 @@ func TestSelfUpdateHubIdleGuard(t *testing.T) {
 func TestSelfUpdateDeferWhileDreaming(t *testing.T) {
 	t.Run("selfUpdate queues during active dream, ignores queued messages, and cuts over after finishDream", func(t *testing.T) {
 		saveUpdateHooks(t)
-		hubUpdateIdleWait = 80 * time.Millisecond
-		hubUpdateDreamWait = 2 * time.Second
-		hubUpdateIdlePoll = 10 * time.Millisecond
 		pendingUpdatePollInterval = 15 * time.Millisecond
 
 		dir := t.TempDir()
@@ -1458,7 +1436,7 @@ func TestSelfUpdateDeferWhileDreaming(t *testing.T) {
 			pu := sp.pendingUpdateView()
 			return pu != nil && pu.DownloadState == "ready" && pu.Reason == "dream"
 		})
-		// A new user chat message arrives during Dream wait: must stay queued (updating) and NEVER cause 409 or block restart.
+		// New messages keep their normal queued reason while the dream finishes.
 		sp.mu.Lock()
 		e := sp.addEntryLocked("user", mainThread, "醒来后帮我看下线上日志", "", "")
 		sp.st.Triggers = append(sp.st.Triggers, &Trigger{
@@ -1473,8 +1451,8 @@ func TestSelfUpdateDeferWhileDreaming(t *testing.T) {
 		sp.changedLocked()
 		ms, _ := sp.computeMsgStatesLocked(routerView{Alive: false, Status: "dreaming", Dreaming: true}, false, time.Now())
 		sp.mu.Unlock()
-		if got := ms[e.ID]; got.State != "queued" || got.Reason != "updating" {
-			t.Fatalf("new message state during queued dream update = %+v, want queued/updating", got)
+		if got := ms[e.ID]; got.State != "queued" || got.Reason != "rotating" {
+			t.Fatalf("new message state during queued dream update = %+v, want queued/rotating", got)
 		}
 		select {
 		case p := <-restarted:
@@ -1530,161 +1508,17 @@ func TestSelfUpdateDeferWhileDreaming(t *testing.T) {
 		sp.mu.Unlock()
 	})
 
-	t.Run("execUpdatedAfterDream waits for active dream (in-memory and DB marker) before exec", func(t *testing.T) {
+	t.Run("canceling while dreaming releases the staged binary and keeps the dream alive", func(t *testing.T) {
 		saveUpdateHooks(t)
-		hubUpdateDreamWait = 2 * time.Second
-		hubUpdateIdlePoll = 10 * time.Millisecond
-
-		dir := t.TempDir()
-		db, err := openDB(filepath.Join(dir, "herd.db"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { db.Close() })
-		st, err := loadState(db, dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		srv := &Server{home: dir}
-		sp := &Super{s: srv, db: db, dir: dir, st: st, subs: map[chan struct{}]bool{}}
-		srv.sup = sp
-
-		restarted := make(chan string, 1)
-		execUpdated = func(p string) { restarted <- p }
-
-		// Case 1: active in-memory sp.dream + DB marker.
-		sp.setActiveDream(time.Now(), "manual")
-		sp.mu.Lock()
-		sp.dream = &dreamRun{at: time.Now(), started: true, reason: "manual"}
-		sp.mu.Unlock()
-
-		var dreamDone atomic.Bool
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			srv.execUpdatedAfterDream(context.Background(), "/tmp/collie-bin")
-		}()
-
-		waitUntil(t, time.Second, "execUpdatedAfterDream waiting", func() bool {
-			sp.mu.Lock()
-			defer sp.mu.Unlock()
-			return sp.hubRestartWaiters > 0
-		})
-		select {
-		case <-restarted:
-			t.Fatal("execUpdated called while dream still running")
-		default:
-		}
-
-		// Clear DB marker first; in-memory sp.dream still holds the gate until cleared too.
-		sp.clearActiveDream()
-		time.Sleep(30 * time.Millisecond)
-		select {
-		case <-restarted:
-			t.Fatal("execUpdated called while sp.dream still active")
-		default:
-		}
-
-		dreamDone.Store(true)
-		sp.mu.Lock()
-		sp.dream = nil
-		sp.mu.Unlock()
-
-		select {
-		case got := <-restarted:
-			if got != "/tmp/collie-bin" || !dreamDone.Load() {
-				t.Fatalf("unexpected restart result: got=%q dreamDone=%v", got, dreamDone.Load())
-			}
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for execUpdated after dream cleared")
-		}
-		<-done
-
-		// Case 2: stale activeDreamPending (from prior crash awaiting recovery) with sp.dream==nil does NOT block.
-		sp.setActiveDream(time.Now().Add(-time.Hour), "nightly")
-		sp.mu.Lock()
-		sp.activeDreamPending = true
-		sp.mu.Unlock()
-		if sp.dreamInProgress() {
-			t.Fatal("stale activeDreamPending without live sp.dream must not report dreamInProgress")
-		}
-		srv.execUpdatedAfterDream(context.Background(), "/tmp/collie-bin-2")
-		if got := <-restarted; got != "/tmp/collie-bin-2" {
-			t.Fatalf("expected immediate exec with stale activeDreamPending, got %q", got)
-		}
-	})
-
-	t.Run("timeout and context cancel do not deadlock and cleanly release state", func(t *testing.T) {
-		saveUpdateHooks(t)
-		hubUpdateIdleWait = 40 * time.Millisecond
-		hubUpdateDreamWait = 70 * time.Millisecond
-		hubUpdateIdlePoll = 10 * time.Millisecond
-
-		srv := &Server{}
-		sp := &Super{s: srv, st: &State{}, subs: map[chan struct{}]bool{}}
-		srv.sup = sp
+		sp := &Super{st: &State{}, subs: map[chan struct{}]bool{}}
+		srv := &Server{sup: sp}
+		sp.s = srv
+		sp.dream = &dreamRun{at: time.Now(), started: true}
 		t.Cleanup(func() {
 			sp.cancelPendingUpdate(false, false)
 			sp.pendingUpdWG.Wait()
 		})
 
-		sp.mu.Lock()
-		sp.dream = &dreamRun{at: time.Now(), started: true, reason: "nightly"}
-		sp.mu.Unlock()
-
-		// 1) Timeout on waitForDreamBeforeRestart returns false promptly without deadlock.
-		t0 := time.Now()
-		if ok := sp.waitForDreamBeforeRestart(context.Background(), 60*time.Millisecond); ok {
-			t.Fatal("waitForDreamBeforeRestart must return false when dream outlives maxWait")
-		}
-		if dur := time.Since(t0); dur > time.Second {
-			t.Fatalf("waitForDreamBeforeRestart took too long on timeout: %v", dur)
-		}
-
-		// 2) Timeout on execUpdatedAfterDream proceeds cleanly after hubUpdateDreamWait instead of hanging forever.
-		restarted := make(chan string, 1)
-		execUpdated = func(p string) { restarted <- p }
-		doneTimeout := make(chan struct{})
-		go func() {
-			defer close(doneTimeout)
-			srv.execUpdatedAfterDream(context.Background(), "/tmp/collie-timeout")
-		}()
-		select {
-		case got := <-restarted:
-			if got != "/tmp/collie-timeout" {
-				t.Fatalf("got %q, want /tmp/collie-timeout", got)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("execUpdatedAfterDream deadlocked past hubUpdateDreamWait")
-		}
-		<-doneTimeout
-
-		// 3) Context cancellation on waitForDreamBeforeRestart and execUpdatedAfterDream unblocks immediately and aborts exec.
-		hubUpdateDreamWait = 10 * time.Second
-		cancelCtx, cancel := context.WithCancel(context.Background())
-		doneCancel := make(chan struct{})
-		go func() {
-			defer close(doneCancel)
-			srv.execUpdatedAfterDream(cancelCtx, "/tmp/collie-canceled")
-		}()
-		waitUntil(t, time.Second, "execUpdatedAfterDream waiting before cancel", func() bool {
-			sp.mu.Lock()
-			defer sp.mu.Unlock()
-			return sp.hubRestartWaiters > 0
-		})
-		cancel()
-		select {
-		case <-doneCancel:
-		case <-time.After(time.Second):
-			t.Fatal("execUpdatedAfterDream deadlocked after context cancellation")
-		}
-		select {
-		case p := <-restarted:
-			t.Fatalf("canceled execUpdatedAfterDream must not invoke execUpdated, got %q", p)
-		default:
-		}
-
-		// 4) Canceling a queued selfUpdate while dreaming exits cleanly and releases locks/temp files.
 		dir := t.TempDir()
 		exe := filepath.Join(dir, "collie")
 		_ = os.WriteFile(exe, []byte("#!/bin/sh\necho collie v0.4.0\n"), 0o755)
@@ -1731,12 +1565,11 @@ func TestSelfUpdateDeferWhileDreaming(t *testing.T) {
 			t.Fatalf("staged temp files leaked after cancel: %v", leftovers)
 		}
 		sp.mu.Lock()
-		waiters := sp.hubRestartWaiters
 		updating := sp.hubUpdating
 		pu := sp.pendingUpdate
 		sp.mu.Unlock()
-		if waiters != 0 || updating || pu != nil {
-			t.Fatalf("leaked hub restart state after cancel: waiters=%d updating=%v pu=%v", waiters, updating, pu)
+		if updating || pu != nil || !sp.dreaming() {
+			t.Fatalf("unexpected state after cancel: updating=%v pu=%v dreaming=%v", updating, pu, sp.dreaming())
 		}
 		if !selfUpdateMu.TryLock() {
 			t.Fatal("selfUpdateMu remained locked after canceled selfUpdate")
@@ -2001,178 +1834,8 @@ func newTestReleaseFixture(t *testing.T, curVer, targetTag string, failDownload 
 	return dir, exe, newScript, srv
 }
 
-func TestQueuedUpdateTurnLifecycleDrainingAndCancel(t *testing.T) {
-	t.Run("active router turn queues 202, drains without starving or losing new messages, and cuts over on routerSettled", func(t *testing.T) {
-		saveUpdateHooks(t)
-		pendingUpdatePollInterval = 20 * time.Millisecond
-		updateMaxAttempts = 1
-
-		dir, exe, newScript, ts := newTestReleaseFixture(t, "v0.4.3", "v0.4.4", nil, nil)
-		db, err := openDB(filepath.Join(dir, "herd.db"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { db.Close() })
-		st, err := loadState(db, dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		restarted := make(chan string, 1)
-		version = "v0.4.3"
-		releaseRepoURL = ts.URL
-		executablePath = func() (string, error) { return exe, nil }
-		execUpdated = func(p string) { restarted <- p }
-
-		srv := &Server{home: dir}
-		sp := &Super{
-			s:    srv,
-			db:   db,
-			dir:  dir,
-			st:   st,
-			subs: map[chan struct{}]bool{},
-		}
-		sp.routerWakeCh = make(chan struct{}, 1)
-		srv.sup = sp
-		t.Cleanup(func() {
-			sp.cancelPendingUpdate(false, false)
-			sp.pendingUpdWG.Wait()
-			sp.mu.Lock()
-			sp.hubUpdating = false
-			sp.pendingUpdate = nil
-			sp.mu.Unlock()
-		})
-
-		// Simulate an active Router turn with pending ack AND mid-flight delivery.
-		sp.mu.Lock()
-		askedAt := time.Now().Add(-10 * time.Second)
-		sp.routerAskedAt = askedAt
-		sp.routerPendingAck = []pendingRouterDelivery{{seq: 1, triggerIDs: []string{"t-active"}}}
-		sp.routerDelivering = map[string]bool{"t-active": true}
-		// Collie already replied during the active turn so routerSettled settles cleanly.
-		sp.addEntryLocked("collie", mainThread, "已完成这一轮回复", "", "")
-		sp.mu.Unlock()
-
-		// 1) POST /api/update returns 202 Accepted immediately with queued metadata.
-		rec := httptest.NewRecorder()
-		srv.selfUpdate(rec, httptest.NewRequest(http.MethodPost, "/api/update", nil))
-		if rec.Code != http.StatusAccepted {
-			t.Fatalf("POST /api/update during active turn = %d, want 202: %s", rec.Code, rec.Body.String())
-		}
-		var res map[string]any
-		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
-			t.Fatal(err)
-		}
-		if res["ok"] != true || res["queued"] != true || res["from"] != "v0.4.3" || res["version"] != "v0.4.4" || res["reason"] != "router_turn" {
-			t.Fatalf("unexpected 202 payload: %+v", res)
-		}
-
-		// 2) Wait until background pre-download finishes staging; exe must remain v0.4.3.
-		waitUntil(t, 2*time.Second, "pre-download ready", func() bool {
-			pu := sp.pendingUpdateView()
-			return pu != nil && pu.DownloadState == "ready" && pu.State == "queued"
-		})
-		if curExe, _ := os.ReadFile(exe); !strings.Contains(string(curExe), "v0.4.3") {
-			t.Fatalf("exe must not be replaced before turn finishes: %q", string(curExe))
-		}
-
-		// 3) Verify /api/version and superStateWithLive expose pending_update.
-		vRec := httptest.NewRecorder()
-		srv.getVersion(vRec, httptest.NewRequest(http.MethodGet, "/api/version", nil))
-		if !strings.Contains(vRec.Body.String(), `"pending_update"`) || !strings.Contains(vRec.Body.String(), `"download_state":"ready"`) {
-			t.Fatalf("/api/version missing pending_update ready: %s", vRec.Body.String())
-		}
-		sv := srv.superStateWithLive(nil)
-		if sv.PendingUpdate == nil || sv.PendingUpdate.Version != "v0.4.4" || sv.PendingUpdate.DownloadState != "ready" {
-			t.Fatalf("superView missing pending_update: %+v", sv.PendingUpdate)
-		}
-
-		// 4) Draining gates: isHubUpdating() is true; Dream, Handover, EngineSwitch, Worker GC, Briefing are blocked.
-		if !sp.isHubUpdating() {
-			t.Fatal("isHubUpdating() must be true while manual pendingUpdate is draining")
-		}
-		if err := sp.StartDream(context.Background(), "manual"); err == nil {
-			t.Fatal("StartDream must be blocked while pendingUpdate is draining")
-		}
-		if _, err := sp.RequestHandover(context.Background()); !errors.Is(err, ErrHandoverHubUpdating) {
-			t.Fatalf("RequestHandover = %v, want ErrHandoverHubUpdating", err)
-		}
-		if err := sp.handoverPreflight(context.Background()); !errors.Is(err, ErrHandoverHubUpdating) {
-			t.Fatalf("handoverPreflight = %v, want ErrHandoverHubUpdating", err)
-		}
-		sp.mu.Lock()
-		_, gcOK := sp.gcReadyLocked(time.Now())
-		memOK := sp.memGuardWindowReadyLocked()
-		// Add a new human chat message while draining: must stay queued with reason="updating".
-		uEntry := sp.addEntryLocked("user", mainThread, "等重启后再处理我这条", "", "")
-		sp.st.Triggers = append(sp.st.Triggers, &Trigger{
-			ID:     "t-new-queued",
-			At:     time.Now(),
-			Source: "chat",
-			Thread: mainThread,
-			Text:   "等重启后再处理我这条",
-			Entry:  uEntry.ID,
-			Status: "queued",
-		})
-		sp.changedLocked()
-		ms, _ := sp.computeMsgStatesLocked(routerView{Alive: true, Status: "working"}, false, time.Now())
-		sp.mu.Unlock()
-		if gcOK || memOK {
-			t.Fatalf("worker GC / memGuard must be blocked while draining: gcOK=%v memOK=%v", gcOK, memOK)
-		}
-		if got := ms[uEntry.ID]; got.State != "queued" || got.Reason != "updating" {
-			t.Fatalf("new message state = %+v, want queued/updating", got)
-		}
-
-		// 5) Still blocked while routerPendingAck / routerDelivering remain non-empty.
-		select {
-		case p := <-restarted:
-			t.Fatalf("cutover fired prematurely while routerPendingAck/routerDelivering active: %s", p)
-		case <-time.After(60 * time.Millisecond):
-		}
-
-		// Clear routerDelivering and routerPendingAck, then run routerSettled (current turn completes).
-		sp.mu.Lock()
-		delete(sp.routerDelivering, "t-active")
-		sp.routerPendingAck = nil
-		sp.mu.Unlock()
-		sp.routerSettled(context.Background(), "pane-1")
-
-		// 6) Cutover must fire promptly despite queued trigger t-new-queued (anti-starvation).
-		select {
-		case gotExe := <-restarted:
-			if gotExe != exe {
-				t.Fatalf("execUpdated path = %q, want %q", gotExe, exe)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("cutover did not trigger after routerSettled")
-		}
-		if gotBin, _ := os.ReadFile(exe); string(gotBin) != newScript {
-			t.Fatalf("exe not atomically swapped: %q", string(gotBin))
-		}
-		if leftovers, _ := filepath.Glob(filepath.Join(dir, ".collie.new.*")); len(leftovers) != 0 {
-			t.Fatalf("temp files leaked after cutover: %v", leftovers)
-		}
-		// Queued trigger must be durably flushed to SQLite so zero messages are lost across exec.
-		reloaded, err := loadState(db, dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		found := false
-		for _, tr := range reloaded.Triggers {
-			if tr.ID == "t-new-queued" && tr.Status == "queued" {
-				found = true
-			}
-		}
-		if !found {
-			t.Fatal("queued trigger lost across update cutover flush")
-		}
-		if pu := sp.pendingUpdateView(); pu == nil || pu.State != "restarting" {
-			t.Fatalf("pending_update after cutover = %+v, want state=restarting", pu)
-		}
-	})
-
-	t.Run("cancel queued update removes staged file, clears draining, and wakes router loop", func(t *testing.T) {
+func TestDeferredUpdateCancelAndDownloadFailure(t *testing.T) {
+	t.Run("cancel during handover removes staged file and wakes router loop", func(t *testing.T) {
 		saveUpdateHooks(t)
 		pendingUpdatePollInterval = 20 * time.Millisecond
 		updateMaxAttempts = 1
@@ -2196,15 +1859,14 @@ func TestQueuedUpdateTurnLifecycleDrainingAndCancel(t *testing.T) {
 			sp.pendingUpdWG.Wait()
 		})
 
-		// Router has an active turn with pendingAck only (covers len(routerPendingAck) > 0 check).
 		sp.mu.Lock()
-		sp.routerPendingAck = []pendingRouterDelivery{{seq: 1, triggerIDs: []string{"t1"}}}
+		sp.handover = &handover{at: time.Now()}
 		sp.mu.Unlock()
 
 		rec := httptest.NewRecorder()
 		srv.selfUpdate(rec, httptest.NewRequest(http.MethodPost, "/api/update", nil))
 		if rec.Code != http.StatusAccepted {
-			t.Fatalf("POST /api/update with routerPendingAck = %d, want 202: %s", rec.Code, rec.Body.String())
+			t.Fatalf("POST /api/update during handover = %d, want 202: %s", rec.Code, rec.Body.String())
 		}
 		waitUntil(t, 2*time.Second, "staged file created", func() bool {
 			pu := sp.pendingUpdateView()
@@ -2237,9 +1899,10 @@ func TestQueuedUpdateTurnLifecycleDrainingAndCancel(t *testing.T) {
 		default:
 			t.Fatal("cancelUpdate must wakeRouterLoop() to immediately resume queued deliveries")
 		}
-		// Release routerPendingAck; execUpdated must NEVER run after cancel.
+		// Completing the handover must not apply the canceled update.
 		sp.mu.Lock()
-		sp.routerPendingAck = nil
+		sp.handover = nil
+		sp.notifyPendingUpdateWakeLocked()
 		sp.mu.Unlock()
 		select {
 		case p := <-restarted:
@@ -2293,13 +1956,13 @@ func TestQueuedUpdateTurnLifecycleDrainingAndCancel(t *testing.T) {
 		})
 
 		sp.mu.Lock()
-		sp.routerDelivering = map[string]bool{"t-inflight": true}
+		sp.handover = &handover{at: time.Now()}
 		sp.mu.Unlock()
 
 		rec := httptest.NewRecorder()
 		srv.selfUpdate(rec, httptest.NewRequest(http.MethodPost, "/api/update", nil))
 		if rec.Code != http.StatusAccepted {
-			t.Fatalf("POST /api/update with routerDelivering = %d, want 202: %s", rec.Code, rec.Body.String())
+			t.Fatalf("POST /api/update during handover = %d, want 202: %s", rec.Code, rec.Body.String())
 		}
 
 		waitUntil(t, 2*time.Second, "failed pre-download clears pendingUpdate and records error", func() bool {
@@ -2477,23 +2140,22 @@ func TestAutoUpdateGuardrailsBackoffAndToggle(t *testing.T) {
 		failDl.Store(false)
 		sp.mu.Lock()
 		sp.resetAutoUpdateBackoffLocked()
-		sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+		sp.dream = &dreamRun{at: time.Now()}
 		sp.mu.Unlock()
 
 		if !srv.maybeAutoUpdate(context.Background(), "v0.4.4") {
-			t.Fatal("auto-update should queue during active router turn")
+			t.Fatal("auto-update should queue during Dream")
 		}
-		waitUntil(t, 2*time.Second, "auto-update pre-downloaded while router active", func() bool {
+		waitUntil(t, 2*time.Second, "auto-update pre-downloaded during Dream", func() bool {
 			pu := sp.pendingUpdateView()
 			return pu != nil && pu.Source == "auto" && pu.DownloadState == "ready"
 		})
-		// Auto-update waiting for idle must NOT interrupt active turn or block new turns.
 		if sp.isHubUpdating() {
-			t.Fatal("auto-update waiting for idle should stay silent/non-blocking until cutover")
+			t.Fatal("auto-update reserved cutover during Dream")
 		}
 		select {
 		case p := <-restarted:
-			t.Fatalf("auto-update cut over while router turn still active: %s", p)
+			t.Fatalf("auto-update interrupted Dream: %s", p)
 		default:
 		}
 
@@ -2512,8 +2174,12 @@ func TestAutoUpdateGuardrailsBackoffAndToggle(t *testing.T) {
 		if srv.maybeAutoUpdate(context.Background(), "v0.4.4") {
 			t.Fatal("maybeAutoUpdate must not trigger while auto_update is disabled")
 		}
+		sp.mu.Lock()
+		sp.dream = nil
+		sp.handover = &handover{at: time.Now()}
+		sp.mu.Unlock()
 
-		// Part C: Re-enable auto_update -> queues during turn -> routerSettled wakes & silently cuts over with 0 chat entries.
+		// Part C: Re-enable auto-update, stage the binary and promote it with a manual request.
 		onRec := httptest.NewRecorder()
 		srv.superSaveSettings(onRec, httptest.NewRequest(http.MethodPost, "/api/super/settings", strings.NewReader(`{"auto_update":true}`)))
 		if onRec.Code != 200 {
@@ -2526,9 +2192,15 @@ func TestAutoUpdateGuardrailsBackoffAndToggle(t *testing.T) {
 			pu := sp.pendingUpdateView()
 			return pu != nil && pu.DownloadState == "ready"
 		})
-		// End the active turn -> auto cutover runs silently.
+		// A user click promotes the staged automatic update while preserving
+		// the handover guard.
+		manual := httptest.NewRecorder()
+		srv.selfUpdate(manual, httptest.NewRequest(http.MethodPost, "/api/update", nil))
+		if manual.Code != http.StatusAccepted || !strings.Contains(manual.Body.String(), `"reason":"handover"`) {
+			t.Fatalf("promoted update = %d %s", manual.Code, manual.Body.String())
+		}
 		sp.mu.Lock()
-		sp.routerAskedAt = time.Time{}
+		sp.handover = nil
 		sp.notifyPendingUpdateWakeLocked()
 		sp.mu.Unlock()
 
@@ -2538,7 +2210,7 @@ func TestAutoUpdateGuardrailsBackoffAndToggle(t *testing.T) {
 				t.Fatalf("auto cutover exe = %q, want %q", gotExe, exe)
 			}
 		case <-time.After(2 * time.Second):
-			t.Fatal("auto-update did not cut over after router became idle")
+			t.Fatal("promoted update did not apply the staged binary after handover")
 		}
 		if gotBin, _ := os.ReadFile(exe); string(gotBin) != newScript {
 			t.Fatalf("auto-update exe content mismatch: %q", string(gotBin))

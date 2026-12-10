@@ -573,6 +573,7 @@ func TestSuperDeliverFirstPromptToBridgePluginWorker(t *testing.T) {
 
 	brief := "### 目标\n第一行中文指令\n第二行多行内容\n" + strings.Repeat("详细验收要求。", 120)
 	sp.mu.Lock()
+	disableRoutinesForTest(&sp.st.Settings)
 	sp.st.Workers["wk-custom-acp"] = &Worker{
 		Name:      "wk-custom-acp",
 		Kind:      "custom-acp",

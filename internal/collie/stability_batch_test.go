@@ -160,6 +160,7 @@ func newStabilitySuperEnv(t *testing.T, mock *stabilityMockHerdr) (*Server, *Sup
 	st := defaultState(home)
 	st.Settings.WorkerIdleGCMinutes = -1
 	st.Settings.StallMinutes = 0
+	disableRoutinesForTest(&st.Settings)
 	sp := &Super{
 		s:    s,
 		db:   db,

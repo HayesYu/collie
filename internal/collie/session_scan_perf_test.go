@@ -724,7 +724,7 @@ func TestDeliveryBaselineTimeoutDecoupledFromPromptBudget(t *testing.T) {
 		ackLen := len(sp.routerPendingAck)
 		preUser := -1
 		if ackLen > 0 {
-			preUser = sp.routerPendingAck[0].preUserCnt
+			preUser = sp.routerPendingAck[0].PreUserCnt
 		}
 		sp.mu.Unlock()
 		if ackLen != 1 || preUser != 0 {

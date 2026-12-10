@@ -41,6 +41,7 @@ type routerActiveTurnCheckpoint struct {
 	PreUserCnt   int              `json:"pre_user_cnt,omitempty"`
 	Triggers     []string         `json:"triggers"`
 	DeliverAfter map[string]int64 `json:"deliver_after,omitempty"`
+	hotRestart   bool
 }
 
 var (
@@ -492,7 +493,7 @@ func (sp *Super) reconcileRestoredRouterTurnLocked(live map[string]liveAgent, lo
 	}
 	cp := sp.routerRestoredTurn
 	_, unanswered := sp.classifyChatTriggersLocked(sp.routerTurnTriggers, sp.routerAskedAt, sp.routerTurnDeliverAfter)
-	if len(unanswered) == 0 {
+	if len(unanswered) == 0 && !cp.hotRestart {
 		sp.routerRestoredTurn = nil
 		sp.routerAskedAt = time.Time{}
 		sp.routerAskedChat = false
@@ -506,7 +507,7 @@ func (sp *Super) reconcileRestoredRouterTurnLocked(live map[string]liveAgent, lo
 	}
 	ra, alive := live[routerName]
 	if !alive {
-		if sp.routerLaunching || sp.handover != nil || sp.dream != nil || sp.hubUpdating {
+		if sp.routerLaunching || sp.handoverBusyLocked() || sp.dream != nil || sp.hubUpdating {
 			return
 		}
 		ids := triggerIDSlice(unanswered)
@@ -533,6 +534,14 @@ func (sp *Super) reconcileRestoredRouterTurnLocked(live map[string]liveAgent, lo
 		sp.settleRunningTimerTriggersLocked(allTurnIDs, timerRunStatusFailed, "", now)
 		return
 	}
+	if cp.hotRestart {
+		// Keep the original acknowledgement queue ahead of new deliveries to
+		// this pane. The same herdr session continues even if it is blocked.
+		if len(sp.routerPendingAck) == 0 {
+			sp.routerRestoredTurn = nil
+		}
+		return
+	}
 	if ra.Status == "working" {
 		// Same router session is still running the exact turn across Hub restart.
 		sp.routerRestoredTurn = nil
@@ -549,7 +558,7 @@ func (sp *Super) reconcileCrashedRouterTurnLocked(routerAlive, localOK bool, now
 	if sp == nil || !localOK || routerAlive || sp.routerRestoredTurn != nil {
 		return
 	}
-	if sp.routerLaunching || sp.handover != nil || sp.dream != nil || sp.hubUpdating {
+	if sp.routerLaunching || sp.handoverBusyLocked() || sp.dream != nil || sp.hubUpdating {
 		return
 	}
 	if sp.routerAskedAt.IsZero() && !sp.routerRetrying && len(sp.routerPendingAck) == 0 {
@@ -558,7 +567,7 @@ func (sp *Super) reconcileCrashedRouterTurnLocked(routerAlive, localOK bool, now
 	var ids []string
 	ids = append(ids, sp.routerTurnTriggers...)
 	for _, ack := range sp.routerPendingAck {
-		ids = append(ids, ack.triggerIDs...)
+		ids = append(ids, ack.TriggerIDs...)
 	}
 	if len(ids) == 0 {
 		return
@@ -655,7 +664,7 @@ func (sp *Super) computeMsgStatesLocked(router routerView, retrying bool, now ti
 		addActive(id)
 	}
 	for _, ack := range sp.routerPendingAck {
-		for _, id := range ack.triggerIDs {
+		for _, id := range ack.TriggerIDs {
 			addActive(id)
 		}
 	}
@@ -729,7 +738,7 @@ func (sp *Super) computeMsgStatesLocked(router routerView, retrying bool, now ti
 		queuedReason = "auth"
 	case sp.isHubUpdatingLocked():
 		queuedReason = "updating"
-	case sp.handover != nil || sp.dream != nil:
+	case sp.handoverBusyLocked() || sp.dream != nil:
 		queuedReason = "rotating"
 	}
 	for _, t := range sp.st.Triggers {
@@ -783,7 +792,7 @@ func (sp *Super) findActiveChatTriggerForEntryLocked(entryID string) (string, st
 		inFlight = append(inFlight, id)
 	}
 	for _, ack := range sp.routerPendingAck {
-		inFlight = append(inFlight, ack.triggerIDs...)
+		inFlight = append(inFlight, ack.TriggerIDs...)
 	}
 	if !sp.routerAskedAt.IsZero() || sp.routerRetrying {
 		inFlight = append(inFlight, sp.routerTurnTriggers...)

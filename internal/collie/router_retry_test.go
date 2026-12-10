@@ -529,13 +529,19 @@ func TestRouterRetryCancelledOnNewHumanMessageAndHoldsBackgroundTriggers(t *test
 	cancelScreen := "Reply with `collie reply`.\n⚠ agent executor error: expected pending tool step at index 3, got status CORTEX_STEP_STATUS_CANCELED\n❯ \n"
 	_, sp, mock, _ := newQuotaFallbackTestEnv(t, cancelScreen)
 	t.Cleanup(sp.cancelRouterRetry)
-	sp.routerQuickRetryWaits = []time.Duration{250 * time.Millisecond, 500 * time.Millisecond}
+	sp.routerQuickRetryWaits = []time.Duration{time.Hour}
 
 	// Trigger silent retry wait.
 	sp.mu.Lock()
 	sp.routerAskedAt = time.Now().Add(-10 * time.Second)
 	sp.mu.Unlock()
 	sp.routerSettled(ctx, "w1:p1")
+	sp.mu.Lock()
+	gen, wasChat, timer := sp.routerRetryGen, sp.routerRetryWasChat, sp.routerRetryTimer
+	sp.mu.Unlock()
+	if timer == nil {
+		t.Fatal("transient error did not schedule a Router retry")
+	}
 
 	// Queue a background trigger while retrying -> tick must hold it during backoff.
 	bgTrig := sp.Ingest("timer", mainThread, "tm1", "routine check", "", routerName, "")
@@ -559,8 +565,11 @@ func TestRouterRetryCancelledOnNewHumanMessageAndHoldsBackgroundTriggers(t *test
 		t.Fatalf("human message must deliver immediately and cancel retry: status=%q retrying=%v", hStatus, retryingAfterHuman)
 	}
 
-	// Wait past the original 250ms retry window: stale retry prompt must NOT fire.
-	time.Sleep(320 * time.Millisecond)
+	if timer.Stop() {
+		t.Fatal("the human delivery left the old retry timer armed")
+	}
+	// Exercise the stale callback even if it was dispatched before cancellation.
+	sp.runRouterRetry(gen, wasChat)
 	mock.mu.Lock()
 	prompts := append([]struct{ target, text string }(nil), mock.prompts...)
 	mock.mu.Unlock()

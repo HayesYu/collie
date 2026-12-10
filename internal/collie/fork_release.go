@@ -183,23 +183,23 @@ func probeExecutableDirWritable(exe string) error {
 
 func isFatalLocalUpdateErr(err error) bool {
 	var fe *updateFileError
-	return errors.As(err, &fe) || errors.Is(err, errExecVerifyFailed)
+	return errors.As(err, &fe) || errors.Is(err, errExecVerifyFailed) || errors.Is(err, errCodeSignFailed)
 }
 
-func (s *Server) fetchInstallFromNode(ctx context.Context, m Machine, tag, exe string) (transient bool, err error) {
+func (s *Server) fetchStageFromNode(ctx context.Context, m Machine, tag, exe string) (staged string, transient bool, err error) {
 	client, err := s.herdr.Client(m.ID)
 	if err != nil {
-		return true, err
+		return "", true, err
 	}
 	u := fmt.Sprintf("http://node/api/update/fetch?tag=%s&os=%s&arch=%s",
 		url.QueryEscape(tag), url.QueryEscape(runtime.GOOS), url.QueryEscape(runtime.GOARCH))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return isConnResetOrEOF(err) || isTimeoutErr(err), err
+		return "", isConnResetOrEOF(err) || isTimeoutErr(err), err
 	}
 	defer resp.Body.Close()
 
@@ -209,30 +209,36 @@ func (s *Server) fetchInstallFromNode(ctx context.Context, m Machine, tag, exe s
 		if msg == "" {
 			msg = resp.Status
 		}
-		return false, fmt.Errorf("node %s returned %d: %s", m.ID, resp.StatusCode, sanitizeUpdateErr(msg))
+		return "", false, fmt.Errorf("node %s returned %d: %s", m.ID, resp.StatusCode, sanitizeUpdateErr(msg))
 	}
 	gotTag := strings.TrimSpace(resp.Header.Get(relayUpdateTagHeader))
 	wantSHA := strings.ToLower(strings.TrimSpace(resp.Header.Get(relayUpdateSHAHeader)))
 	if gotTag != tag {
-		return false, fmt.Errorf("node %s returned tag %q, want %q", m.ID, gotTag, tag)
+		return "", false, fmt.Errorf("node %s returned tag %q, want %q", m.ID, gotTag, tag)
 	}
 	if !isValidSHA256Hex(wantSHA) {
-		return false, fmt.Errorf("node %s returned invalid SHA-256 header", m.ID)
+		return "", false, fmt.Errorf("node %s returned invalid SHA-256 header", m.ID)
 	}
-	if err := installRelayedBinary(ctx, resp.Body, resp.ContentLength, tag, wantSHA, exe); err != nil {
-		return isConnResetOrEOF(err) && !isFatalLocalUpdateErr(err), err
+	staged, err = stageRelayedBinary(ctx, resp.Body, resp.ContentLength, tag, wantSHA, exe)
+	if err != nil {
+		return "", isConnResetOrEOF(err) && !isFatalLocalUpdateErr(err), err
 	}
-	return false, nil
+	if err := preserveDarwinCodeSign(ctx, exe, staged); err != nil {
+		_ = os.Remove(staged)
+		return "", false, err
+	}
+	return staged, false, nil
 }
 
-// downloadReleaseViaNode downloads and installs release tag for this Hub by
-// asking an online remote node to fetch the binary from GitHub over its network.
-func (s *Server) downloadReleaseViaNode(ctx context.Context, tag, exe string) error {
+// stageReleaseViaNode downloads, verifies, and re-signs release tag into a
+// temp file next to exe by asking an online remote node to fetch the binary
+// from GitHub over its network.
+func (s *Server) stageReleaseViaNode(ctx context.Context, tag, exe string) (string, error) {
 	if s.herdr == nil || s.node {
-		return errors.New("no remote node available")
+		return "", errors.New("no remote node available")
 	}
 	if err := probeExecutableDirWritable(exe); err != nil {
-		return err
+		return "", err
 	}
 
 	waitDeadline := time.Now().Add(nodeRelayWaitTimeout)
@@ -241,19 +247,19 @@ func (s *Server) downloadReleaseViaNode(ctx context.Context, tag, exe string) er
 		nodes := s.waitOnlineRemoteNodes(ctx, waitDeadline)
 		if len(nodes) == 0 {
 			if len(errs) == 0 {
-				return errors.New("没有在线节点可协助拉取更新包")
+				return "", errors.New("没有在线节点可协助拉取更新包")
 			}
 			break
 		}
 		sawTransient := false
 		for _, m := range nodes {
-			transient, err := s.fetchInstallFromNode(ctx, m, tag, exe)
+			staged, transient, err := s.fetchStageFromNode(ctx, m, tag, exe)
 			if err == nil {
 				log.Printf("hub self-update fetched via node (machine=%s target=%s os=%s/%s)", m.ID, tag, runtime.GOOS, runtime.GOARCH)
-				return nil
+				return staged, nil
 			}
 			if isFatalLocalUpdateErr(err) {
-				return err
+				return "", err
 			}
 			if transient {
 				sawTransient = true
@@ -264,31 +270,46 @@ func (s *Server) downloadReleaseViaNode(ctx context.Context, tag, exe string) er
 			break
 		}
 	}
-	return errors.New(strings.Join(errs, "; "))
+	return "", errors.New(strings.Join(errs, "; "))
 }
 
-func (s *Server) downloadSelfUpdate(ctx context.Context, latest, exe string, usedIPv4 bool) (bool, error) {
+// downloadReleaseViaNode downloads and installs release tag for this Hub by
+// asking an online remote node to fetch the binary from GitHub over its network.
+func (s *Server) downloadReleaseViaNode(ctx context.Context, tag, exe string) error {
+	staged, err := s.stageReleaseViaNode(ctx, tag, exe)
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(staged, exe); err != nil {
+		_ = os.Remove(staged)
+		return &updateFileError{dir: filepath.Dir(exe), err: err}
+	}
+	return nil
+}
+
+func (s *Server) stageSelfUpdate(ctx context.Context, latest, exe string, usedIPv4 bool) (string, bool, error) {
 	if !s.node && preferNodeUpdate() {
-		nodeErr := s.downloadReleaseViaNode(ctx, latest, exe)
+		staged, nodeErr := s.stageReleaseViaNode(ctx, latest, exe)
 		if nodeErr == nil {
-			return true, nil
+			return staged, true, nil
 		}
-		if isFatalLocalUpdateErr(nodeErr) {
-			return false, nodeErr
+		if isFatalLocalUpdateErr(nodeErr) || errors.Is(ctx.Err(), context.Canceled) {
+			return "", false, nodeErr
 		}
 		log.Printf("hub self-update via preferred node failed (target=%s), falling back to direct: %s", latest, sanitizeUpdateErr(nodeErr.Error()))
-		if err := downloadReleaseWithHint(ctx, latest, exe, usedIPv4); err != nil {
-			return false, err
+		staged, err := stageHubRelease(ctx, latest, exe, usedIPv4)
+		if err != nil {
+			return "", false, err
 		}
-		return false, nil
+		return staged, false, nil
 	}
 
-	directErr := downloadReleaseWithHint(ctx, latest, exe, usedIPv4)
+	staged, directErr := stageHubRelease(ctx, latest, exe, usedIPv4)
 	if directErr == nil {
-		return false, nil
+		return staged, false, nil
 	}
-	if s.node || isFatalLocalUpdateErr(directErr) {
-		return false, directErr
+	if s.node || isFatalLocalUpdateErr(directErr) || errors.Is(ctx.Err(), context.Canceled) {
+		return "", false, directErr
 	}
 
 	timeout := selfUpdateRelayTimeout
@@ -301,12 +322,24 @@ func (s *Server) downloadSelfUpdate(ctx context.Context, latest, exe string, use
 	fbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 
-	if nodeErr := s.downloadReleaseViaNode(fbCtx, latest, exe); nodeErr == nil {
-		return true, nil
+	if staged, nodeErr := s.stageReleaseViaNode(fbCtx, latest, exe); nodeErr == nil {
+		return staged, true, nil
 	} else if isFatalLocalUpdateErr(nodeErr) {
-		return false, nodeErr
+		return "", false, nodeErr
 	} else {
 		log.Printf("hub self-update node fallback unavailable (target=%s): %s", latest, sanitizeUpdateErr(nodeErr.Error()))
 	}
-	return false, directErr
+	return "", false, directErr
+}
+
+func (s *Server) downloadSelfUpdate(ctx context.Context, latest, exe string, usedIPv4 bool) (bool, error) {
+	staged, viaNode, err := s.stageSelfUpdate(ctx, latest, exe, usedIPv4)
+	if err != nil {
+		return false, err
+	}
+	if err := os.Rename(staged, exe); err != nil {
+		_ = os.Remove(staged)
+		return false, &updateFileError{dir: filepath.Dir(exe), err: err}
+	}
+	return viaNode, nil
 }

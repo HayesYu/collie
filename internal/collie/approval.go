@@ -2,6 +2,8 @@ package collie
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -9,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,22 +42,40 @@ const (
 )
 
 type approvalToken struct {
-	Token        string    `json:"token"`
-	EntryID      string    `json:"entry_id"`
-	Thread       string    `json:"thread,omitempty"`
-	Action       string    `json:"action,omitempty"`
-	Target       string    `json:"target,omitempty"`
-	Options      []string  `json:"options,omitempty"`
-	ApproveOpts  []string  `json:"approve_opts,omitempty"`
-	Status       string    `json:"status"`
-	PickedOption string    `json:"picked_option,omitempty"`
-	TriggerID    string    `json:"trigger_id,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	ActivatedAt  time.Time `json:"activated_at,omitempty"`
-	ExpiresAt    time.Time `json:"expires_at"`
-	UsedAt       time.Time `json:"used_at,omitempty"`
-	UsedAction   string    `json:"used_action,omitempty"`
-	UsedTarget   string    `json:"used_target,omitempty"`
+	Token         string    `json:"token"`
+	EntryID       string    `json:"entry_id"`
+	Thread        string    `json:"thread,omitempty"`
+	Action        string    `json:"action,omitempty"`
+	Target        string    `json:"target,omitempty"`
+	PayloadSHA256 string    `json:"payload_sha256,omitempty"`
+	Options       []string  `json:"options,omitempty"`
+	ApproveOpts   []string  `json:"approve_opts,omitempty"`
+	Status        string    `json:"status"`
+	PickedOption  string    `json:"picked_option,omitempty"`
+	TriggerID     string    `json:"trigger_id,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+	ActivatedAt   time.Time `json:"activated_at,omitempty"`
+	ExpiresAt     time.Time `json:"expires_at"`
+	UsedAt        time.Time `json:"used_at,omitempty"`
+	UsedAction    string    `json:"used_action,omitempty"`
+	UsedTarget    string    `json:"used_target,omitempty"`
+}
+
+type approvalConsumeRequest struct {
+	Token         string `json:"token"`
+	Action        string `json:"action"`
+	Target        string `json:"target,omitempty"`
+	PayloadSHA256 string `json:"payload_sha256,omitempty"`
+}
+
+// approvalConsumeResult carries the verified, atomically consumed approval
+// token metadata returned by POST /api/super/approvals/consume.
+type approvalConsumeResult struct {
+	Token         string    `json:"token"`
+	Action        string    `json:"action"`
+	Target        string    `json:"target"`
+	PayloadSHA256 string    `json:"payload_sha256"`
+	ConsumedAt    time.Time `json:"consumed_at"`
 }
 
 // ApprovalError carries a structured HTTP status and machine-readable code for
@@ -162,8 +183,41 @@ func (f *confirmFlag) Set(v string) error {
 	return nil
 }
 
+const (
+	approvalTokenSelectCols = `token, entry_id, thread, action, target, payload_sha256, options_json, approve_opts, status, picked_option, trigger_id, created_at, activated_at, expires_at, used_at, used_action, used_target`
+
+	supportedApprovalActionsDesc = "feishu_reply | forge_comment | peer_send | plugin:<id>:<verb>"
+)
+
+var approvalPluginActionRe = regexp.MustCompile(`^plugin:[a-z0-9][a-z0-9_-]{0,31}:[a-z0-9][a-z0-9_-]{0,31}$`)
+
+func isValidApprovalPayloadSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < 64; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeApprovalPayloadSHA256(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", true
+	}
+	if !isValidApprovalPayloadSHA256(s) {
+		return "", false
+	}
+	return s, true
+}
+
 func normalizeApprovalAction(raw string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
 	case "", "any", "external":
 		return approvalActionAny, true
 	case "feishu", "feishu_reply", "feishu-reply":
@@ -173,6 +227,9 @@ func normalizeApprovalAction(raw string) (string, bool) {
 	case "peer", "peer_send", "peer-send":
 		return approvalActionPeerSend, true
 	default:
+		if approvalPluginActionRe.MatchString(s) {
+			return s, true
+		}
 		return "", false
 	}
 }
@@ -193,7 +250,7 @@ func (sp *Super) ensureApprovalTokensLoadedLocked() {
 	}
 	sp.approvalLoaded = true
 	cutoff := sp.now().Add(-approvalRetainWindow).Unix()
-	rows, err := sp.db.Query(`SELECT token, entry_id, thread, action, target, options_json, approve_opts, status, picked_option, trigger_id, created_at, activated_at, expires_at, used_at, used_action, used_target FROM approval_tokens WHERE created_at >= ?`, cutoff)
+	rows, err := sp.db.Query(`SELECT `+approvalTokenSelectCols+` FROM approval_tokens WHERE created_at >= ?`, cutoff)
 	if err != nil {
 		return
 	}
@@ -210,7 +267,7 @@ type approvalScanner interface {
 	Scan(dest ...any) error
 }
 
-func scanApprovalTokenRow(s approvalScanner) *approvalToken {
+func scanApprovalTokenRowErr(s approvalScanner) (*approvalToken, error) {
 	var (
 		rec                    approvalToken
 		optsJSON, approveJSON  string
@@ -218,11 +275,11 @@ func scanApprovalTokenRow(s approvalScanner) *approvalToken {
 		expiresAt, usedAt      int64
 	)
 	if err := s.Scan(
-		&rec.Token, &rec.EntryID, &rec.Thread, &rec.Action, &rec.Target,
+		&rec.Token, &rec.EntryID, &rec.Thread, &rec.Action, &rec.Target, &rec.PayloadSHA256,
 		&optsJSON, &approveJSON, &rec.Status, &rec.PickedOption, &rec.TriggerID,
 		&createdAt, &activatedAt, &expiresAt, &usedAt, &rec.UsedAction, &rec.UsedTarget,
 	); err != nil {
-		return nil
+		return nil, err
 	}
 	_ = json.Unmarshal([]byte(optsJSON), &rec.Options)
 	_ = json.Unmarshal([]byte(approveJSON), &rec.ApproveOpts)
@@ -238,12 +295,17 @@ func scanApprovalTokenRow(s approvalScanner) *approvalToken {
 	if usedAt > 0 {
 		rec.UsedAt = time.Unix(usedAt, 0)
 	}
-	return &rec
+	return &rec, nil
 }
 
-func (sp *Super) persistApprovalTokenLocked(rec *approvalToken) {
+func scanApprovalTokenRow(s approvalScanner) *approvalToken {
+	rec, _ := scanApprovalTokenRowErr(s)
+	return rec
+}
+
+func (sp *Super) persistApprovalTokenLocked(rec *approvalToken) error {
 	if sp.db == nil || rec == nil || rec.Token == "" {
-		return
+		return nil
 	}
 	optsJSON, _ := json.Marshal(rec.Options)
 	approveJSON, _ := json.Marshal(rec.ApproveOpts)
@@ -254,17 +316,18 @@ func (sp *Super) persistApprovalTokenLocked(rec *approvalToken) {
 	if !rec.UsedAt.IsZero() {
 		usedUnix = rec.UsedAt.Unix()
 	}
-	_, _ = sp.db.Exec(`
+	_, err := sp.db.Exec(`
 		INSERT INTO approval_tokens(
-			token, entry_id, thread, action, target, options_json, approve_opts,
+			token, entry_id, thread, action, target, payload_sha256, options_json, approve_opts,
 			status, picked_option, trigger_id, created_at, activated_at, expires_at,
 			used_at, used_action, used_target
-		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(token) DO UPDATE SET
 			entry_id=excluded.entry_id,
 			thread=excluded.thread,
 			action=excluded.action,
 			target=excluded.target,
+			payload_sha256=excluded.payload_sha256,
 			options_json=excluded.options_json,
 			approve_opts=excluded.approve_opts,
 			status=excluded.status,
@@ -275,9 +338,10 @@ func (sp *Super) persistApprovalTokenLocked(rec *approvalToken) {
 			used_at=excluded.used_at,
 			used_action=excluded.used_action,
 			used_target=excluded.used_target
-	`, rec.Token, rec.EntryID, rec.Thread, rec.Action, rec.Target, string(optsJSON), string(approveJSON),
+	`, rec.Token, rec.EntryID, rec.Thread, rec.Action, rec.Target, rec.PayloadSHA256, string(optsJSON), string(approveJSON),
 		rec.Status, rec.PickedOption, rec.TriggerID, rec.CreatedAt.Unix(), activatedUnix, rec.ExpiresAt.Unix(),
 		usedUnix, rec.UsedAction, rec.UsedTarget)
+	return err
 }
 
 func (sp *Super) pruneApprovalTokensLocked(now time.Time) {
@@ -300,7 +364,7 @@ func (sp *Super) lookupApprovalTokenLocked(token string) *approvalToken {
 	if sp.db == nil {
 		return nil
 	}
-	row := sp.db.QueryRow(`SELECT token, entry_id, thread, action, target, options_json, approve_opts, status, picked_option, trigger_id, created_at, activated_at, expires_at, used_at, used_action, used_target FROM approval_tokens WHERE token = ?`, token)
+	row := sp.db.QueryRow(`SELECT `+approvalTokenSelectCols+` FROM approval_tokens WHERE token = ?`, token)
 	rec := scanApprovalTokenRow(row)
 	if rec != nil {
 		sp.approvalTokens[rec.Token] = rec
@@ -324,7 +388,7 @@ func (sp *Super) findApprovalByEntryLocked(entryID string) *approvalToken {
 	if best != nil || sp.db == nil {
 		return best
 	}
-	row := sp.db.QueryRow(`SELECT token, entry_id, thread, action, target, options_json, approve_opts, status, picked_option, trigger_id, created_at, activated_at, expires_at, used_at, used_action, used_target FROM approval_tokens WHERE entry_id = ? ORDER BY created_at DESC LIMIT 1`, entryID)
+	row := sp.db.QueryRow(`SELECT `+approvalTokenSelectCols+` FROM approval_tokens WHERE entry_id = ? ORDER BY created_at DESC LIMIT 1`, entryID)
 	rec := scanApprovalTokenRow(row)
 	if rec != nil {
 		sp.approvalTokens[rec.Token] = rec
@@ -332,85 +396,64 @@ func (sp *Super) findApprovalByEntryLocked(entryID string) *approvalToken {
 	return rec
 }
 
-// issueApprovalTokenLocked mints a pending (non-usable) approval token bound to
-// a Collie --opt entry. The token cannot be used until the human picks an
-// approving option button on that card. Caller holds sp.mu.
-func (sp *Super) issueApprovalTokenLocked(e *Entry, now time.Time) *approvalToken {
-	if e == nil || e.ID == "" || len(e.Options) == 0 || len(e.SwitchOptions) > 0 {
-		return nil
-	}
-	sp.ensureApprovalTokensLoadedLocked()
-	if now.IsZero() {
-		now = sp.now()
-	}
-	rec := &approvalToken{
-		Token:     newApprovalTokenString(),
-		EntryID:   e.ID,
-		Thread:    normalizeThreadID(e.Thread),
-		Options:   append([]string(nil), e.Options...),
-		Status:    approvalStatusPending,
-		CreatedAt: now,
-		ExpiresAt: now.Add(approvalPendingTTL),
-	}
-	sp.approvalTokens[rec.Token] = rec
-	sp.persistApprovalTokenLocked(rec)
-	if len(sp.approvalTokens) > 512 {
-		sp.pruneApprovalTokensLocked(now)
-	}
-	return rec
+type approvalScope struct {
+	action, target, payloadSHA256 string
+	approveOpts                   []string
+	label                         string
 }
 
-// SetApprovalScope optionally binds an issued pending --opt card token to a
-// specific action (feishu_reply | forge_comment | peer_send), target, and/or
-// explicit subset of option labels (or 1-based option indices) that activate it.
-func (sp *Super) SetApprovalScope(entryID, action, target string, approveOpts []string) error {
-	if sp == nil || strings.TrimSpace(entryID) == "" {
-		return nil
-	}
+func normalizeApprovalScope(action, target, payloadSHA256 string, approveOpts, options []string) (approvalScope, error) {
 	normAction, ok := normalizeApprovalAction(action)
 	if !ok {
-		return fmt.Errorf("invalid approval_action %q (supported: feishu_reply | forge_comment | peer_send)", action)
+		return approvalScope{}, fmt.Errorf("invalid approval_action %q (supported: %s)", action, supportedApprovalActionsDesc)
 	}
-	sp.mu.Lock()
-	rec := sp.findApprovalByEntryLocked(strings.TrimSpace(entryID))
-	if rec == nil || rec.Status != approvalStatusPending {
-		sp.mu.Unlock()
-		return nil
+	normPayload, ok := normalizeApprovalPayloadSHA256(payloadSHA256)
+	if !ok {
+		return approvalScope{}, errors.New("invalid approval_payload_sha256: must be 64 lowercase hex characters")
 	}
-	rec.Action = normAction
-	rec.Target = strings.TrimSpace(target)
-	if len(approveOpts) > 0 {
-		cleaned := make([]string, 0, len(approveOpts))
-		for _, raw := range approveOpts {
-			v := strings.TrimSpace(raw)
-			if v == "" {
-				continue
-			}
-			if idx, err := strconv.Atoi(v); err == nil && idx >= 1 && idx <= len(rec.Options) {
-				v = rec.Options[idx-1]
-			}
-			cleaned = append(cleaned, v)
+	scope := approvalScope{action: normAction, target: strings.TrimSpace(target), payloadSHA256: normPayload, label: normAction}
+	if scope.label == "" && (strings.TrimSpace(action) != "" || scope.target != "" || normPayload != "" || len(approveOpts) > 0) {
+		scope.label = "external"
+	}
+	if scope.label != "" && len(options) == 0 {
+		return approvalScope{}, errors.New("approval scope requires reply options")
+	}
+	for _, raw := range approveOpts {
+		label := strings.TrimSpace(raw)
+		if idx, err := strconv.Atoi(label); err == nil && idx >= 1 && idx <= len(options) {
+			label = options[idx-1]
 		}
-		rec.ApproveOpts = cleaned
-	}
-	sp.persistApprovalTokenLocked(rec)
-	scopeLabel := normAction
-	if scopeLabel == "" && (strings.TrimSpace(action) != "" || rec.Target != "" || len(rec.ApproveOpts) > 0) {
-		scopeLabel = "external"
-	}
-	entryMutated := false
-	if scopeLabel != "" {
-		if e := sp.entryByIDCachedLocked(rec.EntryID); e != nil && e.ApprovalAction != scopeLabel {
-			e.ApprovalAction = scopeLabel
-			sp.persistEntryMutationLocked(e)
-			sp.changedLocked()
-			entryMutated = true
+		if !containsApprovalOption(options, label) {
+			return approvalScope{}, fmt.Errorf("approval option %q does not match a reply option", raw)
 		}
+		scope.approveOpts = append(scope.approveOpts, label)
 	}
-	hasDB := sp.db != nil
-	sp.mu.Unlock()
-	if entryMutated && hasDB {
-		sp.flush()
+	return scope, nil
+}
+
+// issueApprovalTokenLocked saves the entire pending scope before its card can
+// be published. Caller holds sp.mu.
+func (sp *Super) issueApprovalTokenLocked(e *Entry, scope approvalScope, now time.Time) error {
+	sp.ensureApprovalTokensLoadedLocked()
+	rec := &approvalToken{
+		Token:         newApprovalTokenString(),
+		EntryID:       e.ID,
+		Thread:        normalizeThreadID(e.Thread),
+		Action:        scope.action,
+		Target:        scope.target,
+		PayloadSHA256: scope.payloadSHA256,
+		Options:       slices.Clone(e.Options),
+		ApproveOpts:   scope.approveOpts,
+		Status:        approvalStatusPending,
+		CreatedAt:     now,
+		ExpiresAt:     now.Add(approvalPendingTTL),
+	}
+	if err := sp.persistApprovalTokenLocked(rec); err != nil {
+		return fmt.Errorf("persist pending approval: %w", err)
+	}
+	sp.approvalTokens[rec.Token] = rec
+	if len(sp.approvalTokens) > 512 {
+		sp.pruneApprovalTokensLocked(now)
 	}
 	return nil
 }
@@ -491,26 +534,11 @@ func isDeclineApprovalOption(label string) bool {
 	return false
 }
 
-func optionMatchesApprovalList(pickedLabel string, allOpts, approveOpts []string) bool {
-	picked := strings.TrimSpace(pickedLabel)
-	if picked == "" {
-		return false
-	}
-	for _, allowed := range approveOpts {
-		a := strings.TrimSpace(allowed)
-		if a == "" {
-			continue
-		}
-		if strings.EqualFold(picked, a) {
-			return true
-		}
-		if idx, err := strconv.Atoi(a); err == nil && idx >= 1 && idx <= len(allOpts) {
-			if strings.EqualFold(picked, strings.TrimSpace(allOpts[idx-1])) {
-				return true
-			}
-		}
-	}
-	return false
+func containsApprovalOption(options []string, label string) bool {
+	label = strings.TrimSpace(label)
+	return label != "" && slices.ContainsFunc(options, func(opt string) bool {
+		return strings.EqualFold(label, strings.TrimSpace(opt))
+	})
 }
 
 // activateApprovalOnPickLocked activates the pending approval token bound to
@@ -535,9 +563,9 @@ func (sp *Super) activateApprovalOnPickLocked(entryID, pickedLabel, triggerID st
 	approved := false
 	if !isDelegateDecisionOption(pickedLabel) && !sp.isCustomDelegateDecisionOptionLocked(pickedLabel) {
 		if len(rec.ApproveOpts) > 0 {
-			approved = optionMatchesApprovalList(pickedLabel, rec.Options, rec.ApproveOpts)
+			approved = containsApprovalOption(rec.ApproveOpts, pickedLabel)
 		} else {
-			inDeclaredOpts := len(rec.Options) == 0 || optionMatchesApprovalList(pickedLabel, rec.Options, rec.Options)
+			inDeclaredOpts := len(rec.Options) == 0 || containsApprovalOption(rec.Options, pickedLabel)
 			approved = inDeclaredOpts && !isDeclineApprovalOption(pickedLabel)
 		}
 	}
@@ -634,6 +662,13 @@ func (sp *Super) validateApprovalTokenLocked(rawToken, action, target string, no
 			Message: fmt.Sprintf("审批令牌绑定的目标（%s）与当前外发目标（%s）不一致", rec.Target, target),
 		}
 	}
+	if rec.PayloadSHA256 != "" {
+		return nil, &ApprovalError{
+			Code:    "approval_payload_mismatch",
+			Status:  http.StatusForbidden,
+			Message: "审批令牌绑定了正文哈希（payload_sha256），无法跳过正文校验执行外发",
+		}
+	}
 	return rec, nil
 }
 
@@ -663,12 +698,248 @@ func (sp *Super) consumeApprovalToken(rawToken, action, target string) error {
 	if err != nil {
 		return err
 	}
+	usedTarget := strings.TrimSpace(target)
+	if sp.db != nil {
+		nowUnix := now.Unix()
+		tx, err := sp.db.Begin()
+		if err != nil {
+			return fmt.Errorf("begin approval consume tx: %w", err)
+		}
+		defer tx.Rollback()
+		res, err := tx.Exec(`
+			UPDATE approval_tokens
+			SET status = ?, used_at = ?, used_action = ?, used_target = ?
+			WHERE token = ? AND status = ? AND (expires_at = 0 OR expires_at >= ?)
+		`, approvalStatusUsed, nowUnix, action, usedTarget, rec.Token, approvalStatusActive, nowUnix)
+		if err != nil {
+			return fmt.Errorf("consume approval token: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("check approval consume rows: %w", err)
+		}
+		if n != 1 {
+			delete(sp.approvalTokens, rec.Token)
+			return &ApprovalError{
+				Code:    "approval_used",
+				Status:  http.StatusForbidden,
+				Message: "审批令牌已被使用（单次有效，不可重复复用），如需再次外发请重新请人类确认",
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit approval consume tx: %w", err)
+		}
+	}
 	rec.Status = approvalStatusUsed
 	rec.UsedAt = now
 	rec.UsedAction = action
-	rec.UsedTarget = strings.TrimSpace(target)
-	sp.persistApprovalTokenLocked(rec)
+	rec.UsedTarget = usedTarget
 	return nil
+}
+
+func validateStrictApprovalRecord(rec *approvalToken, action, target, payloadSHA string, now time.Time) error {
+	if rec == nil {
+		return &ApprovalError{
+			Code:    "not_found",
+			Status:  http.StatusForbidden,
+			Message: "approval token not found",
+		}
+	}
+	switch rec.Status {
+	case approvalStatusPending:
+		if !rec.ExpiresAt.IsZero() && now.After(rec.ExpiresAt) {
+			return &ApprovalError{
+				Code:    "expired",
+				Status:  http.StatusForbidden,
+				Message: "approval token has expired",
+			}
+		}
+		return &ApprovalError{
+			Code:    "pending",
+			Status:  http.StatusForbidden,
+			Message: "approval token is pending human confirmation",
+		}
+	case approvalStatusUsed:
+		return &ApprovalError{
+			Code:    "already_used",
+			Status:  http.StatusConflict,
+			Message: "approval token has already been used",
+		}
+	case approvalStatusRevoked:
+		return &ApprovalError{
+			Code:    "revoked",
+			Status:  http.StatusForbidden,
+			Message: "approval token has been revoked",
+		}
+	case approvalStatusActive:
+		if !rec.ExpiresAt.IsZero() && now.After(rec.ExpiresAt) {
+			return &ApprovalError{
+				Code:    "expired",
+				Status:  http.StatusForbidden,
+				Message: "approval token has expired",
+			}
+		}
+	default:
+		return &ApprovalError{
+			Code:    "not_found",
+			Status:  http.StatusForbidden,
+			Message: "approval token not found",
+		}
+	}
+	if rec.Action == "" || rec.Action != action {
+		return &ApprovalError{
+			Code:    "action_mismatch",
+			Status:  http.StatusForbidden,
+			Message: fmt.Sprintf("approval token action %q does not match requested action %q", rec.Action, action),
+		}
+	}
+	if target != rec.Target {
+		return &ApprovalError{
+			Code:    "target_mismatch",
+			Status:  http.StatusForbidden,
+			Message: "approval token target does not match requested target",
+		}
+	}
+	if subtle.ConstantTimeCompare([]byte(rec.PayloadSHA256), []byte(payloadSHA)) != 1 {
+		return &ApprovalError{
+			Code:    "payload_mismatch",
+			Status:  http.StatusForbidden,
+			Message: "approval token payload_sha256 does not match requested payload_sha256",
+		}
+	}
+	return nil
+}
+
+// consumeApprovalTokenStrict verifies and atomically consumes an activated
+// approval token in a single SQLite transaction (UPDATE ... WHERE token=? AND
+// status='active' with RowsAffected == 1), returning structured errors for
+// external plugins via POST /api/super/approvals/consume.
+func (sp *Super) consumeApprovalTokenStrict(rawToken, rawAction, rawTarget, rawPayloadSHA256 string) (*approvalConsumeResult, error) {
+	tok := strings.TrimSpace(rawToken)
+	if tok == "" {
+		return nil, &ApprovalError{
+			Code:    "invalid_request",
+			Status:  http.StatusBadRequest,
+			Message: "token is required",
+		}
+	}
+	action := strings.TrimSpace(rawAction)
+	if action == "" {
+		return nil, &ApprovalError{
+			Code:    "invalid_request",
+			Status:  http.StatusBadRequest,
+			Message: "action is required",
+		}
+	}
+	target := strings.TrimSpace(rawTarget)
+	payloadSHA := strings.TrimSpace(rawPayloadSHA256)
+	if sp == nil {
+		return nil, &ApprovalError{
+			Code:    "service_unavailable",
+			Status:  http.StatusServiceUnavailable,
+			Message: "approval store not ready",
+		}
+	}
+
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	now := sp.now()
+	nowUnix := now.Unix()
+	consumedAt := time.Unix(nowUnix, 0).UTC()
+
+	if sp.db != nil {
+		sp.ensureApprovalTokensLoadedLocked()
+		tx, err := sp.db.Begin()
+		if err != nil {
+			return nil, &ApprovalError{
+				Code:    "internal_error",
+				Status:  http.StatusInternalServerError,
+				Message: "failed to begin approval consume transaction",
+			}
+		}
+		defer tx.Rollback()
+
+		row := tx.QueryRow(`SELECT `+approvalTokenSelectCols+` FROM approval_tokens WHERE token = ?`, tok)
+		rec, err := scanApprovalTokenRowErr(row)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				rec = nil
+			} else {
+				return nil, &ApprovalError{
+					Code:    "internal_error",
+					Status:  http.StatusInternalServerError,
+					Message: "failed to read approval token",
+				}
+			}
+		}
+		if err := validateStrictApprovalRecord(rec, action, target, payloadSHA, now); err != nil {
+			return nil, err
+		}
+		res, err := tx.Exec(`
+			UPDATE approval_tokens
+			SET status = ?, used_at = ?, used_action = ?, used_target = ?
+			WHERE token = ? AND status = ? AND (expires_at = 0 OR expires_at >= ?)
+		`, approvalStatusUsed, nowUnix, action, target, rec.Token, approvalStatusActive, nowUnix)
+		if err != nil {
+			return nil, &ApprovalError{
+				Code:    "internal_error",
+				Status:  http.StatusInternalServerError,
+				Message: "failed to consume approval token",
+			}
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, &ApprovalError{
+				Code:    "internal_error",
+				Status:  http.StatusInternalServerError,
+				Message: "failed to verify approval token consumption",
+			}
+		}
+		if n != 1 {
+			delete(sp.approvalTokens, rec.Token)
+			return nil, &ApprovalError{
+				Code:    "already_used",
+				Status:  http.StatusConflict,
+				Message: "approval token has already been used",
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, &ApprovalError{
+				Code:    "internal_error",
+				Status:  http.StatusInternalServerError,
+				Message: "failed to commit approval token consumption",
+			}
+		}
+		rec.Status = approvalStatusUsed
+		rec.UsedAt = consumedAt
+		rec.UsedAction = action
+		rec.UsedTarget = target
+		sp.approvalTokens[rec.Token] = rec
+		return &approvalConsumeResult{
+			Token:         rec.Token,
+			Action:        rec.Action,
+			Target:        rec.Target,
+			PayloadSHA256: rec.PayloadSHA256,
+			ConsumedAt:    consumedAt,
+		}, nil
+	}
+
+	// Pure in-memory fallback when Super runs without SQLite.
+	rec := sp.lookupApprovalTokenLocked(tok)
+	if err := validateStrictApprovalRecord(rec, action, target, payloadSHA, now); err != nil {
+		return nil, err
+	}
+	rec.Status = approvalStatusUsed
+	rec.UsedAt = consumedAt
+	rec.UsedAction = action
+	rec.UsedTarget = target
+	return &approvalConsumeResult{
+		Token:         rec.Token,
+		Action:        rec.Action,
+		Target:        rec.Target,
+		PayloadSHA256: rec.PayloadSHA256,
+		ConsumedAt:    consumedAt,
+	}, nil
 }
 
 // approvalStatusForEntry returns the latest approval token record associated

@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -140,6 +141,7 @@ CREATE TABLE IF NOT EXISTS approval_tokens (
     thread          TEXT NOT NULL DEFAULT '',
     action          TEXT NOT NULL DEFAULT '',
     target          TEXT NOT NULL DEFAULT '',
+    payload_sha256  TEXT NOT NULL DEFAULT '',
     options_json    TEXT NOT NULL DEFAULT '[]',
     approve_opts    TEXT NOT NULL DEFAULT '[]',
     status          TEXT NOT NULL,
@@ -326,6 +328,15 @@ func migrateDB(db *sql.DB) error {
 	}
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS peer_messages_entry ON peer_messages(peer_id, entry_id) WHERE entry_id != ''`); err != nil {
 		return err
+	}
+	hasApprovalPayloadSHA, err := tableHasColumn(db, "approval_tokens", "payload_sha256")
+	if err != nil {
+		return err
+	}
+	if !hasApprovalPayloadSHA {
+		if _, err := db.Exec(`ALTER TABLE approval_tokens ADD COLUMN payload_sha256 TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
 	}
 	if err := migrateSearchDocsRowID(db); err != nil {
 		return err
@@ -1068,7 +1079,13 @@ func loadStateWithKV(db *sql.DB, home string) (*State, map[string]string, bool, 
 	if ptv, hasPinnedTopics := kv["pinned_topics"]; hasPinnedTopics {
 		var topics []string
 		if json.Unmarshal([]byte(ptv), &topics) == nil {
-			st.PinnedTopics = normalizePinnedTopics(topics)
+			cleaned := normalizePinnedTopics(topics)
+			st.PinnedTopics = cleaned
+			if !slices.Equal(topics, cleaned) {
+				if b, err := json.Marshal(cleaned); err == nil {
+					_, _ = db.Exec(`INSERT INTO kv(k,v) VALUES('pinned_topics',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(b))
+				}
+			}
 		}
 	}
 
@@ -1414,6 +1431,9 @@ func saveStateWithChatDelete(db *sql.DB, st *State, deletedTimers []string, cach
 		putKV("chat_revision", strconv.Itoa(st.ChatRevision))
 	}
 	putKV("seq", strconv.Itoa(st.Seq))
+	if st.hubRestart != nil {
+		putKV(kvHubRestartCheckpoint, js(st.hubRestart))
+	}
 	putKV("settings", js(st.Settings))
 	putKV("policies", js(st.Policies))
 	dismissed := make([]string, 0, len(st.Dismissed))

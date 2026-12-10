@@ -1708,6 +1708,8 @@
       return VALID_FONTS.has(v) ? v : "sans";
     },
     text: () => store.get("text", "normal"),
+    phrasePack: () => getThinkingPhrasePackPref(),
+    phraseCustom: () => getThinkingPhraseCustomPref(),
     sendKey: () => store.get("sendKey", "enter"),
     notify: () => store.get("notify", true),
     sound: () => store.get("sound", true),
@@ -1770,6 +1772,18 @@
       applyLook();
       if (view === "prefs") renderPrefs();
     }
+    if (!ev.key || ev.key === "collie.phrasePack" || ev.key === "collie.phraseCustom") {
+      resetSuperWorkingPhraseDeck();
+      if (superWorkingTurnActive && view === "collie") renderSuper({ immediate: true });
+      if (view === "prefs") {
+        const body = $("#prefs-body");
+        if (document.activeElement?.id === "prefs-phrase-custom" && body?.querySelectorAll?.('.phrase-pick[data-pref="phrasePack"] button[role="radio"]')?.length) {
+          syncPhrasePickerUI({ preserveTextarea: true, immediate: true });
+        } else {
+          renderPrefs();
+        }
+      }
+    }
     if (!ev.key || ev.key === "collie.devMode") {
       syncDevModeUI();
       if (view === "prefs") renderPrefs();
@@ -1796,6 +1810,205 @@
   }
   let prefsTab = normalizePrefsTab(store.get("prefsTab", "collie"));
   let prefsSettingsSeq = 0;
+  const PHRASE_PREVIEW_ROTATE_MS = 2500;
+  const PHRASE_PREVIEW_FADE_MS = 160;
+  let phrasePreviewTimer = 0;
+  let phrasePreviewFadeTimer = 0;
+  let phrasePreviewPaused = false;
+  let phrasePreviewDeck = [];
+  let phrasePreviewDeckKey = "";
+  let phrasePreviewIdx = -1;
+  let phraseCustomHideSeq = 0;
+  function stopPhrasePreview() {
+    if (phrasePreviewTimer) { clearTimeout(phrasePreviewTimer); phrasePreviewTimer = 0; }
+    if (phrasePreviewFadeTimer) { clearTimeout(phrasePreviewFadeTimer); phrasePreviewFadeTimer = 0; }
+  }
+  function isPhrasePreviewVisible() {
+    return view === "prefs" && prefsTab === "appearance" && !document.hidden;
+  }
+  function syncPhrasePreviewForVisibility() {
+    if (isPhrasePreviewVisible() && !phrasePreviewPaused) schedulePhrasePreview();
+    else stopPhrasePreview();
+  }
+  function phrasePreviewToggleIconHTML(paused) {
+    return paused
+      ? '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.5l7.5 4.5-7.5 4.5z" fill="currentColor" stroke="none"/></svg>'
+      : '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="3.5" width="2.6" height="9" rx="0.8" fill="currentColor" stroke="none"/><rect x="9.4" y="3.5" width="2.6" height="9" rx="0.8" fill="currentColor" stroke="none"/></svg>';
+  }
+  function syncPhrasePreviewPauseBtn(canRotate) {
+    const btn = $("#prefs-phrase-preview-pause");
+    if (!btn) return;
+    btn.hidden = !canRotate;
+    const label = phrasePreviewPaused
+      ? tx("prefs.phrasesPreviewPlay", "继续轮播预览")
+      : tx("prefs.phrasesPreviewPause", "暂停轮播预览");
+    btn.setAttribute?.("aria-label", label);
+    btn.title = label;
+    btn.innerHTML = phrasePreviewToggleIconHTML(phrasePreviewPaused);
+  }
+  function formatPhraseCustomMeta(raw) {
+    const info = inspectCustomThinkingPhrases(raw);
+    if (!info.items.length) {
+      return {
+        text: tx("prefs.phrasesCustomFallback", "0 / {max} 句 · 留空自动回退边牧默认词库", { max: THINKING_PHRASE_MAX_LINES }),
+        fallback: true,
+        info,
+      };
+    }
+    const parts = [tx("prefs.phrasesCustomCount", "{n} / {max} 句", { n: info.items.length, max: THINKING_PHRASE_MAX_LINES })];
+    if (info.truncatedLines > 0) {
+      parts.push(tx("prefs.phrasesCustomTrimNote", "单句上限 {maxChars} 字，超出已自动截断", { maxChars: THINKING_PHRASE_MAX_RUNES }));
+    }
+    if (info.droppedLines > 0) {
+      parts.push(tx("prefs.phrasesCustomCapNote", "超出 {max} 句部分已忽略", { max: THINKING_PHRASE_MAX_LINES }));
+    }
+    return { text: parts.join(" · "), fallback: false, info };
+  }
+  function schedulePhrasePreview(delayMs = PHRASE_PREVIEW_ROTATE_MS) {
+    if (!isPhrasePreviewVisible() || phrasePreviewPaused) {
+      stopPhrasePreview();
+      return;
+    }
+    const pool = resolveThinkingPhrasePool();
+    if (!hasDistinctThinkingPhrases(pool.items)) {
+      stopPhrasePreview();
+      return;
+    }
+    if (phrasePreviewTimer) return;
+    phrasePreviewTimer = setTimeout(() => {
+      phrasePreviewTimer = 0;
+      if (!isPhrasePreviewVisible() || phrasePreviewPaused) return;
+      const curPool = resolveThinkingPhrasePool();
+      if (!hasDistinctThinkingPhrases(curPool.items)) return;
+      const key = superWorkingPoolSig(curPool);
+      if (key !== phrasePreviewDeckKey) {
+        phrasePreviewDeckKey = key;
+        phrasePreviewDeck.length = 0;
+        phrasePreviewIdx = -1;
+      }
+      const prevText = curPool.items[phrasePreviewIdx];
+      let nextIdx = drawNextShuffledIdx(phrasePreviewDeck, phrasePreviewIdx, curPool.items.length);
+      if (curPool.items[nextIdx] === prevText) {
+        for (let tries = 0; tries < curPool.items.length; tries++) {
+          const cand = drawNextShuffledIdx(phrasePreviewDeck, nextIdx, curPool.items.length);
+          if (curPool.items[cand] !== prevText) { nextIdx = cand; break; }
+        }
+      }
+      phrasePreviewIdx = nextIdx;
+      const nextText = curPool.items[nextIdx] || tx("collie.banner.wk.0", "竖起耳朵琢磨…");
+      const wrapEl = $("#prefs-phrase-preview-wrap");
+      const textEl = $("#prefs-phrase-preview-t");
+      if (!textEl) return;
+      if (!wrapEl || prefersReducedMotion()) {
+        wrapEl?.classList?.remove("is-swap-out");
+        textEl.textContent = nextText;
+        schedulePhrasePreview();
+        return;
+      }
+      if (phrasePreviewFadeTimer) { clearTimeout(phrasePreviewFadeTimer); phrasePreviewFadeTimer = 0; }
+      wrapEl.classList?.add("is-swap-out");
+      phrasePreviewFadeTimer = setTimeout(() => {
+        phrasePreviewFadeTimer = 0;
+        wrapEl.classList?.remove("is-swap-out");
+        if (!isPhrasePreviewVisible()) return;
+        textEl.textContent = nextText;
+        schedulePhrasePreview();
+      }, PHRASE_PREVIEW_FADE_MS);
+    }, delayMs);
+  }
+  function syncPhrasePreviewNow(opts = {}) {
+    stopPhrasePreview();
+    const pool = resolveThinkingPhrasePool();
+    const key = superWorkingPoolSig(pool);
+    if (opts.reset || key !== phrasePreviewDeckKey || phrasePreviewIdx < 0 || phrasePreviewIdx >= pool.items.length) {
+      phrasePreviewDeckKey = key;
+      phrasePreviewDeck.length = 0;
+      phrasePreviewIdx = drawNextShuffledIdx(phrasePreviewDeck, -1, pool.items.length);
+    }
+    const text = pool.items[phrasePreviewIdx] || tx("collie.banner.wk.0", "竖起耳朵琢磨…");
+    const wrapEl = $("#prefs-phrase-preview-wrap");
+    const textEl = $("#prefs-phrase-preview-t");
+    if (wrapEl) wrapEl.classList?.remove("is-swap-out");
+    if (textEl) textEl.textContent = text;
+    syncPhrasePreviewPauseBtn(hasDistinctThinkingPhrases(pool.items));
+    schedulePhrasePreview();
+  }
+  function setPhraseCustomBoxOpen(box, open, opts = {}) {
+    if (!box) return;
+    const seq = ++phraseCustomHideSeq;
+    if (open) {
+      box.removeAttribute?.("data-closing");
+      box.hidden = false;
+      return;
+    }
+    if (box.hidden && !box.hasAttribute?.("data-closing")) return;
+    if (opts.immediate || prefersReducedMotion() || document.hidden || canTransitionDisplay() || typeof box.getAnimations !== "function") {
+      box.removeAttribute?.("data-closing");
+      box.hidden = true;
+      return;
+    }
+    box.setAttribute("data-closing", "");
+    const anims = box.getAnimations();
+    if (!anims.length) {
+      box.removeAttribute("data-closing");
+      box.hidden = true;
+      return;
+    }
+    Promise.race([
+      Promise.allSettled(anims.map((a) => a.finished)),
+      new Promise((r) => setTimeout(r, 260)),
+    ]).then(() => {
+      if (seq !== phraseCustomHideSeq) return;
+      if (box.hasAttribute?.("data-closing")) {
+        box.removeAttribute("data-closing");
+        box.hidden = true;
+      }
+    });
+  }
+  function syncPhraseCustomMetaUI(raw = prefs.phraseCustom()) {
+    const cntEl = $("#prefs-phrase-count");
+    if (!cntEl) return;
+    const meta = formatPhraseCustomMeta(raw);
+    cntEl.textContent = meta.text;
+    cntEl.classList?.toggle("is-fallback", meta.fallback);
+  }
+  function syncPhrasePickerUI(opts = {}) {
+    const body = $("#prefs-body");
+    if (!body) return false;
+    const pickEl = body.querySelector?.('.phrase-pick[data-pref="phrasePack"]');
+    const radios = pickEl && typeof pickEl.querySelectorAll === "function"
+      ? [...pickEl.querySelectorAll('button[role="radio"]')]
+      : [];
+    if (!radios.length) return false;
+    const pack = prefs.phrasePack();
+    const customRaw = prefs.phraseCustom();
+    for (const btn of radios) {
+      const on = btn.dataset?.v === pack;
+      btn.classList?.toggle("on", on);
+      btn.setAttribute?.("aria-checked", on ? "true" : "false");
+      btn.tabIndex = on ? 0 : -1;
+    }
+    const box = $("#prefs-phrase-custom-box");
+    setPhraseCustomBoxOpen(box, pack === "custom", { immediate: !!opts.immediate });
+    const ta = $("#prefs-phrase-custom");
+    if (ta && !opts.preserveTextarea && ta.value !== customRaw) ta.value = customRaw;
+    syncPhraseCustomMetaUI(customRaw);
+    syncPhrasePreviewNow({ reset: true });
+    if (body._prefsSig) body._prefsSig = computePrefsSig();
+    return true;
+  }
+  function selectThinkingPhrasePack(nextPack, opts = {}) {
+    const v = normalizeThinkingPhrasePack(nextPack);
+    store.set("phrasePack", v);
+    resetSuperWorkingPhraseDeck();
+    if (superWorkingTurnActive && view === "collie") renderSuper({ immediate: true });
+    if (!syncPhrasePickerUI({ immediate: !!opts.immediate })) {
+      renderPrefs();
+    }
+    if (opts.focusRadio) {
+      $(`.phrase-pick[data-pref="phrasePack"] button[data-v="${CSS.escape(v)}"]`, $("#prefs-body"))?.focus();
+    }
+  }
   function syncPrefsTabsUI(activeTab = prefsTab) {
     const btns = $$("#prefs-tabs button");
     for (const b of btns) {
@@ -1827,6 +2040,7 @@
       body.scrollTop = 0;
     }
     if (!body?._prefsRendered) renderPrefs();
+    else syncPhrasePreviewForVisibility();
     if ((prefsTab === "collie" || prefsTab === "notify") && !autoCache.settings?.data) {
       openPrefs();
     }
@@ -1889,6 +2103,24 @@
     }).catch(() => {});
   }
 
+  function computePrefsSig() {
+    const env = notifyEnvState();
+    const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+    const devOn = prefs.devMode();
+    const langPref = prefs.lang();
+    const setData = autoCache?.settings?.data || null;
+    const setSig = setData ? computeSettingsSig(setData) : "";
+    const machines = (state.machines || [{ id: "", name: tx("common.localMachine", "本机"), local: true, online: state.ok }]);
+    const machSig = machines.map((m) => `${m.id}:${m.alias || m.name}:${m.online ? 1 : 0}`).join(",");
+    return [
+      curLang(), prefsTab, langPref, prefs.theme(), prefs.coat(), prefs.font(), prefs.text(), prefs.phrasePack(), mode, prefs.sendKey(), prefs.fold(), devOn ? 1 : 0,
+      `del:${delegateDecisionPrefSig()}`,
+      env.active ? 1 : 0, env.supported ? 1 : 0, env.warn ? 1 : 0, env.text, mac ? 1 : 0,
+      prefs.sound() ? 1 : 0,
+      `id:${identityProfile.rev}:${identityProfile.loaded ? 1 : 0}`,
+      `set:${setSig}`, `m:${machSig}`,
+    ].join("|");
+  }
   function renderPrefs(restore = null) {
     const body = $("#prefs-body");
     if (!body) return;
@@ -1901,17 +2133,10 @@
     const setData = autoCache?.settings?.data || null;
     const setSig = setData ? computeSettingsSig(setData) : "";
     const machines = (state.machines || [{ id: "", name: tx("common.localMachine", "本机"), local: true, online: state.ok }]);
-    const machSig = machines.map((m) => `${m.id}:${m.alias || m.name}:${m.online ? 1 : 0}`).join(",");
-    const sig = [
-      curLang(), prefsTab, langPref, prefs.theme(), prefs.coat(), prefs.font(), prefs.text(), mode, prefs.sendKey(), prefs.fold(), devOn ? 1 : 0,
-      `del:${delegateDecisionPrefSig()}`,
-      env.active ? 1 : 0, env.supported ? 1 : 0, env.warn ? 1 : 0, env.text, mac ? 1 : 0,
-      prefs.sound() ? 1 : 0,
-      `id:${identityProfile.rev}:${identityProfile.loaded ? 1 : 0}`,
-      `set:${setSig}`, `m:${machSig}`,
-    ].join("|");
+    const sig = computePrefsSig();
     if (body._prefsSig === sig && body._prefsRendered) {
       if (restore) restoreSimpleScroll(body, restore);
+      syncPhrasePreviewForVisibility();
       return;
     }
     body._prefsSig = sig;
@@ -1936,6 +2161,26 @@
       const on = v === cur;
       return `<button type="button" role="radio" aria-checked="${on}" tabindex="${on ? "0" : "-1"}" data-v="${v}" class="font-opt font-opt-${v}${on ? " on" : ""}">${esc(tx("prefs.font." + v, label))}</button>`;
     }).join("")}</div>`;
+    const phrasePackVal = prefs.phrasePack();
+    const phraseCustomVal = prefs.phraseCustom();
+    const phraseMeta = formatPhraseCustomMeta(phraseCustomVal);
+    const phraseInitPool = resolveThinkingPhrasePool(phrasePackVal, phraseCustomVal);
+    const phraseInitKey = superWorkingPoolSig(phraseInitPool);
+    if (phraseInitKey !== phrasePreviewDeckKey || phrasePreviewIdx < 0 || phrasePreviewIdx >= phraseInitPool.items.length) {
+      phrasePreviewDeckKey = phraseInitKey;
+      phrasePreviewDeck.length = 0;
+      phrasePreviewIdx = drawNextShuffledIdx(phrasePreviewDeck, -1, phraseInitPool.items.length);
+    }
+    const phraseInitText = phraseInitPool.items[phrasePreviewIdx] || tx("collie.banner.wk.0", "竖起耳朵琢磨…");
+    const canPhrasePreviewRotate = hasDistinctThinkingPhrases(phraseInitPool.items);
+    const phraseToggleLabel = phrasePreviewPaused
+      ? tx("prefs.phrasesPreviewPlay", "继续轮播预览")
+      : tx("prefs.phrasesPreviewPause", "暂停轮播预览");
+    const phrasePick = (cur) => `<div class="phrase-pick" role="radiogroup" aria-labelledby="pref-phrases-label" aria-describedby="pref-phrases-sub" data-pref="phrasePack"><div class="phrase-grid">${THINKING_PHRASE_PACKS.map((p) => {
+      const on = p.id === cur;
+      return `<button type="button" class="phrase-opt${on ? " on" : ""}" role="radio" aria-checked="${on}" tabindex="${on ? "0" : "-1"}" data-v="${p.id}"><span class="phrase-meta"><span class="phrase-name"><span>${esc(tx("prefs.phrases." + p.id, p.name))}</span>${p.isDefault ? `<span class="phrase-def">${esc(tx("prefs.phrases.default", "默认"))}</span>` : ""}</span><span class="phrase-desc">${esc(tx("prefs.phrases." + p.id + ".desc", p.desc))}</span></span><svg class="phrase-chk" viewBox="0 0 20 20" aria-hidden="true"><path d="M4.5 10.5l3.5 3.5 7.5-8"/></svg></button>`;
+    }).join("")}</div></div>`;
+    const phraseRowHtml = `<div class="pref pref-phrases"><div class="pl"><b id="pref-phrases-label">${esc(tx("prefs.phrases", "思考文案风格"))}</b><small id="pref-phrases-sub">${esc(tx("prefs.phrasesSub", "切换 Collie 思考时的轮播风格，或按行写下自己的文案"))}</small></div>${phrasePick(phrasePackVal)}<div class="phrase-preview" id="prefs-phrase-preview" aria-label="${esc(tx("prefs.phrasesPreviewAria", "思考文案实时预览"))}"><span class="avatar phrase-preview-av" aria-hidden="true">${collieAvatarImgHTML()}</span><span class="phrase-preview-wrap" id="prefs-phrase-preview-wrap"><span class="phrase-preview-t" id="prefs-phrase-preview-t">${esc(phraseInitText)}</span></span><button type="button" class="phrase-preview-pause" id="prefs-phrase-preview-pause" data-phrase-act="toggle-preview" aria-label="${esc(phraseToggleLabel)}" title="${esc(phraseToggleLabel)}"${canPhrasePreviewRotate ? "" : " hidden"}>${phrasePreviewToggleIconHTML(phrasePreviewPaused)}</button></div><div class="phrase-custom-box" id="prefs-phrase-custom-box"${phrasePackVal === "custom" ? "" : " hidden"}><label class="visually-hidden" for="prefs-phrase-custom">${esc(tx("prefs.phrasesCustomLabel", "自定义思考文案"))}</label><textarea id="prefs-phrase-custom" class="phrase-custom-input" rows="4" spellcheck="false" placeholder="${esc(tx("prefs.phrasesCustomPlaceholder", "每行输入一句，留空则自动回退边牧默认词库\n例如：\n收到，正在全速推演…\n翻翻上下文找找线索…"))}">${esc(phraseCustomVal)}</textarea><div class="phrase-custom-foot"><span class="phrase-custom-cnt${phraseMeta.fallback ? " is-fallback" : ""}" id="prefs-phrase-count">${esc(phraseMeta.text)}</span><button type="button" class="phrase-fill-btn" data-phrase-act="fill-example">${esc(tx("prefs.phrasesCustomFill", "填入示例"))}</button></div></div></div>`;
     const sw = (key, on, disabled = false) => `<button type="button" class="switch" role="switch" aria-checked="${on}" data-pref="${key}"${disabled ? " disabled" : ""}></button>`;
     const row = (title, sub, ctl, warn = false) => `<div class="pref"><div class="pl"><b>${title}</b>${sub ? `<small${warn ? ' class="pref-hint-warn"' : ""}>${sub}</small>` : ""}</div>${ctl}</div>`;
     const notifyCtl = env.active
@@ -2014,6 +2259,7 @@
         <div class="pref pref-coat"><div class="pl"><b>${esc(tx("prefs.coat", "毛色主题"))}</b><small>${esc(tx("prefs.coatSub", "微调纸底、气泡、边框与点缀色，浅色与深色模式自动配套"))}</small></div>${coatPick(prefs.coat())}</div>
         <div class="pref pref-font"><div class="pl"><b id="pref-font-label">${esc(tx("prefs.font", "阅读字体"))}</b><small id="pref-font-sub">${esc(tx("prefs.fontSub", "切换界面与正文阅读字体，代码块与终端始终保持等宽"))}</small></div>${fontSeg(prefs.font())}</div>
         ${row(esc(tx("prefs.text", "对话文字")), "", seg("text", prefs.text(), [["small", esc(tx("prefs.textSmall", "小"))], ["normal", esc(tx("prefs.textNormal", "标准"))], ["large", esc(tx("prefs.textLarge", "大"))]]))}
+        ${phraseRowHtml}
       </div>
       <div class="card"><div class="card-h">${esc(tx("prefs.chat", "对话"))}</div>
         ${row(esc(tx("prefs.sendKey", "发送消息")), esc(tx("prefs.sendKeySub", "另一种按法用来换行；Shift+Enter 总是换行")), seg("sendKey", prefs.sendKey(), [["enter", "Enter"], ["mod", mac ? "⌘ Enter" : "Ctrl Enter"]]))}
@@ -2032,6 +2278,7 @@
         ${row(esc(tx("prefs.logout", "退出登录")), esc(tx("prefs.logoutSub", "清除当前浏览器的登录凭证，下次需要重新配对或输入访问令牌")), `<button type="button" class="btn small danger-ghost" data-act="logout">${esc(tx("prefs.logout", "退出登录"))}</button>`)}
       </div>
     </div>`;
+    stopPhrasePreview();
     body.innerHTML = `
       <div class="prefs-panel" data-prefs-panel="collie"${prefsTab === "collie" ? "" : " hidden"}>${colliePanelHtml}</div>
       <div class="prefs-panel" data-prefs-panel="notify"${prefsTab === "notify" ? "" : " hidden"}>${notifyPanelHtml}</div>
@@ -2041,6 +2288,7 @@
       if (form) bindSettings(form);
     }
     if (restore) restoreSimpleScroll(body, restore);
+    syncPhrasePreviewForVisibility();
   }
   $("#prefs-body").addEventListener("submit", (e) => {
     if (e.target?.id === "prefs-settings-form") {
@@ -2090,6 +2338,35 @@
     if (memBtn) {
       if (memBtn.dataset.act === "mem-export") exportMemoryZipUI(memBtn);
       else if (memBtn.dataset.act === "mem-import" && memImportFile) { memImportFile.value = ""; memImportFile.click(); }
+      return;
+    }
+    const phraseAct = e.target.closest?.("button[data-phrase-act]");
+    if (phraseAct && !phraseAct.disabled) {
+      const act = phraseAct.dataset.phraseAct;
+      if (act === "toggle-preview") {
+        phrasePreviewPaused = !phrasePreviewPaused;
+        const pool = resolveThinkingPhrasePool();
+        syncPhrasePreviewPauseBtn(hasDistinctThinkingPhrases(pool.items));
+        if (phrasePreviewPaused) stopPhrasePreview();
+        else schedulePhrasePreview();
+      } else if (act === "fill-example") {
+        const example = tx("prefs.phrasesCustomExample", "收到，正在全速推演…\n翻翻上下文找找线索…\n先验证几个关键假设…\n把细节再核对一遍…\n正在压缩成一句人话…\n马上给出最终结论…");
+        store.set("phraseCustom", example);
+        resetSuperWorkingPhraseDeck();
+        if (superWorkingTurnActive && view === "collie") renderSuper({ immediate: true });
+        const ta = $("#prefs-phrase-custom");
+        if (ta) {
+          ta.value = example;
+          ta.focus?.();
+        }
+        syncPhraseCustomMetaUI(example);
+        syncPhrasePreviewNow({ reset: true });
+      }
+      return;
+    }
+    const phraseBtn = e.target.closest?.('.phrase-pick[data-pref="phrasePack"] button');
+    if (phraseBtn && !phraseBtn.disabled) {
+      selectThinkingPhrasePack(phraseBtn.dataset.v);
       return;
     }
     const link = e.target.closest("a[data-auto-tab]");
@@ -2215,7 +2492,18 @@
   });
   $("#prefs-body").addEventListener("input", (e) => {
     const input = e.target;
-    if (!input || input.id !== "prefs-delegate-label") return;
+    if (!input) return;
+    if (input.id === "prefs-phrase-custom") {
+      const val = normalizeThinkingPhraseRaw(input.value);
+      if (input.value !== val) input.value = val;
+      store.set("phraseCustom", val);
+      resetSuperWorkingPhraseDeck();
+      if (superWorkingTurnActive && view === "collie") renderSuper({ immediate: true });
+      syncPhraseCustomMetaUI(val);
+      syncPhrasePreviewNow({ reset: true });
+      return;
+    }
+    if (input.id !== "prefs-delegate-label") return;
     const v = validateDelegateDecisionLabel(input.value);
     const cnt = $("#prefs-delegate-cnt");
     if (cnt) {
@@ -2326,7 +2614,7 @@
   });
 
   $("#prefs-body").addEventListener("keydown", (e) => {
-    const group = e.target.closest('.coat-pick[role="radiogroup"], .seg[data-pref="lang"][role="radiogroup"], .seg[data-pref="font"][role="radiogroup"]');
+    const group = e.target.closest('.coat-pick[role="radiogroup"], .phrase-pick[role="radiogroup"], .seg[data-pref="lang"][role="radiogroup"], .seg[data-pref="font"][role="radiogroup"]');
     if (!group) return;
     const opts = [...group.querySelectorAll('button[role="radio"]')];
     const idx = opts.indexOf(e.target.closest('button[role="radio"]'));
@@ -2355,6 +2643,8 @@
       applyLook();
       renderPrefs();
       $(`.seg[data-pref="font"] button[data-v="${CSS.escape(v)}"]`, $("#prefs-body"))?.focus();
+    } else if (prefKey === "phrasePack") {
+      selectThinkingPhrasePack(v, { focusRadio: true });
     }
   });
 
@@ -2643,6 +2933,7 @@
   let devAutoUpdate = true;
   let devAutoUpdateSaving = false;
   let versionRetryT = null, versionRetries = 0;
+  let versionCheckInFlight = null;
   let queuedUpdatePollT = null;
   let hubRestartWaitInFlight = false;
   let lastNotifiedUpdateErrAt = "";
@@ -2653,6 +2944,9 @@
     pending: null,
     canceling: false,
   };
+  function hubUpdatePhase() {
+    return updateFlow.phase;
+  }
   function stopQueuedUpdatePoll() {
     if (queuedUpdatePollT) {
       clearInterval(queuedUpdatePollT);
@@ -2669,55 +2963,29 @@
       if (!document.hidden && !isLoginVisible()) checkUpdates();
     }, 2500);
   }
-  function updateQueuedLabel(pu) {
-    if (pu && (pu.router_blocked || pu.reason === "router_blocked")) {
-      return tx("upd.waitingConfirm", "等待确认…");
-    }
-    if (pu && pu.reason === "dream") return tx("upd.waitingDream", "等待做梦结束…");
-    if (pu && pu.reason === "handover") return tx("upd.waitingHandover", "等待交接结束…");
-    return tx("upd.waitingTurn", "等待本轮结束…");
+  function updateQueuedLabel() {
+    return tx("upd.background", "后台更新");
+  }
+  function canApplyQueuedAutoUpdate() {
+    const pu = updateFlow.pending;
+    // Older Hubs still hold automatic updates behind a normal Router turn.
+    return updateFlow.phase === "queued" && pu?.source === "auto" && !updateFlow.canceling &&
+      (pu.reason === "router_turn" || pu.reason === "router_blocked") &&
+      !sup.router?.handover && sup.router?.status !== "dreaming";
   }
   function updateQueuedSubLabel(pu) {
-    if (!pu) return "";
-    if (pu.router_blocked || pu.reason === "router_blocked") return tx("upd.queuedSubBlocked", "等你确认");
-    if (pu.download_state === "ready") return tx("upd.queuedSubReady", "已就绪");
-    if (pu.download_state === "downloading") return tx("upd.queuedSubDownloading", "预下载中");
+    if (pu?.download_state === "ready") return tx("upd.queuedSubReady", "已就绪");
+    if (pu?.download_state === "downloading") return tx("upd.queuedSubDownloading", "下载中");
     return "";
-  }
-  function updateQueuedToastText(pu, ver) {
-    const target = ver || pu?.version || versionInfo.latest || tx("upd.newVersion", "新版本");
-    if (pu && (pu.router_blocked || pu.reason === "router_blocked")) {
-      return tx("upd.queuedToastBlocked", "已排队，Collie 正在等你确认，完成后自动更新到 {ver}", { ver: target });
-    }
-    if (pu && pu.reason === "dream") {
-      return tx("upd.queuedToastDream", "已排队，等待做梦结束后自动更新到 {ver}", { ver: target });
-    }
-    if (pu && pu.reason === "handover") {
-      return tx("upd.queuedToastHandover", "已排队，等待交接结束后自动更新到 {ver}", { ver: target });
-    }
-    return tx("upd.queuedToastTurn", "已排队，等待本轮结束后自动更新到 {ver}", { ver: target });
   }
   function updateQueuedNoteText(pu, fallbackVer) {
     const ver = pu?.version || fallbackVer || versionInfo.latest || tx("upd.newVersion", "新版本");
-    const ready = pu?.download_state === "ready";
-    if (pu && (pu.router_blocked || pu.reason === "router_blocked")) {
-      return ready
-        ? tx("upd.queuedNoteBlockedReady", "新版本 {ver} 已就绪，Collie 正在等你确认，完成后自动重启。", { ver })
-        : tx("upd.queuedNoteBlockedDl", "正在后台预下载 {ver}，Collie 正在等你确认，完成后自动重启。", { ver });
-    }
-    if (pu && pu.reason === "dream") {
-      return ready
-        ? tx("upd.queuedNoteDreamReady", "新版本 {ver} 已就绪，等待做梦结束后自动重启。", { ver })
-        : tx("upd.queuedNoteDreamDl", "正在后台预下载 {ver}，等待做梦结束后自动重启。", { ver });
-    }
-    if (pu && pu.reason === "handover") {
-      return ready
-        ? tx("upd.queuedNoteHandoverReady", "新版本 {ver} 已就绪，等待记忆交接结束后自动重启。", { ver })
-        : tx("upd.queuedNoteHandoverDl", "正在后台预下载 {ver}，等待记忆交接结束后自动重启。", { ver });
-    }
-    return ready
-      ? tx("upd.queuedNoteTurnReady", "新版本 {ver} 已就绪，等待本轮结束后自动重启（运行中的任务不受影响）。", { ver })
-      : tx("upd.queuedNoteTurnDl", "正在后台预下载 {ver}，等待本轮结束后自动重启（运行中的任务不受影响）。", { ver });
+    const preparation = pu?.download_state === "ready"
+      ? tx("upd.backgroundReady", "{ver} 已就绪。", { ver })
+      : tx("upd.backgroundDownload", "正在后台准备 {ver}。", { ver });
+    if (pu?.reason === "dream") return preparation + tx("upd.afterDream", "记忆整理完成后自动更新。");
+    if (pu?.reason === "handover") return preparation + tx("upd.afterHandover", "会话交接完成后自动更新。");
+    return preparation;
   }
   function resetUpdateFlow(keepErrors = false) {
     stopQueuedUpdatePoll();
@@ -2732,15 +3000,16 @@
     if (typeof updateFlow === "undefined") return;
     const prev = updateFlow.pending;
     const prevKey = prev
-      ? `${prev.state || ""}:${prev.version || ""}:${prev.reason || ""}:${prev.download_state || ""}:${prev.router_blocked ? 1 : 0}:${prev.source || ""}`
+      ? `${prev.state || ""}:${prev.version || ""}:${prev.reason || ""}:${prev.download_state || ""}:${prev.source || ""}`
       : "";
     const nextKey = pu && pu.version
-      ? `${pu.state || ""}:${pu.version || ""}:${pu.reason || ""}:${pu.download_state || ""}:${pu.router_blocked ? 1 : 0}:${pu.source || ""}`
+      ? `${pu.state || ""}:${pu.version || ""}:${pu.reason || ""}:${pu.download_state || ""}:${pu.source || ""}`
       : "";
     versionInfo.pending_update = pu && pu.version ? pu : null;
     if (updateErr !== undefined) versionInfo.update_error = updateErr || null;
 
     if (pu && pu.version) {
+      if (updateFlow.phase === "restarting" && pu.state !== "restarting" && !opts.allowRequeue) return;
       updateFlow.pending = { ...pu };
       if (pu.state === "restarting") {
         stopQueuedUpdatePoll();
@@ -2753,13 +3022,13 @@
         updateFlow.errors.delete("");
         renderUpdateEntry();
         if (!hubRestartWaitInFlight) {
-          void waitForHubRestartAndReload(updateFlow.targetVersion);
+          void waitForHubRestartAndReload(updateFlow.targetVersion, pu.source);
         }
         return;
       }
       // Do not clobber an active remote-node upgrade while a hub update is queued.
       const updatingRemote = updateFlow.busy && updateFlow.phase === "updating" && updateFlow.currentId && updateFlow.currentId !== "";
-      if (!updatingRemote && updateFlow.phase !== "restarting") {
+      if (!updatingRemote) {
         const hadRow = view === "devices" && !!$("#devices-body")?.querySelector?.('[data-update=""]');
         updateFlow.busy = true;
         updateFlow.phase = "queued";
@@ -2777,12 +3046,24 @@
     }
 
     // Server reports no pending update.
-    const wasQueued = updateFlow.phase === "queued" || !!prev;
+    const wasQueued = updateFlow.phase === "queued";
+    if (wasQueued && (!updateErr || prev?.source === "auto")) {
+      if (hubVersionReached(opts.version, updateFlow.targetVersion)) {
+        finishHubUpdate(opts.version, opts.build, prev?.source);
+        return;
+      }
+      if (opts.fromSSE) {
+        // The final update event can be overtaken by the reconnect snapshot.
+        // Ask the new listener for its version before discarding the target.
+        void checkUpdates();
+        return;
+      }
+    }
     updateFlow.pending = null;
     updateFlow.canceling = false;
     stopQueuedUpdatePoll();
-    if (wasQueued && updateFlow.phase === "queued") {
-      const errObj = updateErr || versionInfo.update_error;
+    if (wasQueued || (updateFlow.phase === "restarting" && updateErr?.version === updateFlow.targetVersion)) {
+      const errObj = prev?.source === "auto" ? null : updateErr || versionInfo.update_error;
       if (errObj && errObj.error) {
         const msg = cleanUpdateError({ message: errObj.error });
         updateFlow.busy = false;
@@ -2813,7 +3094,7 @@
       await api("/api/update/cancel", { method: "POST", body: {} });
       resetUpdateFlow(true);
       versionInfo.pending_update = null;
-      toast(tx("upd.canceledToast", "已取消排队更新"));
+      toast(tx("upd.canceledToast", "已取消更新"));
       renderUpdateEntry();
       if (view === "devices") await loadDevices();
     } catch (err) {
@@ -2844,7 +3125,7 @@
         versionInfo.pending_update = null;
         renderUpdateEntry();
       }
-      toast(saved ? tx("dev.autoUpdateOnToast", "已开启空闲自动更新") : tx("dev.autoUpdateOffToast", "已关闭空闲自动更新"));
+      toast(saved ? tx("dev.autoUpdateOnToast", "已开启自动更新") : tx("dev.autoUpdateOffToast", "已关闭自动更新"));
     } catch (err) {
       toast(err.message || tx("common.saveFailed", "保存失败"), "attn");
     } finally {
@@ -2859,7 +3140,7 @@
         return { cls: "queued", text: updateQueuedNoteText(updateFlow.pending, updateFlow.targetVersion), alert: false };
       }
       if (updateFlow.phase === "restarting") {
-        return { cls: "busy", text: tx("upd.restartingNote", "新版本已就绪，正在重启并等待页面自动刷新…"), alert: false };
+        return { cls: "busy", text: tx("upd.restartingNote", "正在切换到新版本…"), alert: false };
       }
       if (updateFlow.phase === "reconnecting") {
         return { cls: "busy", text: tx("upd.reconnectingNote", "节点已更新，正在等待重新上线…"), alert: false };
@@ -2872,21 +3153,23 @@
     return null;
   }
   function updateBtnHtml(id, latest) {
+    if (id === "" && canApplyQueuedAutoUpdate()) return esc(tx("upd.applyNow", "立即更新"));
     if (updateFlow.busy && updateFlow.currentId === id) {
       const label = updateFlow.phase === "queued"
-        ? updateQueuedLabel(updateFlow.pending)
+        ? updateQueuedLabel()
         : updateFlow.phase === "restarting"
           ? tx("upd.restarting", "重启中…")
           : updateFlow.phase === "reconnecting"
             ? tx("upd.reconnecting", "重连中…")
             : tx("upd.updating", "更新中…");
-      return `<span class="up-spin" aria-hidden="true"></span><span>${esc(label)}</span>`;
+      const spinner = updateFlow.phase === "queued" ? "" : '<span class="up-spin" aria-hidden="true"></span>';
+      return `${spinner}<span>${esc(label)}</span>`;
     }
     if (updateFlow.errors.has(id)) return esc(latest ? tx("upd.retryTo", "重试更新到 {ver}", { ver: latest }) : tx("upd.retry", "重试更新"));
     return esc(latest ? tx("upd.toVer", "更新到 {ver}", { ver: latest }) : tx("upd.btn", "更新"));
   }
   function outdatedOnlineMachines() {
-    const latest = versionInfo.latest;
+    const latest = versionInfo.latest || updateFlow.pending?.version;
     if (!latest) return [];
     const byId = new Map();
     for (const m of versionInfo.machines || []) {
@@ -2899,7 +3182,7 @@
       byId.set(id, {
         id,
         name: m.name || prev?.name || (m.local ? "hub" : id),
-        version: m.local ? (m.version || versionInfo.version || prev?.version || "") : (m.version || prev?.version || ""),
+        version: m.local ? (versionInfo.version || m.version || prev?.version || "") : (m.version || prev?.version || ""),
         local: !!m.local,
         online: m.local ? true : !!m.online,
       });
@@ -2947,12 +3230,10 @@
     let html = "", tip = "", aria = "", cls = "";
     const busy = updateFlow.busy;
     if (updateFlow.phase === "queued") {
-      const qLabel = updateQueuedLabel(updateFlow.pending);
-      const qSub = updateQueuedSubLabel(updateFlow.pending);
-      html = `<span class="up-spin" aria-hidden="true"></span><span>${esc(qLabel)}</span>`;
-      tip = tx("upd.queuedTip", "已排队更新到 {ver}（{status}）", { ver: latest || tx("upd.newVersion", "新版本"), status: qSub || qLabel });
-      aria = tip;
-      cls = "busy";
+      const qLabel = canApplyQueuedAutoUpdate() ? tx("upd.applyNow", "立即更新") : updateQueuedLabel();
+      html = `<span>${esc(qLabel)}</span>`;
+      tip = updateQueuedNoteText(updateFlow.pending, latest);
+      aria = qLabel;
     } else if (updateFlow.phase === "updating") {
       const step = updateFlow.total > 1 ? ` ${updateFlow.index}/${updateFlow.total}` : "";
       const label = tx("upd.updatingStep", "更新中{step}…", { step });
@@ -2962,8 +3243,8 @@
       cls = "busy";
     } else if (updateFlow.phase === "restarting") {
       html = `<span class="up-spin" aria-hidden="true"></span><span>${esc(tx("upd.restarting", "重启中…"))}</span>`;
-      tip = tx("upd.restartingTip", "正在重启 {name}，恢复后自动刷新", { name: updateFlow.currentName || "hub" });
-      aria = tx("upd.restartingAria", "重启中…，恢复后自动刷新");
+      tip = tx("upd.restartingTip", "正在切换 {name} 的版本", { name: updateFlow.currentName || "hub" });
+      aria = tx("upd.restartingAria", "正在切换版本");
       cls = "busy";
     } else if (updateFlow.phase === "reconnecting") {
       html = `<span class="up-spin" aria-hidden="true"></span><span>${esc(tx("upd.reconnecting", "重连中…"))}</span>`;
@@ -3000,8 +3281,8 @@
     const latest = versionInfo.latest;
     for (const b of $$("#devices-body button[data-update]")) {
       const id = b.dataset.update;
-      const isMe = updateFlow.busy && updateFlow.currentId === id;
-      b.disabled = updateFlow.busy;
+      b.disabled = updateFlow.busy && (id !== "" || !canApplyQueuedAutoUpdate());
+      const isMe = b.disabled && updateFlow.currentId === id;
       b.setAttribute("aria-busy", isMe ? "true" : "false");
       const nextHtml = updateBtnHtml(id, latest);
       if (b.innerHTML !== nextHtml) b.innerHTML = nextHtml;
@@ -3029,37 +3310,79 @@
     }
   }
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  async function waitForHubRestartAndReload(targetVersion) {
+  function hubVersionReached(current, target) {
+    return !!current && !!target && (current === target || isOld(target, current));
+  }
+  function hasUpdateDraft() {
+    return !!(replyTo || superLocalSend || inlineDecisionDrafts.size || inlineDecisionFiles.size || devRename.key || devHubAddOpen) ||
+      ["#super-input", "#td-input", "#wd-input", "#input", "#x-input"].some((selector) => {
+        const input = $(selector);
+        return input && (input.value || input.form?._files?.length || input === document.activeElement);
+      });
+  }
+  function finishHubUpdate(currentVersion, build, source) {
+    const drawers = drawerShell();
+    if (source === "manual" && !hasUpdateDraft() && !document.querySelector("dialog[open]") &&
+        !drawers.isAnyRightOpen() && !drawers.notesOverlay && !drawers.sidebarOverlayOpen) {
+      reloadForUpdate();
+      return;
+    }
+    versionInfo.version = currentVersion;
+    versionInfo.pending_update = null;
+    for (const machine of versionInfo.machines) {
+      if (machine.local) machine.version = currentVersion;
+    }
+    resetUpdateFlow();
+    renderUpdateEntry();
+    if (build) noteBuild(build);
+  }
+  async function readHubVersion(timeout) {
+    const t = timeoutSignal(timeout);
+    try {
+      const res = await authFetch("/api/version", { cache: "no-store", credentials: "same-origin", signal: t.signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { data: await res.json(), build: res.headers.get("X-Collie-Web") };
+    } finally {
+      t.clear();
+    }
+  }
+  async function waitForHubRestartAndReload(targetVersion, source, uncertainReceipt = false) {
     if (hubRestartWaitInFlight) return true;
+    if (!targetVersion && uncertainReceipt) return false;
     hubRestartWaitInFlight = true;
     stopQueuedUpdatePoll();
+    updateFlow.busy = true;
     updateFlow.phase = "restarting";
+    updateFlow.targetVersion = targetVersion;
     updateFlow.canceling = false;
     renderUpdateEntry();
     try {
-      await sleep(window.__collieDemo ? 300 : 1200);
-      let sawDown = false;
-      const maxTries = 60;
-      for (let i = 0; i < maxTries; i++) {
-        const t = timeoutSignal(5000);
-        try {
-          const res = await authFetch("/api/version", { cache: "no-store", credentials: "same-origin", signal: t.signal });
-          if (res.ok) {
-            const wb = res.headers.get("X-Collie-Web");
-            const data = await res.json().catch(() => ({}));
-            if (sawDown || (data.version && !isOld(data.version, targetVersion)) || (wb && webBuild && wb !== webBuild)) {
-              reloadForUpdate();
-              return true;
-            }
-          } else if (res.status >= 500) {
-            sawDown = true;
+      for (let i = 0; i < (uncertainReceipt ? 8 : 30); i++) {
+        await sleep(i < 6 ? 250 : uncertainReceipt ? 500 : 1000);
+        if (updateFlow.phase !== "restarting") return true;
+        const probe = await readHubVersion(1500).catch(() => null);
+        if (probe) {
+          const { data, build } = probe;
+          if (hubVersionReached(data.version, targetVersion)) {
+            finishHubUpdate(data.version, build, source);
+            return true;
           }
-        } catch {
-          sawDown = true;
-        } finally {
-          t.clear();
+          const pending = data.pending_update;
+          if (pending?.version === targetVersion && pending.state === "queued") {
+            syncPendingUpdateFromServer(pending, null, { allowRequeue: true });
+            return true;
+          }
+          if (source === "manual" && !pending && data.update_error?.version === targetVersion) {
+            syncPendingUpdateFromServer(null, data.update_error);
+            return true;
+          }
         }
-        await sleep(1500);
+      }
+      if (uncertainReceipt) return false;
+      if (source !== "manual") {
+        resetUpdateFlow(true);
+        renderUpdateEntry();
+        return false;
       }
       updateFlow.busy = false;
       updateFlow.phase = "failed";
@@ -3073,6 +3396,28 @@
     } finally {
       hubRestartWaitInFlight = false;
     }
+  }
+  async function requestHubUpdate(targetVersion) {
+    const source = updateFlow.pending?.source === "auto" ? "auto" : "manual";
+    let r;
+    try {
+      r = await api("/api/update", UPDATE_REQ_OPTS);
+    } catch (err) {
+      // The connection may close after the Hub accepted the update.
+      if (err.status === 502 || err.transient || err.cause || err.name === "TypeError" || err.name === "AbortError") {
+        if (await waitForHubRestartAndReload(targetVersion, source, true)) return true;
+      }
+      throw err;
+    }
+    if (r.queued) {
+      syncPendingUpdateFromServer({
+        from: r.from || versionInfo.version, version: r.version || targetVersion,
+        state: "queued", source: "manual", reason: r.reason || "", download_state: r.download_state || "downloading",
+      }, null);
+    } else if (!r.latest) {
+      await waitForHubRestartAndReload(r.version || targetVersion, "manual");
+    }
+    return !r.latest;
   }
   async function waitForNodesReconnect(targetVersion) {
     updateFlow.phase = "reconnecting";
@@ -3094,15 +3439,16 @@
     toast(tx("upd.triggeredToast", "已触发更新，等待节点重连"));
   }
   async function runUpdateAll() {
-    if (updateFlow.phase === "queued") {
+    const applyAuto = canApplyQueuedAutoUpdate();
+    if (updateFlow.phase === "queued" && !applyAuto) {
       if (view === "collie" && typeof openCollieHeadPop === "function") openCollieHeadPop();
       else location.hash = "#/devices";
       return;
     }
-    if (updateFlow.busy) return;
+    if (updateFlow.busy && !applyAuto) return;
     const targets = outdatedOnlineMachines();
     if (!targets.length) { await checkUpdates(); return; }
-    const targetVersion = versionInfo.latest;
+    const targetVersion = versionInfo.latest || updateFlow.pending?.version;
     updateFlow.busy = true;
     updateFlow.phase = "updating";
     updateFlow.scope = "all";
@@ -3115,7 +3461,6 @@
     updateFlow.failedMachine = "";
     updateFlow.error = "";
     renderUpdateEntry();
-    let restartedHub = false;
     let updatedAnyRemote = false;
     for (let i = 0; i < targets.length; i++) {
       const m = targets[i];
@@ -3125,29 +3470,11 @@
       updateFlow.errors.delete(m.id);
       renderUpdateEntry();
       try {
-        const qs = m.id ? "?" + new URLSearchParams({ machine: m.id }) : "";
-        const r = await api("/api/update" + qs, UPDATE_REQ_OPTS);
         if (m.local) {
-          if (r.queued) {
-            const pu = {
-              from: r.from || versionInfo.version,
-              version: r.version || targetVersion,
-              source: "manual",
-              state: "queued",
-              reason: r.reason || "router_turn",
-              download_state: r.download_state || "downloading",
-              router_blocked: !!r.router_blocked,
-            };
-            syncPendingUpdateFromServer(pu, null);
-            toast(updateQueuedToastText(pu, pu.version));
-            return;
-          }
-          if (!r.latest) {
-            restartedHub = true;
-            await waitForHubRestartAndReload(r.version || targetVersion);
-            return;
-          }
+          if (await requestHubUpdate(targetVersion)) return;
         } else {
+          const qs = "?" + new URLSearchParams({ machine: m.id });
+          const r = await api("/api/update" + qs, UPDATE_REQ_OPTS);
           updatedAnyRemote = true;
           // Give the remote node's self-exec a moment before touching the hub.
           if (!r.latest && i + 1 < targets.length && targets[i + 1].local) {
@@ -3155,6 +3482,7 @@
           }
         }
       } catch (err) {
+        if (m.local && hubRestartWaitInFlight) return;
         const msg = cleanUpdateError(err);
         updateFlow.busy = false;
         updateFlow.phase = "failed";
@@ -3168,24 +3496,28 @@
         return;
       }
     }
-    if (!restartedHub) {
-      if (updatedAnyRemote) {
-        await waitForNodesReconnect(targetVersion);
-      } else {
-        resetUpdateFlow();
-        await checkUpdates();
-        if (view === "devices") loadDevices();
-        toast(tx("upd.alreadyLatest", "全端已是最新版本"));
-      }
+    if (updatedAnyRemote) {
+      await waitForNodesReconnect(targetVersion);
+    } else {
+      resetUpdateFlow();
+      await checkUpdates();
+      if (view === "devices") loadDevices();
+      toast(tx("upd.alreadyLatest", "全端已是最新版本"));
     }
   }
   for (const b of updatePillButtons()) b.addEventListener("click", runUpdateAll);
 
-  async function checkUpdates() {
+  function checkUpdates() {
+    if (!versionCheckInFlight) {
+      versionCheckInFlight = refreshUpdateVersion().finally(() => { versionCheckInFlight = null; });
+    }
+    return versionCheckInFlight;
+  }
+  async function refreshUpdateVersion() {
     clearTimeout(versionRetryT);
     if (isLoginVisible()) return;
     try {
-      const r = await api("/api/version");
+      const { data: r, build } = await readHubVersion(2500);
       if (typeof r.auto_update === "boolean") devAutoUpdate = r.auto_update;
       versionInfo = {
         version: r.version || "",
@@ -3202,7 +3534,8 @@
         versionRetries++;
         versionRetryT = setTimeout(checkUpdates, 5000);
       }
-      syncPendingUpdateFromServer(r.pending_update || null, r.update_error || null);
+      syncPendingUpdateFromServer(r.pending_update || null, r.update_error || null, { version: r.version, build });
+      noteBuild(build);
       renderUpdateEntry();
     } catch {}
   }
@@ -3569,7 +3902,7 @@
         } else {
           devVerCheck.phase = "latest";
         }
-        syncPendingUpdateFromServer(r.pending_update || null, r.update_error || null);
+        syncPendingUpdateFromServer(r.pending_update || null, r.update_error || null, { version: r.version });
         renderUpdateEntry();
         const anyOutdatedChanged = !!(devPayload && nextLatest !== prevRenderedLatest) && (
           isOld(devPayload.hub?.version, nextLatest) !== isOld(devPayload.hub?.version, prevRenderedLatest)
@@ -3598,7 +3931,7 @@
     const hubQueued = id === "" && updateFlow.phase === "queued" && !!updateFlow.pending;
     const effLatest = latest || (hubQueued ? updateFlow.pending.version : "");
     if (!hubQueued && !isOld(have, effLatest)) return "";
-    const busy = updateFlow.busy;
+    const busy = updateFlow.busy && (id !== "" || !canApplyQueuedAutoUpdate());
     const isMe = busy && updateFlow.currentId === id;
     const st = updateNoteState(id);
     const noteHtml = st
@@ -3622,7 +3955,7 @@
       versionInfo.auto_update = r.auto_update;
     }
     if (r.pending_update !== undefined || r.update_error !== undefined) {
-      syncPendingUpdateFromServer(r.pending_update || null, r.update_error || null);
+      syncPendingUpdateFromServer(r.pending_update || null, r.update_error || null, { version: r.hub?.version });
     }
     if (view !== "devices") return;
     const latestVer = effectiveDeviceLatest(r);
@@ -3662,7 +3995,7 @@
       upPhase: updateFlow.phase,
       upCur: updateFlow.currentId,
       upCanceling: updateFlow.canceling,
-      upPend: updateFlow.pending ? [updateFlow.pending.version, updateFlow.pending.state, updateFlow.pending.reason, updateFlow.pending.download_state, !!updateFlow.pending.router_blocked] : null,
+      upPend: updateFlow.pending ? [updateFlow.pending.version, updateFlow.pending.state, updateFlow.pending.reason, updateFlow.pending.download_state, updateFlow.pending.source] : null,
       upErrs: [...updateFlow.errors.entries()],
       autoUpd: devAutoUpdate,
       autoUpdSaving: devAutoUpdateSaving,
@@ -3759,7 +4092,7 @@
         </div>
       </div>
 
-      <div class="card dev-computers-card"><div class="card-h dev-comp-card-h"><span>${esc(tx("dev.computersTitle", "电脑"))}</span><div class="dev-auto-upd" title="${esc(tx("dev.autoUpdateTip", "有新正式版时在空闲期静默更新（跳过开发版与跨大版本）"))}"><span class="dev-auto-upd-lbl" id="dev-auto-upd-lbl">${esc(tx("dev.autoUpdate", "空闲自动更新"))}</span><button type="button" class="switch dev-auto-upd-sw" role="switch" aria-checked="${devAutoUpdate ? "true" : "false"}" aria-labelledby="dev-auto-upd-lbl" data-act="toggle-auto-update"${devAutoUpdateSaving ? " disabled" : ""}></button></div></div><ul class="rows dev-comp-list" role="list">
+      <div class="card dev-computers-card"><div class="card-h dev-comp-card-h"><span>${esc(tx("dev.computersTitle", "电脑"))}</span><div class="dev-auto-upd" title="${esc(tx("dev.autoUpdateTip", "新正式版下载完成后自动安装（跳过开发版与跨大版本）"))}"><span class="dev-auto-upd-lbl" id="dev-auto-upd-lbl">${esc(tx("dev.autoUpdate", "自动更新"))}</span><button type="button" class="switch dev-auto-upd-sw" role="switch" aria-checked="${devAutoUpdate ? "true" : "false"}" aria-labelledby="dev-auto-upd-lbl" data-act="toggle-auto-update"${devAutoUpdateSaving ? " disabled" : ""}></button></div></div><ul class="rows dev-comp-list" role="list">
         <li class="dev-comp${r.hub.herdr ? "" : " is-offline"}">
           <span class="dev-comp-indicator" aria-hidden="true"><span class="dot ${r.hub.herdr ? "online" : "offline"}"></span></span>
           <div class="dev-comp-main">
@@ -3894,12 +4227,12 @@
         } finally { b.disabled = false; }
       }
       else if (b.dataset.update !== undefined) {
-        if (updateFlow.busy) return;
+        if (updateFlow.busy && (b.dataset.update !== "" || !canApplyQueuedAutoUpdate())) return;
         const id = b.dataset.update, name = b.dataset.name || (id || "hub");
         updateFlow.busy = true;
         updateFlow.phase = "updating";
         updateFlow.scope = "single";
-        updateFlow.targetVersion = versionInfo.latest;
+        updateFlow.targetVersion = versionInfo.latest || updateFlow.pending?.version;
         updateFlow.total = 1;
         updateFlow.index = 1;
         updateFlow.currentId = id;
@@ -3910,36 +4243,23 @@
         updateFlow.errors.delete(id);
         renderUpdateEntry();
         try {
-          const qs = id ? "?" + new URLSearchParams({ machine: id }) : "";
-          const r = await api("/api/update" + qs, UPDATE_REQ_OPTS);
-          if (!id && r.queued) {
-            const pu = {
-              from: r.from || versionInfo.version,
-              version: r.version || versionInfo.latest,
-              source: "manual",
-              state: "queued",
-              reason: r.reason || "router_turn",
-              download_state: r.download_state || "downloading",
-              router_blocked: !!r.router_blocked,
-            };
-            syncPendingUpdateFromServer(pu, null);
-            toast(updateQueuedToastText(pu, pu.version));
-            return;
-          }
-          if (!id && !r.latest) {
-            toast(tx("upd.updatedRestarting", "已更新到 {ver}，正在重启", { ver: r.version }));
-            await waitForHubRestartAndReload(r.version || versionInfo.latest);
-            return;
-          }
-          toast(r.latest ? tx("upd.alreadyLatestOne", "已经是最新版") : tx("upd.updatedRestarting", "已更新到 {ver}，正在重启", { ver: r.version }));
-          if (id && !r.latest) {
-            await waitForNodesReconnect(r.version || versionInfo.latest);
+          if (!id) {
+            if (await requestHubUpdate(updateFlow.targetVersion)) return;
           } else {
-            resetUpdateFlow();
-            await checkUpdates();
-            loadDevices();
+            const qs = "?" + new URLSearchParams({ machine: id });
+            const r = await api("/api/update" + qs, UPDATE_REQ_OPTS);
+            if (!r.latest) {
+              toast(tx("upd.updatedRestarting", "已更新到 {ver}，正在重启", { ver: r.version }));
+              await waitForNodesReconnect(r.version || versionInfo.latest);
+              return;
+            }
           }
+          toast(tx("upd.alreadyLatestOne", "已经是最新版"));
+          resetUpdateFlow();
+          await checkUpdates();
+          loadDevices();
         } catch (err) {
+          if (!id && hubRestartWaitInFlight) return;
           const msg = cleanUpdateError(err);
           updateFlow.busy = false;
           updateFlow.phase = "failed";

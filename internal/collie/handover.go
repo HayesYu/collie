@@ -346,7 +346,41 @@ func (h *handover) matchesPaneOrSession(pane, kind, session string) bool {
 func (sp *Super) handingOver() bool {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	return sp.handover != nil
+	return sp.handoverBusyLocked()
+}
+
+func (sp *Super) handoverBusyLocked() bool {
+	return sp.handover != nil || sp.handoverStarting
+}
+
+// Reserve the in-memory handover before its first side effect and release
+// the reservation only after the caller has saved the active marker.
+func (sp *Super) sendHandoverPrompt(ctx context.Context, usage ctxUsage) (func(), error) {
+	sp.mu.Lock()
+	if sp.handoverBusyLocked() || sp.dream != nil {
+		sp.mu.Unlock()
+		return nil, ErrHandoverInProgress
+	}
+	if sp.hubUpdating {
+		sp.mu.Unlock()
+		return nil, ErrHandoverHubUpdating
+	}
+	sp.handoverStarting = true
+	sp.mu.Unlock()
+	release := func() {
+		sp.mu.Lock()
+		sp.handoverStarting = false
+		sp.notifyPendingUpdateWakeLocked()
+		sp.mu.Unlock()
+	}
+	if err := sp.writeRouterFiles(); err != nil {
+		log.Printf("router files: %v", err)
+	}
+	if err := sp.s.herdr.Prompt(ctx, routerName, sp.handoverPrompt(usage)); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }
 
 // rotateAtLocked is the usage (percent) that triggers a handover; 0 = never.
@@ -430,6 +464,10 @@ func (sp *Super) checkHandoverAt(ctx context.Context, live map[string]liveAgent,
 	a, alive := live[routerName]
 	sp.mu.Lock()
 	h := sp.handover
+	if sp.handoverStarting {
+		sp.mu.Unlock()
+		return
+	}
 	if !alive || sp.dream != nil {
 		sp.routerUsage = ctxUsage{}
 		sp.mu.Unlock()
@@ -494,16 +532,15 @@ func (sp *Super) checkHandoverAt(ctx context.Context, live map[string]liveAgent,
 	if pending && !paused && !hubUpdating && idle && !queued && asked.IsZero() && !pendingAck && !launching && !retrying && !typing &&
 		(retryAfter.IsZero() || !now.Before(retryAfter)) && sp.s != nil && sp.s.herdr != nil {
 		if sess != "" {
-			if err := sp.writeRouterFiles(); err != nil {
-				log.Printf("router files: %v", err)
-			}
-			if err := sp.s.herdr.Prompt(ctx, routerName, sp.handoverPrompt(u)); err != nil {
+			release, err := sp.sendHandoverPrompt(ctx, u)
+			if err != nil {
 				log.Printf("pending auto-handover prompt: %v", err)
 				sp.mu.Lock()
 				sp.pendingHandoverRetryAfter = now.Add(30 * time.Second)
 				sp.mu.Unlock()
 				return
 			}
+			defer release()
 			hNew := &handover{at: now, kind: kind, session: sess, pane: a.Pane, pct: u.Pct()}
 			sp.mu.Lock()
 			sp.handover = hNew
@@ -532,14 +569,12 @@ func (sp *Super) checkHandoverAt(ctx context.Context, live map[string]liveAgent,
 	if !rotate || paused || hubUpdating || !idle || queued || !asked.IsZero() || (!launched.IsZero() && now.Sub(launched) < 5*time.Minute) || sess == "" {
 		return
 	}
-	prompt := sp.handoverPrompt(u)
-	if err := sp.writeRouterFiles(); err != nil {
-		log.Printf("router files: %v", err)
-	}
-	if err := sp.s.herdr.Prompt(ctx, routerName, prompt); err != nil {
+	release, err := sp.sendHandoverPrompt(ctx, u)
+	if err != nil {
 		log.Printf("handover prompt: %v", err)
 		return
 	}
+	defer release()
 	hNew := &handover{at: now, kind: kind, session: sess, pane: a.Pane, pct: u.Pct()}
 	sp.mu.Lock()
 	sp.handover = hNew
@@ -877,10 +912,7 @@ func (sp *Super) RequestHandover(ctx context.Context) (int, error) {
 	a, alive := live[routerName]
 	sp.mu.Lock()
 	switch {
-	case sp.handover != nil:
-		sp.mu.Unlock()
-		return 0, ErrHandoverInProgress
-	case sp.dream != nil:
+	case sp.handoverBusyLocked(), sp.dream != nil:
 		sp.mu.Unlock()
 		return 0, ErrHandoverInProgress
 	case sp.isHubUpdatingLocked():
@@ -897,13 +929,12 @@ func (sp *Super) RequestHandover(ctx context.Context) (int, error) {
 	win := sp.resolveRouterWindow(ctx, a, sp.now())
 	u, sess := sp.routerContextUsageWithSpec(a, win)
 	kind := normalizeRouterLiveKind(a.Kind)
-	if err := sp.writeRouterFiles(); err != nil {
-		log.Printf("router files: %v", err)
-	}
-	if err := sp.s.herdr.Prompt(ctx, routerName, sp.handoverPrompt(u)); err != nil {
+	release, err := sp.sendHandoverPrompt(ctx, u)
+	if err != nil {
 		log.Printf("manual handover prompt: %v", err)
 		return 0, fmt.Errorf("deliver handover prompt: %w", err)
 	}
+	defer release()
 	hNew := &handover{at: time.Now(), kind: kind, session: sess, pane: a.Pane, pct: u.Pct()}
 	sp.mu.Lock()
 	sp.handover = hNew
@@ -964,15 +995,15 @@ func (sp *Super) retireSupersededHandover(ctx context.Context, h *handover, cano
 	if sp.handover == h || (sp.handover != nil && sp.handover.matchesPaneOrSession(h.pane, h.kind, h.session)) {
 		sp.handover = nil
 	}
+	sp.clearActiveHandover()
 	sp.routerUsage = ctxUsage{}
 	sp.routerPrevUnflushed = nil
 	sp.resetRouterBaselineLocked(false)
 	if canonical.Pane != "" {
 		sp.observeCanonicalRouterLocked(canonical, now)
 	}
+	sp.notifyPendingUpdateWakeLocked()
 	sp.mu.Unlock()
-	sp.clearActiveHandover()
-	sp.notifyPendingUpdateWake()
 	log.Printf("handover: retired superseded handover pane=%s session=%s in favor of canonical pane=%s session=%s", h.pane, h.session, canonical.Pane, canonical.Session)
 }
 
@@ -995,9 +1026,6 @@ func (sp *Super) finishHandover(ctx context.Context, h *handover) {
 	if h != nil && h.pane != "" {
 		sp.closeRouterPaneOnly(ctx, h.pane, "")
 	}
-	if err := sp.RestartRouter(ctx); err != nil {
-		log.Printf("handover restart: %v", err)
-	}
 	msg := "Collie 换了一个新会话，记忆已交接，点此翻看之前的对话"
 	if audit.HasViolations() {
 		if warn := audit.handoverWarningZH(); warn != "" {
@@ -1005,12 +1033,21 @@ func (sp *Super) finishHandover(ctx context.Context, h *handover) {
 		}
 	}
 	sp.mu.Lock()
+	if sp.hasReadyPendingUpdateLocked() {
+		sp.resetRouterForRestartLocked()
+	} else {
+		sp.mu.Unlock()
+		if err := sp.RestartRouter(ctx); err != nil {
+			log.Printf("handover restart: %v", err)
+		}
+		sp.mu.Lock()
+	}
+	sp.clearActiveHandover()
 	sp.handover = nil
 	sp.routerUsage = ctxUsage{}
 	sp.routerPrevUnflushed = nil
 	sp.resetRouterBaselineLocked(true)
 	sp.addSilentEntryLocked("event", mainThread, msg, histRef, "info")
+	sp.notifyPendingUpdateWakeLocked()
 	sp.mu.Unlock()
-	sp.clearActiveHandover()
-	sp.notifyPendingUpdateWake()
 }

@@ -1650,6 +1650,12 @@ func (sp *Super) verifyWorkerPendingAck(ctx context.Context, w *Worker, ack pend
 	if sp == nil || w == nil || sp.s == nil || sp.s.herdr == nil {
 		return
 	}
+	sp.mu.Lock()
+	cur, ok := sp.workerPendingAck[w.Name]
+	if sp.hubUpdating || !ok || !cur.deliveredAt.Equal(ack.deliveredAt) {
+		sp.mu.Unlock()
+		return
+	}
 	pane := a.Pane
 	if pane == "" {
 		pane = ack.paneID
@@ -1658,8 +1664,12 @@ func (sp *Super) verifyWorkerPendingAck(ctx context.Context, w *Worker, ack pend
 		pane = w.PaneID
 	}
 	if pane == "" {
+		sp.mu.Unlock()
 		return
 	}
+	sp.hubDeliveries++
+	sp.mu.Unlock()
+	defer sp.finishHubDelivery()
 	now := sp.now()
 	_, machine := split(pane)
 	isLocal := machine == ""

@@ -207,6 +207,16 @@ type Device struct {
 	LastSeen  time.Time `json:"last_seen"`
 }
 
+const nodeLocalUIOS = "node-local-ui"
+
+func (d *Device) isNodeLocalUI() bool {
+	return d != nil && d.Kind == "browser" && d.OS == nodeLocalUIOS
+}
+
+func isOwnerIdentity(master bool, d *Device) bool {
+	return master || (d != nil && d.Kind == "browser")
+}
+
 const (
 	pairCodeTTL        = 10 * time.Minute
 	pairCodeRetainTTL  = 24 * time.Hour
@@ -850,9 +860,9 @@ func (s *Server) pairStatus(w http.ResponseWriter, r *http.Request) {
 // seeds the cookie of the browser the installer auto-opens at
 // 127.0.0.1:17788, so that page lands in the main UI instead of asking for a
 // second pairing code. The route is self-authenticating: only a live machine
-// device token is accepted (the machine-token allowlist in authed() stays
-// unchanged). The returned token is an ordinary browser device credential; the
-// node persists and reuses it, so one node install keeps one browser device.
+// device token is accepted. The returned token is an ordinary browser device
+// credential; the node persists and reuses it, so one node install keeps one
+// browser device.
 func (s *Server) nodeLocalSession(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	_, d := s.identity(r)
@@ -868,7 +878,7 @@ func (s *Server) nodeLocalSession(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body)
 	}
 	if t := strings.TrimSpace(body.UIToken); t != "" {
-		if _, bd := s.auths.who(t); bd != nil && bd.Kind == "browser" {
+		if _, bd := s.auths.who(t); bd.isNodeLocalUI() {
 			writeJSON(w, http.StatusOK, map[string]any{"token": t, "cookie_name": s.cookieName()})
 			return
 		}
@@ -879,16 +889,16 @@ func (s *Server) nodeLocalSession(w http.ResponseWriter, r *http.Request) {
 	if rn := []rune(name); len(rn) > 40 {
 		name = string(rn[:40])
 	}
+	s.auths.mu.Lock()
 	dev := &Device{
 		ID:        s.auths.uniqueID("browser", "local-ui-"+d.ID),
 		Kind:      "browser",
 		Name:      name,
-		OS:        "node-local-ui",
+		OS:        nodeLocalUIOS,
 		Hash:      hashToken(token),
 		CreatedAt: now,
 		LastSeen:  now,
 	}
-	s.auths.mu.Lock()
 	s.auths.devices[dev.Hash] = dev
 	s.auths.dirty = true
 	s.auths.mu.Unlock()

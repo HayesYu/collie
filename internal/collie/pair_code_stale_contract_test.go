@@ -156,21 +156,23 @@ func TestWebPairCodeStaleContracts(t *testing.T) {
     'writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "node identity required"})',
     "UIToken string",
     'json:"ui_token"',
-    'if _, bd := s.auths.who(t); bd != nil && bd.Kind == "browser" {',
+    'if _, bd := s.auths.who(t); bd.isNodeLocalUI() {',
     'ID:        s.auths.uniqueID("browser", "local-ui-"+d.ID),',
     'Kind:      "browser",',
-    'OS:        "node-local-ui",',
+    'OS:        nodeLocalUIOS,',
+    'return master || (d != nil && d.Kind == "browser")',
     'writeJSON(w, http.StatusOK, map[string]any{"token": token, "id": dev.ID, "cookie_name": s.cookieName()})',
   ]) {
     assert.ok(hubGo.includes(s), "hub.go missing pair/SSO contract: " + s);
   }
+  assert.ok(!hubGo.includes("!d.isNodeLocalUI()"),
+    "hub.go must not strip owner permissions from node-local-ui browser sessions");
+  assert.ok(!srvGo.includes("isNodeLocalUI()"),
+    "server.go must not apply machine-only downgrade branches to node-local-ui sessions");
   // The SSO route is registered UNWRAPPED (like /api/pair and /api/node/
-  // connect) and self-checks the machine identity; it must not be smuggled
-  // into the generic authed() machine allowlist in server.go.
+  // connect) and self-checks the machine identity.
   assert.ok(!srvGo.includes("local-session"),
-    "node local-session must be a self-authenticating hubRoutes pattern, not an authed() route");
-  assert.ok(srvGo.includes('strings.HasPrefix(r.URL.Path, "/api/super/")'),
-    "authed() machine allowlist must remain unchanged");
+    "node local-session must be a self-authenticating hubRoutes pattern");
   for (const s of [
     "const localUICookieMaxAge = 365 * 24 * time.Hour",
     "type localUIProxy struct {",

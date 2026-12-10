@@ -467,27 +467,50 @@ func (s *Server) cookieName() string {
 	return cookieNameForToken(master)
 }
 
-// authed lets in the master token and paired phones/browsers everywhere, and
-// paired computers (their node and the CLI their agents run) only where the
-// CLI needs to go.
-func (s *Server) authed(r *http.Request) bool {
-	master, d := s.identity(r)
-	if master {
-		return true
-	}
-	if d == nil {
+// pairedDeviceAllowed lists the worker, CLI, and sync APIs available to bare
+// machine credentials. Owner controls such as pairing, Hub configuration,
+// plugin installation, and live terminals require the Hub owner token or a
+// browser session.
+func pairedDeviceAllowed(r *http.Request, d *Device) bool {
+	if d == nil || d.Kind != "machine" {
 		return false
 	}
-	return d.Kind == "browser" ||
-		strings.HasPrefix(r.URL.Path, "/api/super/") ||
-		strings.HasPrefix(r.URL.Path, "/api/memory/") ||
-		(r.Method == http.MethodGet && (r.URL.Path == "/api/version" || r.URL.Path == "/api/agent-plugins")) ||
-		(r.Method == http.MethodPost && r.URL.Path == "/api/update")
+	switch r.Pattern {
+	case "GET /api/version", "GET /api/agent-plugins", "POST /api/update",
+		"GET /api/memory/export", "POST /api/memory/import",
+		"POST /api/super/report", "POST /api/super/reply", "POST /api/super/react",
+		"POST /api/super/subscribe", "POST /api/super/stop", "POST /api/super/answer",
+		"POST /api/super/spawn", "POST /api/super/send", "POST /api/super/say",
+		"POST /api/super/apply-recommended", // checked in the handler
+		"GET /api/super/show/{id}", "GET /api/super/list", "GET /api/super/worker/{name}",
+		"GET /api/super/triggers", "GET /api/super/events", "GET /api/super/search",
+		"GET /api/super/earlier", "GET /api/super/notebook",
+		"GET /api/super/memory", "GET /api/super/memory/file", "GET /api/super/memory/done", "GET /api/super/memory/search",
+		"POST /api/super/memory", "POST /api/super/memory/task-state",
+		"GET /api/super/timers", "POST /api/super/timers", "POST /api/super/timers/{id}/delete",
+		"GET /api/super/peers", "POST /api/super/peers/{id}/ping", "POST /api/super/peers/{id}/send",
+		"POST /api/super/integrations/feishu/reply", "POST /api/super/integrations/{kind}/comment",
+		"POST /api/super/approvals/consume":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) isOwnerInteraction(r *http.Request) bool {
+	return isOwnerIdentity(s.identity(r))
+}
+
+func writeOwnerInteractionRequired(w http.ResponseWriter) {
+	writeJSON(w, http.StatusForbidden, map[string]any{
+		"code": "owner_required", "error": "sign in with the Hub owner token or a paired browser",
+	})
 }
 
 func (s *Server) auth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.authed(r) {
+		master, d := s.identity(r)
+		if !isOwnerIdentity(master, d) && !pairedDeviceAllowed(r, d) {
 			w.Header().Set("X-Collie-Auth", "required")
 			writeJSON(w, 401, map[string]any{"error": "unauthorized"})
 			return
@@ -845,6 +868,12 @@ func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Reconnect quickly across Hub self-exec, including once the listener
+	// has reopened after a refused connection.
+	if _, err := fmt.Fprint(sse.w, "retry: 500\n\n"); err != nil {
+		return
+	}
+	sse.f.Flush()
 	bc := s.broadcaster()
 	ch, unsub := bc.subscribe(s)
 	defer unsub()

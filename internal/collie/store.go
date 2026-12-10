@@ -282,7 +282,8 @@ type Entry struct {
 	Reversible bool `json:"reversible,omitempty"`
 	// ApprovalAction records an explicit external-write approval scope bound via
 	// --approval-action / SetApprovalScope ("feishu_reply", "forge_comment",
-	// "peer_send", or "external" when target/options were explicitly scoped).
+	// "peer_send", "plugin:<id>:<verb>", or "external" when target/payload/options
+	// were explicitly scoped).
 	ApprovalAction string `json:"approval_action,omitempty"`
 	// External chat channel that originated this entry (e.g. "feishu"), empty for Web UI.
 	Channel string `json:"channel,omitempty"`
@@ -903,6 +904,8 @@ func (s Settings) delegateDecisionLabel() string {
 }
 
 type State struct {
+	hubRestart *hubRestartCheckpoint // set only on the final SQLite snapshot before self-exec
+
 	ChatRevision    int                `json:"chat_revision,omitempty"`
 	Seq             int                `json:"seq"`
 	Triggers        []*Trigger         `json:"triggers"`
@@ -1025,20 +1028,47 @@ const (
 	maxTrackedPending = 200
 )
 
-func pinnedTopicEqual(a, b string) bool {
-	return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
+// cleanPinnedTopicName trims whitespace, strips legacy topic prefixes ("t:",
+// "topic:") case-insensitively, and rejects internal-key-only entries ("r:",
+// "root:", "task:", "worker:").
+func cleanPinnedTopicName(raw string) string {
+	s := strings.TrimSpace(raw)
+	for s != "" {
+		low := strings.ToLower(s)
+		switch {
+		case strings.HasPrefix(low, "topic:"):
+			s = strings.TrimSpace(s[len("topic:"):])
+		case strings.HasPrefix(low, "t:"):
+			s = strings.TrimSpace(s[len("t:"):])
+		case strings.HasPrefix(low, "r:") ||
+			strings.HasPrefix(low, "root:") ||
+			strings.HasPrefix(low, "task:") ||
+			strings.HasPrefix(low, "worker:"):
+			return ""
+		default:
+			return s
+		}
+	}
+	return ""
 }
 
-// normalizePinnedTopics trims whitespace, drops empty entries, deduplicates
-// case-insensitively while preserving pin order and first-seen casing, and
-// keeps the most recent maxPinnedTopics items.
+func pinnedTopicEqual(a, b string) bool {
+	ca := cleanPinnedTopicName(a)
+	cb := cleanPinnedTopicName(b)
+	return ca != "" && strings.EqualFold(ca, cb)
+}
+
+// normalizePinnedTopics trims whitespace, strips legacy topic prefixes ("t:",
+// "topic:"), drops empty or internal-key-only entries ("r:", "root:", "task:",
+// "worker:"), deduplicates case-insensitively while preserving pin order and
+// first-seen casing, and keeps the most recent maxPinnedTopics items.
 func normalizePinnedTopics(raw []string) []string {
 	if len(raw) == 0 {
 		return []string{}
 	}
 	out := make([]string, 0, min(len(raw), maxPinnedTopics))
 	for _, t := range raw {
-		t = strings.TrimSpace(t)
+		t = cleanPinnedTopicName(t)
 		if t == "" {
 			continue
 		}

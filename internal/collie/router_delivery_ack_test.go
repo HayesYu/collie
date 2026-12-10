@@ -294,7 +294,7 @@ func TestRouterDeliveryAck_EmptyComposerAutoRedeliverSucceeds(t *testing.T) {
 	ackLen := len(sp.routerPendingAck)
 	preCnt := 0
 	if ackLen > 0 {
-		preCnt = sp.routerPendingAck[0].preUserCnt
+		preCnt = sp.routerPendingAck[0].PreUserCnt
 	}
 	sp.mu.Unlock()
 	if ackLen != 1 || preCnt != 1 {
@@ -425,7 +425,7 @@ func TestRouterDeliveryAck_BlocksRouterSettledPrematureQuietTurn(t *testing.T) {
 	// Backdate routerAskedAt past routerSettled's 4s gate while ack is still pending.
 	sp.mu.Lock()
 	sp.routerAskedAt = time.Now().Add(-10 * time.Second)
-	sp.routerPendingAck[0].deliveredAt = time.Now() // not yet due for retry
+	sp.routerPendingAck[0].DeliveredAt = time.Now() // not yet due for retry
 	sp.mu.Unlock()
 
 	sp.routerSettled(ctx, "r1:p1")
@@ -463,7 +463,7 @@ func TestRouterDeliveryAck_BlocksRouterSettledPrematureQuietTurn(t *testing.T) {
 	sp.tick(ctx)
 	sp.mu.Lock()
 	sp.routerAskedAt = time.Now().Add(-10 * time.Second)
-	sp.routerPendingAck[0].deliveredAt = time.Now().Add(-time.Second)
+	sp.routerPendingAck[0].DeliveredAt = time.Now().Add(-time.Second)
 	sp.mu.Unlock()
 
 	sp.tick(ctx)
@@ -580,8 +580,8 @@ func TestRouterDeliveryAck_NormalConsumptionAndMidTurnConsecutiveSends(t *testin
 		var ids0, ids1 []string
 		var mid0, mid1 bool
 		if ackCount == 2 {
-			ids0, mid0 = append([]string(nil), sp.routerPendingAck[0].triggerIDs...), sp.routerPendingAck[0].wasMidTurn
-			ids1, mid1 = append([]string(nil), sp.routerPendingAck[1].triggerIDs...), sp.routerPendingAck[1].wasMidTurn
+			ids0, mid0 = append([]string(nil), sp.routerPendingAck[0].TriggerIDs...), sp.routerPendingAck[0].WasMidTurn
+			ids1, mid1 = append([]string(nil), sp.routerPendingAck[1].TriggerIDs...), sp.routerPendingAck[1].WasMidTurn
 		}
 		sp.mu.Unlock()
 		if ackCount != 2 || !slices.Contains(ids0, t1.ID) || !slices.Contains(ids1, t2.ID) || !mid0 || !mid1 {
@@ -601,8 +601,8 @@ func TestRouterDeliveryAck_NormalConsumptionAndMidTurnConsecutiveSends(t *testin
 		remIDs := []string(nil)
 		remPre := 0
 		if remCount > 0 {
-			remIDs = append([]string(nil), sp.routerPendingAck[0].triggerIDs...)
-			remPre = sp.routerPendingAck[0].preUserCnt
+			remIDs = append([]string(nil), sp.routerPendingAck[0].TriggerIDs...)
+			remPre = sp.routerPendingAck[0].PreUserCnt
 		}
 		sp.mu.Unlock()
 		if remCount != 1 || !slices.Contains(remIDs, t2.ID) || remPre != 2 {
@@ -715,7 +715,7 @@ func TestRouterDeliveryAck_NormalConsumptionAndMidTurnConsecutiveSends(t *testin
 		sp.tick(ctx)
 		sp.mu.Lock()
 		sp.routerAskedAt = time.Now().Add(-10 * time.Second)
-		sp.routerPendingAck[0].deliveredAt = time.Now().Add(-time.Second)
+		sp.routerPendingAck[0].DeliveredAt = time.Now().Add(-time.Second)
 		sp.mu.Unlock()
 		sp.tick(ctx)
 

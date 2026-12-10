@@ -43,6 +43,10 @@ func (s *Server) superDismissAll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) superApplyRecommended(w http.ResponseWriter, r *http.Request) {
+	if !s.isOwnerInteraction(r) {
+		writeOwnerInteractionRequired(w)
+		return
+	}
 	var body struct {
 		Thread string   `json:"thread"`
 		IDs    []string `json:"ids"`
@@ -122,7 +126,7 @@ func (s *Server) superTopicPin(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &body) {
 		return
 	}
-	topic := strings.TrimSpace(body.Topic)
+	topic := cleanPinnedTopicName(body.Topic)
 	if topic == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "topic is required"})
 		return

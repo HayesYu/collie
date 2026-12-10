@@ -2701,10 +2701,7 @@
         wdMetaAgent = !!(meta && meta.kind && meta.status !== "shell");
         wdMetaStatus = meta?.status || "";
         if (meta && meta.structured === true) {
-          if (wdThreadEl._startup?.timer) {
-            clearTimeout(wdThreadEl._startup.timer);
-            wdThreadEl._startup.timer = 0;
-          }
+          syncStartupStatus(wdThreadEl, meta.status || "", { structured: true });
           return;
         }
         if (meta && meta.status && !wdThreadEl._msgs?.length) {
@@ -2716,12 +2713,18 @@
         if (!alive()) return;
         receivedPatch = true;
         applyPatch(wdThreadEl, JSON.parse(e.data));
+        if (wdThreadEl._msgs?.length) clearStartupFallback(wdThreadEl);
         scheduleShowPane(null);
       });
       wdStream.addEventListener("messages", (e) => {
         if (!alive()) return;
         receivedPatch = true;
-        scheduleShowPane(JSON.parse(e.data));
+        const incoming = JSON.parse(e.data);
+        if (Array.isArray(incoming) && incoming.length) {
+          wdThreadEl._msgs = incoming;
+          clearStartupFallback(wdThreadEl);
+        }
+        scheduleShowPane(incoming);
       });
       wdStream.addEventListener("log", (e) => {
         if (!alive()) return;
@@ -2734,7 +2737,7 @@
         if (lv && lv.status !== "working" && wdPatchDrawPending) flushWdPatchDraw();
         if (lv && lv.status) {
           wdMetaStatus = lv.status;
-          if (!wdThreadEl._msgs?.length) syncStartupStatus(wdThreadEl, lv.status);
+          if (!wdThreadEl._msgs?.length) syncStartupStatus(wdThreadEl, lv.status, lv);
         }
         drawWdLive(lv);
         if (lv && lv.status && lv.status !== "shell" && /\b(starting|shell)\b/.test(wdStatusEl?.className || "")) {

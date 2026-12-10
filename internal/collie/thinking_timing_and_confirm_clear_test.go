@@ -279,10 +279,10 @@ func TestRouterThinkingTimingQueuedVsActiveAndReplied(t *testing.T) {
 		sp.routerTurnTriggers = []string{tU2.ID}
 		sp.routerTurnDeliverAfter = map[string]int64{tU2.ID: idNum(eR1.ID)}
 		sp.routerPendingAck = []pendingRouterDelivery{{
-			seq:         1,
-			deliveredAt: base.Add(3 * time.Second),
-			paneID:      "r0:p0",
-			triggerIDs:  []string{tU2.ID},
+			Seq:         1,
+			DeliveredAt: base.Add(3 * time.Second),
+			PaneID:      "r0:p0",
+			TriggerIDs:  []string{tU2.ID},
 		}}
 		sp.mu.Unlock()
 
@@ -421,10 +421,10 @@ func TestRouterStandaloneBackgroundOverwriteAndBridging(t *testing.T) {
 		sp.routerAskedChat = true
 		sp.routerTurnTriggers = []string{tChat.ID}
 		sp.routerPendingAck = []pendingRouterDelivery{{
-			seq:         1,
-			deliveredAt: sp.routerAskedAt,
-			paneID:      "r1:p1",
-			triggerIDs:  []string{tChat.ID},
+			Seq:         1,
+			DeliveredAt: sp.routerAskedAt,
+			PaneID:      "r1:p1",
+			TriggerIDs:  []string{tChat.ID},
 		}}
 		tBg := sp.ingestLocked("worker", mainThread, "wk-bg", "report from wk-bg:\nok", "", routerName, "wk-bg")
 		sp.mu.Unlock()

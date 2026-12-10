@@ -5939,10 +5939,10 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
   .chat-undo-bar .cub-undo:focus-visible { outline-color: Highlight; }
 }
 
-/* Grounding Hint: restrained text-only warning for unverified Collie replies
-   (no popover, no pill fill, opacity-only state transitions). Sits at .msg-acts
-   left edge (0px shift) on regular messages, in .grounding-meta tightly above
-   decision buttons/receipts, and inline in .td-node-top inside thread drawer. */
+/* Grounding Hint: restrained warning for unverified Collie replies with
+   in-place 3s double-tap confirmation (no popover, no modal, zero layout reflow).
+   Sits at .msg-acts left edge (0px shift) on regular messages, in .grounding-meta
+   tightly above decision buttons/receipts, and inline in .td-node-top in drawer. */
 .grounding-meta {
   display: flex;
   align-items: center;
@@ -5977,6 +5977,7 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
   border: 0;
   border-radius: 4px;
   background: transparent;
+  box-shadow: inset 0 0 0 1px transparent;
   font: 450 11px/1 var(--sans);
   letter-spacing: -.005em;
   white-space: nowrap;
@@ -5986,6 +5987,7 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
   -webkit-user-select: none;
   touch-action: manipulation;
   transition: opacity 150ms ease;
+  transition-property: opacity, background-color, color, box-shadow;
 }
 .grounding-meta > button.grounding-btn {
   margin: 0 0 0 -4px;
@@ -6030,6 +6032,31 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
   color: var(--attn);
   opacity: .72;
   background: transparent;
+}
+.msg-acts button.grounding-btn.is-confirming,
+.grounding-meta > button.grounding-btn.is-confirming,
+.td-node-top > button.td-grounding-btn.is-confirming {
+  color: var(--collie-attn, var(--attn));
+  opacity: 1;
+  background: var(--attn-soft);
+  box-shadow: inset 0 0 0 1px var(--attn-line);
+  font-weight: 500;
+}
+.msg-acts button.grounding-btn.is-confirming:is(:hover, :focus-visible),
+.grounding-meta > button.grounding-btn.is-confirming:is(:hover, :focus-visible),
+.td-node-top > button.td-grounding-btn.is-confirming:is(:hover, :focus-visible) {
+  color: var(--collie-attn, var(--attn));
+  opacity: 1;
+  background: color-mix(in oklab, var(--collie-attn, var(--attn)) 16%, var(--collie-bg, var(--bg)));
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--collie-attn, var(--attn)) 52%, var(--collie-line-2, var(--line-2)));
+}
+.msg-acts button.grounding-btn.is-confirming:active,
+.grounding-meta > button.grounding-btn.is-confirming:active,
+.td-node-top > button.td-grounding-btn.is-confirming:active {
+  color: var(--collie-attn, var(--attn));
+  opacity: .82;
+  background: color-mix(in oklab, var(--collie-attn, var(--attn)) 18%, var(--collie-bg, var(--bg)));
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--collie-attn, var(--attn)) 58%, var(--collie-line-2, var(--line-2)));
 }
 .msg-acts button.grounding-btn.is-verifying,
 .grounding-meta > button.grounding-btn.is-verifying,
@@ -6078,6 +6105,10 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
   opacity: .88;
   pointer-events: auto;
 }
+#v-collie .say.has-grounding .msg-acts > .grounding-btn.is-confirming {
+  opacity: 1;
+  pointer-events: auto;
+}
 #v-collie .say.has-grounding .msg-acts > .grounding-btn.is-verifying {
   opacity: .72;
   pointer-events: auto;
@@ -6120,6 +6151,10 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
   }
   #v-collie .viewer.chatbg.is-scrolling .say.has-grounding:hover .msg:not(.show-time) .msg-acts:not(:has(:focus-visible)) > .grounding-btn.is-warn {
     opacity: .88;
+    pointer-events: auto;
+  }
+  #v-collie .viewer.chatbg.is-scrolling .say.has-grounding:hover .msg:not(.show-time) .msg-acts:not(:has(:focus-visible)) > .grounding-btn.is-confirming {
+    opacity: 1;
     pointer-events: auto;
   }
   #v-collie .viewer.chatbg.is-scrolling .say.has-grounding:hover .msg:not(.show-time) .msg-acts:not(:has(:focus-visible)) > .grounding-btn.is-verifying {
@@ -6183,6 +6218,12 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
     pointer-events: auto;
     transform: none;
   }
+  #v-collie .say.has-grounding .msg:not(.show-time) .msg-acts > .grounding-btn.is-confirming {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: none;
+  }
   #v-collie .say.has-grounding .msg:not(.show-time) .msg-acts > .grounding-btn.is-verifying {
     opacity: .72;
     visibility: visible;
@@ -6216,7 +6257,7 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
     pointer-events: auto;
     transform: none;
   }
-  .msg-acts button.grounding-btn:is(:hover, :active, :focus-visible) {
+  .msg-acts button.grounding-btn:not(.is-confirming):is(:hover, :active, :focus-visible) {
     background: transparent;
   }
 }
@@ -6229,13 +6270,24 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .grounding-btn {
-    transition: none;
+  .msg-acts button.grounding-btn,
+  .grounding-meta > button.grounding-btn,
+  .td-node-top > button.td-grounding-btn {
+    transition: color 150ms ease, background-color 150ms ease;
   }
 }
 @media (forced-colors: active) {
   .grounding-btn { color: ButtonText; opacity: 1; }
   .grounding-btn.is-warn { color: Highlight; }
+  .grounding-btn.is-confirming {
+    color: HighlightText;
+    background: Highlight;
+    box-shadow: none;
+  }
+  .grounding-btn.is-confirming:not(:focus-visible) {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
   .grounding-btn.is-verifying,
   .grounding-btn.is-verified-req { color: GrayText; }
   .grounding-btn:focus-visible { outline-color: Highlight; }
@@ -10718,6 +10770,171 @@ a.foot-status:focus-visible { outline: none; box-shadow: 0 0 0 2.5px color-mix(i
 @media (prefers-reduced-motion: reduce) {
   .font-seg button { transition: none; }
 }
+.pref.pref-phrases { flex-direction: column; align-items: stretch; gap: 10px; }
+.phrase-pick {
+  width: 100%; min-width: 0;
+  container: phrase-pick / inline-size;
+}
+.phrase-grid {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.phrase-opt {
+  display: flex; align-items: center; gap: 8px;
+  min-width: 0; min-block-size: 48px; padding: 8px 10px;
+  border: 1px solid var(--line); border-radius: 10px;
+  background: var(--bg-2); color: var(--fg);
+  box-shadow: none; text-align: left; cursor: pointer;
+  touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+  transition: background-color .14s ease, border-color .14s ease, transform .1s ease;
+}
+@media (hover: hover) {
+  .phrase-opt:hover { border-color: var(--line-2); background: var(--bg-3); }
+  .phrase-opt.on:hover { border-color: var(--accent); background: var(--bg); }
+}
+.phrase-opt:active { transform: scale(.985); }
+.phrase-opt:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.phrase-opt.on {
+  border-color: var(--accent);
+  background: var(--bg);
+  box-shadow: none;
+}
+.phrase-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.phrase-name {
+  display: flex; align-items: center; gap: 5px;
+  min-width: 0; font-size: 13px; font-weight: 560; line-height: 1.2; color: var(--fg);
+}
+.phrase-name > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phrase-opt.on .phrase-name { font-weight: 640; }
+.phrase-def {
+  flex: none; font-size: 10px; font-weight: 550; line-height: 1.3;
+  padding: 1px 5px; border-radius: 4px;
+  background: var(--bg-3); color: var(--fg-2);
+}
+.phrase-desc {
+  font-size: 11px; line-height: 1.25; color: var(--fg-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.phrase-chk {
+  width: 14px; height: 14px; flex: none;
+  color: var(--accent); stroke-width: 2.2;
+  opacity: 0; transition: opacity .14s ease;
+}
+.phrase-opt.on .phrase-chk { opacity: 1; }
+.phrase-preview {
+  display: flex; align-items: center; gap: 9px;
+  min-height: 36px; min-width: 0; padding: 6px 8px 6px 10px;
+  border: 1px solid var(--line); border-radius: 10px;
+  background: var(--bg-2); box-shadow: none;
+}
+.phrase-preview-av {
+  width: 22px; height: 22px; border-radius: 7px; margin-top: 0;
+  flex: none; overflow: hidden;
+}
+.phrase-preview-av img { width: 15px; height: 15px; }
+.phrase-preview-av img.av-bitmap { width: 100%; height: 100%; object-fit: cover; }
+.phrase-preview-wrap {
+  flex: 1 1 auto; min-inline-size: 0; overflow: hidden;
+  transition: opacity 160ms ease;
+}
+.phrase-preview-wrap.is-swap-out { opacity: 0; }
+.phrase-preview-t {
+  display: block; font-size: 13px; line-height: 1.4; color: var(--fg-2);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.phrase-preview-pause {
+  flex: none; width: 24px; height: 24px; padding: 0;
+  display: grid; place-items: center;
+  border: 0; border-radius: 6px;
+  background: transparent; color: var(--fg-3); cursor: pointer;
+  touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+  transition: color .14s ease, background-color .14s ease;
+}
+.phrase-preview-pause svg { width: 13px; height: 13px; display: block; }
+@media (hover: hover) {
+  .phrase-preview-pause:hover { color: var(--fg); background: var(--bg-3); }
+}
+.phrase-preview-pause:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.phrase-custom-box {
+  display: flex; flex-direction: column; gap: 7px; min-width: 0;
+  opacity: 1; translate: 0 0;
+  transition:
+    display 160ms,
+    opacity 180ms ease-out,
+    translate 180ms ease-out;
+  transition-behavior: allow-discrete;
+}
+@starting-style {
+  .phrase-custom-box {
+    opacity: 0;
+    translate: 0 -4px;
+  }
+}
+.phrase-custom-box:where([hidden], [data-closing]) {
+  opacity: 0;
+  translate: 0 -4px;
+  pointer-events: none;
+  transition-duration: 140ms;
+}
+.phrase-custom-box[hidden] { display: none; }
+.phrase-custom-input {
+  field-sizing: content;
+  width: 100%; height: auto;
+  min-block-size: 4lh; max-block-size: 12lh;
+  padding: 9px 11px;
+  border: 1px solid var(--line-2); border-radius: 10px;
+  background: var(--bg-2); color: var(--fg);
+  font: 400 13.5px/1.55 var(--sans);
+  resize: vertical; box-shadow: none;
+  transition: border-color .15s ease, background-color .15s ease;
+}
+.phrase-custom-input:focus {
+  outline: none; border-color: var(--accent); background: var(--bg);
+}
+.phrase-custom-input::placeholder { color: var(--fg-3); opacity: .82; }
+.phrase-custom-foot {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; flex-wrap: wrap; min-width: 0;
+}
+.phrase-custom-cnt {
+  font-size: 11.5px; line-height: 1.4; color: var(--fg-3);
+  font-variant-numeric: tabular-nums; min-width: 0;
+}
+.phrase-fill-btn {
+  flex: none; padding: 2px 6px; border: 0; border-radius: 6px;
+  background: transparent; color: var(--fg-2);
+  font: 500 12px/1.35 var(--sans); cursor: pointer;
+  touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+  transition: color .14s ease, background-color .14s ease;
+}
+@media (hover: hover) {
+  .phrase-fill-btn:hover { color: var(--fg); background: var(--bg-3); }
+}
+.phrase-fill-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@container phrase-pick (inline-size < 480px) {
+  .phrase-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+  .phrase-opt { padding: 8px 9px; gap: 6px; }
+}
+@container phrase-pick (inline-size < 270px) {
+  .phrase-grid { grid-template-columns: 1fr; }
+}
+@media (pointer: coarse), (any-pointer: coarse) {
+  .phrase-opt { min-block-size: 50px; }
+  .phrase-preview-pause { width: 32px; height: 32px; }
+  .phrase-custom-input { font-size: 16px; }
+  .phrase-fill-btn { min-block-size: 32px; padding: 4px 8px; font-size: 12.5px; }
+}
+@media (forced-colors: active) {
+  .phrase-opt.on { border-color: Highlight; outline: 1px solid Highlight; }
+  .phrase-opt:focus-visible, .phrase-preview-pause:focus-visible, .phrase-fill-btn:focus-visible { outline: 2px solid CanvasText; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .phrase-opt, .phrase-chk, .phrase-preview-wrap { transition: none; }
+  .phrase-opt:active { transform: none; }
+  .phrase-custom-box { translate: none; transition-duration: 0.08s; }
+  @starting-style { .phrase-custom-box { translate: none; } }
+  .phrase-custom-box:where([hidden], [data-closing]) { translate: none; }
+}
 @media (max-width: 760px) {
   .pref { flex-direction: column; align-items: stretch; gap: 10px; }
   .pref .pick { width: 100%; max-width: 100%; }
@@ -14056,26 +14273,26 @@ dialog.int-sheet:not([data-modal-kind="peers"]) .peer-tabs {
 
 /* ─── Slim Editorial Paper-Flow Peer Modal (desktop 544px / mobile 528px locked steady height) ─── */
 dialog.int-sheet[data-modal-kind="peers"] {
-  --pm-surface: #ffffff;
-  --pm-surface-subtle: #fafaf9;
-  --pm-surface-2: #f7f7f6;
-  --pm-surface-hover: #f0f0ee;
-  --pm-pop-bg: #ffffff;
-  --pm-pop-line: rgba(17, 17, 17, .11);
-  --pm-pop-hover: rgba(17, 17, 17, .042);
-  --pm-pop-selected: rgba(17, 17, 17, .032);
-  --pm-line: #ecece9;
-  --pm-line-2: rgba(17, 17, 17, .11);
-  --pm-line-strong: rgba(17, 17, 17, .28);
-  --pm-fg: #141413;
-  --pm-fg-2: #52524c;
-  --pm-fg-3: #767670;
-  --pm-accent: #141413;
-  --pm-accent-hover: #2c2c2a;
-  --pm-on-accent: #ffffff;
-  --pm-ok: #169447;
-  --pm-ok-soft: rgba(22, 148, 71, .09);
-  --pm-attn: #b45309;
+  --pm-surface: var(--bg);
+  --pm-surface-subtle: color-mix(in oklab, var(--bg) 55%, var(--bg-2));
+  --pm-surface-2: var(--bg-2);
+  --pm-surface-hover: var(--bg-3);
+  --pm-pop-bg: var(--pin-list-bg, var(--bg));
+  --pm-pop-line: var(--pin-list-line, var(--line-2));
+  --pm-pop-hover: color-mix(in srgb, var(--fg) 4.5%, transparent);
+  --pm-pop-selected: color-mix(in srgb, var(--fg) 3.2%, transparent);
+  --pm-line: var(--line);
+  --pm-line-2: var(--line-2);
+  --pm-line-strong: color-mix(in srgb, var(--fg) 28%, transparent);
+  --pm-fg: var(--fg);
+  --pm-fg-2: var(--fg-2);
+  --pm-fg-3: var(--fg-3);
+  --pm-accent: var(--accent);
+  --pm-accent-hover: color-mix(in oklab, var(--accent) 92%, var(--bg));
+  --pm-on-accent: var(--on-accent);
+  --pm-ok: var(--ok);
+  --pm-ok-soft: color-mix(in srgb, var(--ok) 10%, transparent);
+  --pm-attn: var(--attn);
   --pm-attn-soft: var(--attn-soft);
   --pm-attn-line: color-mix(in srgb, var(--attn) 26%, transparent);
   --pm-danger: var(--danger-fg);
@@ -14107,76 +14324,52 @@ dialog.int-sheet[data-modal-kind="peers"]::backdrop {
     background-color: rgba(0, 0, 0, .56);
   }
   :root:not([data-theme="light"]) dialog.int-sheet[data-modal-kind="peers"] {
-    --pm-surface: #161619;
-    --pm-surface-subtle: #1a1a1e;
-    --pm-surface-2: #1c1c20;
-    --pm-surface-hover: #232328;
-    --pm-pop-bg: #222229;
-    --pm-pop-line: rgba(255, 255, 255, .12);
-    --pm-pop-hover: rgba(255, 255, 255, .065);
-    --pm-pop-selected: rgba(255, 255, 255, .045);
-    --pm-line: rgba(255, 255, 255, .075);
-    --pm-line-2: rgba(255, 255, 255, .12);
-    --pm-line-strong: rgba(255, 255, 255, .26);
-    --pm-fg: #ededeb;
-    --pm-fg-2: #a8a8a2;
-    --pm-fg-3: #878782;
-    --pm-accent: #e8e8e4;
-    --pm-accent-hover: #ffffff;
-    --pm-on-accent: #111113;
-    --pm-ok: #4cc37b;
-    --pm-ok-soft: rgba(76, 195, 123, .12);
-    --pm-attn: #dfa057;
-    --pm-attn-soft: rgba(223, 160, 87, .09);
+    --pm-surface: var(--bg-2);
+    --pm-surface-subtle: color-mix(in oklab, var(--bg-2) 45%, var(--bg-3));
+    --pm-surface-2: var(--bg-3);
+    --pm-surface-hover: color-mix(in oklab, var(--bg-3) 95%, var(--fg));
+    --pm-pop-bg: color-mix(in oklab, var(--bg-3) 96%, var(--fg));
+    --pm-pop-line: color-mix(in srgb, var(--fg) 13%, transparent);
+    --pm-pop-hover: color-mix(in srgb, var(--fg) 6.5%, transparent);
+    --pm-pop-selected: color-mix(in srgb, var(--fg) 4.5%, transparent);
+    --pm-line: color-mix(in srgb, var(--fg) 8%, transparent);
+    --pm-line-2: color-mix(in srgb, var(--fg) 13%, transparent);
+    --pm-line-strong: color-mix(in srgb, var(--fg) 26%, transparent);
+    --pm-accent-hover: color-mix(in oklab, var(--accent) 85%, #ffffff);
+    --pm-ok-soft: color-mix(in srgb, var(--ok) 14%, transparent);
     --pm-attn-line: color-mix(in srgb, var(--attn) 28%, transparent);
-    --pm-danger: var(--danger-fg);
-    --pm-danger-soft: var(--danger-tint);
-    --pm-danger-line: color-mix(in srgb, var(--danger-fg) 28%, transparent);
     --pm-qr-plate: #e5e5e1;
-    --pm-qr-plate-line: rgba(255, 255, 255, .12);
+    --pm-qr-plate-line: var(--pm-line-2);
     --pm-qr-plate-shadow: none;
     --pm-shadow-sm: 0 1px 2px rgba(0, 0, 0, .3);
-    --pm-shadow-pop: inset 0 1px 0 rgba(255, 255, 255, .07), 0 8px 24px rgba(0, 0, 0, .52), 0 20px 50px rgba(0, 0, 0, .64);
-    --pm-shadow-modal: inset 0 1px 0 rgba(255, 255, 255, .055), 0 8px 24px rgba(0, 0, 0, .44), 0 26px 64px rgba(0, 0, 0, .58);
-    --pm-focus-ring: color-mix(in srgb, var(--pm-fg) 48%, transparent);
+    --pm-shadow-pop: inset 0 1px 0 color-mix(in srgb, var(--fg) 7%, transparent), 0 8px 24px rgba(0, 0, 0, .52), 0 20px 50px rgba(0, 0, 0, .64);
+    --pm-shadow-modal: inset 0 1px 0 color-mix(in srgb, var(--fg) 5.5%, transparent), 0 8px 24px rgba(0, 0, 0, .44), 0 26px 64px rgba(0, 0, 0, .58);
   }
 }
 :root[data-theme="dark"] dialog.int-sheet[data-modal-kind="peers"]::backdrop {
   background-color: rgba(0, 0, 0, .56);
 }
 :root[data-theme="dark"] dialog.int-sheet[data-modal-kind="peers"] {
-  --pm-surface: #161619;
-  --pm-surface-subtle: #1a1a1e;
-  --pm-surface-2: #1c1c20;
-  --pm-surface-hover: #232328;
-  --pm-pop-bg: #222229;
-  --pm-pop-line: rgba(255, 255, 255, .12);
-  --pm-pop-hover: rgba(255, 255, 255, .065);
-  --pm-pop-selected: rgba(255, 255, 255, .045);
-  --pm-line: rgba(255, 255, 255, .075);
-  --pm-line-2: rgba(255, 255, 255, .12);
-  --pm-line-strong: rgba(255, 255, 255, .26);
-  --pm-fg: #ededeb;
-  --pm-fg-2: #a8a8a2;
-  --pm-fg-3: #878782;
-  --pm-accent: #e8e8e4;
-  --pm-accent-hover: #ffffff;
-  --pm-on-accent: #111113;
-  --pm-ok: #4cc37b;
-  --pm-ok-soft: rgba(76, 195, 123, .12);
-  --pm-attn: #dfa057;
-  --pm-attn-soft: rgba(223, 160, 87, .09);
+  --pm-surface: var(--bg-2);
+  --pm-surface-subtle: color-mix(in oklab, var(--bg-2) 45%, var(--bg-3));
+  --pm-surface-2: var(--bg-3);
+  --pm-surface-hover: color-mix(in oklab, var(--bg-3) 95%, var(--fg));
+  --pm-pop-bg: color-mix(in oklab, var(--bg-3) 96%, var(--fg));
+  --pm-pop-line: color-mix(in srgb, var(--fg) 13%, transparent);
+  --pm-pop-hover: color-mix(in srgb, var(--fg) 6.5%, transparent);
+  --pm-pop-selected: color-mix(in srgb, var(--fg) 4.5%, transparent);
+  --pm-line: color-mix(in srgb, var(--fg) 8%, transparent);
+  --pm-line-2: color-mix(in srgb, var(--fg) 13%, transparent);
+  --pm-line-strong: color-mix(in srgb, var(--fg) 26%, transparent);
+  --pm-accent-hover: color-mix(in oklab, var(--accent) 85%, #ffffff);
+  --pm-ok-soft: color-mix(in srgb, var(--ok) 14%, transparent);
   --pm-attn-line: color-mix(in srgb, var(--attn) 28%, transparent);
-  --pm-danger: var(--danger-fg);
-  --pm-danger-soft: var(--danger-tint);
-  --pm-danger-line: color-mix(in srgb, var(--danger-fg) 28%, transparent);
   --pm-qr-plate: #e5e5e1;
-  --pm-qr-plate-line: rgba(255, 255, 255, .12);
+  --pm-qr-plate-line: var(--pm-line-2);
   --pm-qr-plate-shadow: none;
   --pm-shadow-sm: 0 1px 2px rgba(0, 0, 0, .3);
-  --pm-shadow-pop: inset 0 1px 0 rgba(255, 255, 255, .07), 0 8px 24px rgba(0, 0, 0, .52), 0 20px 50px rgba(0, 0, 0, .64);
-  --pm-shadow-modal: inset 0 1px 0 rgba(255, 255, 255, .055), 0 8px 24px rgba(0, 0, 0, .44), 0 26px 64px rgba(0, 0, 0, .58);
-  --pm-focus-ring: color-mix(in srgb, var(--pm-fg) 48%, transparent);
+  --pm-shadow-pop: inset 0 1px 0 color-mix(in srgb, var(--fg) 7%, transparent), 0 8px 24px rgba(0, 0, 0, .52), 0 20px 50px rgba(0, 0, 0, .64);
+  --pm-shadow-modal: inset 0 1px 0 color-mix(in srgb, var(--fg) 5.5%, transparent), 0 8px 24px rgba(0, 0, 0, .44), 0 26px 64px rgba(0, 0, 0, .58);
 }
 
 dialog.int-sheet[data-modal-kind="peers"] .int-sheet-head {
@@ -24942,8 +25135,8 @@ dialog::backdrop {
   .app.is-kb-open:has(#super-composer .cbox :focus) #peer-req-banner { display: none; }
 }
 
-/* Ultra-short touch landscape (e.g. folded 594x368): maximize reading & typing budget */
-@media (max-height: 440px) and (pointer: coarse) {
+/* Ultra-short touch landscape (e.g. folded 594x368): maximize reading & typing budget without catching portrait keyboards */
+@media (orientation: landscape) and (min-width: 480px) and (max-height: 440px) and (pointer: coarse) {
   :root { --head-h: 44px; }
   .d-head { min-height: 44px; padding-top: 4px; padding-bottom: 4px; }
   #v-collie .d-head { height: 44px; min-height: 44px; }
@@ -24995,6 +25188,9 @@ dialog::backdrop {
   .app.is-kb-open #super-composer .cbox > .files {
     flex: 1 0 100%;
     order: 0;
+    margin: 2px 0 0;
+    min-width: 0;
+    box-sizing: border-box;
   }
   .app.is-kb-open #super-composer .cbox > .cbar { display: contents; }
   .app.is-kb-open #super-composer .cbox > .cbar > .attach {

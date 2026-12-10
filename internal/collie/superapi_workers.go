@@ -365,17 +365,23 @@ func queryBoolTrue(raw string) bool {
 func (s *Server) superShow(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	q := r.URL.Query()
+	owner := s.isOwnerInteraction(r)
 	if queryBoolTrue(q.Get("screen")) {
+		if !owner {
+			writeOwnerInteractionRequired(w)
+			return
+		}
 		s.superShowWorkerScreen(w, r, id)
 		return
 	}
-	if out, ok := s.sup.Show(id); ok {
+	if out, ok := s.sup.show(id, owner); ok {
 		if strings.HasPrefix(out, "thread ") {
 			if older := threadHistory(s.sup.db, id, 1<<62, 40); len(older) > 15 {
 				out += fmt.Sprintf("  … %d older triggers in history (SQLite)\n", len(older)-15)
 			}
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
 		io.WriteString(w, out)
 		return
 	}
@@ -490,6 +496,7 @@ func (s *Server) superList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) superTriggers(w http.ResponseWriter, r *http.Request) {
+	owner := s.isOwnerInteraction(r)
 	sp := s.sup
 	sp.mu.Lock()
 	ts := sp.st.Triggers
@@ -499,6 +506,9 @@ func (s *Server) superTriggers(w http.ResponseWriter, r *http.Request) {
 	out := make([]*Trigger, 0, len(ts))
 	for i := len(ts) - 1; i >= 0; i-- {
 		cp := *ts[i]
+		if !owner {
+			cp.ApprovalToken = ""
+		}
 		cp.Targets = slices.Clone(ts[i].Targets)
 		cp.Text = clip(cp.Text, 600)
 		out = append(out, &cp)
@@ -531,5 +541,7 @@ func (s *Server) superTriggers(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	w.Header().Add("Vary", "Authorization")
+	w.Header().Add("Vary", "Cookie")
 	writeJSONETag(w, r, resp)
 }

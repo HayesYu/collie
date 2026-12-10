@@ -28,14 +28,19 @@ func TestIPhoneDuo3DResponsiveCSSContracts(t *testing.T) {
 	scss := stripCSSComments(string(shareCardCSS))
 
 	// 1. Ultra-short coarse landscape (594x368) vertical budget compression + P1-5 dialog cap
+	if strings.Contains(css, "@media (max-height: 440px) and (pointer: coarse)") {
+		t.Fatalf("web/app.css must scope ultra-short landscape media query with (orientation: landscape) so portrait keyboards are not caught")
+	}
 	for _, want := range []string{
-		"@media (max-height: 440px) and (pointer: coarse)",
+		"@media (orientation: landscape) and (min-width: 480px) and (max-height: 440px) and (pointer: coarse)",
 		"--head-h: 44px;",
 		"max-height: min(76px, 22dvh);",
 		".app.is-kb-open #peer-req-banner,",
 		".app.is-kb-open #peer-req-bar,",
 		".app.is-kb-open #pin-bar,",
 		".app.is-kb-open #pending-wrap:not(.open)",
+		"margin: 2px 0 0;",
+		"min-width: 0;",
 		"max-height: min(94dvh, calc(var(--vh, 100dvh) - 10px));",
 		"box-sizing: border-box;",
 	} {

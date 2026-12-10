@@ -5,10 +5,8 @@ import (
 	"testing"
 )
 
-// TestQueuedUpdateAndAutoUpdateUIContracts pins the queued-update lifecycle,
-// cancel action, reload recovery, restarting auto-reload, message receipt copy
-// ("更新重启后处理" / "After update"), and Devices auto-update toggle across
-// web/ and docs/demo/ using scalar-only Node assertions.
+// TestQueuedUpdateAndAutoUpdateUIContracts covers deferred and immediate
+// upgrades, auto-update promotion, reconnect and composer preservation.
 func TestQueuedUpdateAndAutoUpdateUIContracts(t *testing.T) {
 	t.Parallel()
 	requireNode(t)
@@ -33,7 +31,7 @@ func TestQueuedUpdateAndAutoUpdateUIContracts(t *testing.T) {
       "function syncPendingUpdateFromServer(",
       "async function cancelQueuedUpdate()",
       "async function toggleAutoUpdate(btn)",
-      "function updateQueuedLabel(pu)",
+      "function updateQueuedLabel()",
       "function updateQueuedNoteText(pu, fallbackVer)",
       'data-update-cancel',
       'data-chp-maint="update-cancel"',
@@ -86,15 +84,12 @@ func TestQueuedUpdateAndAutoUpdateUIContracts(t *testing.T) {
     "dev.autoUpdateTip",
     "dev.autoUpdateOnToast",
     "dev.autoUpdateOffToast",
-    "upd.waitingTurn",
-    "upd.waitingDream",
-    "upd.waitingHandover",
-    "upd.waitingConfirm",
+    "upd.background",
+    "upd.applyNow",
+    "upd.afterDream",
+    "upd.afterHandover",
     "upd.canceling",
     "upd.canceledToast",
-    "upd.queuedNoteTurnDl",
-    "upd.queuedNoteTurnReady",
-    "upd.queuedNoteBlockedReady",
   ]) {
     assert.equal(Object.prototype.hasOwnProperty.call(I.D.zh, k), true, "missing zh i18n key: " + k);
     assert.equal(Object.prototype.hasOwnProperty.call(I.D.en, k), true, "missing en i18n key: " + k);
@@ -108,6 +103,8 @@ func TestQueuedUpdateAndAutoUpdateUIContracts(t *testing.T) {
     const els = new Map();
     const toasts = [];
     let reloaded = 0;
+    let eventSource;
+    let dialogOpen = false;
 
     function mkEl(tag, id) {
       const attrs = new Map();
@@ -160,7 +157,11 @@ func TestQueuedUpdateAndAutoUpdateUIContracts(t *testing.T) {
         dispatch(type, ev) {
           for (const fn of listeners.get(type) || []) fn(ev);
         },
-        append() {}, remove() {}, after() {}, click() {}, focus() {}, blur() {},
+        append(...nodes) {
+          if (id === "toasts") toasts.push(...nodes.map((n) => n.dataset.msg));
+          if (el.tagName === "BODY") for (const node of nodes) if (node.id) els.set(node.id, node);
+        },
+        remove() {}, after() {}, click() {}, focus() {}, blur() {},
         contains() { return false; },
         closest() { return null; },
         getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }; },
@@ -190,8 +191,8 @@ func TestQueuedUpdateAndAutoUpdateUIContracts(t *testing.T) {
     const doc = {
       documentElement: mkEl("html", ""), body: mkEl("body", ""), title: "Collie", visibilityState: "visible", hidden: false,
       hasFocus: () => true, activeElement: null,
-      getElementById: (id) => getEl(id),
-      querySelector: (s) => (s === "dialog[open]" ? null : getEl(s)),
+      getElementById: (id) => id === "update-bar" ? (els.get(id) || null) : getEl(id),
+      querySelector: (s) => s === "dialog[open]" ? (dialogOpen ? getEl("test-dialog") : null) : getEl(s),
       querySelectorAll: () => [],
       createElement: (tag) => mkEl(tag, ""),
       addEventListener() {}, removeEventListener() {},
@@ -230,7 +231,11 @@ func TestQueuedUpdateAndAutoUpdateUIContracts(t *testing.T) {
       ResizeObserver: class { observe() {} disconnect() {} },
       MutationObserver: class { observe() {} disconnect() {} },
       IntersectionObserver: class { observe() {} disconnect() {} },
-      EventSource: class { addEventListener() {} close() {} },
+      EventSource: class {
+        constructor() { eventSource = this; this.readyState = 1; }
+        addEventListener() {}
+        close() {}
+      },
       Notification: class { static permission = "default"; static async requestPermission() { return "default"; } },
       localStorage: {
         getItem: (k) => (storage.has(k) ? storage.get(k) : null),
@@ -248,7 +253,7 @@ func TestQueuedUpdateAndAutoUpdateUIContracts(t *testing.T) {
           ok: status >= 200 && status < 300,
           status,
           statusText: String(status),
-          headers: { get: () => null },
+          headers: { get: (name) => res.headers?.[name] ?? null },
           text: async () => JSON.stringify(body),
           json: async () => body,
         };
@@ -259,10 +264,14 @@ func TestQueuedUpdateAndAutoUpdateUIContracts(t *testing.T) {
     const marker = "  boot();\n})();";
     const instrumented = appSrc.replace(
       marker,
-      "  globalThis.__test = { setView: (v) => { view = v; }, setChpOpen: (o) => { chpOpen = o; }, updateFlow, loadDevices, checkUpdates, runUpdateAll, cancelQueuedUpdate, toggleAutoUpdate, syncPendingUpdateFromServer, renderCollieHeadPop, userQueuedStateLabel };\n})();"
+      "  globalThis.__test = { setView: (v) => { view = v; }, setChpOpen: (o) => { chpOpen = o; }, connect, updateFlow, loadDevices, checkUpdates, runUpdateAll, cancelQueuedUpdate, toggleAutoUpdate, syncPendingUpdateFromServer, renderCollieHeadPop, userQueuedStateLabel };\n})();"
     );
     vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
-    return { ctx, getEl, getReloaded: () => reloaded, toasts };
+    return {
+      ctx, getEl, getReloaded: () => reloaded, getEventSource: () => eventSource, toasts,
+      setDialogOpen: (open) => { dialogOpen = open; },
+      getUpdateBar: () => els.get("update-bar"),
+    };
   }
 
   // C1. Message receipt copy in zh & en for queuedReason="updating".
@@ -271,7 +280,7 @@ func TestQueuedUpdateAndAutoUpdateUIContracts(t *testing.T) {
   const enH = createHarness("en-US", async () => ({ body: {} }));
   assert.equal(enH.ctx.__test.userQueuedStateLabel("updating"), "After update", "en updating receipt copy");
 
-  // C2. 202 Accepted queued update -> Devices card + Header popover -> Cancel -> Reload recovery -> SSE restarting auto-reload.
+  // C2. A deferred update appears quietly in Devices and the header menu.
   let serverVersion = "v0.4.3";
   let serverPending = null;
   let serverAutoUpdate = true;
@@ -283,6 +292,7 @@ func TestQueuedUpdateAndAutoUpdateUIContracts(t *testing.T) {
     apiCalls.push(method + " " + url);
     if (url.startsWith("/api/version")) {
       return {
+        headers: { "X-Collie-Web": "web-" + serverVersion },
         body: {
           version: serverVersion,
           latest: "v0.4.4",
@@ -312,8 +322,9 @@ func TestQueuedUpdateAndAutoUpdateUIContracts(t *testing.T) {
       return { body: { code: "PAIR0001", kind: "browser", state: "active", expires: new Date(Date.now() + 600000).toISOString() } };
     }
     if (url === "/api/update" && method === "POST") {
-      serverPending = { from: "v0.4.3", version: "v0.4.4", source: "manual", state: "queued", reason: "router_turn", download_state: "downloading", router_blocked: false };
-      return { status: 202, body: { ok: true, queued: true, from: "v0.4.3", version: "v0.4.4", reason: "router_turn", download_state: "downloading", router_blocked: false } };
+      const reason = serverPending?.source === "auto" ? "handover" : "dream";
+      serverPending = { from: "v0.4.3", version: "v0.4.4", source: "manual", state: "queued", reason, download_state: "downloading" };
+      return { status: 202, body: { ok: true, queued: true, from: "v0.4.3", version: "v0.4.4", reason, download_state: "downloading" } };
     }
     if (url === "/api/update/cancel" && method === "POST") {
       serverPending = null;
@@ -340,20 +351,24 @@ func TestQueuedUpdateAndAutoUpdateUIContracts(t *testing.T) {
   assert.equal(serverAutoUpdate, false, "toggleAutoUpdate persists auto_update=false");
   assert.equal(h.getEl("#devices-body").innerHTML.includes('role="switch" aria-checked="false"'), true, "auto_update switch updates to aria-checked=false");
 
-  // Trigger runUpdateAll -> receives 202 queued -> Devices card + Header popover show 等待本轮结束… + 取消.
+  const toastsBeforeClick = h.toasts.length;
   await h.ctx.__test.runUpdateAll();
+  assert.equal(h.toasts.length, toastsBeforeClick, "a deferred update produces no toast");
   assert.equal(h.ctx.__test.updateFlow.phase, "queued", "202 response enters queued phase");
   await h.ctx.__test.loadDevices();
   const queuedDevHtml = h.getEl("#devices-body").innerHTML;
-  assert.equal(queuedDevHtml.includes("等待本轮结束…"), true, "Devices card shows 等待本轮结束…");
+  assert.match(queuedDevHtml, /后台更新/);
+  assert.match(queuedDevHtml, /记忆整理完成后自动更新/);
+  assert.doesNotMatch(queuedDevHtml, /排队|等待本轮|等待确认/);
+  assert.doesNotMatch(h.getEl("#update-all-btn").innerHTML, /up-spin/);
   assert.equal(queuedDevHtml.includes("data-update-cancel"), true, "Devices card shows cancel button");
   assert.equal(queuedDevHtml.includes("update-note queued"), true, "Devices card renders calm queued note");
 
   h.ctx.__test.setChpOpen(true);
   h.ctx.__test.renderCollieHeadPop();
   const popHtml = h.getEl("#collie-head-pop").innerHTML;
-  assert.equal(popHtml.includes("等待本轮结束…"), true, "Header popover shows 等待本轮结束…");
-  assert.equal(popHtml.includes("预下载中"), true, "Header popover shows pre-download state");
+  assert.match(popHtml, /后台更新/);
+  assert.match(popHtml, /下载中/);
   assert.equal(popHtml.includes('data-chp-maint="update-cancel"'), true, "Header popover shows cancel button");
 
   // Cancel queued update -> POST /api/update/cancel -> restores idle state.
@@ -362,23 +377,122 @@ func TestQueuedUpdateAndAutoUpdateUIContracts(t *testing.T) {
   assert.equal(h.ctx.__test.updateFlow.phase, "idle", "cancel resets updateFlow to idle");
   assert.equal(h.getEl("#collie-head-pop").innerHTML.includes('data-chp-maint="update-cancel"'), false, "Header popover hides cancel after canceling");
 
-  // C3. Fresh page reload recovery with router_blocked + ready binary, followed by SSE restarting auto-reload.
-  serverPending = { from: "v0.4.3", version: "v0.4.4", source: "manual", state: "queued", reason: "router_blocked", download_state: "ready", router_blocked: true };
+  // C3. A memory operation keeps the auto-update quiet in both places.
+  for (const reason of ["dream", "handover"]) {
+    serverPending = { from: "v0.4.3", version: "v0.4.4", source: "auto", state: "queued", reason, download_state: "ready" };
+    await h.ctx.__test.checkUpdates();
+    await h.ctx.__test.loadDevices();
+    h.ctx.__test.renderCollieHeadPop();
+    assert.doesNotMatch(h.getEl("#devices-body").innerHTML, /立即更新/);
+    assert.doesNotMatch(h.getEl("#collie-head-pop").innerHTML, /立即更新/);
+    assert.match(h.getEl("#devices-body").innerHTML, /后台更新/);
+  }
+
+  // Older Hubs can still accept a manual request during a normal turn.
+  serverPending = { from: "v0.4.3", version: "v0.4.4", source: "auto", state: "queued", reason: "router_blocked", download_state: "ready", router_blocked: true };
   await h.ctx.__test.checkUpdates();
   await h.ctx.__test.loadDevices();
-  assert.equal(h.ctx.__test.updateFlow.phase, "queued", "reload recovers queued phase from /api/version");
-  assert.equal(h.getEl("#devices-body").innerHTML.includes("等待确认…"), true, "blocked router shows 等待确认…");
-  assert.equal(h.getEl("#devices-body").innerHTML.includes("等你确认"), true, "blocked router note prompts 等你确认");
+  assert.match(h.getEl("#devices-body").innerHTML, /data-update=""[^>]*aria-busy="false">立即更新/);
   h.ctx.__test.renderCollieHeadPop();
-  assert.equal(h.getEl("#collie-head-pop").innerHTML.includes("等你确认"), true, "Header popover prompts 等你确认 when router blocked");
+  assert.match(h.getEl("#collie-head-pop").innerHTML, /data-chp-maint="update"><span>立即更新/);
+  assert.doesNotMatch(h.getEl("#devices-body").innerHTML, /等待确认|等你确认/);
+  const updatesBefore = apiCalls.filter((c) => c === "POST /api/update").length;
+  await h.ctx.__test.runUpdateAll();
+  assert.equal(apiCalls.filter((c) => c === "POST /api/update").length, updatesBefore + 1, "manual click reaches a Hub with a staged auto-update");
+  await h.ctx.__test.loadDevices();
+  assert.match(h.getEl("#devices-body").innerHTML, /会话交接完成后自动更新/);
 
-  // Turn ends -> server broadcasts pending_update state="restarting" and restarts into v0.4.4 -> auto-reloads page!
+  // A reconnect can skip the "restarting" SSE snapshot entirely.
+  const draft = h.getEl("#super-input");
+  draft.value = "work in progress";
+  h.ctx.localStorage.setItem("collie.authToken", "test-browser-session");
+  h.ctx.__test.connect();
   serverVersion = "v0.4.4";
-  serverPending = { from: "v0.4.3", version: "v0.4.4", source: "manual", state: "restarting", reason: "restarting", download_state: "ready", router_blocked: false };
-  h.ctx.__test.syncPendingUpdateFromServer(serverPending, null, { fromSSE: true });
-  // Drain microtasks so waitForHubRestartAndReload completes poll & calls location.reload().
-  for (let i = 0; i < 15; i++) await Promise.resolve();
-  assert.equal(h.getReloaded() >= 1, true, "restarting state automatically reloads page once new version is up");
+  serverPending = null;
+  h.getEventSource().onopen();
+  await h.ctx.__test.checkUpdates();
+  assert.equal(h.ctx.__test.updateFlow.phase, "idle");
+  assert.equal(h.getReloaded(), 0, "preserve the mounted composer on reconnect");
+  assert.equal(draft.value, "work in progress");
+  assert.equal(h.ctx.localStorage.getItem("collie.authToken"), "test-browser-session");
+  assert.match(h.getUpdateBar()?.textContent || "", /刷新/, "new assets are available after a deferred restart");
+
+  // C4. Confirm the target after a normal receipt, a lost response, or a 502.
+  for (const [response, overlay] of [[200, ""], ["network", ""], [502, ""], [200, "dialog"], [200, "drawer"]]) {
+    let accepted = false;
+    let versionPolls = 0;
+    const fast = createHarness("en-US", async (url, init) => {
+      if (url === "/api/update") {
+        accepted = true;
+        if (response === "network") throw new TypeError("connection reset");
+        if (response === 502) return { status: 502, body: { error: "Bad gateway" } };
+        return { body: { ok: true, from: "v0.4.3", version: "v0.4.4" } };
+      }
+      if (url === "/api/version") {
+        if (accepted) {
+          assert.equal(init.credentials, "same-origin");
+          assert.equal(fast.getReloaded(), 0, "wait until the target version answers");
+          assert.equal(fast.toasts.length, 0, "a lost receipt is not a confirmed failure");
+          if (++versionPolls === 1) throw new TypeError("connection reset");
+        }
+        const version = versionPolls < 3 ? "v0.4.3" : "v0.4.4";
+        return {
+          headers: { "X-Collie-Web": "web-" + version },
+          body: {
+            version, latest: "v0.4.4", outdated: ["hub"],
+            machines: [{ id: "", name: "hub", local: true, online: true, version }],
+          },
+        };
+      }
+      return { body: {} };
+    });
+    if (overlay === "dialog") fast.setDialogOpen(true);
+    if (overlay === "drawer") fast.getEl("#app").classList.add("has-drawer");
+    await fast.ctx.__test.checkUpdates();
+    await fast.ctx.__test.runUpdateAll();
+    assert.equal(versionPolls, 3);
+    assert.equal(fast.getReloaded(), overlay ? 0 : 1, "keep any open overlay mounted");
+    assert.equal(fast.toasts.length, 0);
+    if (overlay) assert.ok(fast.getUpdateBar(), "show the refresh action while an overlay is open");
+  }
+
+  // C5. Auto never reloads, even when the restarting SSE event is skipped or
+  // the reconnect outlasts the version probe. A fresh build offers a reload.
+  for (const signal of ["restarting", "queued", "none", "timeout"]) {
+    let version = "v0.4.3";
+    const automatic = createHarness("en-US", async (url) => {
+      if (url === "/api/version") {
+        return {
+          headers: { "X-Collie-Web": "web-" + version },
+          body: { version, latest: "v0.4.4", auto_update: true, machines: [] },
+        };
+      }
+      return { body: {} };
+    });
+    await automatic.ctx.__test.checkUpdates();
+    automatic.ctx.__test.connect();
+    const es = automatic.getEventSource();
+    es.onopen();
+    await automatic.ctx.__test.checkUpdates();
+    if (signal !== "none") {
+      automatic.ctx.__test.syncPendingUpdateFromServer({
+        source: "auto", version: "v0.4.4", download_state: "ready",
+        state: signal === "queued" ? "queued" : "restarting",
+      }, null, { fromSSE: true });
+    }
+    es.readyState = 0;
+    const error = es.onerror();
+    assert.equal(automatic.getEl("#conn").classList.contains("off"), false, "a brief drop never flashes the offline dot");
+    if (signal !== "timeout") version = "v0.4.4";
+    es.readyState = 1;
+    es.onopen();
+    await error;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(automatic.ctx.__test.updateFlow.phase, "idle", signal);
+    assert.equal(automatic.getReloaded(), 0, signal);
+    assert.equal(automatic.toasts.length, 0, signal);
+    if (signal !== "timeout") assert.match(automatic.getUpdateBar()?.textContent || "", /reload/i, signal);
+  }
 
   console.log("ALL_QUEUED_UPDATE_AND_AUTO_UPDATE_UI_CONTRACTS_OK");
 })().catch((err) => { console.error(err); process.exit(1); });

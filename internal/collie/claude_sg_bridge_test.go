@@ -488,6 +488,44 @@ func TestNodeAssistedHubSelfUpdate(t *testing.T) {
 	if string(got2) != newScript {
 		t.Fatalf("exe2 = %q, want %q", string(got2), newScript)
 	}
+
+	// 4) Hub cutover path (sp != nil): selfUpdate stages via node, cuts over,
+	//    returns via_node=true receipt, and replaces exe before execUpdated.
+	t.Setenv("COLLIE_UPDATE_PREFER_NODE", "1")
+	failDirect.Store(true)
+	exe3 := filepath.Join(t.TempDir(), "collie-hub-3")
+	if err := os.WriteFile(exe3, []byte("#!/bin/sh\necho 'collie v0.2.81'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	version = "v0.2.81"
+	executablePath = func() (string, error) { return exe3, nil }
+	restarted := make(chan string, 1)
+	execUpdated = func(path string) { restarted <- path }
+	sp3 := &Super{st: &State{}}
+	hub3 := &Server{herdr: h1, sup: sp3}
+	sp3.s = hub3
+	rec3 := httptest.NewRecorder()
+	hub3.selfUpdate(rec3, httptest.NewRequest(http.MethodPost, "/api/update", nil))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("hub cutover selfUpdate via node status=%d body=%s", rec3.Code, rec3.Body.String())
+	}
+	var receipt3 struct {
+		OK      bool   `json:"ok"`
+		From    string `json:"from"`
+		Version string `json:"version"`
+		ViaNode bool   `json:"via_node"`
+	}
+	if err := json.Unmarshal(rec3.Body.Bytes(), &receipt3); err != nil {
+		t.Fatalf("decode hub cutover receipt: %v (body=%s)", err, rec3.Body.String())
+	}
+	if !receipt3.OK || receipt3.From != "v0.2.81" || receipt3.Version != tag || !receipt3.ViaNode {
+		t.Fatalf("unexpected hub cutover receipt: %+v", receipt3)
+	}
+	awaitHubRestart(t, restarted, exe3)
+	got3, _ := os.ReadFile(exe3)
+	if string(got3) != newScript {
+		t.Fatalf("exe3 = %q, want %q", string(got3), newScript)
+	}
 }
 
 func TestClaudeSGStopFlagAndSignalForwarding(t *testing.T) {

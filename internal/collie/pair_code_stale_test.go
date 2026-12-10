@@ -243,10 +243,15 @@ func TestNodeLocalSessionExchange(t *testing.T) {
 	}
 	uiToken := out.Token
 
-	// The exchanged token is a full browser session: it can read /api/devices.
+	// The exchanged token is a full browser session: it can read /api/devices
+	// and mint new pairing codes without secondary pairing.
 	devRec := doJSONReq(t, h, http.MethodGet, "/api/devices", nil, "Bearer "+uiToken)
 	if devRec.Code != http.StatusOK {
 		t.Fatalf("ui token GET /api/devices = %d: %s", devRec.Code, devRec.Body.String())
+	}
+	pairRec := doJSONReq(t, h, http.MethodPost, "/api/pair/new", map[string]any{"kind": "browser"}, "Bearer "+uiToken)
+	if pairRec.Code != http.StatusOK {
+		t.Fatalf("ui token POST /api/pair/new = %d: %s", pairRec.Code, pairRec.Body.String())
 	}
 
 	// Offering the persisted ui_token returns the same token (reuse path).

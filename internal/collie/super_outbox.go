@@ -544,7 +544,7 @@ var errTopicRequired = errors.New("topic is required")
 // over trimmed topic names; on persistence error the in-memory state is kept
 // unchanged and no SSE broadcast is emitted.
 func (sp *Super) PinTopic(topic string, pinned *bool) (bool, []string, error) {
-	topic = strings.TrimSpace(topic)
+	topic = cleanPinnedTopicName(topic)
 	if topic == "" {
 		return false, nil, errTopicRequired
 	}
@@ -1268,6 +1268,10 @@ func (sp *Super) workerShowSignals(w *Worker, isLocal bool, lastActive time.Time
 
 // Show renders any object by id with links to related ids (chain of recall).
 func (sp *Super) Show(id string) (string, bool) {
+	return sp.show(id, true)
+}
+
+func (sp *Super) show(id string, includeApprovalToken bool) (string, bool) {
 	rawID := strings.TrimSpace(id)
 	cleanID := strings.TrimPrefix(rawID, "#")
 	if rawID == "" {
@@ -1293,7 +1297,7 @@ func (sp *Super) Show(id string) (string, bool) {
 		if t.Entry != "" {
 			fmt.Fprintf(&b, "entry: %s\n", t.Entry)
 		}
-		if tok := strings.TrimSpace(t.ApprovalToken); tok != "" {
+		if tok := strings.TrimSpace(t.ApprovalToken); includeApprovalToken && tok != "" {
 			fmt.Fprintf(&b, "approval_token: %s\n", tok)
 		}
 		if sc := cleanSourceContext(t.SourceContext); sc != "" {

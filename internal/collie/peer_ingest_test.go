@@ -2,21 +2,26 @@ package collie
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 type peerReceiptTest struct {
@@ -41,16 +46,21 @@ func newPeerReceiptTest(t *testing.T, mode, kind string) *peerReceiptTest {
 			SentAt: time.Now().Format(time.RFC3339Nano),
 		},
 	}
-	raw, err := json.Marshal(r.msg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.event = PeerOutboxEvent{ID: newPeerOutboxID(), Type: "inbox", Payload: raw}
+	r.event = peerReceiptEvent(t, r.msg)
 	r.open(t)
 	if err := r.sp.peers.savePeer(r.pal); err != nil {
 		t.Fatal(err)
 	}
 	return r
+}
+
+func peerReceiptEvent(t *testing.T, msg PeerInboxPayload) PeerOutboxEvent {
+	t.Helper()
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return PeerOutboxEvent{ID: newPeerOutboxID(), Type: "inbox", Payload: raw}
 }
 
 func (r *peerReceiptTest) open(t *testing.T) {
@@ -182,7 +192,7 @@ func TestPeerReceiptWriteAndCommitFailures(t *testing.T) {
 				t.Fatalf("pull: ack=%v limited=%v stopped=%v transient=%v", acked, limited, stopped, transient)
 			}
 			if tc.name == "commit" {
-				// The failed connection is discarded, including its PRAGMA state.
+				// Ensure foreign-key checks are on for the push attempt too.
 				execPeerTestSQL(t, db, "PRAGMA foreign_keys=ON")
 			}
 			if w := r.post(); w.Code != http.StatusInternalServerError {
@@ -263,6 +273,303 @@ func TestPeerReceiptConcurrentPushPull(t *testing.T) {
 	}
 	if len(sub) != 1 || r.sp.sseGeneration() != 1 {
 		t.Fatal("concurrent retries published more than one receipt")
+	}
+}
+
+func TestPeerReceiptConcurrentFlushSameThread(t *testing.T) {
+	r := newPeerReceiptTest(t, "advise", "ask")
+	sp := r.sp
+	if w := r.post(); w.Code != http.StatusAccepted {
+		t.Fatalf("seed receipt: HTTP %d %s", w.Code, w.Body)
+	}
+
+	// Pause a flush with an older snapshot of this thread and its sequence.
+	snapshot, release, flushed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFlush := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseFlush()
+	sp.flushSaveFn = func(db *sql.DB, st *State, deletedTimers []string, cache *flushCache) (map[string]string, error) {
+		close(snapshot)
+		<-release
+		return saveStateCachedWithSearchDelta(db, st, deletedTimers, cache)
+	}
+	go func() {
+		sp.flush()
+		close(flushed)
+	}()
+	select {
+	case <-snapshot:
+	case <-time.After(5 * time.Second):
+		t.Fatal("flush did not take a snapshot")
+	}
+
+	now := sp.peers.now()
+	started := make(chan struct{}, 2)
+	finished := make(chan int, 2)
+	ids := []string{r.msg.MsgID, "pmsg_same_thread_2", "pmsg_same_thread_3"}
+	for _, id := range ids[1:] {
+		go func() {
+			msg := r.msg
+			msg.MsgID = id
+			started <- struct{}{}
+			_, code := sp.peers.commitInbound(r.pal, msg, now)
+			finished <- code
+		}()
+	}
+	<-started
+	<-started
+	select {
+	case code := <-finished:
+		t.Fatalf("receipt finished while an older flush held its snapshot: HTTP %d", code)
+	case <-time.After(50 * time.Millisecond):
+	}
+	releaseFlush()
+	select {
+	case <-flushed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("flush did not finish")
+	}
+	for range ids[1:] {
+		select {
+		case code := <-finished:
+			if code != http.StatusAccepted {
+				t.Fatalf("concurrent receipt: HTTP %d", code)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("concurrent receipt did not finish")
+		}
+	}
+
+	// Load the persisted state before the next flush can mask a stale write.
+	st, err := loadState(sp.db, filepath.Dir(r.path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Seq != 2*len(ids) || len(st.Triggers) != len(ids) || len(st.Entries) != len(ids) {
+		t.Fatalf("reloaded state: seq=%d triggers=%d entries=%d", st.Seq, len(st.Triggers), len(st.Entries))
+	}
+	th := st.Threads[r.thread()]
+	if th == nil || len(th.Triggers) != len(ids) {
+		t.Fatalf("reloaded thread: %+v", th)
+	}
+	for i, tr := range st.Triggers {
+		if tr.ID != th.Triggers[i] || tr.Entry != st.Entries[i].ID || tr.Status != "queued" {
+			t.Fatalf("receipt %d: trigger=%+v thread=%+v entry=%+v", i, tr, th, st.Entries[i])
+		}
+	}
+	for _, id := range ids {
+		msg, err := sp.peers.findPeerMessage(id)
+		if err != nil || msg == nil {
+			t.Fatalf("cannot reload %s: %v", id, err)
+		}
+		tr := st.trigger(msg.TriggerID)
+		if tr == nil || tr.Key != r.source()+":"+id || tr.Entry != msg.EntryID {
+			t.Fatalf("correspondence %s: message=%+v trigger=%+v", id, msg, tr)
+		}
+	}
+	if sp.st.Seq != st.Seq || !slices.Equal(sp.st.Threads[th.ID].Triggers, th.Triggers) {
+		t.Fatalf("live thread disagrees with SQLite: live=%+v durable=%+v", sp.st.Threads[th.ID], th)
+	}
+	sp.flushSaveFn = nil
+	if err := sp.flushErr(); err != nil {
+		t.Fatalf("subsequent flush: %v", err)
+	}
+	stAfter, err := loadState(sp.db, filepath.Dir(r.path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stAfter.Seq != st.Seq || stAfter.Threads[th.ID] == nil || !slices.Equal(stAfter.Threads[th.ID].Triggers, th.Triggers) {
+		t.Fatalf("subsequent flush diverged: after=%+v want_seq=%d want_triggers=%v", stAfter.Threads[th.ID], st.Seq, th.Triggers)
+	}
+}
+
+func TestPeerReceiptAdviseRollbackKeepsThreadAndRouterQuiet(t *testing.T) {
+	r := newPeerReceiptTest(t, "advise", "ask")
+	sp := r.sp
+	sp.mu.Lock()
+	thread := sp.threadLocked(r.thread())
+	thread.LastAt = time.Now().Add(-time.Hour)
+	thread.Subscribers = []string{"worker"}
+	thread.Triggers = make([]string, 1, 4)
+	thread.Triggers[0] = "t1"
+	thread.Triggers[:cap(thread.Triggers)][1] = "sentinel"
+	sp.st.Seq = 1
+	sp.changedLocked()
+	sp.mu.Unlock()
+	if err := sp.flushErr(); err != nil {
+		t.Fatal(err)
+	}
+	before := *thread
+	before.Triggers = slices.Clone(thread.Triggers)
+	before.Subscribers = slices.Clone(thread.Subscribers)
+	generation := sp.sseGeneration()
+	execPeerTestSQL(t, sp.db, `CREATE TRIGGER fail_advise BEFORE INSERT ON peer_messages
+		BEGIN SELECT RAISE(ABORT, 'write failure'); END`)
+	if w := r.post(); w.Code != http.StatusInternalServerError {
+		t.Fatalf("failed receipt: HTTP %d %s", w.Code, w.Body)
+	}
+	if sp.st.Threads[thread.ID] != thread || !reflect.DeepEqual(*thread, before) || thread.Triggers[:cap(thread.Triggers)][1] != "sentinel" ||
+		sp.st.Seq != 1 || len(sp.st.Triggers) != 0 || len(sp.st.Entries) != 0 || sp.sseGeneration() != generation ||
+		sp.routerDebounceTimer != nil || !sp.routerDebounceDueAt.IsZero() || len(sp.routerWakeCh) != 0 {
+		t.Fatalf("rollback leaked live state: thread=%+v seq=%d", thread, sp.st.Seq)
+	}
+	st, err := loadState(sp.db, filepath.Dir(r.path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbThread := st.Threads[thread.ID]
+	if dbThread == nil || dbThread.Title != before.Title || !dbThread.LastAt.Equal(before.LastAt) ||
+		!slices.Equal(dbThread.Triggers, before.Triggers) || !slices.Equal(dbThread.Subscribers, before.Subscribers) ||
+		st.Seq != 1 || len(st.Triggers) != 0 || len(st.Entries) != 0 || sp.peers.hasPeerMessage(r.msg.MsgID) {
+		t.Fatalf("rollback changed persisted state: thread=%+v seq=%d", dbThread, st.Seq)
+	}
+
+	execPeerTestSQL(t, sp.db, "DROP TRIGGER fail_advise")
+	if w := r.post(); w.Code != http.StatusAccepted {
+		t.Fatalf("retry: HTTP %d %s", w.Code, w.Body)
+	}
+	select {
+	case <-sp.routerWakeCh: // Super.Run consumes this to tick the Router.
+	case <-time.After(routerDebounceBackground + 5*time.Second):
+		t.Fatal("committed advise receipt did not wake the Router")
+	}
+	r.checkRows(t, 1)
+	tr := sp.st.Triggers[0]
+	after := sp.st.Threads[thread.ID]
+	if tr.Status != "queued" || !slices.Equal(tr.Targets, []string{routerName}) ||
+		!slices.Equal(after.Triggers, []string{"t1", tr.ID}) || !slices.Equal(after.Subscribers, before.Subscribers) ||
+		after.Title != r.msg.Subject {
+		t.Fatalf("committed advise receipt: trigger=%+v thread=%+v", tr, after)
+	}
+}
+
+func TestPeerReceiptConflictDoesNotBlockPullBatch(t *testing.T) {
+	for _, name := range []string{"outbound_id", "cross_peer_id", "different_thread", "duplicate_in_different_thread"} {
+		t.Run(name, func(t *testing.T) {
+			r := newPeerReceiptTest(t, "advise", "ask")
+			pm := r.sp.peers
+			conflict := r.msg
+			if name == "duplicate_in_different_thread" {
+				if w := r.post(); w.Code != http.StatusAccepted {
+					t.Fatalf("seed receipt: HTTP %d %s", w.Code, w.Body)
+				}
+				conflict.TopicID = "other-thread"
+			} else {
+				rec := PeerMessage{
+					MsgID: conflict.MsgID, PeerID: r.pal.ID, TopicID: conflict.TopicID, Thread: r.thread(),
+					Direction: "in", Kind: conflict.Kind, Status: "received", CreatedAt: time.Now(),
+				}
+				switch name {
+				case "outbound_id":
+					rec.Direction, rec.Status = "out", "delivered"
+				case "cross_peer_id":
+					rec.PeerID, rec.Thread = "p_other", "peer:p_other:"+rec.TopicID
+				case "different_thread":
+					rec.TopicID, rec.Thread = "other-thread", r.source()+":other-thread"
+				}
+				if err := pm.insertPeerMessage(rec); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := pm.findPeerMessage(conflict.MsgID)
+			if err != nil || before == nil {
+				t.Fatalf("read seeded message: %v, %v", before, err)
+			}
+			seq := r.sp.st.Seq
+			r.event = peerReceiptEvent(t, conflict)
+			if w := r.post(); w.Code != http.StatusConflict {
+				t.Fatalf("push conflict: HTTP %d %s", w.Code, w.Body)
+			}
+			if r.sp.st.Seq != seq {
+				t.Fatal("conflicting push created timeline state")
+			}
+
+			valid := r.msg
+			valid.MsgID = "pmsg_after_conflict"
+			batch := []PeerOutboxEvent{r.event, peerReceiptEvent(t, valid)}
+			acked, limited, stopped, transient := pm.consumePollEvents(r.pal.ID, batch)
+			if !slices.Equal(acked, []string{batch[0].ID, batch[1].ID}) || limited || stopped || transient {
+				t.Fatalf("pull batch: ack=%v limited=%v stopped=%v transient=%v", acked, limited, stopped, transient)
+			}
+			after, err := pm.findPeerMessage(conflict.MsgID)
+			if err != nil || !reflect.DeepEqual(before, after) || r.sp.st.Seq != seq+2 {
+				t.Fatalf("pull conflict changed receipt: before=%+v after=%+v err=%v seq=%d", before, after, err, r.sp.st.Seq)
+			}
+			got, err := pm.findPeerMessage(valid.MsgID)
+			if err != nil || got == nil || got.Status != "received" || got.TriggerID == "" || got.EntryID == "" {
+				t.Fatalf("next inbox event missing: %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestPeerReceiptWriterDeadline(t *testing.T) {
+	for _, lock := range []string{"connection_pool", "sqlite_writer"} {
+		t.Run(lock, func(t *testing.T) {
+			r := newPeerReceiptTest(t, "advise", "ask")
+			db := r.sp.db
+			lockedDB := db
+			if lock == "sqlite_writer" {
+				var err error
+				lockedDB, err = sql.Open("sqlite", r.path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer lockedDB.Close()
+			}
+			conn, err := lockedDB.Conn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if lock == "sqlite_writer" {
+				if _, err := conn.ExecContext(t.Context(), "BEGIN IMMEDIATE"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const timeout = 550 * time.Millisecond
+			ctx, cancel := context.WithTimeout(t.Context(), timeout)
+			defer cancel()
+			rec := PeerMessage{MsgID: r.msg.MsgID, PeerID: r.pal.ID, Thread: r.thread(), CreatedAt: time.Now()}
+			done := make(chan error, 1)
+			go func() {
+				r.sp.flushMu.Lock()
+				defer r.sp.flushMu.Unlock()
+				r.sp.mu.Lock()
+				defer r.sp.mu.Unlock()
+				_, err := r.sp.peers.saveInboundLocked(ctx, r.pal, r.source(), rec, r.msg.Subject, "")
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				var sqliteErr *sqlite.Error
+				switch {
+				case lock == "connection_pool" && errors.Is(err, context.DeadlineExceeded):
+				case lock == "sqlite_writer" && errors.As(err, &sqliteErr) && sqliteErr.Code() == sqlite3.SQLITE_BUSY && strings.Contains(err.Error(), "begin peer receipt"):
+				default:
+					t.Fatalf("unexpected receipt failure: %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("receipt did not respect its deadline")
+			}
+			if lock == "sqlite_writer" {
+				if _, err := conn.ExecContext(t.Context(), "ROLLBACK"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := conn.Close(); err != nil {
+				t.Fatal(err)
+			}
+			var busyTimeout int
+			if err := r.sp.db.QueryRow(`PRAGMA busy_timeout`).Scan(&busyTimeout); err != nil || busyTimeout != 5000 {
+				t.Fatalf("busy_timeout after deadline = %d, err=%v; want 5000", busyTimeout, err)
+			}
+			r.checkRows(t, 0)
+			if w := r.post(); w.Code != http.StatusAccepted {
+				t.Fatalf("retry after lock release: HTTP %d %s", w.Code, w.Body)
+			}
+			r.checkReceipt(t)
+		})
 	}
 }
 
@@ -347,7 +654,6 @@ func TestPeerReceiptProcessExitBeforeCommit(t *testing.T) {
 		})
 		t.Fatalf("expected process exit during receipt transaction, got HTTP %d %v", code, resp)
 	}
-	t.Parallel()
 	r := newPeerReceiptTest(t, "advise", "ask")
 	execPeerTestSQL(t, r.sp.db, `CREATE TRIGGER crash_receipt AFTER UPDATE OF avatar ON peers
 		BEGIN SELECT test_exit_before_commit(); END`)

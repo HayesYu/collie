@@ -382,11 +382,12 @@
   font-size: 11px; color: var(--fg-3); font-variant-numeric: tabular-nums; opacity: 0;
 }
 #v-collie .msg.user[data-time]::after { right: calc(100% + 10px); }
-#v-collie .msg[data-time]:hover::after, #v-collie .msg.show-time::after { opacity: 1; }
+#v-collie .msg[data-time]:hover::after, #v-collie .msg[data-time].show-time::after { opacity: 1; }
 @media (hover: none) {
-  #v-collie .msg[data-time]::after, #v-collie .say .msg[data-time]::after { position: static; display: none; width: auto; margin-top: 4px; font-size: 11px; text-align: inherit; opacity: 1; }
-  #v-collie .msg.show-time::after, #v-collie .say .msg.show-time::after { display: block; }
-  #v-collie .msg.user.show-time::after { color: inherit; opacity: .6; }
+  #v-collie .msg[data-time]::after, #v-collie .say .msg[data-time]::after { position: absolute; top: calc(100% + 4px); bottom: auto; left: 0; right: auto; width: auto; margin-top: 0; font-size: 11px; text-align: inherit; opacity: 0; }
+  #v-collie .msg.user[data-time]::after { left: auto; right: 0; }
+  #v-collie .msg[data-time].show-time::after, #v-collie .say .msg[data-time].show-time::after { opacity: 1; }
+  #v-collie .msg.user[data-time].show-time::after { color: var(--fg-3); opacity: .82; }
 }
 .mem-crew { display: flex; flex-wrap: wrap; gap: 4px 14px; min-width: 0; }
 .mem-crew a { display: inline-flex; align-items: center; gap: 6px; color: var(--fg-2); text-decoration: none; }
@@ -536,7 +537,7 @@
 .msg-acts button.pin-btn.on .pin-body { fill: currentColor; fill-opacity: .18; }
 .msg-acts button.focus-btn.active { color: var(--fg); background: var(--st-tint-strong); }
 .msg-acts svg { width: 15.5px; height: 15.5px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
-.msg-acts .t { margin-left: 10px; font-size: 12px; font-variant-numeric: tabular-nums; opacity: .82; }
+.msg-acts .t { margin-left: 10px; font-size: 12px; font-variant-numeric: tabular-nums; opacity: .82; white-space: nowrap; flex-shrink: 0; }
 .msg-acts button.clap-btn {
   position: relative;
   display: inline-flex;
@@ -1454,12 +1455,6 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
   #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .unread-sep, .tools))) .msg.assistant:has(> :is(.reply-receipt, .decision-wrap, .reply-opts, .inplace-receipts, pre, .snap-card, .rv-card, .thumbs, .md-gallery, .file-gallery-wrap, .file-videos, .reply-receipt-wrap, .msg-workers) + .msg-acts) > .msg-acts {
     height: 25px;
     padding-top: 3px;
-  }
-}
-@media (hover: none) and (max-width: 480px) {
-  #v-collie .say.has-copy-open:not(.has-co-check) .msg.show-time .msg-acts {
-    flex-wrap: wrap;
-    row-gap: 4px;
   }
 }
 @media (hover: none) and (min-width: 761px) {
@@ -3421,19 +3416,97 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 .kbd-toggle.on { background: var(--bg-3); color: var(--fg); }
 
 
-/* Separate the destructive action from Pin. Let extra actions take a second
-   line on small screens, reserving only the height beyond the usual row. */
+/* Separate the destructive action from Pin while keeping narrow-screen
+   .msg-acts strictly single-line and out-of-flow (0px layout shift on tap). */
 .msg-acts .pin-btn + .delete-chat-btn { margin-inline-start: 6px; }
+@media (max-width: 480px) {
+  #v-collie .say .msg-acts button {
+    flex: none;
+  }
+  #v-collie .say.has-copy-open:not(.has-co-check) .msg-acts {
+    flex-wrap: nowrap;
+    max-width: calc(100% + 6px);
+    height: 28px;
+    min-height: 28px;
+  }
+  /* Keep wide-pill bars (copy-open / grounding / active downvote note)
+     single-line and horizontally reachable on <=480px screens without reflow,
+     while ordinary rows keep overflow: visible for .clap-float and ::after hitboxes. */
+  #v-collie .say:is(.has-copy-open:not(.has-co-check), .has-grounding) .msg-acts,
+  #v-collie .say .msg-acts:has(.dv-note-btn:not([hidden])) {
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+  #v-collie .say:is(.has-copy-open:not(.has-co-check), .has-grounding) .msg-acts::-webkit-scrollbar,
+  #v-collie .say .msg-acts:has(.dv-note-btn:not([hidden]))::-webkit-scrollbar {
+    display: none;
+  }
+  #v-collie .say:is(.has-copy-open:not(.has-co-check), .has-grounding) .msg-acts button:focus-visible,
+  #v-collie .say .msg-acts:has(.dv-note-btn:not([hidden])) button:focus-visible {
+    outline-offset: -1px;
+  }
+}
 @media (max-width: 440px) {
-  #v-collie .say .msg-acts:has(.delete-chat-btn) {
-    flex-wrap: wrap;
-    gap: 14px 4px;
+  #v-collie .say .msg-acts {
+    flex-wrap: nowrap;
+    gap: 1px;
   }
-  #v-collie .say:is(:not(.has-copy-open), .has-co-check) .msg:is(.show-time, :focus-within) .msg-acts:has(.delete-chat-btn) {
-    position: relative; top: auto; height: auto; margin-bottom: -22px;
+  #v-collie .say .msg-acts button:not(.clap-btn, .dv-note-btn, .copy-open-btn, .grounding-btn) {
+    width: 24px;
+    min-width: 24px;
   }
-  #v-collie .say.has-copy-open:not(.has-co-check) .msg-acts:has(.delete-chat-btn) { height: auto; }
-  #v-collie .say .msg-acts:has(.delete-chat-btn) .act-sep { display: none; }
+  #v-collie .say .msg-acts button.clap-btn {
+    min-width: 24px;
+    padding: 0 4px;
+  }
+  #v-collie .say .msg-acts button.clap-btn.on {
+    gap: 3px;
+    padding: 0 6.5px 0 5px;
+  }
+  #v-collie .say .msg-acts button.dv-note-btn {
+    min-inline-size: 24px;
+    padding: 0 4px;
+    margin: 0;
+    font-size: 11.5px;
+  }
+  #v-collie .say .msg-acts button:not(.copy-open-btn, .grounding-btn) svg,
+  #v-collie .say .msg-acts .clap-ico-wrap {
+    width: 14.5px;
+    height: 14.5px;
+  }
+  #v-collie .say .msg-acts .act-sep {
+    margin: 0 1px;
+  }
+  #v-collie .say .msg-acts .pin-btn + .delete-chat-btn {
+    margin-inline-start: 2px;
+  }
+  #v-collie .say .msg-acts .t {
+    margin-left: 3px;
+    font-size: 11px;
+  }
+  #v-collie .say .msg-acts .copy-open-btn {
+    margin: 0 1px 0 4px;
+    padding: 0 6px 0 5.5px;
+    font-size: 11px;
+  }
+}
+@media (max-width: 440px) and (pointer: coarse) {
+  #v-collie .say .msg-acts button::after,
+  #v-collie .say .msg-acts button.dv-note-btn::after {
+    inset: -7px 0;
+  }
+}
+@media (max-width: 480px) and (pointer: coarse) {
+  #v-collie .say:is(.has-copy-open:not(.has-co-check), .has-grounding) .msg-acts button::after,
+  #v-collie .say:is(.has-copy-open:not(.has-co-check), .has-grounding) .msg-acts .copy-open-btn::after,
+  #v-collie .say:is(.has-copy-open:not(.has-co-check), .has-grounding) .msg-acts button.dv-note-btn::after,
+  #v-collie .say .msg-acts:has(.dv-note-btn:not([hidden])) button::after,
+  #v-collie .say .msg-acts:has(.dv-note-btn:not([hidden])) button.dv-note-btn::after {
+    inset: 0;
+  }
 }
 .msg-acts .delete-chat-btn:hover { color: var(--danger); background: var(--danger-soft); }
 dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height: 90dvh; overflow: auto; margin: auto; padding: 22px; border: 1px solid var(--line); border-radius: 18px; color: var(--fg); background: var(--bg); box-shadow: 0 16px 60px #0002; font-size: 14px; }
@@ -3729,6 +3802,14 @@ dialog.chat-delete { box-sizing: border-box; width: min(420px, 92vw); max-height
   }
   .msg-acts button.grounding-btn:is(:hover, :active, :focus-visible) {
     background: transparent;
+  }
+}
+@media (max-width: 440px) {
+  #v-collie .say .msg-acts button.grounding-btn,
+  #v-collie .say:is(:not(.has-copy-open), .has-co-check) .msg-acts button.grounding-btn {
+    padding: 0 3px 0 4px;
+    margin: 0 1px 0 0;
+    font-size: 11px;
   }
 }
 @media (prefers-reduced-motion: reduce) {

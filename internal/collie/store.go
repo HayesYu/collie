@@ -71,11 +71,12 @@ type Worker struct {
 	LastError  string     `json:"last_error,omitempty"`
 	RetryCount int        `json:"retry_count,omitempty"`
 	LastReport string     `json:"last_report,omitempty"`
-	// LastReportClipped, LastErrorClipped, and AskSilenced are ephemeral view
-	// markers populated only on /api/super responses (never persisted onto
-	// sp.st.Workers). LastReportClipped/LastErrorClipped signal clients to fetch
+	// TaskClipped, LastReportClipped, LastErrorClipped, and AskSilenced are
+	// ephemeral view markers populated only on /api/super responses (never
+	// persisted onto sp.st.Workers). The *Clipped flags signal clients to fetch
 	// /api/super/worker/{name} for full text; AskSilenced hides orange approval
 	// chrome during the bypass-mode startup/auto-handle grace window.
+	TaskClipped       bool      `json:"task_clipped,omitempty"`
 	LastReportClipped bool      `json:"last_report_clipped,omitempty"`
 	LastErrorClipped  bool      `json:"last_error_clipped,omitempty"`
 	AskSilenced       bool      `json:"ask_silenced,omitempty"`

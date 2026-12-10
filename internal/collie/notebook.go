@@ -453,7 +453,15 @@ func (s *Server) superNotebook(w http.ResponseWriter, r *http.Request) {
 	entries, pending, workers, timers, pinnedTopics, memDir := s.sup.notebookSnapshot(now)
 	tasksDir := filepath.Join(memDir, "tasks")
 
-	sort.Slice(workers, func(i, j int) bool { return workers[i].CreatedAt.After(workers[j].CreatedAt) })
+	sort.Slice(workers, func(i, j int) bool {
+		if !workers[i].CreatedAt.Equal(workers[j].CreatedAt) {
+			return workers[i].CreatedAt.After(workers[j].CreatedAt)
+		}
+		if workers[i].Name != workers[j].Name {
+			return workers[i].Name < workers[j].Name
+		}
+		return workers[i].PaneID < workers[j].PaneID
+	})
 	activeWorkers := make([]*Worker, 0, len(workers))
 	for _, wk := range workers {
 		if wk == nil || wk.Ended || wk.Stopped || wk.Status == "gone" || wk.Status == "stopped" {
@@ -709,7 +717,7 @@ func (s *Server) superNotebook(w http.ResponseWriter, r *http.Request) {
 		pinnedTopics = []string{}
 	}
 
-	writeJSON(w, 200, notebookView{
+	writeJSONETag(w, r, notebookView{
 		Date:         now.Format("2006-01-02"),
 		Tasks:        taskItems,
 		Plans:        plans,

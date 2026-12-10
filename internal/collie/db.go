@@ -22,6 +22,7 @@ import (
 const schema = `
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
+PRAGMA journal_size_limit=16777216;
 CREATE TABLE IF NOT EXISTS kv       (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS triggers (id TEXT PRIMARY KEY, n INTEGER NOT NULL, at INTEGER NOT NULL,
                                      status TEXT NOT NULL, source TEXT NOT NULL, thread TEXT NOT NULL, data TEXT NOT NULL);
@@ -192,6 +193,14 @@ func openDB(path string) (*sql.DB, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	// On a brand-new database (page_count == 0), enable INCREMENTAL auto_vacuum
+	// before creating tables so future deletions can reclaim dead pages without
+	// requiring a full VACUUM. Existing databases with auto_vacuum=0 switch
+	// cleanly during low-peak maintenance.
+	var initPages int64
+	if err := db.QueryRow(`PRAGMA page_count`).Scan(&initPages); err == nil && initPages == 0 {
+		_, _ = db.Exec(`PRAGMA auto_vacuum=INCREMENTAL`)
+	}
 	if _, err := db.Exec(schema); err != nil {
 		return nil, err
 	}

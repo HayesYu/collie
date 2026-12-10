@@ -6,6 +6,7 @@
   let memDreamExpanded = false;
   let memInsUndo = null;
   const memFileCache = new Map(); // path -> { text, size, mod, preview }
+  const memFileInflight = new Map(); // path -> Promise<file>
   const memDoneState = { files: [], total: 0, loaded: false, loading: false, hasMore: false, version: "" };
   let memSearchTimer = 0;
   let memSearchAbort = null;
@@ -351,7 +352,20 @@
     return m ? `${m[1]} ${m[2]}:${m[3]}` : base;
   }
   function extractDreamSummary(dream) {
-    if (!dream || !dream.text) return null;
+    if (!dream) return null;
+    if (!dream.text) {
+      const preview = String(dream.preview || "").trim();
+      if (!preview) return null;
+      const plainOne = stripThreadMarkdownLine(preview);
+      return {
+        name: dream.name,
+        stamp: formatDreamStamp(dream.name),
+        headline: preview,
+        oneLine: plainOne,
+        points: [],
+        hasMore: true,
+      };
+    }
     const lines = String(dream.text).replace(/\r\n?/g, "\n").split("\n");
     let headline = "";
     const points = [];
@@ -646,26 +660,33 @@
       return existing;
     }
     const reqPath = kind === "dream" ? `dreams/${path}` : path;
-    const res = await api(`/api/super/memory/file?path=${encodeURIComponent(reqPath)}`);
-    const f = res?.file;
-    if (!f) throw new Error(tx("mem.notFound", "未找到记忆文件"));
-    const entry = {
-      text: f.text || "",
-      size: f.size ?? existing?.size ?? 0,
-      mod: f.mod || existing?.mod,
-      title: f.title || existing?.title || memTitleFromText(f.text || ""),
-      preview: f.preview || existing?.preview || memFirstLine(f.text || "", ""),
-    };
-    memFileCache.set(reqPath, entry);
-    if (existing) {
-      existing.text = entry.text;
-      existing.size = entry.size;
-      existing.mod = entry.mod;
-      existing.title = entry.title;
-      existing.preview = entry.preview;
-      existing.summary_only = false;
-    }
-    return { ...(existing || f), ...entry, name: kind === "dream" ? path : (f.name || path), summary_only: false };
+    const inflight = memFileInflight.get(reqPath);
+    if (inflight) return inflight;
+    const p = api(`/api/super/memory/file?path=${encodeURIComponent(reqPath)}`).then((res) => {
+      const f = res?.file;
+      if (!f) throw new Error(tx("mem.notFound", "未找到记忆文件"));
+      const entry = {
+        text: f.text || "",
+        size: f.size ?? existing?.size ?? 0,
+        mod: f.mod || existing?.mod,
+        title: f.title || existing?.title || memTitleFromText(f.text || ""),
+        preview: f.preview || existing?.preview || memFirstLine(f.text || "", ""),
+      };
+      memFileCache.set(reqPath, entry);
+      if (existing) {
+        existing.text = entry.text;
+        existing.size = entry.size;
+        existing.mod = entry.mod;
+        existing.title = entry.title;
+        existing.preview = entry.preview;
+        existing.summary_only = false;
+      }
+      return { ...(existing || f), ...entry, name: kind === "dream" ? path : (f.name || path), summary_only: false };
+    }).finally(() => {
+      if (memFileInflight.get(reqPath) === p) memFileInflight.delete(reqPath);
+    });
+    memFileInflight.set(reqPath, p);
+    return p;
   }
 
   function ensureMemoryEditForm(box, text) {
@@ -1030,15 +1051,19 @@
     // Top Dream Status Card + Slim 1-Line Latest Dream Summary (click to expand full journal)
     let statusCard = "";
     if (!searching) {
-      const latestDream = dreams[0] || null;
+      const latestDreamRaw = dreams[0] || null;
+      const latestDream = latestDreamRaw ? (resolveCachedMemFile(latestDreamRaw.name, "dream") || latestDreamRaw) : null;
       const latestSum = latestDream ? extractDreamSummary(latestDream) : null;
+      const latestDreamHasBody = !!(latestDream && !latestDream.summary_only && typeof latestDream.text === "string" && (latestDream.text.length > 0 || latestDream.size === 0));
       const dreamSumHtml = latestSum ? `<div class="mem-dream-sum" data-dream-name="${esc(latestDream.name)}">
           <button type="button" class="mem-dream-row" data-act="dream-sum-toggle" aria-expanded="${memDreamExpanded ? "true" : "false"}" aria-controls="mem-dream-full">
             <span class="mem-dream-sum-title">${esc(tx("mem.dreamSummaryTitle", "最近做梦摘要"))}<span class="mem-dream-sum-stamp">${esc(latestSum.stamp)}</span></span>
             <span class="mem-dream-one" title="${esc(latestSum.oneLine)}">${esc(latestSum.oneLine)}</span>
             <span class="mem-dream-chev"><span>${esc(memDreamExpanded ? tx("common.collapse", "收起") : tx("common.expandDetails", "展开详情"))}</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.25 6.25L8 10l3.75-3.75"/></svg></span>
           </button>
-          ${memDreamExpanded ? `<div id="mem-dream-full" class="mem-dream-full msg assistant">${md(latestDream.text)}</div>` : ""}
+          ${memDreamExpanded ? (latestDreamHasBody
+            ? `<div id="mem-dream-full" class="mem-dream-full msg assistant">${md(latestDream.text)}</div>`
+            : `<div id="mem-dream-full" class="mem-dream-full msg assistant" data-dream-lazy="${esc(latestDream.name)}"><div class="mem-lazy-hint muted">${esc(tx("mem.loadingBody", "加载正文…"))}</div></div>`) : ""}
         </div>` : "";
       statusCard = `<div class="card mem-status-card"><div class="mem-dream"><span class="dot ${r.dreaming ? "starting" : "asleep"}"></span><span class="grow">${dream}</span>
           <button type="button" class="btn small" data-act="dream-now" ${r.dreaming ? "disabled" : ""}>${esc(r.dreaming ? tx("mem.dreamingBtn", "做梦中…") : tx("mem.dreamNowBtn", "现在整理"))}</button></div>
@@ -1344,6 +1369,21 @@
     if (!res.searching) {
       for (const openFold of content.querySelectorAll?.("details.mem-fold[open]") || []) {
         hydrateMemoryFold(openFold);
+      }
+      const lazyDreamFull = content.querySelector?.("#mem-dream-full[data-dream-lazy]");
+      const lazyDreamName = lazyDreamFull?.dataset?.dreamLazy || "";
+      if (lazyDreamFull && lazyDreamName) {
+        ensureMemFileText(lazyDreamName, "dream").then((file) => {
+          if (!lazyDreamFull.isConnected || !file) return;
+          lazyDreamFull.removeAttribute("data-dream-lazy");
+          lazyDreamFull.innerHTML = md(file.text || "");
+          hydrateRichContent(lazyDreamFull);
+          gmIn(lazyDreamFull, "is-gm-swap");
+        }).catch((err) => {
+          if (lazyDreamFull.isConnected) {
+            lazyDreamFull.innerHTML = `<div class="mem-lazy-hint muted">${esc(err?.message || tx("common.loadFailed", "加载失败"))}</div>`;
+          }
+        });
       }
     }
     applyMemoryHighlights(content, memQueryTerms(memQuery));

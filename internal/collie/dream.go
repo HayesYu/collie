@@ -1022,6 +1022,9 @@ func (sp *Super) finishDream(ctx context.Context, d *dreamRun, ok bool) {
 		sp.addSilentEntryLocked("event", mainThread, "Collie 醒了，记忆整理好了", "", "info")
 	}
 	sp.mu.Unlock()
+	if d != nil && d.reason == "nightly" {
+		sp.maybeRunNightlyDBMaintenance(sp.now())
+	}
 	if !skipEnsureRouter {
 		sp.ensureRouter(ctx)
 	}

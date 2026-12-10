@@ -296,17 +296,46 @@ func buildFTSQuery(q string) (string, []ftsGroup) {
 	return ftsQueryString(groups), groups
 }
 
+// escapeFTSToken escapes embedded double quotes per SQLite FTS5 string syntax
+// so enclosing any token in double quotes keeps FTS5 operators (AND, OR, NOT,
+// NEAR, parentheses, punctuation) completely inert.
+func escapeFTSToken(tok string) string {
+	return strings.ReplaceAll(tok, `"`, `""`)
+}
+
+func quoteFTSToken(tok string) string {
+	return `"` + escapeFTSToken(tok) + `"`
+}
+
+func quoteFTSPhrase(tokens []string, prefix bool) string {
+	if len(tokens) == 0 {
+		return ""
+	}
+	if !prefix || len(tokens) == 1 {
+		escaped := make([]string, len(tokens))
+		for i, t := range tokens {
+			escaped[i] = escapeFTSToken(t)
+		}
+		ph := `"` + strings.Join(escaped, " ") + `"`
+		if prefix {
+			ph += "*"
+		}
+		return ph
+	}
+	head := make([]string, len(tokens)-1)
+	for i, t := range tokens[:len(tokens)-1] {
+		head[i] = escapeFTSToken(t)
+	}
+	tail := escapeFTSToken(tokens[len(tokens)-1])
+	return `"` + strings.Join(head, " ") + `" + "` + tail + `"*`
+}
+
 func ftsQueryString(groups []ftsGroup) string {
 	parts := make([]string, 0, len(groups))
 	for _, g := range groups {
-		if len(g.tokens) == 0 {
-			continue
+		if ph := quoteFTSPhrase(g.tokens, g.prefix); ph != "" {
+			parts = append(parts, ph)
 		}
-		ph := `"` + strings.Join(g.tokens, " ") + `"`
-		if g.prefix {
-			ph += "*"
-		}
-		parts = append(parts, ph)
 	}
 	return strings.Join(parts, " ")
 }
@@ -322,7 +351,8 @@ type ftsFallback struct {
 // ftsFallbackQueries loosens multi-token CJK phrases into quoted bigrams and is
 // used only when the strict adjacency query returns zero hits. Two tiers: first
 // every bigram must survive (AND), then any surviving bigram may match (OR).
-// Quoting each token keeps punctuation and FTS5 operators inert.
+// Quoting each token keeps punctuation and FTS5 operators inert, and joining
+// parenthesized groups with explicit AND prevents SQLite FTS5 syntax errors.
 func ftsFallbackQueries(groups []ftsGroup) []ftsFallback {
 	andParts := make([]string, 0, len(groups))
 	orParts := make([]string, 0, len(groups))
@@ -334,17 +364,14 @@ func ftsFallbackQueries(groups []ftsGroup) []ftsFallback {
 		if g.cjk && len(g.tokens) > 1 {
 			quoted := make([]string, len(g.tokens))
 			for i, t := range g.tokens {
-				quoted[i] = `"` + t + `"`
+				quoted[i] = quoteFTSToken(t)
 			}
 			andParts = append(andParts, "("+strings.Join(quoted, " AND ")+")")
 			orParts = append(orParts, "("+strings.Join(quoted, " OR ")+")")
 			loosened = true
 			continue
 		}
-		ph := `"` + strings.Join(g.tokens, " ") + `"`
-		if g.prefix {
-			ph += "*"
-		}
+		ph := quoteFTSPhrase(g.tokens, g.prefix)
 		andParts = append(andParts, ph)
 		orParts = append(orParts, ph)
 	}
@@ -352,7 +379,7 @@ func ftsFallbackQueries(groups []ftsGroup) []ftsFallback {
 		return nil
 	}
 	return []ftsFallback{
-		{query: strings.Join(andParts, " "), loose: false},
+		{query: strings.Join(andParts, " AND "), loose: false},
 		{query: strings.Join(orParts, " AND "), loose: true},
 	}
 }

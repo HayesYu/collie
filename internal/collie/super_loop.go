@@ -87,7 +87,9 @@ func (sp *Super) Run(ctx context.Context) {
 			sp.flush()
 			sp.sendNotifications()
 		case <-walTick.C:
-			sp.maybeCheckpointWAL(sp.now())
+			now := sp.now()
+			sp.maybeCheckpointWAL(now)
+			sp.maybeRunScheduledDBMaintenance(now)
 		case tag := <-latestCh:
 			if sp.s != nil && !sp.s.node {
 				sp.s.maybeAutoUpdate(ctx, tag)

@@ -326,6 +326,8 @@ type searchSync struct {
 	walCheckpointMu    sync.Mutex
 	lastWALPassive     time.Time
 	lastWALTruncate    time.Time
+	dbMaintMu          sync.Mutex
+	lastDBMaint        time.Time
 	searchBackfillOnce sync.Once
 	searchBackfillDone chan struct{}
 	searchStop         chan struct{} // closed on shutdown to abort a running backfill

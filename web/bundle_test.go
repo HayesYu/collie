@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"compress/gzip"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -531,4 +532,114 @@ var AppCSSFiles = []string{
 	if !bytes.Equal(builtJS, wantDemoJS) {
 		t.Fatalf("demo app.js does not match web.AppJS() + demo path rewrites (%d vs %d bytes)", len(builtJS), len(wantDemoJS))
 	}
+}
+
+func gzipLen(data []byte) int {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	_, _ = zw.Write(data)
+	_ = zw.Close()
+	return buf.Len()
+}
+
+func TestServedExtraAssetsStrippedAndEquivalent(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+
+	jsAssets := []string{"i18n.js", "quota.js", "cache.js"}
+	var totalRaw, totalServed, totalRawGz, totalServedGz int
+	for _, name := range jsAssets {
+		raw, err := rawFS.ReadFile(name)
+		if err != nil {
+			t.Fatalf("rawFS.ReadFile(%s): %v", name, err)
+		}
+		served, err := FS.ReadFile(name)
+		if err != nil {
+			t.Fatalf("FS.ReadFile(%s): %v", name, err)
+		}
+		if len(served) >= len(raw) {
+			t.Fatalf("served %s (%d B) must be smaller than raw (%d B)", name, len(served), len(raw))
+		}
+		fi, err := fs.Stat(FS, name)
+		if err != nil || fi.Size() != int64(len(served)) {
+			t.Fatalf("Stat(%s) size=%d err=%v, want %d", name, fi.Size(), err, len(served))
+		}
+		outPath := filepath.Join(tmpDir, "served-"+name)
+		if err := os.WriteFile(outPath, served, 0o600); err != nil {
+			t.Fatalf("write %s: %v", outPath, err)
+		}
+		if out, err := runNodeCheck(t, "", outPath); err != nil {
+			t.Fatalf("node --check served %s failed: %v\n%s", name, err, string(out))
+		}
+		rawGz, srvGz := gzipLen(raw), gzipLen(served)
+		totalRaw += len(raw)
+		totalServed += len(served)
+		totalRawGz += rawGz
+		totalServedGz += srvGz
+		t.Logf("asset %-10s raw=%dB -> %dB (-%.1f%%) | gz=%dB -> %dB (-%.1f%%)",
+			name, len(raw), len(served), float64(len(raw)-len(served))*100/float64(len(raw)),
+			rawGz, srvGz, float64(rawGz-srvGz)*100/float64(rawGz))
+	}
+
+	// Verify stripped i18n.js produces 100% byte-identical translation dictionaries and runtime behavior.
+	rawI18nPath := filepath.Join(tmpDir, "raw-i18n.js")
+	rawI18n, _ := rawFS.ReadFile("i18n.js")
+	if err := os.WriteFile(rawI18nPath, rawI18n, 0o600); err != nil {
+		t.Fatalf("write raw-i18n.js: %v", err)
+	}
+	i18nEquivDriver := `
+const fs = require("fs");
+const vm = require("vm");
+function loadDict(file) {
+  const ctx = {
+    window: null,
+    document: { documentElement: { lang: "", dataset: {}, setAttribute() {} }, querySelectorAll: () => [] },
+    localStorage: { getItem: () => null, setItem() {} },
+    navigator: { language: "zh-CN", languages: ["zh-CN"] },
+  };
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+  vm.runInNewContext(fs.readFileSync(file, "utf8"), ctx, { filename: file });
+  const I = ctx.CollieI18n;
+  if (!I || !I.D || !I.D.zh || !I.D.en) throw new Error("missing CollieI18n in " + file);
+  return JSON.stringify({ zh: I.D.zh, en: I.D.en, sampleZh: I.t("common.cancel"), sampleEn: I.D.en["common.cancel"] });
+}
+const a = loadDict(process.argv[1]);
+const b = loadDict(process.argv[2]);
+if (a !== b) {
+  console.error("i18n mismatch");
+  process.exit(1);
+}
+process.stdout.write("OK:" + a.length);
+`
+	if out, err := runNodeScriptOutput(t, "", i18nEquivDriver, rawI18nPath, filepath.Join(tmpDir, "served-i18n.js")); err != nil {
+		t.Fatalf("i18n.js runtime equivalence failed: %v\n%s", err, string(out))
+	}
+
+	// Verify stripped quota.css is smaller, comment-free, and preserves key rules.
+	rawQCSS, err := rawFS.ReadFile("quota.css")
+	if err != nil {
+		t.Fatalf("rawFS.ReadFile(quota.css): %v", err)
+	}
+	srvQCSS, err := FS.ReadFile("quota.css")
+	if err != nil {
+		t.Fatalf("FS.ReadFile(quota.css): %v", err)
+	}
+	if len(srvQCSS) >= len(rawQCSS) {
+		t.Fatalf("served quota.css (%d B) must be smaller than raw (%d B)", len(srvQCSS), len(rawQCSS))
+	}
+	if bytes.Contains(srvQCSS, []byte("/*")) {
+		t.Fatalf("served quota.css must strip CSS block comments")
+	}
+	rawQGz, srvQGz := gzipLen(rawQCSS), gzipLen(srvQCSS)
+	totalRaw += len(rawQCSS)
+	totalServed += len(srvQCSS)
+	totalRawGz += rawQGz
+	totalServedGz += srvQGz
+	t.Logf("asset %-10s raw=%dB -> %dB (-%.1f%%) | gz=%dB -> %dB (-%.1f%%)",
+		"quota.css", len(rawQCSS), len(srvQCSS), float64(len(rawQCSS)-len(srvQCSS))*100/float64(len(rawQCSS)),
+		rawQGz, srvQGz, float64(rawQGz-srvQGz)*100/float64(rawQGz))
+	t.Logf("TOTAL 4 assets   raw=%dB -> %dB (-%.1f%%) | gz=%dB -> %dB (-%.1f%%)",
+		totalRaw, totalServed, float64(totalRaw-totalServed)*100/float64(totalRaw),
+		totalRawGz, totalServedGz, float64(totalRawGz-totalServedGz)*100/float64(totalRawGz))
 }

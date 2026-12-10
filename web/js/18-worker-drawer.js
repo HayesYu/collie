@@ -437,11 +437,21 @@
   }
   function isClippedWorkerSummary(w) {
     if (!w) return false;
-    if (w.last_report_clipped || w.last_error_clipped) return true;
+    if (w.task_clipped || w.last_report_clipped || w.last_error_clipped) return true;
     const rep = String(w.last_report || "").trim();
     const err = String(w.last_error || "").trim();
     return (rep.length >= 200 && (rep.endsWith("…") || rep.endsWith("...")))
       || (err.length >= 200 && (err.endsWith("…") || err.endsWith("...")));
+  }
+  function cachedWorkerDetailByName(name) {
+    if (!name) return null;
+    const direct = wdWorkerDetailCache.get(wdDetailCacheKey(name, null));
+    if (direct?.worker) return direct;
+    const prefix = name + "|";
+    for (const [k, v] of wdWorkerDetailCache) {
+      if (k.startsWith(prefix) && v?.worker) return v;
+    }
+    return null;
   }
   function fetchWdWorkerDetail(name, supW = null) {
     if (!name) return Promise.resolve(null);
@@ -464,7 +474,7 @@
   }
   function mergeWorkerDetail(supW, detail) {
     if (!detail?.worker) return supW;
-    return { ...(supW || {}), ...detail.worker, last_report_clipped: false, last_error_clipped: false };
+    return { ...(supW || {}), ...detail.worker, task_clipped: false, last_report_clipped: false, last_error_clipped: false };
   }
   function detailToTranscriptTarget(detail, mergedW, nameHint = "") {
     if (detail?.history?.session && detail.history.kind) {
@@ -531,7 +541,9 @@
       return { supW, livePaneId: "", livePane: null, liveAgent: null, name: name || supW?.name || "", workerName: workerName || "", past, transcriptTarget, archiveOnly: true };
     }
     const paneObj = paneHint ? find(paneHint) : null;
-    const supW = (workerName ? byName.get(workerName) : null) || (paneHint ? findWorkerForPane(paneHint, paneObj) : null) || null;
+    const rawSupW = (workerName ? byName.get(workerName) : null) || (paneHint ? findWorkerForPane(paneHint, paneObj) : null) || null;
+    const cachedDet = (!rawSupW && workerName) ? cachedWorkerDetailByName(workerName) : null;
+    const supW = rawSupW || (cachedDet?.worker ? mergeWorkerDetail(null, cachedDet) : null);
     const livePaneId = supW?.ended
       ? (paneHint && paneObj && !paneObj.is_agent ? paneHint : "")
       : ((paneHint && paneObj ? paneHint : "")
@@ -2153,6 +2165,7 @@
           if (!alive()) return;
           const curCtx = resolveWorkerContext();
           const mergedW = mergeWorkerDetail(curCtx.supW || effW, detail);
+          if (detail?.worker && !effW) syncWorkerDrawerMeta({ skipThreadRedraw: true });
           const fastTarget = curCtx.transcriptTarget || detailToTranscriptTarget(detail, mergedW, wdWorkerName || mergedW?.name || "");
           if (fastTarget) {
             if (curCtx.past?.id) wdHistId = curCtx.past.id;
@@ -2328,17 +2341,18 @@
       const nextMsgs = r.messages || [];
       const nextEarlier = r.earlier || 0;
       const nextPlan = r.plan || null;
-      if (!nextMsgs.length && !nextEarlier && (supW?.last_report || supW?.last_error || (wdArchiveOnly && (wdWorkerName || target?.name)))) {
+      if (!nextMsgs.length && !nextEarlier && (supW?.last_report || supW?.last_error || isClippedWorkerSummary(supW) || (!supW && (wdWorkerName || target?.name)) || (wdArchiveOnly && (wdWorkerName || target?.name)))) {
         let effW = supW;
         const detailName = wdWorkerName || supW?.name || target?.name || "";
-        if (detailName && !opts._afterDetailRefresh && (isClippedWorkerSummary(effW) || effW?.ended || (wdArchiveOnly && !effW))) {
+        if (detailName && !opts._afterDetailRefresh && (isClippedWorkerSummary(effW) || !effW || effW?.ended || (wdArchiveOnly && !effW))) {
           const detail = await fetchWdWorkerDetail(detailName, effW);
           if (!alive()) return;
           if (detailMatchesTarget(detail, target, wdArchiveOnly)) {
             effW = mergeWorkerDetail(effW, detail);
+            if (!supW && detail?.worker && !wdArchiveOnly) syncWorkerDrawerMeta({ skipThreadRedraw: true });
           }
         }
-        if (effW?.last_report || effW?.last_error) {
+        if (effW?.last_report || effW?.last_error || effW?.task) {
           const hadSkel = !!wdThreadEl.querySelector?.(".thread-skel");
           const skelOpacity = hadSkel ? captureWdSkelOpacity(wdThreadEl) : "";
           const hadCold = hadSkel || !!wdThreadEl._awaitingLoad || !!wdThreadEl.classList?.contains?.("is-switching-load");
@@ -2397,6 +2411,7 @@
         if (!alive()) return;
         if (detail && detailMatchesTarget(detail, target, wdArchiveOnly)) {
           effW = mergeWorkerDetail(effW, detail);
+          if (!supW && detail?.worker && !wdArchiveOnly) syncWorkerDrawerMeta({ skipThreadRedraw: true });
           const altTarget = !wdArchiveOnly ? detailToTranscriptTarget(detail, effW, detailName) : null;
           const altKey = wdTranscriptCacheKey(altTarget);
           if (altTarget && altKey && altKey !== cacheKey && altTarget.session !== target.session && !opts._retriedDetailSession) {

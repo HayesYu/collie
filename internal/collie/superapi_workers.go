@@ -465,6 +465,7 @@ func (s *Server) superWorker(w http.ResponseWriter, r *http.Request) {
 	}
 	cp := cloneWorker(wk)
 	normalizeWorkerViewMeta(cp)
+	cp.TaskClipped = false
 	cp.LastReportClipped = false
 	cp.LastErrorClipped = false
 	silencedByPane, silencedByName := sp.workerBlockedSilencedSetLocked(sp.now())

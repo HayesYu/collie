@@ -931,14 +931,20 @@ html.is-idle .np-skel-bar { animation: none; }
   .notepane .np-body { opacity: 1; transition: opacity 180ms var(--np-ease-close); }
   .notepane:not(.is-hidden) .np-body { opacity: 1; transition: opacity 260ms var(--np-ease) 55ms; }
   .notepane.is-dragging .np-body { opacity: 1; transition: none !important; }
-  .notepane .np-head { height: var(--head-h); padding: 0 10px 0 16px; border-bottom: 1px solid var(--line); }
+  .notepane .np-head {
+    height: var(--head-h);
+    padding: 0 max(10px, env(safe-area-inset-right, 0px)) 0 16px;
+    border-bottom: 1px solid var(--line);
+  }
   .notepane .np-title { font-size: 14px; }
   .notepane .np-slash-tabs { gap: 5px; }
   .notepane .np-slash-tab { font-size: 12.5px; gap: 3.5px; padding: 4px 0; margin: 0; }
   .notepane .np-slash-sep { font-size: 11px; }
   .notepane .np-tab-cnt { font-size: 11px; }
   .notepane .np-body,
-  .notepane.is-expanded .np-body { padding: 12px 16px 20px; }
+  .notepane.is-expanded .np-body {
+    padding: 12px max(16px, env(safe-area-inset-right, 0px)) 20px 16px;
+  }
   .notepane .np-sec-title { font-size: 11px; }
   .notepane .np-sec-chev { opacity: .68; }
   .notepane .np-list { gap: 2px; }
@@ -1135,9 +1141,11 @@ html.is-idle .np-skel-bar { animation: none; }
     box-shadow: 0 -2px 14px rgba(0, 0, 0, .36);
   }
 }
-@media (max-width: 760px) and (pointer: coarse) {
-  .notepane .np-act-btn { min-inline-size: 36px; min-block-size: 36px; width: 36px; height: 36px; }
-  .notepane .th-pin-btn { min-inline-size: 36px; min-block-size: 36px; width: 36px; height: 36px; margin: -2px 0 0 0; }
+@media (pointer: coarse) {
+  .notepane .np-act-btn { position: relative; min-inline-size: 36px; min-block-size: 36px; width: 36px; height: 36px; }
+  .notepane .np-act-btn::after { content: ""; position: absolute; inset: -4px; }
+  .notepane .th-pin-btn { min-inline-size: 36px; min-block-size: 36px; width: 36px; height: 36px; margin: -2px 0 0 0; position: relative; }
+  .notepane .th-pin-btn::after { content: ""; position: absolute; inset: -4px; }
   .notepane .np-plan-src-link,
   .notepane .np-task-foot-btn,
   .notepane .np-adhoc-link { min-block-size: 32px; }

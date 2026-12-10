@@ -107,7 +107,7 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
   );
   // Touch 44px hit-target extensions remain intact
   assert.ok(
-    src.includes("@media (pointer: coarse) {\n  .brand-toggle::after { content: \"\"; position: absolute; inset: -5px; }\n  .sr-btn::after { content: \"\"; position: absolute; inset: -2px -5px; }\n}"),
+    src.includes("@media (pointer: coarse) {\n  .brand-toggle::after { content: \"\"; position: absolute; inset: -5px; }\n  .sr-btn::after { content: \"\"; position: absolute; inset: -5px; }\n  .sr-agent::after { content: \"\"; position: absolute; inset: -5px; }\n}"),
     name + " must preserve pointer: coarse 44px hit-target extensions",
   );
   assert.ok(

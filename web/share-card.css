@@ -188,7 +188,7 @@ dialog.sc-sheet[data-closing]::backdrop {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 18px;
+  padding: 14px max(18px, env(safe-area-inset-right, 0px)) 14px max(18px, env(safe-area-inset-left, 0px));
   border-bottom: 1px solid var(--line);
   flex: none;
 }
@@ -1273,7 +1273,7 @@ dialog.sc-sheet[data-closing]::backdrop {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 12px 18px;
+  padding: 12px max(18px, env(safe-area-inset-right, 0px)) 12px max(18px, env(safe-area-inset-left, 0px));
   border-top: 1px solid var(--line);
   background: var(--bg);
   flex: none;
@@ -1363,8 +1363,16 @@ dialog.sc-sheet[data-closing]::backdrop {
     border-radius: 0;
     border: 0;
   }
-  .sc-head { padding: 12px 14px; }
-  .sc-controls { padding: 14px; gap: 14px; }
+  .sc-head {
+    padding: max(12px, env(safe-area-inset-top, 0px)) max(14px, env(safe-area-inset-right, 0px)) 12px max(14px, env(safe-area-inset-left, 0px));
+  }
+  .sc-controls {
+    padding: 14px max(14px, env(safe-area-inset-right, 0px)) 14px max(14px, env(safe-area-inset-left, 0px));
+    gap: 14px;
+  }
+  .sc-stage {
+    padding: 16px max(14px, env(safe-area-inset-right, 0px)) 20px max(14px, env(safe-area-inset-left, 0px));
+  }
   .sc-card { padding: 20px 18px 18px; }
   .sc-colophon {
     flex-direction: column;
@@ -1377,10 +1385,36 @@ dialog.sc-sheet[data-closing]::backdrop {
   }
   .sc-colophon-url-wrap { align-items: flex-start; text-align: left; }
   .sc-foot {
-    padding: 10px 14px calc(10px + env(safe-area-inset-bottom));
+    padding: 10px max(14px, env(safe-area-inset-right, 0px)) calc(10px + env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left, 0px));
     flex-wrap: wrap;
   }
   .sc-foot-acts {
     margin-left: auto;
+  }
+}
+
+@media (max-height: 440px) {
+  dialog.sc-sheet {
+    box-sizing: border-box;
+    max-height: min(100dvh, var(--vh, 100dvh));
+  }
+  .sc-head {
+    padding-top: max(8px, env(safe-area-inset-top, 0px));
+    padding-bottom: 8px;
+  }
+  .sc-foot {
+    flex-wrap: nowrap;
+    padding-top: 7px;
+    padding-bottom: max(7px, env(safe-area-inset-bottom, 0px));
+    gap: 8px;
+  }
+  .sc-foot-left { overflow: hidden; }
+  .sc-foot-acts { gap: 6px; }
+  .sc-foot .btn { height: 30px; padding: 0 10px; font-size: 12px; }
+}
+@media (min-width: 601px) and (max-height: 440px) {
+  dialog.sc-sheet {
+    height: min(94dvh, calc(var(--vh, 100dvh) - 10px));
+    max-height: min(94dvh, calc(var(--vh, 100dvh) - 10px));
   }
 }

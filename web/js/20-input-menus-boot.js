@@ -2463,7 +2463,7 @@
   var lastBlurAt = 0, kbBlurCheckTimer = 0, kbBlurResetTimer = 0, kbBlurFollowupTimer = 0;
   var kbUnfocusedHealTimer = 0, mobileReturnHealTimer1 = 0, mobileReturnHealTimer2 = 0;
   var staleVVUntilNextFocus = false;
-  let rootVHSyncTimer = 0, vvLastHeightTickAt = 0, vvLastShrankAt = 0, vvSettleTimer = 0, vvCapTimer = 0;
+  let rootVHSyncTimer = 0, rootVHStale = false, vvLastHeightTickAt = 0, vvLastShrankAt = 0, vvSettleTimer = 0, vvCapTimer = 0;
   function clearKbFlip(opts = {}) {
     if (kbFlipRAF && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(kbFlipRAF);
@@ -2700,9 +2700,6 @@
   function hasWideRootVHOverlayOpen() {
     return !!(superSearchOpen || pickOpen || dirCtx || $("#lightbox")?.open || document.querySelector("dialog[open]"));
   }
-  const isCoarsePrimary = () => typeof matchMedia === "function"
-    && (matchMedia("(pointer: coarse)").matches
-      || (matchMedia("(hover: none)").matches && matchMedia("(any-pointer: coarse)").matches));
   const isIPadTouchDevice = () => {
     const plat = typeof navigator !== "undefined" ? String(navigator.platform || "") : "";
     const ua = typeof navigator !== "undefined" ? String(navigator.userAgent || "") : "";
@@ -2794,8 +2791,9 @@
         narrowBaseH = fhNow;
         lastVTop = "0px";
         lastKbBottom = "0px";
+        rootVHStale = false;
         syncMobileOverlayInsets("0px", "0px");
-        syncVHConsumers(lastVH);
+        setRootVH(lastVH);
       }
       if (lastIsKbOpen) {
         lastIsKbOpen = false;
@@ -2905,10 +2903,11 @@
   function syncVHConsumers(v) {
     if (!v) return;
     for (const sel of [
-      "#super-input", "#input", "#x-input", "#wd-input",
+      "#super-input", "#input", "#x-input", "#wd-input", "#td-input",
       "#file-view", "#thread-drawer", "#worker-drawer", "#notes-pane",
       "#super-search", "#super-search-card", "#super-search-list",
       "#login", "#quota-popover", "#collie-head-pop", "#pending-list",
+      "#wd-topic-menu", "#wd-more-menu",
     ]) setVHProp($(sel), v);
     setVHProp(pickPop, v);
     setVHProp(dirPop, v);
@@ -2949,9 +2948,12 @@
     }
     rootVHSyncPending = false;
     if (isN) {
-      setRootVH(lastVH, { consumersOnly: true });
+      const writeRoot = rootVHStale || (force && !lastIsKbOpen);
+      rootVHStale = false;
+      setRootVH(lastVH, { consumersOnly: !writeRoot });
       return;
     }
+    rootVHStale = false;
     setRootVH((!hasWideRootVHOverlayOpen() && lastBaseH > 0) ? (lastBaseH + "px") : lastVH);
   }
   function ensureInlineVisibleAfterViewportSettle() {
@@ -3020,7 +3022,7 @@
     let effVHNum = nextVHNum;
     let effVTopNum = nextVTopNum;
     if (staleVVUntilNextFocus) {
-      const recovered = anyEditable || ((isN ? (nextVHNum >= fh - 20) : (nextVHNum >= appH - 20)) && nextVTopNum <= 2);
+      const recovered = anyEditable || widthChanged || modeChg || ((isN ? (nextVHNum >= fh - 20) : (nextVHNum >= appH - 20)) && nextVTopNum <= 2);
       if (recovered) {
         staleVVUntilNextFocus = false;
       } else {
@@ -3083,7 +3085,7 @@
     // screen for a frame or two. The inset may recover downward during the guard
     // window, but must never grow back up until the guard ends or focus returns.
     if (wideDismissGuard && lastKI >= 0 && ki > lastKI) ki = lastKI;
-    if (isN && !zoomed && !anyEditable && lastBlurAt > 0 && fh - nextVHNum > 40 && lastVHNum > 0 && visH < lastVHNum) {
+    if (isN && !zoomed && !anyEditable && !widthChanged && !modeChg && lastBlurAt > 0 && fh - nextVHNum > 40 && lastVHNum > 0 && visH < lastVHNum) {
       visH = Math.min(fh, lastVHNum);
     }
     const kbBottomNum = (isN && !zoomed) ? Math.max(0, fh - visH - effVTopNum) : 0;
@@ -3173,12 +3175,18 @@
         applyWideKeyboardInsets("0px", "0px");
         if (modeChg) applyWideBaseHeight("");
       }
-      if (vhChanged || modeChg) {
+      if (vhChanged || modeChg || widthChanged) {
         if (appEl?.style) appEl.style.height = nextVH;
-        if (isInitial || hasViewportOverlayOpen()) {
+        if (isInitial || modeChg || widthChanged || hasViewportOverlayOpen()) {
+          if (rootVHSyncTimer) { clearTimeout(rootVHSyncTimer); rootVHSyncTimer = 0; }
           rootVHSyncPending = false;
-          setRootVH(nextVH, { consumersOnly: !isInitial && !widthChanged && !modeChg });
+          const consumersOnly = !isInitial && !widthChanged && !modeChg && nextIsKbOpen;
+          if (!consumersOnly) rootVHStale = false;
+          setRootVH(nextVH, { consumersOnly });
         } else {
+          if ((kbOpenChg && !nextIsKbOpen) || (!nextIsKbOpen && Math.abs(deltaH) > 60)) {
+            rootVHStale = true;
+          }
           rootVHSyncPending = true;
           if (rootVHSyncTimer) clearTimeout(rootVHSyncTimer);
           rootVHSyncTimer = setTimeout(syncRootVHNow, 140);

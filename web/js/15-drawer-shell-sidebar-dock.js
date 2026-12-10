@@ -2640,6 +2640,196 @@
       area.addEventListener("touchend", () => finishTouch(false), { passive: true });
       area.addEventListener("touchcancel", () => finishTouch(true), { passive: true });
     }
+
+    // 3) Right-sliding touch drawers (761-1000px + pointer: coarse): horizontal right-swipe dismiss (pure translate3d(dx, 0, 0)).
+    const allowRightSwipe = opt.allowRightSwipe !== undefined ? !!opt.allowRightSwipe : (!isDialog && !opt.isSheetMode);
+    if (allowRightSwipe) {
+      const isRightSwipeMode = () => isOverlaySidebarViewport() && isCoarsePrimary();
+      let rState = "idle"; // "idle" | "armed" | "dragging" | "rejected"
+      let rStartX = 0, rStartY = 0, rStartT = 0, rOriginX = 0, rLastX = 0;
+      let rApplied = false, rPendingDx = 0, rRafId = 0;
+      let rFadeDist = 280, rThreshold = 96;
+      let rTrackedHScrollers = [];
+      let rWinBound = false;
+      const rVel = createVel();
+      const cancelRFrame = () => {
+        if (rRafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rRafId);
+        rRafId = 0;
+      };
+      const applyRightDragStyles = (firstFrame, offset) => {
+        if (firstFrame) {
+          clearSpringBack();
+          clearMobileSheetOpen(drawerEl);
+          clearMobileSheetSwap(drawerEl);
+          promoteSheetWillChange(drawerEl, "transform", 0);
+          drawerEl.classList.add("is-dragging");
+          if (scrimEl) {
+            clearMobileSheetOpen(scrimEl);
+            promoteSheetWillChange(scrimEl, "opacity", 0);
+            scrimEl.classList.add("is-dragging");
+          }
+        }
+        drawerEl.style.transform = `translate3d(${offset}px, 0, 0)`;
+        const ratio = Math.min(1, offset / rFadeDist);
+        const alpha = Math.max(0, 1 - ratio);
+        if (scrimEl) scrimEl.style.opacity = String(alpha);
+      };
+      const flushRFrame = () => {
+        rRafId = 0;
+        if (rState !== "dragging") return;
+        const first = !rApplied;
+        if (first) rApplied = true;
+        applyRightDragStyles(first, rPendingDx);
+      };
+      const scheduleRFrame = () => {
+        if (rRafId) return;
+        if (typeof requestAnimationFrame === "function") rRafId = requestAnimationFrame(flushRFrame);
+        else flushRFrame();
+      };
+      const onRAbort = () => {
+        if (rState === "dragging" || rApplied) resetRightDrag(false, false);
+        else { unbindRWin(); rState = "idle"; rTrackedHScrollers = []; }
+      };
+      const onRVisChange = () => { if (document.hidden) onRAbort(); };
+      const unbindRWin = () => {
+        if (!rWinBound) return;
+        rWinBound = false;
+        window.removeEventListener?.("blur", onRAbort);
+        document.removeEventListener?.("visibilitychange", onRVisChange);
+      };
+      const bindRWin = () => {
+        if (rWinBound) return;
+        rWinBound = true;
+        window.addEventListener?.("blur", onRAbort);
+        document.addEventListener?.("visibilitychange", onRVisChange);
+      };
+      const resetRightDrag = (keepWillChangeForSettle = false, springBack = false) => {
+        unbindRWin();
+        cancelRFrame();
+        rState = "idle";
+        rTrackedHScrollers = [];
+        const hadApplied = rApplied;
+        rApplied = false;
+        rPendingDx = 0;
+        clearDragStyles(hadApplied, keepWillChangeForSettle, springBack);
+      };
+      const rejectRight = () => {
+        unbindRWin();
+        cancelRFrame();
+        rState = "rejected";
+        rTrackedHScrollers = [];
+      };
+      const collectHScrollAncestors = (target) => {
+        const list = [];
+        let cur = target;
+        for (let depth = 0; cur && depth < 24; depth++) {
+          if (typeof cur.scrollLeft === "number") {
+            if (cur.scrollLeft > 0.5) return null;
+            list.push(cur);
+          }
+          if (cur === drawerEl) break;
+          cur = cur.parentElement;
+        }
+        return list;
+      };
+      cancelers.push(() => {
+        if (rState === "armed" || rState === "dragging" || rApplied) {
+          resetRightDrag(false, false);
+        } else {
+          rState = "idle";
+          rTrackedHScrollers = [];
+        }
+      });
+      drawerEl.addEventListener("touchstart", (e) => {
+        if (rState === "dragging" || rApplied) resetRightDrag(false, false);
+        rState = "idle";
+        rTrackedHScrollers = [];
+        if (dismissing || !isRightSwipeMode() || !isOpenFn()) return;
+        if (!e.touches || e.touches.length !== 1 || e._collieSheetPullClaimed) return;
+        const tgt = e.target;
+        if (tgt?.closest?.(ignoreContentSel)) return;
+        if (hasActiveTextSelection()) return;
+        const hScrollers = collectHScrollAncestors(tgt);
+        if (!hScrollers) return;
+        const w = drawerEl.offsetWidth || 460;
+        rFadeDist = Math.max(200, w * 0.6);
+        rThreshold = Math.min(110, Math.max(72, w * 0.24));
+        const t = e.touches[0];
+        rStartX = rLastX = rOriginX = t.clientX;
+        rStartY = t.clientY;
+        rStartT = performance.now();
+        rVel.reset(rStartX, rStartT);
+        rPendingDx = 0;
+        rApplied = false;
+        rTrackedHScrollers = hScrollers;
+        rState = "armed";
+        bindRWin();
+      }, { passive: true });
+      drawerEl.addEventListener("touchmove", (e) => {
+        if (rState !== "armed" && rState !== "dragging") return;
+        if (!e.touches || e.touches.length !== 1) {
+          if (rState === "dragging") resetRightDrag(true, true);
+          else rejectRight();
+          return;
+        }
+        const t = e.touches[0];
+        const cx = t.clientX, cy = t.clientY;
+        const dx = cx - rStartX, dy = cy - rStartY;
+        const absDx = Math.abs(dx), absDy = Math.abs(dy);
+        const now = performance.now();
+        if (rState === "armed") {
+          if (dx < -3) { rejectRight(); return; }
+          if (absDy > 5 && absDx <= absDy * AXIS_RATIO) { rejectRight(); return; }
+          for (let i = 0; i < rTrackedHScrollers.length; i++) {
+            if (rTrackedHScrollers[i].scrollLeft > 0.5) { rejectRight(); return; }
+          }
+          if (dx <= 3) return;
+          if (absDx <= absDy * AXIS_RATIO) {
+            if (absDy > 4) rejectRight();
+            return;
+          }
+          if ((now - rStartT) > LONG_PRESS_MS || hasActiveTextSelection()) {
+            rejectRight();
+            return;
+          }
+          if (e.cancelable) e.preventDefault();
+          if (dx < 8) return;
+          rState = "dragging";
+          rTrackedHScrollers = [];
+          rOriginX = rStartX + 8;
+          rLastX = cx;
+          rVel.reset(rOriginX, rStartT);
+          rVel.sample(cx, now);
+          e._collieSheetPullClaimed = true;
+          rPendingDx = Math.max(0, cx - rOriginX);
+          scheduleRFrame();
+          return;
+        }
+        if (e.cancelable) e.preventDefault();
+        e._collieSheetPullClaimed = true;
+        rLastX = cx;
+        rVel.sample(cx, now);
+        rPendingDx = Math.max(0, cx - rOriginX);
+        scheduleRFrame();
+      }, { passive: false });
+      const finishRightTouch = (cancelled) => {
+        if (rState !== "armed" && rState !== "dragging") {
+          rState = "idle";
+          rTrackedHScrollers = [];
+          return;
+        }
+        const wasDragging = rState === "dragging";
+        const moved = Math.max(0, rLastX - rOriginX);
+        const now = performance.now();
+        const vx = wasDragging ? rVel.release(moved, rStartT, now) : 0;
+        const shouldClose = wasDragging && !cancelled && (moved >= rThreshold || (moved > 36 && vx > 0.45));
+        if (wasDragging) skipClickUntil = now + 140;
+        resetRightDrag(wasDragging, wasDragging && !shouldClose);
+        if (wasDragging && shouldClose) closeFn();
+      };
+      drawerEl.addEventListener("touchend", () => finishRightTouch(false), { passive: true });
+      drawerEl.addEventListener("touchcancel", () => finishRightTouch(true), { passive: true });
+    }
   }
   bindDrawerSheetDrag(
     pane,
@@ -2696,9 +2886,18 @@
       || (!_sideGlideCleanup && (sideEl?.classList?.contains("is-side-closing") || appEl.classList.contains("is-side-closing") || appEl.classList.contains("is-side-opening")))
     );
   }
+  let _lastScrimNarrow = null;
   function syncDrawerScrimsForViewport(opts = {}) {
     const appEl = $("#app");
     if (!appEl) return;
+    const isNowNarrow = narrow();
+    const crossed760 = _lastScrimNarrow !== null && _lastScrimNarrow !== isNowNarrow;
+    _lastScrimNarrow = isNowNarrow;
+    if (crossed760) {
+      for (const el of [pane, $("#thread-drawer"), $("#worker-drawer"), $("#notes-pane")]) {
+        if (el && typeof el._cancelSheetDrag === "function") el._cancelSheetDrag();
+      }
+    }
     const desktopMode = isDesktopDrawerViewport();
     const forceHeal = !!opts.force;
     const pairs = [

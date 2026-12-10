@@ -364,13 +364,13 @@ func (s *Server) authenticateDefaultWebRoot(r *http.Request) (mintToken string, 
 			return "", nil, false
 		}
 		m, dev := s.whoToken(t)
-		if m || (dev != nil && dev.Kind == "browser") {
+		if isOwnerIdentity(m, dev) {
 			return t, collectExtra([]string{"t"}), true
 		}
 		return "", nil, false
 	}
 	master, dev, _, fromCookie := s.identityWithToken(r)
-	if fromCookie && (master || (dev != nil && dev.Kind == "browser")) {
+	if fromCookie && isOwnerIdentity(master, dev) {
 		return "", collectExtra(nil), true
 	}
 	return "", nil, false
@@ -471,13 +471,13 @@ func (s *Server) authenticatePluginProxyRequest(w http.ResponseWriter, r *http.R
 	checkStrip("access_token")
 
 	master, d, tok, _ := s.identityWithToken(r)
-	if master || (d != nil && d.Kind == "browser") {
+	if isOwnerIdentity(master, d) {
 		return pluginAuthInfo{token: tok, stripQueryParams: stripParams}, true
 	}
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		if t := strings.TrimSpace(r.URL.Query().Get("t")); t != "" {
 			m, dev := s.whoToken(t)
-			if m || (dev != nil && dev.Kind == "browser") {
+			if isOwnerIdentity(m, dev) {
 				// Persist Hub session cookie so subresources and API calls from
 				// the plugin page remain authenticated without ?t= in URLs.
 				s.setTokenCookie(w, r, t)

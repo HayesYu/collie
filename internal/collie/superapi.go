@@ -86,6 +86,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("DELETE /api/super/integrations/feishu/onboard", s.superFeishuOnboardCancel)
 	api("POST /api/super/integrations/feishu/reply", s.superFeishuReply)
 	api("POST /api/super/integrations/{kind}/comment", s.superForgeComment)
+	api("POST /api/super/approvals/consume", s.superConsumeApproval)
 	api("POST /api/super/notify/test", s.superTestNotify)
 	s.localPluginRoutes(mux)
 	mux.HandleFunc("POST /hooks/{source}", s.webhook)

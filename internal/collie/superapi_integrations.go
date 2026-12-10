@@ -37,6 +37,41 @@ func writeApprovalError(w http.ResponseWriter, err error) {
 	writeJSON(w, approvalHTTPStatus(err), resp)
 }
 
+func (s *Server) superConsumeApproval(w http.ResponseWriter, r *http.Request) {
+	if s.sup == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"ok":    false,
+			"code":  "service_unavailable",
+			"error": "approval store not ready",
+		})
+		return
+	}
+	var req approvalConsumeRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	res, err := s.sup.consumeApprovalTokenStrict(req.Token, req.Action, req.Target, req.PayloadSHA256)
+	if err != nil {
+		resp := map[string]any{
+			"ok":    false,
+			"error": err.Error(),
+		}
+		if code := approvalErrCode(err); code != "" {
+			resp["code"] = code
+		}
+		writeJSON(w, approvalHTTPStatus(err), resp)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"token":          res.Token,
+		"action":         res.Action,
+		"target":         res.Target,
+		"payload_sha256": res.PayloadSHA256,
+		"consumed_at":    res.ConsumedAt.UTC().Format(time.RFC3339),
+	})
+}
+
 func (s *Server) superIntegrations(w http.ResponseWriter, r *http.Request) {
 	sp := s.sup
 	var list []IntegrationView

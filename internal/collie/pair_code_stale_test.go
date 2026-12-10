@@ -243,7 +243,7 @@ func TestNodeLocalSessionExchange(t *testing.T) {
 	}
 	uiToken := out.Token
 
-	// The exchanged token is a full browser session: it can read /api/devices.
+	// The exchanged token can load the browser's device list.
 	devRec := doJSONReq(t, h, http.MethodGet, "/api/devices", nil, "Bearer "+uiToken)
 	if devRec.Code != http.StatusOK {
 		t.Fatalf("ui token GET /api/devices = %d: %s", devRec.Code, devRec.Body.String())

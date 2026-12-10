@@ -14056,26 +14056,26 @@ dialog.int-sheet:not([data-modal-kind="peers"]) .peer-tabs {
 
 /* ─── Slim Editorial Paper-Flow Peer Modal (desktop 544px / mobile 528px locked steady height) ─── */
 dialog.int-sheet[data-modal-kind="peers"] {
-  --pm-surface: #ffffff;
-  --pm-surface-subtle: #fafaf9;
-  --pm-surface-2: #f7f7f6;
-  --pm-surface-hover: #f0f0ee;
-  --pm-pop-bg: #ffffff;
-  --pm-pop-line: rgba(17, 17, 17, .11);
-  --pm-pop-hover: rgba(17, 17, 17, .042);
-  --pm-pop-selected: rgba(17, 17, 17, .032);
-  --pm-line: #ecece9;
-  --pm-line-2: rgba(17, 17, 17, .11);
-  --pm-line-strong: rgba(17, 17, 17, .28);
-  --pm-fg: #141413;
-  --pm-fg-2: #52524c;
-  --pm-fg-3: #767670;
-  --pm-accent: #141413;
-  --pm-accent-hover: #2c2c2a;
-  --pm-on-accent: #ffffff;
-  --pm-ok: #169447;
-  --pm-ok-soft: rgba(22, 148, 71, .09);
-  --pm-attn: #b45309;
+  --pm-surface: var(--bg);
+  --pm-surface-subtle: color-mix(in oklab, var(--bg) 55%, var(--bg-2));
+  --pm-surface-2: var(--bg-2);
+  --pm-surface-hover: var(--bg-3);
+  --pm-pop-bg: var(--pin-list-bg, var(--bg));
+  --pm-pop-line: var(--pin-list-line, var(--line-2));
+  --pm-pop-hover: color-mix(in srgb, var(--fg) 4.5%, transparent);
+  --pm-pop-selected: color-mix(in srgb, var(--fg) 3.2%, transparent);
+  --pm-line: var(--line);
+  --pm-line-2: var(--line-2);
+  --pm-line-strong: color-mix(in srgb, var(--fg) 28%, transparent);
+  --pm-fg: var(--fg);
+  --pm-fg-2: var(--fg-2);
+  --pm-fg-3: var(--fg-3);
+  --pm-accent: var(--accent);
+  --pm-accent-hover: color-mix(in oklab, var(--accent) 92%, var(--bg));
+  --pm-on-accent: var(--on-accent);
+  --pm-ok: var(--ok);
+  --pm-ok-soft: color-mix(in srgb, var(--ok) 10%, transparent);
+  --pm-attn: var(--attn);
   --pm-attn-soft: var(--attn-soft);
   --pm-attn-line: color-mix(in srgb, var(--attn) 26%, transparent);
   --pm-danger: var(--danger-fg);
@@ -14107,76 +14107,52 @@ dialog.int-sheet[data-modal-kind="peers"]::backdrop {
     background-color: rgba(0, 0, 0, .56);
   }
   :root:not([data-theme="light"]) dialog.int-sheet[data-modal-kind="peers"] {
-    --pm-surface: #161619;
-    --pm-surface-subtle: #1a1a1e;
-    --pm-surface-2: #1c1c20;
-    --pm-surface-hover: #232328;
-    --pm-pop-bg: #222229;
-    --pm-pop-line: rgba(255, 255, 255, .12);
-    --pm-pop-hover: rgba(255, 255, 255, .065);
-    --pm-pop-selected: rgba(255, 255, 255, .045);
-    --pm-line: rgba(255, 255, 255, .075);
-    --pm-line-2: rgba(255, 255, 255, .12);
-    --pm-line-strong: rgba(255, 255, 255, .26);
-    --pm-fg: #ededeb;
-    --pm-fg-2: #a8a8a2;
-    --pm-fg-3: #878782;
-    --pm-accent: #e8e8e4;
-    --pm-accent-hover: #ffffff;
-    --pm-on-accent: #111113;
-    --pm-ok: #4cc37b;
-    --pm-ok-soft: rgba(76, 195, 123, .12);
-    --pm-attn: #dfa057;
-    --pm-attn-soft: rgba(223, 160, 87, .09);
+    --pm-surface: var(--bg-2);
+    --pm-surface-subtle: color-mix(in oklab, var(--bg-2) 45%, var(--bg-3));
+    --pm-surface-2: var(--bg-3);
+    --pm-surface-hover: color-mix(in oklab, var(--bg-3) 95%, var(--fg));
+    --pm-pop-bg: color-mix(in oklab, var(--bg-3) 96%, var(--fg));
+    --pm-pop-line: color-mix(in srgb, var(--fg) 13%, transparent);
+    --pm-pop-hover: color-mix(in srgb, var(--fg) 6.5%, transparent);
+    --pm-pop-selected: color-mix(in srgb, var(--fg) 4.5%, transparent);
+    --pm-line: color-mix(in srgb, var(--fg) 8%, transparent);
+    --pm-line-2: color-mix(in srgb, var(--fg) 13%, transparent);
+    --pm-line-strong: color-mix(in srgb, var(--fg) 26%, transparent);
+    --pm-accent-hover: color-mix(in oklab, var(--accent) 85%, #ffffff);
+    --pm-ok-soft: color-mix(in srgb, var(--ok) 14%, transparent);
     --pm-attn-line: color-mix(in srgb, var(--attn) 28%, transparent);
-    --pm-danger: var(--danger-fg);
-    --pm-danger-soft: var(--danger-tint);
-    --pm-danger-line: color-mix(in srgb, var(--danger-fg) 28%, transparent);
     --pm-qr-plate: #e5e5e1;
-    --pm-qr-plate-line: rgba(255, 255, 255, .12);
+    --pm-qr-plate-line: var(--pm-line-2);
     --pm-qr-plate-shadow: none;
     --pm-shadow-sm: 0 1px 2px rgba(0, 0, 0, .3);
-    --pm-shadow-pop: inset 0 1px 0 rgba(255, 255, 255, .07), 0 8px 24px rgba(0, 0, 0, .52), 0 20px 50px rgba(0, 0, 0, .64);
-    --pm-shadow-modal: inset 0 1px 0 rgba(255, 255, 255, .055), 0 8px 24px rgba(0, 0, 0, .44), 0 26px 64px rgba(0, 0, 0, .58);
-    --pm-focus-ring: color-mix(in srgb, var(--pm-fg) 48%, transparent);
+    --pm-shadow-pop: inset 0 1px 0 color-mix(in srgb, var(--fg) 7%, transparent), 0 8px 24px rgba(0, 0, 0, .52), 0 20px 50px rgba(0, 0, 0, .64);
+    --pm-shadow-modal: inset 0 1px 0 color-mix(in srgb, var(--fg) 5.5%, transparent), 0 8px 24px rgba(0, 0, 0, .44), 0 26px 64px rgba(0, 0, 0, .58);
   }
 }
 :root[data-theme="dark"] dialog.int-sheet[data-modal-kind="peers"]::backdrop {
   background-color: rgba(0, 0, 0, .56);
 }
 :root[data-theme="dark"] dialog.int-sheet[data-modal-kind="peers"] {
-  --pm-surface: #161619;
-  --pm-surface-subtle: #1a1a1e;
-  --pm-surface-2: #1c1c20;
-  --pm-surface-hover: #232328;
-  --pm-pop-bg: #222229;
-  --pm-pop-line: rgba(255, 255, 255, .12);
-  --pm-pop-hover: rgba(255, 255, 255, .065);
-  --pm-pop-selected: rgba(255, 255, 255, .045);
-  --pm-line: rgba(255, 255, 255, .075);
-  --pm-line-2: rgba(255, 255, 255, .12);
-  --pm-line-strong: rgba(255, 255, 255, .26);
-  --pm-fg: #ededeb;
-  --pm-fg-2: #a8a8a2;
-  --pm-fg-3: #878782;
-  --pm-accent: #e8e8e4;
-  --pm-accent-hover: #ffffff;
-  --pm-on-accent: #111113;
-  --pm-ok: #4cc37b;
-  --pm-ok-soft: rgba(76, 195, 123, .12);
-  --pm-attn: #dfa057;
-  --pm-attn-soft: rgba(223, 160, 87, .09);
+  --pm-surface: var(--bg-2);
+  --pm-surface-subtle: color-mix(in oklab, var(--bg-2) 45%, var(--bg-3));
+  --pm-surface-2: var(--bg-3);
+  --pm-surface-hover: color-mix(in oklab, var(--bg-3) 95%, var(--fg));
+  --pm-pop-bg: color-mix(in oklab, var(--bg-3) 96%, var(--fg));
+  --pm-pop-line: color-mix(in srgb, var(--fg) 13%, transparent);
+  --pm-pop-hover: color-mix(in srgb, var(--fg) 6.5%, transparent);
+  --pm-pop-selected: color-mix(in srgb, var(--fg) 4.5%, transparent);
+  --pm-line: color-mix(in srgb, var(--fg) 8%, transparent);
+  --pm-line-2: color-mix(in srgb, var(--fg) 13%, transparent);
+  --pm-line-strong: color-mix(in srgb, var(--fg) 26%, transparent);
+  --pm-accent-hover: color-mix(in oklab, var(--accent) 85%, #ffffff);
+  --pm-ok-soft: color-mix(in srgb, var(--ok) 14%, transparent);
   --pm-attn-line: color-mix(in srgb, var(--attn) 28%, transparent);
-  --pm-danger: var(--danger-fg);
-  --pm-danger-soft: var(--danger-tint);
-  --pm-danger-line: color-mix(in srgb, var(--danger-fg) 28%, transparent);
   --pm-qr-plate: #e5e5e1;
-  --pm-qr-plate-line: rgba(255, 255, 255, .12);
+  --pm-qr-plate-line: var(--pm-line-2);
   --pm-qr-plate-shadow: none;
   --pm-shadow-sm: 0 1px 2px rgba(0, 0, 0, .3);
-  --pm-shadow-pop: inset 0 1px 0 rgba(255, 255, 255, .07), 0 8px 24px rgba(0, 0, 0, .52), 0 20px 50px rgba(0, 0, 0, .64);
-  --pm-shadow-modal: inset 0 1px 0 rgba(255, 255, 255, .055), 0 8px 24px rgba(0, 0, 0, .44), 0 26px 64px rgba(0, 0, 0, .58);
-  --pm-focus-ring: color-mix(in srgb, var(--pm-fg) 48%, transparent);
+  --pm-shadow-pop: inset 0 1px 0 color-mix(in srgb, var(--fg) 7%, transparent), 0 8px 24px rgba(0, 0, 0, .52), 0 20px 50px rgba(0, 0, 0, .64);
+  --pm-shadow-modal: inset 0 1px 0 color-mix(in srgb, var(--fg) 5.5%, transparent), 0 8px 24px rgba(0, 0, 0, .44), 0 26px 64px rgba(0, 0, 0, .58);
 }
 
 dialog.int-sheet[data-modal-kind="peers"] .int-sheet-head {

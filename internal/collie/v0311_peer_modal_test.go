@@ -16,6 +16,7 @@ const htmlSrc = fs.readFileSync("web/index.html", "utf8");
 const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
 const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 const demoSrc = fs.readFileSync("scripts/demo/demo.js", "utf8");
+const demoCssSrc = fs.readFileSync("docs/demo/app.css", "utf8");
 
 // ─── 1. Static Contracts ───
 // Top-layer popovers live inside #int-modal so they are never modal-inert under showModal()
@@ -28,13 +29,115 @@ assert.ok(
   "peer custom popovers must live inside #int-modal with popover=auto"
 );
 
-// Redesign tokens: soft warm-gray dark QR plate + multiply blend + elevated dark popover surface + full-width alignment
+// Redesign tokens: soft warm-gray dark QR plate + multiply blend + coat-inheriting elevated dark popover surface + full-width alignment
 assert.ok(cssSrc.includes("--pm-qr-plate: #e5e5e1"), "dark mode QR plate must use soft warm-gray #e5e5e1");
 assert.ok(cssSrc.includes("mix-blend-mode: multiply"), "QR PNG must multiply-blend onto warm-gray plate without bright white glare");
-assert.ok(cssSrc.includes("--pm-pop-bg: #222229"), "dark mode popover menu must elevate surface color above #161619 modal");
+assert.ok(cssSrc.includes("--pm-pop-bg: color-mix(in oklab, var(--bg-3) 96%, var(--fg))"), "dark mode popover menu must elevate coat-tinted surface above var(--bg-2) modal and var(--bg-3) secondary surface");
 assert.ok(cssSrc.includes(".pm-pop[popover].is-match-width") && cssSrc.includes("width: anchor-size(width)"), "full-width dropdown triggers must match popover width to trigger");
 assert.ok(cssSrc.includes(".pm-pop[popover].is-align-start") && cssSrc.includes("position-area: block-end span-inline-end"), "left-side compact triggers must align to inline-start");
 assert.ok(cssSrc.includes(".pm-fold::details-content"), "advanced details disclosure must use native <details> animation");
+
+// Coat-theme inheritance contracts for peers modal across both web/ and docs/demo/
+function extractCssBlock(src, re, label) {
+  const m = src.match(re);
+  assert.ok(m, "missing CSS block: " + label);
+  return m[1];
+}
+function normalizeCssDecls(block) {
+  return block.trim().replace(/\s+/g, " ");
+}
+for (const [label, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCssSrc]]) {
+  const lightBlk = extractCssBlock(src, /(?:^|\n)dialog\.int-sheet\[data-modal-kind="peers"\]\s*\{([^}]*)\}/, label + " peers light block");
+  const sysDarkBlk = extractCssBlock(src, /:root:not\(\[data-theme="light"\]\)\s+dialog\.int-sheet\[data-modal-kind="peers"\]\s*\{([^}]*)\}/, label + " peers system dark block");
+  const expDarkBlk = extractCssBlock(src, /:root\[data-theme="dark"\]\s+dialog\.int-sheet\[data-modal-kind="peers"\]\s*\{([^}]*)\}/, label + " peers explicit dark block");
+  assert.equal(normalizeCssDecls(sysDarkBlk), normalizeCssDecls(expDarkBlk), label + " peers system dark and explicit dark token blocks must stay identical");
+
+  for (const decl of [
+    "--pm-surface: var(--bg);",
+    "--pm-surface-subtle: color-mix(in oklab, var(--bg) 55%, var(--bg-2));",
+    "--pm-surface-2: var(--bg-2);",
+    "--pm-surface-hover: var(--bg-3);",
+    "--pm-pop-bg: var(--pin-list-bg, var(--bg));",
+    "--pm-pop-line: var(--pin-list-line, var(--line-2));",
+    "--pm-line: var(--line);",
+    "--pm-line-2: var(--line-2);",
+    "--pm-fg: var(--fg);",
+    "--pm-fg-2: var(--fg-2);",
+    "--pm-fg-3: var(--fg-3);",
+    "--pm-accent: var(--accent);",
+    "--pm-accent-hover: color-mix(in oklab, var(--accent) 92%, var(--bg));",
+    "--pm-on-accent: var(--on-accent);",
+    "--pm-ok: var(--ok);",
+    "--pm-attn: var(--attn);",
+    "--pm-attn-soft: var(--attn-soft);",
+    "--pm-danger: var(--danger-fg);",
+    "--pm-danger-soft: var(--danger-tint);",
+    "--pm-qr-plate: #ffffff;",
+  ]) {
+    assert.ok(lightBlk.includes(decl), label + " peers light block missing coat-inheriting token: " + decl);
+  }
+
+  for (const decl of [
+    "--pm-surface: var(--bg-2);",
+    "--pm-surface-subtle: color-mix(in oklab, var(--bg-2) 45%, var(--bg-3));",
+    "--pm-surface-2: var(--bg-3);",
+    "--pm-surface-hover: color-mix(in oklab, var(--bg-3) 95%, var(--fg));",
+    "--pm-pop-bg: color-mix(in oklab, var(--bg-3) 96%, var(--fg));",
+    "--pm-pop-line: color-mix(in srgb, var(--fg) 13%, transparent);",
+    "--pm-line: color-mix(in srgb, var(--fg) 8%, transparent);",
+    "--pm-line-2: color-mix(in srgb, var(--fg) 13%, transparent);",
+    "--pm-accent-hover: color-mix(in oklab, var(--accent) 85%, #ffffff);",
+    "--pm-qr-plate: #e5e5e1;",
+    "--pm-qr-plate-line: var(--pm-line-2);",
+  ]) {
+    assert.ok(expDarkBlk.includes(decl), label + " peers dark block missing elevated coat token: " + decl);
+  }
+
+  // Dark block must not clobber inherited coat text/accent/semantic aliases with hardcoded hex values
+  for (const inheritedVar of ["--pm-fg:", "--pm-fg-2:", "--pm-fg-3:", "--pm-accent:", "--pm-on-accent:", "--pm-ok:", "--pm-attn:", "--pm-attn-soft:"]) {
+    assert.ok(!expDarkBlk.includes(inheritedVar), label + " peers dark block should inherit " + inheritedVar + " from base coat mapping");
+  }
+
+  // Legacy Border Collie hardcoded neutral colors must not linger in peers token blocks
+  const combinedPmBlocks = lightBlk + "\n" + sysDarkBlk + "\n" + expDarkBlk;
+  for (const staleHex of ["#141413", "#52524c", "#767670", "#161619", "#1c1c20", "#222229", "#e8e8e4", "#b45309", "#dfa057", "#169447", "#4cc37b"]) {
+    assert.ok(!combinedPmBlocks.includes(staleHex), label + " peers modal token blocks must not hardcode legacy color " + staleHex);
+  }
+}
+
+// All 6 official coats maintain monotonic dark elevation: page --bg < modal --pm-surface (--bg-2) < secondary --pm-surface-2 (--bg-3)
+{
+  function hexRelLum(h) {
+    const s = h.replace("#", "");
+    const [r, g, b] = [0, 2, 4].map((i) => {
+      const c = parseInt(s.slice(i, i + 2), 16) / 255;
+      return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  }
+  const darkSelectors = [
+    ["border-collie", ':root[data-theme="dark"]'],
+    ["shiba", ':root[data-theme="dark"][data-coat="shiba"]'],
+    ["husky", ':root[data-theme="dark"][data-coat="husky"]'],
+    ["russian-blue", ':root[data-theme="dark"][data-coat="russian-blue"]'],
+    ["ragdoll", ':root[data-theme="dark"][data-coat="ragdoll"]'],
+    ["black-cat", ':root[data-theme="dark"][data-coat="black-cat"]'],
+  ];
+  for (const [coatId, sel] of darkSelectors) {
+    const esc = sel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const m = cssSrc.match(new RegExp(esc + "\\s*\\{([^}]*)\\}"));
+    assert.ok(m, "missing dark coat block for " + coatId);
+    const vars = {};
+    for (const vm of m[1].matchAll(/--(bg(?:-[23])?):\s*(#[0-9a-fA-F]{6})\s*;/g)) {
+      vars[vm[1]] = vm[2].toLowerCase();
+    }
+    assert.ok(vars["bg"] && vars["bg-2"] && vars["bg-3"], coatId + " dark block must expose --bg, --bg-2, --bg-3");
+    assert.ok(
+      hexRelLum(vars["bg"]) < hexRelLum(vars["bg-2"]) && hexRelLum(vars["bg-2"]) < hexRelLum(vars["bg-3"]),
+      coatId + " dark elevation ladder must strictly ascend (--bg < --bg-2 < --bg-3) for peers modal layers"
+    );
+  }
+}
 
 // Zero engineering clutter in peer modal header/copy and zero nested segmented sub-tabs
 assert.ok(!appSrc.includes("好友边牧 · 受控收件箱"), "peer modal title must be clean Collie 的好狗友 without engineering suffix");

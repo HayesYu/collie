@@ -19,7 +19,8 @@ import (
 //     clear light/dark contrast while freeing the left rail.
 //  4. [P1] Unified topic tab badge (#np-threads-cnt) and +N pill (#np-threads-more)
 //     semantics, plus non-silent pinnedFallback click handling (thread drawer via
-//     search + earlier window, jumpToEntry, prefilled search overlay, or toast).
+//     search + earlier window, jumpToEntry, or restrained toast without popping
+//     open the global search overlay).
 //  5. [P2] Task card footer .np-task-doc right-aligns unconditionally via
 //     margin-inline-start: auto even when it is the sole footer button.
 func TestWebNotebookV31FiveAuditFixes(t *testing.T) {
@@ -364,6 +365,7 @@ function createHarness(label, src) {
     "    getNotesExpanded: () => notesExpanded,",
     "    getActiveThreadRoot: () => activeThreadRoot,",
     "    getSuperSearchOpen: () => superSearchOpen,",
+    "    openSuperSearchWithQuery: (q, data) => openSuperSearchWithQueryFn?.(q, data),",
     "    setSidePaneOverlay: (m) => { sidePaneOverlay = m; },",
     "    clearTdCache: () => { tdEntries = []; invalidateEntryCaches(); },",
     "  };",
@@ -608,8 +610,9 @@ async function runSuite(label, src) {
     await flushMicrotasks(12);
     assert.ok(H.jumpedEntries.some((j) => j.id === "e77"), label + ": P1-B Case 2 jumps to hit entry e77 when thread window cannot form");
 
-    // Case 3: Non-exact chat search hits -> opens Collie search prefilled with topic without duplicate search request
+    // Case 3: Non-exact chat search hits -> NEVER auto-opens global search overlay; emits restrained toast instead
     H.fetchCalls.length = 0;
+    H.toasts.length = 0;
     H.setFetchHandler(async ({ url }) => {
       if (url.startsWith("/api/super/search")) {
         return makeJSONResponse({
@@ -622,11 +625,15 @@ async function runSuite(label, src) {
     });
     clickFallback("仅关键词命中");
     await flushMicrotasks(10);
-    assert.equal(T.getSuperSearchOpen(), true, label + ": P1-B Case 3 opens Collie search overlay for non-exact hits");
-    assert.equal(getEl("#super-search-input").value, "仅关键词命中", label + ": P1-B Case 3 prefills search input with topic");
-    assert.equal(H.fetchCalls.filter((c) => c.url.startsWith("/api/super/search")).length, 1, label + ": P1-B Case 3 reuses preloaded results without redundant search fetch");
+    assert.equal(T.getSuperSearchOpen(), false, label + ": P1-B Case 3 must NOT auto-open Collie search overlay for non-exact hits");
+    assert.ok(H.toasts.some((t) => t.msg.includes("仅关键词命中") && t.tone === "attn"), label + ": P1-B Case 3 shows restrained toast when no exact topic hit exists");
 
-    // Case 4: Zero hits anywhere -> emits clear non-silent feedback toast
+    // Case 4: Zero hits when an older search overlay is already open -> closes stale search overlay and emits clean toast
+    T.openSuperSearchWithQuery("旧话题搜索", {
+      results: [{ id: "e99", role: "collie", at: isoAgo(120), snippet: "旧搜索结果", topic: "旧话题" }],
+      total: 1, has_more: false,
+    });
+    assert.equal(T.getSuperSearchOpen(), true, label + ": P1-B Case 4 precondition opens stale search overlay");
     H.toasts.length = 0;
     H.setFetchHandler(async ({ url }) => {
       if (url.startsWith("/api/super/search")) return makeJSONResponse({ query: "已删空话题", results: [], total: 0, has_more: false });
@@ -634,7 +641,39 @@ async function runSuite(label, src) {
     });
     clickFallback("已删空话题");
     await flushMicrotasks(10);
+    assert.equal(T.getSuperSearchOpen(), false, label + ": P1-B Case 4 closes stale search overlay before showing not-found toast");
     assert.ok(H.toasts.some((t) => t.msg.includes("已删空话题") && t.tone === "attn"), label + ": P1-B Case 4 shows clear toast when no historical conversation exists");
+
+    // Case 5: Legacy t:-prefixed fallback click strips t: before searching and opens the historical thread drawer
+    H.fetchCalls.length = 0;
+    T.clearTdCache();
+    T.closeThreadDrawer({ immediate: true });
+    H.setFetchHandler(async ({ url }) => {
+      if (url.startsWith("/api/super/search")) {
+        return makeJSONResponse({
+          query: "超窗旧话题",
+          results: [{ id: "e12", role: "collie", at: isoAgo(500), snippet: "超窗旧话题收口", topic: "超窗旧话题" }],
+          total: 1, has_more: false,
+        });
+      }
+      if (url.startsWith("/api/super/earlier")) {
+        return makeJSONResponse({
+          entries: [
+            { id: "e10", role: "user", text: "发起超窗旧话题", at: isoAgo(505), topic: "超窗旧话题" },
+            { id: "e11", role: "collie", text: "推进中", at: isoAgo(502), re: { entry: "e10" }, topic: "超窗旧话题" },
+            { id: "e12", role: "collie", text: "超窗旧话题收口", at: isoAgo(500), re: { entry: "e11" }, topic: "超窗旧话题" },
+          ],
+          more: false, has_older: false,
+        });
+      }
+      return makeJSONResponse({ ok: true });
+    });
+    clickFallback("t:超窗旧话题");
+    await flushMicrotasks(12);
+    const searchCall = H.fetchCalls.find((c) => c.url.startsWith("/api/super/search"));
+    assert.ok(searchCall && !searchCall.url.includes("t%3A") && !searchCall.url.includes("t:"), label + ": P1-B Case 5 strips legacy t: prefix from fallback search query");
+    assert.equal(T.getActiveThreadRoot(), "e10", label + ": P1-B Case 5 opens thread drawer for stripped legacy t: topic");
+    T.closeThreadDrawer({ immediate: true });
   }
 }
 

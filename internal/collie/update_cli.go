@@ -540,7 +540,7 @@ func cliHubRequest(ctx context.Context, base, tok, method, path string, timeout 
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: timeout}
+	client := newHubHTTPClient(timeout)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, fmt.Errorf("collie Hub unreachable (%s): %w", base, err)
@@ -551,17 +551,7 @@ func cliHubRequest(ctx context.Context, base, tok, method, path string, timeout 
 		return nil, resp.StatusCode, err
 	}
 	if resp.StatusCode >= 300 {
-		var e struct {
-			Error string `json:"error"`
-		}
-		if json.Unmarshal(out, &e) == nil && strings.TrimSpace(e.Error) != "" {
-			return out, resp.StatusCode, errors.New(strings.TrimSpace(e.Error))
-		}
-		msg := strings.TrimSpace(string(out))
-		if msg == "" {
-			msg = resp.Status
-		}
-		return out, resp.StatusCode, errors.New(msg)
+		return out, resp.StatusCode, cliHubResponseError(resp, out)
 	}
 	return out, resp.StatusCode, nil
 }

@@ -1708,6 +1708,8 @@
       return VALID_FONTS.has(v) ? v : "sans";
     },
     text: () => store.get("text", "normal"),
+    phrasePack: () => getThinkingPhrasePackPref(),
+    phraseCustom: () => getThinkingPhraseCustomPref(),
     sendKey: () => store.get("sendKey", "enter"),
     notify: () => store.get("notify", true),
     fold: () => store.get("fold", true),
@@ -1769,6 +1771,18 @@
       applyLook();
       if (view === "prefs") renderPrefs();
     }
+    if (!ev.key || ev.key === "collie.phrasePack" || ev.key === "collie.phraseCustom") {
+      resetSuperWorkingPhraseDeck();
+      if (superWorkingTurnActive && view === "collie") renderSuper({ immediate: true });
+      if (view === "prefs") {
+        const body = $("#prefs-body");
+        if (document.activeElement?.id === "prefs-phrase-custom" && body?.querySelectorAll?.('.phrase-pick[data-pref="phrasePack"] button[role="radio"]')?.length) {
+          syncPhrasePickerUI({ preserveTextarea: true, immediate: true });
+        } else {
+          renderPrefs();
+        }
+      }
+    }
     if (!ev.key || ev.key === "collie.devMode") {
       syncDevModeUI();
       if (view === "prefs") renderPrefs();
@@ -1795,6 +1809,205 @@
   }
   let prefsTab = normalizePrefsTab(store.get("prefsTab", "collie"));
   let prefsSettingsSeq = 0;
+  const PHRASE_PREVIEW_ROTATE_MS = 2500;
+  const PHRASE_PREVIEW_FADE_MS = 160;
+  let phrasePreviewTimer = 0;
+  let phrasePreviewFadeTimer = 0;
+  let phrasePreviewPaused = false;
+  let phrasePreviewDeck = [];
+  let phrasePreviewDeckKey = "";
+  let phrasePreviewIdx = -1;
+  let phraseCustomHideSeq = 0;
+  function stopPhrasePreview() {
+    if (phrasePreviewTimer) { clearTimeout(phrasePreviewTimer); phrasePreviewTimer = 0; }
+    if (phrasePreviewFadeTimer) { clearTimeout(phrasePreviewFadeTimer); phrasePreviewFadeTimer = 0; }
+  }
+  function isPhrasePreviewVisible() {
+    return view === "prefs" && prefsTab === "appearance" && !document.hidden;
+  }
+  function syncPhrasePreviewForVisibility() {
+    if (isPhrasePreviewVisible() && !phrasePreviewPaused) schedulePhrasePreview();
+    else stopPhrasePreview();
+  }
+  function phrasePreviewToggleIconHTML(paused) {
+    return paused
+      ? '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.5l7.5 4.5-7.5 4.5z" fill="currentColor" stroke="none"/></svg>'
+      : '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="3.5" width="2.6" height="9" rx="0.8" fill="currentColor" stroke="none"/><rect x="9.4" y="3.5" width="2.6" height="9" rx="0.8" fill="currentColor" stroke="none"/></svg>';
+  }
+  function syncPhrasePreviewPauseBtn(canRotate) {
+    const btn = $("#prefs-phrase-preview-pause");
+    if (!btn) return;
+    btn.hidden = !canRotate;
+    const label = phrasePreviewPaused
+      ? tx("prefs.phrasesPreviewPlay", "继续轮播预览")
+      : tx("prefs.phrasesPreviewPause", "暂停轮播预览");
+    btn.setAttribute?.("aria-label", label);
+    btn.title = label;
+    btn.innerHTML = phrasePreviewToggleIconHTML(phrasePreviewPaused);
+  }
+  function formatPhraseCustomMeta(raw) {
+    const info = inspectCustomThinkingPhrases(raw);
+    if (!info.items.length) {
+      return {
+        text: tx("prefs.phrasesCustomFallback", "0 / {max} 句 · 留空自动回退边牧默认词库", { max: THINKING_PHRASE_MAX_LINES }),
+        fallback: true,
+        info,
+      };
+    }
+    const parts = [tx("prefs.phrasesCustomCount", "{n} / {max} 句", { n: info.items.length, max: THINKING_PHRASE_MAX_LINES })];
+    if (info.truncatedLines > 0) {
+      parts.push(tx("prefs.phrasesCustomTrimNote", "单句上限 {maxChars} 字，超出已自动截断", { maxChars: THINKING_PHRASE_MAX_RUNES }));
+    }
+    if (info.droppedLines > 0) {
+      parts.push(tx("prefs.phrasesCustomCapNote", "超出 {max} 句部分已忽略", { max: THINKING_PHRASE_MAX_LINES }));
+    }
+    return { text: parts.join(" · "), fallback: false, info };
+  }
+  function schedulePhrasePreview(delayMs = PHRASE_PREVIEW_ROTATE_MS) {
+    if (!isPhrasePreviewVisible() || phrasePreviewPaused) {
+      stopPhrasePreview();
+      return;
+    }
+    const pool = resolveThinkingPhrasePool();
+    if (!hasDistinctThinkingPhrases(pool.items)) {
+      stopPhrasePreview();
+      return;
+    }
+    if (phrasePreviewTimer) return;
+    phrasePreviewTimer = setTimeout(() => {
+      phrasePreviewTimer = 0;
+      if (!isPhrasePreviewVisible() || phrasePreviewPaused) return;
+      const curPool = resolveThinkingPhrasePool();
+      if (!hasDistinctThinkingPhrases(curPool.items)) return;
+      const key = superWorkingPoolSig(curPool);
+      if (key !== phrasePreviewDeckKey) {
+        phrasePreviewDeckKey = key;
+        phrasePreviewDeck.length = 0;
+        phrasePreviewIdx = -1;
+      }
+      const prevText = curPool.items[phrasePreviewIdx];
+      let nextIdx = drawNextShuffledIdx(phrasePreviewDeck, phrasePreviewIdx, curPool.items.length);
+      if (curPool.items[nextIdx] === prevText) {
+        for (let tries = 0; tries < curPool.items.length; tries++) {
+          const cand = drawNextShuffledIdx(phrasePreviewDeck, nextIdx, curPool.items.length);
+          if (curPool.items[cand] !== prevText) { nextIdx = cand; break; }
+        }
+      }
+      phrasePreviewIdx = nextIdx;
+      const nextText = curPool.items[nextIdx] || tx("collie.banner.wk.0", "竖起耳朵琢磨…");
+      const wrapEl = $("#prefs-phrase-preview-wrap");
+      const textEl = $("#prefs-phrase-preview-t");
+      if (!textEl) return;
+      if (!wrapEl || prefersReducedMotion()) {
+        wrapEl?.classList?.remove("is-swap-out");
+        textEl.textContent = nextText;
+        schedulePhrasePreview();
+        return;
+      }
+      if (phrasePreviewFadeTimer) { clearTimeout(phrasePreviewFadeTimer); phrasePreviewFadeTimer = 0; }
+      wrapEl.classList?.add("is-swap-out");
+      phrasePreviewFadeTimer = setTimeout(() => {
+        phrasePreviewFadeTimer = 0;
+        wrapEl.classList?.remove("is-swap-out");
+        if (!isPhrasePreviewVisible()) return;
+        textEl.textContent = nextText;
+        schedulePhrasePreview();
+      }, PHRASE_PREVIEW_FADE_MS);
+    }, delayMs);
+  }
+  function syncPhrasePreviewNow(opts = {}) {
+    stopPhrasePreview();
+    const pool = resolveThinkingPhrasePool();
+    const key = superWorkingPoolSig(pool);
+    if (opts.reset || key !== phrasePreviewDeckKey || phrasePreviewIdx < 0 || phrasePreviewIdx >= pool.items.length) {
+      phrasePreviewDeckKey = key;
+      phrasePreviewDeck.length = 0;
+      phrasePreviewIdx = drawNextShuffledIdx(phrasePreviewDeck, -1, pool.items.length);
+    }
+    const text = pool.items[phrasePreviewIdx] || tx("collie.banner.wk.0", "竖起耳朵琢磨…");
+    const wrapEl = $("#prefs-phrase-preview-wrap");
+    const textEl = $("#prefs-phrase-preview-t");
+    if (wrapEl) wrapEl.classList?.remove("is-swap-out");
+    if (textEl) textEl.textContent = text;
+    syncPhrasePreviewPauseBtn(hasDistinctThinkingPhrases(pool.items));
+    schedulePhrasePreview();
+  }
+  function setPhraseCustomBoxOpen(box, open, opts = {}) {
+    if (!box) return;
+    const seq = ++phraseCustomHideSeq;
+    if (open) {
+      box.removeAttribute?.("data-closing");
+      box.hidden = false;
+      return;
+    }
+    if (box.hidden && !box.hasAttribute?.("data-closing")) return;
+    if (opts.immediate || prefersReducedMotion() || document.hidden || canTransitionDisplay() || typeof box.getAnimations !== "function") {
+      box.removeAttribute?.("data-closing");
+      box.hidden = true;
+      return;
+    }
+    box.setAttribute("data-closing", "");
+    const anims = box.getAnimations();
+    if (!anims.length) {
+      box.removeAttribute("data-closing");
+      box.hidden = true;
+      return;
+    }
+    Promise.race([
+      Promise.allSettled(anims.map((a) => a.finished)),
+      new Promise((r) => setTimeout(r, 260)),
+    ]).then(() => {
+      if (seq !== phraseCustomHideSeq) return;
+      if (box.hasAttribute?.("data-closing")) {
+        box.removeAttribute("data-closing");
+        box.hidden = true;
+      }
+    });
+  }
+  function syncPhraseCustomMetaUI(raw = prefs.phraseCustom()) {
+    const cntEl = $("#prefs-phrase-count");
+    if (!cntEl) return;
+    const meta = formatPhraseCustomMeta(raw);
+    cntEl.textContent = meta.text;
+    cntEl.classList?.toggle("is-fallback", meta.fallback);
+  }
+  function syncPhrasePickerUI(opts = {}) {
+    const body = $("#prefs-body");
+    if (!body) return false;
+    const pickEl = body.querySelector?.('.phrase-pick[data-pref="phrasePack"]');
+    const radios = pickEl && typeof pickEl.querySelectorAll === "function"
+      ? [...pickEl.querySelectorAll('button[role="radio"]')]
+      : [];
+    if (!radios.length) return false;
+    const pack = prefs.phrasePack();
+    const customRaw = prefs.phraseCustom();
+    for (const btn of radios) {
+      const on = btn.dataset?.v === pack;
+      btn.classList?.toggle("on", on);
+      btn.setAttribute?.("aria-checked", on ? "true" : "false");
+      btn.tabIndex = on ? 0 : -1;
+    }
+    const box = $("#prefs-phrase-custom-box");
+    setPhraseCustomBoxOpen(box, pack === "custom", { immediate: !!opts.immediate });
+    const ta = $("#prefs-phrase-custom");
+    if (ta && !opts.preserveTextarea && ta.value !== customRaw) ta.value = customRaw;
+    syncPhraseCustomMetaUI(customRaw);
+    syncPhrasePreviewNow({ reset: true });
+    if (body._prefsSig) body._prefsSig = computePrefsSig();
+    return true;
+  }
+  function selectThinkingPhrasePack(nextPack, opts = {}) {
+    const v = normalizeThinkingPhrasePack(nextPack);
+    store.set("phrasePack", v);
+    resetSuperWorkingPhraseDeck();
+    if (superWorkingTurnActive && view === "collie") renderSuper({ immediate: true });
+    if (!syncPhrasePickerUI({ immediate: !!opts.immediate })) {
+      renderPrefs();
+    }
+    if (opts.focusRadio) {
+      $(`.phrase-pick[data-pref="phrasePack"] button[data-v="${CSS.escape(v)}"]`, $("#prefs-body"))?.focus();
+    }
+  }
   function syncPrefsTabsUI(activeTab = prefsTab) {
     const btns = $$("#prefs-tabs button");
     for (const b of btns) {
@@ -1826,6 +2039,7 @@
       body.scrollTop = 0;
     }
     if (!body?._prefsRendered) renderPrefs();
+    else syncPhrasePreviewForVisibility();
     if ((prefsTab === "collie" || prefsTab === "notify") && !autoCache.settings?.data) {
       openPrefs();
     }
@@ -1888,6 +2102,23 @@
     }).catch(() => {});
   }
 
+  function computePrefsSig() {
+    const env = notifyEnvState();
+    const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+    const devOn = prefs.devMode();
+    const langPref = prefs.lang();
+    const setData = autoCache?.settings?.data || null;
+    const setSig = setData ? computeSettingsSig(setData) : "";
+    const machines = (state.machines || [{ id: "", name: tx("common.localMachine", "本机"), local: true, online: state.ok }]);
+    const machSig = machines.map((m) => `${m.id}:${m.alias || m.name}:${m.online ? 1 : 0}`).join(",");
+    return [
+      curLang(), prefsTab, langPref, prefs.theme(), prefs.coat(), prefs.font(), prefs.text(), prefs.phrasePack(), mode, prefs.sendKey(), prefs.fold(), devOn ? 1 : 0,
+      `del:${delegateDecisionPrefSig()}`,
+      env.active ? 1 : 0, env.supported ? 1 : 0, env.warn ? 1 : 0, env.text, mac ? 1 : 0,
+      `id:${identityProfile.rev}:${identityProfile.loaded ? 1 : 0}`,
+      `set:${setSig}`, `m:${machSig}`,
+    ].join("|");
+  }
   function renderPrefs(restore = null) {
     const body = $("#prefs-body");
     if (!body) return;
@@ -1900,16 +2131,10 @@
     const setData = autoCache?.settings?.data || null;
     const setSig = setData ? computeSettingsSig(setData) : "";
     const machines = (state.machines || [{ id: "", name: tx("common.localMachine", "本机"), local: true, online: state.ok }]);
-    const machSig = machines.map((m) => `${m.id}:${m.alias || m.name}:${m.online ? 1 : 0}`).join(",");
-    const sig = [
-      curLang(), prefsTab, langPref, prefs.theme(), prefs.coat(), prefs.font(), prefs.text(), mode, prefs.sendKey(), prefs.fold(), devOn ? 1 : 0,
-      `del:${delegateDecisionPrefSig()}`,
-      env.active ? 1 : 0, env.supported ? 1 : 0, env.warn ? 1 : 0, env.text, mac ? 1 : 0,
-      `id:${identityProfile.rev}:${identityProfile.loaded ? 1 : 0}`,
-      `set:${setSig}`, `m:${machSig}`,
-    ].join("|");
+    const sig = computePrefsSig();
     if (body._prefsSig === sig && body._prefsRendered) {
       if (restore) restoreSimpleScroll(body, restore);
+      syncPhrasePreviewForVisibility();
       return;
     }
     body._prefsSig = sig;
@@ -1934,6 +2159,26 @@
       const on = v === cur;
       return `<button type="button" role="radio" aria-checked="${on}" tabindex="${on ? "0" : "-1"}" data-v="${v}" class="font-opt font-opt-${v}${on ? " on" : ""}">${esc(tx("prefs.font." + v, label))}</button>`;
     }).join("")}</div>`;
+    const phrasePackVal = prefs.phrasePack();
+    const phraseCustomVal = prefs.phraseCustom();
+    const phraseMeta = formatPhraseCustomMeta(phraseCustomVal);
+    const phraseInitPool = resolveThinkingPhrasePool(phrasePackVal, phraseCustomVal);
+    const phraseInitKey = superWorkingPoolSig(phraseInitPool);
+    if (phraseInitKey !== phrasePreviewDeckKey || phrasePreviewIdx < 0 || phrasePreviewIdx >= phraseInitPool.items.length) {
+      phrasePreviewDeckKey = phraseInitKey;
+      phrasePreviewDeck.length = 0;
+      phrasePreviewIdx = drawNextShuffledIdx(phrasePreviewDeck, -1, phraseInitPool.items.length);
+    }
+    const phraseInitText = phraseInitPool.items[phrasePreviewIdx] || tx("collie.banner.wk.0", "竖起耳朵琢磨…");
+    const canPhrasePreviewRotate = hasDistinctThinkingPhrases(phraseInitPool.items);
+    const phraseToggleLabel = phrasePreviewPaused
+      ? tx("prefs.phrasesPreviewPlay", "继续轮播预览")
+      : tx("prefs.phrasesPreviewPause", "暂停轮播预览");
+    const phrasePick = (cur) => `<div class="phrase-pick" role="radiogroup" aria-labelledby="pref-phrases-label" aria-describedby="pref-phrases-sub" data-pref="phrasePack"><div class="phrase-grid">${THINKING_PHRASE_PACKS.map((p) => {
+      const on = p.id === cur;
+      return `<button type="button" class="phrase-opt${on ? " on" : ""}" role="radio" aria-checked="${on}" tabindex="${on ? "0" : "-1"}" data-v="${p.id}"><span class="phrase-meta"><span class="phrase-name"><span>${esc(tx("prefs.phrases." + p.id, p.name))}</span>${p.isDefault ? `<span class="phrase-def">${esc(tx("prefs.phrases.default", "默认"))}</span>` : ""}</span><span class="phrase-desc">${esc(tx("prefs.phrases." + p.id + ".desc", p.desc))}</span></span><svg class="phrase-chk" viewBox="0 0 20 20" aria-hidden="true"><path d="M4.5 10.5l3.5 3.5 7.5-8"/></svg></button>`;
+    }).join("")}</div></div>`;
+    const phraseRowHtml = `<div class="pref pref-phrases"><div class="pl"><b id="pref-phrases-label">${esc(tx("prefs.phrases", "思考文案风格"))}</b><small id="pref-phrases-sub">${esc(tx("prefs.phrasesSub", "切换 Collie 思考时的轮播风格，或按行写下自己的文案"))}</small></div>${phrasePick(phrasePackVal)}<div class="phrase-preview" id="prefs-phrase-preview" aria-label="${esc(tx("prefs.phrasesPreviewAria", "思考文案实时预览"))}"><span class="avatar phrase-preview-av" aria-hidden="true">${collieAvatarImgHTML()}</span><span class="phrase-preview-wrap" id="prefs-phrase-preview-wrap"><span class="phrase-preview-t" id="prefs-phrase-preview-t">${esc(phraseInitText)}</span></span><button type="button" class="phrase-preview-pause" id="prefs-phrase-preview-pause" data-phrase-act="toggle-preview" aria-label="${esc(phraseToggleLabel)}" title="${esc(phraseToggleLabel)}"${canPhrasePreviewRotate ? "" : " hidden"}>${phrasePreviewToggleIconHTML(phrasePreviewPaused)}</button></div><div class="phrase-custom-box" id="prefs-phrase-custom-box"${phrasePackVal === "custom" ? "" : " hidden"}><label class="visually-hidden" for="prefs-phrase-custom">${esc(tx("prefs.phrasesCustomLabel", "自定义思考文案"))}</label><textarea id="prefs-phrase-custom" class="phrase-custom-input" rows="4" spellcheck="false" placeholder="${esc(tx("prefs.phrasesCustomPlaceholder", "每行输入一句，留空则自动回退边牧默认词库\n例如：\n收到，正在全速推演…\n翻翻上下文找找线索…"))}">${esc(phraseCustomVal)}</textarea><div class="phrase-custom-foot"><span class="phrase-custom-cnt${phraseMeta.fallback ? " is-fallback" : ""}" id="prefs-phrase-count">${esc(phraseMeta.text)}</span><button type="button" class="phrase-fill-btn" data-phrase-act="fill-example">${esc(tx("prefs.phrasesCustomFill", "填入示例"))}</button></div></div></div>`;
     const sw = (key, on, disabled = false) => `<button type="button" class="switch" role="switch" aria-checked="${on}" data-pref="${key}"${disabled ? " disabled" : ""}></button>`;
     const row = (title, sub, ctl, warn = false) => `<div class="pref"><div class="pl"><b>${title}</b>${sub ? `<small${warn ? ' class="pref-hint-warn"' : ""}>${sub}</small>` : ""}</div>${ctl}</div>`;
     const notifyCtl = env.active
@@ -2011,6 +2256,7 @@
         <div class="pref pref-coat"><div class="pl"><b>${esc(tx("prefs.coat", "毛色主题"))}</b><small>${esc(tx("prefs.coatSub", "微调纸底、气泡、边框与点缀色，浅色与深色模式自动配套"))}</small></div>${coatPick(prefs.coat())}</div>
         <div class="pref pref-font"><div class="pl"><b id="pref-font-label">${esc(tx("prefs.font", "阅读字体"))}</b><small id="pref-font-sub">${esc(tx("prefs.fontSub", "切换界面与正文阅读字体，代码块与终端始终保持等宽"))}</small></div>${fontSeg(prefs.font())}</div>
         ${row(esc(tx("prefs.text", "对话文字")), "", seg("text", prefs.text(), [["small", esc(tx("prefs.textSmall", "小"))], ["normal", esc(tx("prefs.textNormal", "标准"))], ["large", esc(tx("prefs.textLarge", "大"))]]))}
+        ${phraseRowHtml}
       </div>
       <div class="card"><div class="card-h">${esc(tx("prefs.chat", "对话"))}</div>
         ${row(esc(tx("prefs.sendKey", "发送消息")), esc(tx("prefs.sendKeySub", "另一种按法用来换行；Shift+Enter 总是换行")), seg("sendKey", prefs.sendKey(), [["enter", "Enter"], ["mod", mac ? "⌘ Enter" : "Ctrl Enter"]]))}
@@ -2029,6 +2275,7 @@
         ${row(esc(tx("prefs.logout", "退出登录")), esc(tx("prefs.logoutSub", "清除当前浏览器的登录凭证，下次需要重新配对或输入访问令牌")), `<button type="button" class="btn small danger-ghost" data-act="logout">${esc(tx("prefs.logout", "退出登录"))}</button>`)}
       </div>
     </div>`;
+    stopPhrasePreview();
     body.innerHTML = `
       <div class="prefs-panel" data-prefs-panel="collie"${prefsTab === "collie" ? "" : " hidden"}>${colliePanelHtml}</div>
       <div class="prefs-panel" data-prefs-panel="notify"${prefsTab === "notify" ? "" : " hidden"}>${notifyPanelHtml}</div>
@@ -2038,6 +2285,7 @@
       if (form) bindSettings(form);
     }
     if (restore) restoreSimpleScroll(body, restore);
+    syncPhrasePreviewForVisibility();
   }
   $("#prefs-body").addEventListener("submit", (e) => {
     if (e.target?.id === "prefs-settings-form") {
@@ -2087,6 +2335,35 @@
     if (memBtn) {
       if (memBtn.dataset.act === "mem-export") exportMemoryZipUI(memBtn);
       else if (memBtn.dataset.act === "mem-import" && memImportFile) { memImportFile.value = ""; memImportFile.click(); }
+      return;
+    }
+    const phraseAct = e.target.closest?.("button[data-phrase-act]");
+    if (phraseAct && !phraseAct.disabled) {
+      const act = phraseAct.dataset.phraseAct;
+      if (act === "toggle-preview") {
+        phrasePreviewPaused = !phrasePreviewPaused;
+        const pool = resolveThinkingPhrasePool();
+        syncPhrasePreviewPauseBtn(hasDistinctThinkingPhrases(pool.items));
+        if (phrasePreviewPaused) stopPhrasePreview();
+        else schedulePhrasePreview();
+      } else if (act === "fill-example") {
+        const example = tx("prefs.phrasesCustomExample", "收到，正在全速推演…\n翻翻上下文找找线索…\n先验证几个关键假设…\n把细节再核对一遍…\n正在压缩成一句人话…\n马上给出最终结论…");
+        store.set("phraseCustom", example);
+        resetSuperWorkingPhraseDeck();
+        if (superWorkingTurnActive && view === "collie") renderSuper({ immediate: true });
+        const ta = $("#prefs-phrase-custom");
+        if (ta) {
+          ta.value = example;
+          ta.focus?.();
+        }
+        syncPhraseCustomMetaUI(example);
+        syncPhrasePreviewNow({ reset: true });
+      }
+      return;
+    }
+    const phraseBtn = e.target.closest?.('.phrase-pick[data-pref="phrasePack"] button');
+    if (phraseBtn && !phraseBtn.disabled) {
+      selectThinkingPhrasePack(phraseBtn.dataset.v);
       return;
     }
     const link = e.target.closest("a[data-auto-tab]");
@@ -2212,7 +2489,18 @@
   });
   $("#prefs-body").addEventListener("input", (e) => {
     const input = e.target;
-    if (!input || input.id !== "prefs-delegate-label") return;
+    if (!input) return;
+    if (input.id === "prefs-phrase-custom") {
+      const val = normalizeThinkingPhraseRaw(input.value);
+      if (input.value !== val) input.value = val;
+      store.set("phraseCustom", val);
+      resetSuperWorkingPhraseDeck();
+      if (superWorkingTurnActive && view === "collie") renderSuper({ immediate: true });
+      syncPhraseCustomMetaUI(val);
+      syncPhrasePreviewNow({ reset: true });
+      return;
+    }
+    if (input.id !== "prefs-delegate-label") return;
     const v = validateDelegateDecisionLabel(input.value);
     const cnt = $("#prefs-delegate-cnt");
     if (cnt) {
@@ -2323,7 +2611,7 @@
   });
 
   $("#prefs-body").addEventListener("keydown", (e) => {
-    const group = e.target.closest('.coat-pick[role="radiogroup"], .seg[data-pref="lang"][role="radiogroup"], .seg[data-pref="font"][role="radiogroup"]');
+    const group = e.target.closest('.coat-pick[role="radiogroup"], .phrase-pick[role="radiogroup"], .seg[data-pref="lang"][role="radiogroup"], .seg[data-pref="font"][role="radiogroup"]');
     if (!group) return;
     const opts = [...group.querySelectorAll('button[role="radio"]')];
     const idx = opts.indexOf(e.target.closest('button[role="radio"]'));
@@ -2352,6 +2640,8 @@
       applyLook();
       renderPrefs();
       $(`.seg[data-pref="font"] button[data-v="${CSS.escape(v)}"]`, $("#prefs-body"))?.focus();
+    } else if (prefKey === "phrasePack") {
+      selectThinkingPhrasePack(v, { focusRadio: true });
     }
   });
 

@@ -1454,7 +1454,7 @@ func cliRawCall(method, reqPath string, body io.Reader, contentType string) ([]b
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	resp, err := (&http.Client{Timeout: 60 * time.Second}).Do(req)
+	resp, err := newHubHTTPClient(60 * time.Second).Do(req)
 	if err != nil {
 		return nil, nil, fmt.Errorf("collie server unreachable: %w", err)
 	}
@@ -1464,11 +1464,7 @@ func cliRawCall(method, reqPath string, body io.Reader, contentType string) ([]b
 		return nil, nil, err
 	}
 	if resp.StatusCode >= 300 {
-		var e struct{ Error string }
-		if json.Unmarshal(out, &e) == nil && e.Error != "" {
-			return nil, resp.Header, fmt.Errorf("%s", e.Error)
-		}
-		return nil, resp.Header, fmt.Errorf("%s", strings.TrimSpace(string(out)))
+		return nil, resp.Header, cliHubResponseError(resp, out)
 	}
 	return out, resp.Header, nil
 }

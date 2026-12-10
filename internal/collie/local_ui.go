@@ -58,9 +58,10 @@ func newLocalUIProxy(hub, machineTok, uiToken string, target *url.URL) *localUIP
 		uiToken:    uiToken,
 		// Dial the hub directly, like pairNode: a sandbox http_proxy usually
 		// cannot reach a private-network hub and answers 502.
-		client: &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: nil}},
+		client: newHubHTTPClient(15 * time.Second),
 	}
 	p.proxy = &httputil.ReverseProxy{
+		Transport: getHubDirectTransport(),
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(target)
 			r.Out.Header.Del("X-Forwarded-For")

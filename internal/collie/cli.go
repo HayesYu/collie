@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -49,6 +50,98 @@ func runCLI(cmd string, args []string) {
 	}
 }
 
+var (
+	hubDirectTransportOnce sync.Once
+	hubDirectTransport     *http.Transport
+)
+
+func getHubDirectTransport() *http.Transport {
+	hubDirectTransportOnce.Do(func() {
+		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+			tr := base.Clone()
+			tr.Proxy = nil
+			hubDirectTransport = tr
+			return
+		}
+		hubDirectTransport = &http.Transport{Proxy: nil}
+	})
+	return hubDirectTransport
+}
+
+// newHubHTTPClient returns an HTTP client for direct Collie Hub requests on
+// loopback or private networks, bypassing HTTP_PROXY/HTTPS_PROXY so container
+// or sandbox egress proxies cannot intercept Hub API calls.
+func newHubHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: getHubDirectTransport(),
+	}
+}
+
+func isHTMLResponse(resp *http.Response, body []byte) bool {
+	if resp != nil {
+		ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+		if strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml") {
+			return true
+		}
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(string(body)))
+	return strings.HasPrefix(trimmed, "<!doctype html") ||
+		strings.HasPrefix(trimmed, "<html") ||
+		strings.HasPrefix(trimmed, "<head") ||
+		strings.HasPrefix(trimmed, "<body") ||
+		strings.HasPrefix(trimmed, "<title")
+}
+
+func formatHubHTTPStatus(resp *http.Response) string {
+	if resp == nil {
+		return "unknown status"
+	}
+	if s := strings.TrimSpace(resp.Status); s != "" {
+		return s
+	}
+	if text := http.StatusText(resp.StatusCode); text != "" {
+		return fmt.Sprintf("%d %s", resp.StatusCode, text)
+	}
+	return strconv.Itoa(resp.StatusCode)
+}
+
+func sanitizeHeaderHint(v string) string {
+	v = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(v, "\r", " "), "\n", " "))
+	if len(v) > 64 {
+		v = v[:64] + "..."
+	}
+	return v
+}
+
+func formatHTMLHubError(resp *http.Response, prefix string) string {
+	detail := "received HTML error page instead of Hub API response"
+	if resp != nil {
+		if sv := sanitizeHeaderHint(resp.Header.Get("Server")); sv != "" {
+			return fmt.Sprintf("%s (%s; Server: %s; check Hub address or reverse proxy)", prefix, detail, sv)
+		}
+	}
+	return fmt.Sprintf("%s (%s; check Hub address or reverse proxy)", prefix, detail)
+}
+
+func cliHubResponseError(resp *http.Response, body []byte) error {
+	var e struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &e) == nil && strings.TrimSpace(e.Error) != "" {
+		return errors.New(strings.TrimSpace(e.Error))
+	}
+	status := formatHubHTTPStatus(resp)
+	if isHTMLResponse(resp, body) {
+		return errors.New(formatHTMLHubError(resp, "HTTP "+status))
+	}
+	msg := strings.TrimSpace(string(body))
+	if msg == "" {
+		return fmt.Errorf("HTTP %s", status)
+	}
+	return errors.New(msg)
+}
+
 func cliCall(method, path string, body any) ([]byte, error) {
 	return cliCallWithTimeout(method, path, body, 30*time.Second)
 }
@@ -57,7 +150,7 @@ func cliCallWithTimeout(method, path string, body any, timeout time.Duration) ([
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	resp, err := cliRequest(&http.Client{Timeout: timeout}, method, path, body)
+	resp, err := cliRequest(newHubHTTPClient(timeout), method, path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -67,11 +160,7 @@ func cliCallWithTimeout(method, path string, body any, timeout time.Duration) ([
 		return nil, fmt.Errorf("read Hub response: %w", err)
 	}
 	if resp.StatusCode >= 300 {
-		var e struct{ Error string }
-		if json.Unmarshal(out, &e) == nil && e.Error != "" {
-			return nil, fmt.Errorf("%s", e.Error)
-		}
-		return nil, fmt.Errorf("%s", strings.TrimSpace(string(out)))
+		return nil, cliHubResponseError(resp, out)
 	}
 	return out, nil
 }
@@ -150,11 +239,9 @@ func cliReconnectError(err error) bool {
 }
 
 func cliCallWithErrorCode(method, path string, body any) ([]byte, error) {
-	client := &http.Client{
-		Timeout: 30 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	client := newHubHTTPClient(30 * time.Second)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 	resp, err := cliRequest(client, method, path, body)
 	if err != nil {
@@ -166,7 +253,11 @@ func cliCallWithErrorCode(method, path string, body any) ([]byte, error) {
 		return nil, fmt.Errorf("read Hub response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, approvalConsumeResponseError(out, fmt.Sprintf("unexpected HTTP status %d from Hub", resp.StatusCode))
+		fallback := fmt.Sprintf("unexpected HTTP status %d from Hub", resp.StatusCode)
+		if isHTMLResponse(resp, out) {
+			fallback = formatHTMLHubError(resp, fallback)
+		}
+		return nil, approvalConsumeResponseError(out, fallback)
 	}
 	return out, nil
 }

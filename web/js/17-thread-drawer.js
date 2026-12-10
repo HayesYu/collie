@@ -10,7 +10,7 @@
     _thMenuRowsCache = { key: "", allRows: [], activeRows: [] };
   }
   async function toggleTopicPin(pinKey, rootId = "", topic = "", title = "") {
-    const cleanTopic = cleanTopicText(topic);
+    const cleanTopic = cleanTopicText(typeof extractPinnedTopicDisplay === "function" ? extractPinnedTopicDisplay(topic) : topic);
     if (!cleanTopic) return;
     const canonKey = normalizePinnedTopicKey(cleanTopic);
     if (!canonKey) return;
@@ -796,7 +796,7 @@
           const pe = effectivePins[i];
           const peKeys = extractPinnedTopicKeys(pe);
           if (!peKeys.length || peKeys.some((k) => coveredPinKeys.has(k))) continue;
-          const displayTopic = cleanTopicText(pe.topic) || cleanTopicText(extractPinnedTopicDisplay(pe));
+          const displayTopic = cleanTopicText(extractPinnedTopicDisplay(pe));
           if (!displayTopic) continue;
           const tk = normalizeTopicKey(displayTopic);
           const th = {
@@ -1169,7 +1169,8 @@
   }
   let _pinnedFallbackOpenSeq = 0;
   async function openPinnedFallbackTopic(rawTopic) {
-    const topic = cleanTopicText(rawTopic);
+    const cleanRaw = typeof extractPinnedTopicDisplay === "function" ? extractPinnedTopicDisplay(rawTopic) : rawTopic;
+    const topic = cleanTopicText(cleanRaw);
     if (!topic) return;
     const mySeq = ++_pinnedFallbackOpenSeq;
     const targetKey = normalizeTopicKey(topic);
@@ -1198,6 +1199,7 @@
       }
     }
     if (localRoot) {
+      if (superSearchOpen && typeof closeSuperSearchFn === "function") closeSuperSearchFn(false);
       DrawerShell.clearNotesOverlay();
       openThreadDrawer(localRoot, localFocus || localRoot, localFocus || localRoot, { ...(ret ? { returnTo: ret } : {}), _fromFallback: true });
       return;
@@ -1208,6 +1210,7 @@
     if (matchedTask) {
       const fp = matchedTask.file_path || (/^(?:~\/|\/)/.test(String(matchedTask.path || "")) ? matchedTask.path : "");
       if (fp) {
+        if (superSearchOpen && typeof closeSuperSearchFn === "function") closeSuperSearchFn(false);
         openFromNotebook((r) => openFile(fp, r ? { returnTo: r } : undefined));
         return;
       }
@@ -1244,6 +1247,7 @@
             if (tk && tk === targetKey && th.rootId) { resolvedRoot = th.rootId; break; }
           }
         }
+        if (superSearchOpen && typeof closeSuperSearchFn === "function") closeSuperSearchFn(false);
         if (resolvedRoot && resolveThread(curInfo, resolvedRoot, hitId)) {
           DrawerShell.clearNotesOverlay();
           openThreadDrawer(resolvedRoot, hitId, hitId, { ...(ret ? { returnTo: ret } : {}), _loaded: true, _fromFallback: true });
@@ -1255,15 +1259,9 @@
         return;
       }
     }
-    // 4) No exact topic hit: open Collie search prefilled with topic when chat hits or archived tasks match
-    const localTaskHits = typeof searchTasksLocal === "function" ? searchTasksLocal(topic) : [];
-    if (results.length > 0 || localTaskHits.length > 0) {
-      DrawerShell.clearNotesOverlay({ sync: true });
-      if (typeof openSuperSearchWithQueryFn === "function" && openSuperSearchWithQueryFn(topic, searchData)) {
-        return;
-      }
-    }
-    // 5) Nothing found anywhere: give clear non-silent feedback
+    // 4) No exact historical conversation found: close any already-open search
+    //    overlay (never auto-open global search) and give clear restrained feedback.
+    if (superSearchOpen && typeof closeSuperSearchFn === "function") closeSuperSearchFn(false);
     if (typeof toast === "function") {
       toast(tx("notes.pinnedTopicNotFound", "未找到「{topic}」的历史对话，可点击图钉取消置顶", { topic }), "attn");
     }
@@ -1343,9 +1341,11 @@
     if (!item) return;
     e.stopPropagation();
     const rootId = item.dataset.thPick;
-    const rowTopic = cleanTopicText(item.dataset.thTopic || "");
+    const rawRowTopic = item.dataset.thTopic || "";
+    const rowTopic = cleanTopicText(typeof extractPinnedTopicDisplay === "function" ? extractPinnedTopicDisplay(rawRowTopic) : rawRowTopic);
     if (!rootId) {
-      const fallbackTopic = rowTopic || cleanTopicText(item.querySelector?.(".th-pop-title")?.textContent || "");
+      const rawFallback = rawRowTopic || item.querySelector?.(".th-pop-title")?.textContent || "";
+      const fallbackTopic = rowTopic || cleanTopicText(typeof extractPinnedTopicDisplay === "function" ? extractPinnedTopicDisplay(rawFallback) : rawFallback);
       if (fallbackTopic) openPinnedFallbackTopic(fallbackTopic);
       return;
     }

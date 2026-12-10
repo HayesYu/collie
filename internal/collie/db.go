@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1078,7 +1079,13 @@ func loadStateWithKV(db *sql.DB, home string) (*State, map[string]string, bool, 
 	if ptv, hasPinnedTopics := kv["pinned_topics"]; hasPinnedTopics {
 		var topics []string
 		if json.Unmarshal([]byte(ptv), &topics) == nil {
-			st.PinnedTopics = normalizePinnedTopics(topics)
+			cleaned := normalizePinnedTopics(topics)
+			st.PinnedTopics = cleaned
+			if !slices.Equal(topics, cleaned) {
+				if b, err := json.Marshal(cleaned); err == nil {
+					_, _ = db.Exec(`INSERT INTO kv(k,v) VALUES('pinned_topics',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(b))
+				}
+			}
 		}
 	}
 

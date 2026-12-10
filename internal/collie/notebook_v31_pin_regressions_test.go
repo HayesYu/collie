@@ -878,6 +878,68 @@ async function runFrontendRegressions(label, src) {
     assert.equal(htmlUnpinned.includes('data-th-pinned="1"'), false, label + ": 6b zero pinned rows remain after case-insensitive unpin");
     assert.equal(readStoredPinnedKeys(H.storage).length, 0, label + ": 6b localStorage cleared with zero residual Example");
   }
+
+  // ── 7. Legacy localStorage t:/r: prefixes strip cleanly on display & migration ──
+  {
+    const legacyRaw = JSON.stringify([
+      "t:血缘v2技术方案",
+      "T:Alpha",
+      "t:alpha",
+      "r:e123",
+      "root:e456",
+      { key: "t:Beta", root_id: "", topic: "t:Beta" },
+      { key: "r:e789", root_id: "", topic: "r:e789" },
+    ]);
+    const H = createAppHarness(label + "#7-legacy-tr-prefix", src, {
+      nowMs,
+      storageEntries: [["collie.pinnedTopics", legacyRaw]],
+    });
+    const serverPins = [];
+    H.setFetchHandler((req) => {
+      if (req.url.includes("/api/super/topics/pin")) {
+        const tp = String(req.parsed?.topic || "").trim();
+        if (req.parsed?.pinned && tp && !serverPins.some((x) => x.toLowerCase() === tp.toLowerCase())) serverPins.push(tp);
+        return makeJSONResponse({ ok: true, topic: tp, pinned: !!req.parsed?.pinned, pinned_topics: [...serverPins] }, 200);
+      }
+      return makeJSONResponse({ ok: true });
+    });
+    // Legacy server (no pinned_topics field yet): fallback rows strip t:/T: and ignore r:/root:
+    H.T.setState({ agents: [] });
+    H.T.setSup({ router: { status: "idle", alive: true }, entries: [], workers: [], pending: [], pinned: [] });
+    H.T.syncNotebookVisibility({ immediate: true });
+    H.T.renderCollieThreadsMenu();
+    const fallbackHtml = H.getEl("#collie-threads-list").innerHTML;
+    assert.equal(fallbackHtml.includes('data-th-topic="血缘v2技术方案"'), true, label + ": 7a strips lowercase t: prefix in fallback display");
+    assert.equal(fallbackHtml.includes('data-th-topic="Alpha"'), true, label + ": 7a strips uppercase T: prefix in fallback display");
+    assert.equal(fallbackHtml.includes('data-th-topic="Beta"'), true, label + ": 7a strips t: prefix from polluted object record");
+    assert.equal(fallbackHtml.includes("t:血缘") || fallbackHtml.includes("T:Alpha") || fallbackHtml.includes("t:Beta"), false, label + ": 7a never displays raw t:/T: prefix");
+    assert.equal(fallbackHtml.includes("r:e123") || fallbackHtml.includes("root:e456") || fallbackHtml.includes("r:e789"), false, label + ": 7a never displays pure r:/root: root-ID keys as topics");
+
+    // First live explicit pinned_topics: [] migrates ONLY clean deduplicated topics (never r:/root:)
+    H.T.setSup({ router: { status: "idle", alive: true }, entries: [], workers: [], pending: [], pinned: [], pinned_topics: [] });
+    const migP = H.T.getMigrationPromise();
+    assert.equal(Boolean(migP), true, label + ": 7b starts migration for legacy t:-prefixed pins");
+    await migP;
+    const migratedTopics = H.fetchCalls
+      .filter((c) => c.url.includes("/api/super/topics/pin"))
+      .map((c) => c.parsed?.topic);
+    assert.deepEqual(migratedTopics, ["血缘v2技术方案", "Alpha", "Beta"], label + ": 7b migrates clean stripped deduplicated topics and ignores r:/root:");
+
+    // Even if a server payload still contains dirty t:/r: entries, UI renders clean titles and ignores r:
+    H.T.setSup({
+      router: { status: "idle", alive: true },
+      entries: [],
+      workers: [],
+      pending: [],
+      pinned: [],
+      pinned_topics: ["t:血缘v2技术方案", "T:Alpha", "r:e123"],
+    });
+    H.T.renderCollieThreadsMenu();
+    const srvHtml = H.getEl("#collie-threads-list").innerHTML;
+    assert.equal(srvHtml.includes('data-th-topic="血缘v2技术方案"'), true, label + ": 7c cleans dirty t: server entry");
+    assert.equal(srvHtml.includes('data-th-topic="Alpha"'), true, label + ": 7c cleans dirty T: server entry");
+    assert.equal(srvHtml.includes("t:血缘") || srvHtml.includes("T:Alpha") || srvHtml.includes("r:e123"), false, label + ": 7c suppresses dirty prefixes and pure r: keys");
+  }
 }
 
 // ─── D. CSS overflow-free borderless multi-task sub-item guard ───

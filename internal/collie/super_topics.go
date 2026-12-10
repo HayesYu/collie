@@ -1319,15 +1319,11 @@ func (sp *Super) superTopicsCacheKeyLocked(cutStart int, pending []PendingItem, 
 		key.waitingTimersXor ^= mixHash64(th)
 	}
 
-	// 6. Pinned topics fingerprint covering trimmed pinned_topics entries.
+	// 6. Pinned topics fingerprint covering normalized pinned_topics entries.
 	if len(sp.st.PinnedTopics) > 0 {
 		h.Reset()
 		var pthdr [4]byte
-		for _, raw := range sp.st.PinnedTopics {
-			pt := strings.TrimSpace(raw)
-			if pt == "" {
-				continue
-			}
+		for _, pt := range normalizePinnedTopics(sp.st.PinnedTopics) {
 			key.pinnedTopicsLen++
 			binary.LittleEndian.PutUint32(pthdr[:], uint32(len(pt)))
 			_, _ = h.Write(pthdr[:])

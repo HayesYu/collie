@@ -2586,31 +2586,133 @@
     retrying: { key: "collie.banner.act.retrying", zh: "{name} 正在重试…" },
   };
   const SUPER_WK_QUIP_COUNT = 40;
-  let superWorkingDeck = [];
-  function pickNextSuperWorkingIdx(prevIdx) {
-    const n = SUPER_WK_QUIP_COUNT;
-    if (n <= 1) return 0;
-    if (!superWorkingDeck.length) {
-      for (let i = 0; i < n; i++) superWorkingDeck.push(i);
-      for (let i = n - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        const tmp = superWorkingDeck[i];
-        superWorkingDeck[i] = superWorkingDeck[j];
-        superWorkingDeck[j] = tmp;
+  const THINKING_PHRASE_MAX_RUNES = 48;
+  const THINKING_PHRASE_MAX_LINES = 60;
+  const THINKING_PHRASE_RAW_MAX_CHARS = 8192;
+  const THINKING_PHRASE_PACKS = [
+    { id: "collie", name: "边牧本狗", desc: "原味边牧 · 40 句", count: SUPER_WK_QUIP_COUNT, isDefault: true, keyPrefix: "collie.banner.wk." },
+    { id: "minimal", name: "极简克制", desc: "干练严肃 · 办公投屏", count: 16, isDefault: false, keyPrefix: "collie.banner.wkPack.minimal." },
+    { id: "neko", name: "猫娘", desc: "软萌利落 · 不油腻", count: 24, isDefault: false, keyPrefix: "collie.banner.wkPack.neko." },
+    { id: "anime", name: "二次元", desc: "轻中二热血番剧风", count: 24, isDefault: false, keyPrefix: "collie.banner.wkPack.anime." },
+    { id: "worker", name: "打工人实话", desc: "接地气幽默实话", count: 24, isDefault: false, keyPrefix: "collie.banner.wkPack.worker." },
+    { id: "custom", name: "自定义", desc: "每行 1 句 · 最多 60 句", count: 0, isDefault: false, keyPrefix: "" },
+  ];
+  const THINKING_PHRASE_PACK_BY_ID = new Map(THINKING_PHRASE_PACKS.map((p) => [p.id, p]));
+  function normalizeThinkingPhrasePack(raw) {
+    return typeof raw === "string" && THINKING_PHRASE_PACK_BY_ID.has(raw) ? raw : "collie";
+  }
+  function normalizeThinkingPhraseRaw(raw) {
+    if (typeof raw !== "string") return "";
+    return raw.length > THINKING_PHRASE_RAW_MAX_CHARS ? raw.slice(0, THINKING_PHRASE_RAW_MAX_CHARS) : raw;
+  }
+  function inspectCustomThinkingPhrases(raw) {
+    const src = normalizeThinkingPhraseRaw(raw);
+    const items = [];
+    let truncatedLines = 0;
+    let droppedLines = 0;
+    if (!src) return { items, truncatedLines, droppedLines };
+    const lines = src.split(/\r\n|\r|\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const cleaned = lines[i].replace(/[\u0000-\u001F\u007F]/g, " ").trim();
+      if (!cleaned) continue;
+      if (items.length >= THINKING_PHRASE_MAX_LINES) {
+        droppedLines++;
+        continue;
       }
-      if (superWorkingDeck[n - 1] === prevIdx) {
-        const k = Math.floor(Math.random() * (n - 1));
-        superWorkingDeck[n - 1] = superWorkingDeck[k];
-        superWorkingDeck[k] = prevIdx;
+      const chars = Array.from(cleaned);
+      if (chars.length > THINKING_PHRASE_MAX_RUNES) {
+        truncatedLines++;
+        const cut = chars.slice(0, THINKING_PHRASE_MAX_RUNES).join("").trim();
+        if (cut) items.push(cut);
+      } else {
+        items.push(cleaned);
       }
     }
-    return superWorkingDeck.pop();
+    return { items, truncatedLines, droppedLines };
+  }
+  function parseCustomThinkingPhrases(raw) {
+    return inspectCustomThinkingPhrases(raw).items;
+  }
+  function getThinkingPhrasePackPref() {
+    return normalizeThinkingPhrasePack(store.get("phrasePack", "collie"));
+  }
+  function getThinkingPhraseCustomPref() {
+    return normalizeThinkingPhraseRaw(store.get("phraseCustom", ""));
+  }
+  function resolveThinkingPhrasePool(packId = getThinkingPhrasePackPref(), customRaw = getThinkingPhraseCustomPref()) {
+    const id = normalizeThinkingPhrasePack(packId);
+    if (id === "custom") {
+      const custom = parseCustomThinkingPhrases(customRaw);
+      if (custom.length > 0) return { packId: "custom", fallback: false, items: custom };
+      const defPack = THINKING_PHRASE_PACK_BY_ID.get("collie");
+      const items = [];
+      for (let i = 0; i < defPack.count; i++) items.push(tx(defPack.keyPrefix + i, "竖起耳朵琢磨…"));
+      return { packId: "collie", fallback: true, items };
+    }
+    const pack = THINKING_PHRASE_PACK_BY_ID.get(id) || THINKING_PHRASE_PACK_BY_ID.get("collie");
+    const items = [];
+    for (let i = 0; i < pack.count; i++) {
+      items.push(tx(pack.keyPrefix + i, "竖起耳朵琢磨…"));
+    }
+    return { packId: pack.id, fallback: false, items };
+  }
+  function drawNextShuffledIdx(deck, prevIdx, count) {
+    const n = Math.max(0, Number(count) || 0);
+    if (n <= 1) return 0;
+    if (!deck.length) {
+      for (let i = 0; i < n; i++) deck.push(i);
+      for (let i = n - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = deck[i];
+        deck[i] = deck[j];
+        deck[j] = tmp;
+      }
+      if (deck[n - 1] === prevIdx) {
+        const k = Math.floor(Math.random() * (n - 1));
+        deck[n - 1] = deck[k];
+        deck[k] = prevIdx;
+      }
+    }
+    return deck.pop();
+  }
+  let superWorkingDeck = [];
+  let superWorkingDeckKey = "";
+  function superWorkingPoolSig(pool) {
+    return pool.packId === "custom" ? ("custom:" + pool.items.join("\n")) : (pool.packId + ":" + pool.items.length);
+  }
+  function syncSuperWorkingDeckForPool(pool) {
+    const key = superWorkingPoolSig(pool);
+    if (key !== superWorkingDeckKey) {
+      superWorkingDeckKey = key;
+      superWorkingDeck.length = 0;
+      superWorkingQuipIdx = -1;
+    }
+    return pool;
+  }
+  function resetSuperWorkingPhraseDeck() {
+    superWorkingDeck.length = 0;
+    superWorkingDeckKey = "";
+    superWorkingQuipIdx = -1;
+  }
+  function pickNextSuperWorkingIdx(prevIdx, pool = null) {
+    const active = syncSuperWorkingDeckForPool(pool || resolveThinkingPhrasePool());
+    return drawNextShuffledIdx(superWorkingDeck, prevIdx, active.items.length);
+  }
+  function hasDistinctThinkingPhrases(items) {
+    if (!Array.isArray(items) || items.length <= 1) return false;
+    const first = items[0];
+    for (let i = 1; i < items.length; i++) {
+      if (items[i] !== first) return true;
+    }
+    return false;
   }
   function stopSuperWorkingRotate() {
     if (superWorkingRotateTimer) { clearTimeout(superWorkingRotateTimer); superWorkingRotateTimer = 0; }
   }
   function scheduleSuperWorkingRotate(delayMs = SUPER_WK_ROTATE_MS) {
     if (superWorkingRotateTimer || !superWorkingTurnActive || view !== "collie" || document.hidden) return;
+    const pool = resolveThinkingPhrasePool();
+    if (!hasDistinctThinkingPhrases(pool.items)) return;
     superWorkingRotateTimer = setTimeout(() => {
       superWorkingRotateTimer = 0;
       if (!superWorkingTurnActive || view !== "collie" || document.hidden) return;
@@ -2618,7 +2720,17 @@
         scheduleSuperWorkingRotate(320);
         return;
       }
-      superWorkingQuipIdx = pickNextSuperWorkingIdx(superWorkingQuipIdx);
+      const nextPool = resolveThinkingPhrasePool();
+      if (!hasDistinctThinkingPhrases(nextPool.items)) return;
+      const prevText = nextPool.items[superWorkingQuipIdx];
+      let nextIdx = pickNextSuperWorkingIdx(superWorkingQuipIdx, nextPool);
+      if (nextPool.items[nextIdx] === prevText) {
+        for (let tries = 0; tries < nextPool.items.length; tries++) {
+          const cand = pickNextSuperWorkingIdx(nextIdx, nextPool);
+          if (nextPool.items[cand] !== prevText) { nextIdx = cand; break; }
+        }
+      }
+      superWorkingQuipIdx = nextIdx;
       renderSuper({ busyTimer: true, wkRotate: true });
     }, delayMs);
   }
@@ -2630,10 +2742,13 @@
       const act = ROUTER_ACT_COPY.retrying;
       return tx(act.key, act.zh, { name: identityDisplayName() });
     }
-    if (superWorkingQuipIdx < 0 || superWorkingQuipIdx >= SUPER_WK_QUIP_COUNT) {
-      superWorkingQuipIdx = pickNextSuperWorkingIdx(superWorkingQuipIdx);
+    const pool = syncSuperWorkingDeckForPool(resolveThinkingPhrasePool());
+    const n = pool.items.length;
+    if (n <= 0) return tx("collie.banner.wk.0", "竖起耳朵琢磨…");
+    if (superWorkingQuipIdx < 0 || superWorkingQuipIdx >= n) {
+      superWorkingQuipIdx = pickNextSuperWorkingIdx(superWorkingQuipIdx, pool);
     }
-    return tx("collie.banner.wk." + superWorkingQuipIdx, "竖起耳朵琢磨…");
+    return pool.items[superWorkingQuipIdx] || tx("collie.banner.wk.0", "竖起耳朵琢磨…");
   }
   function resolveSuperBusy(r, allEntries, opts = {}) {
     if (hydratedFromCache && !liveSuperSynced) return null;

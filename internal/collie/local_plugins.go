@@ -129,17 +129,18 @@ type LocalPluginSelectOpt struct {
 }
 
 type LocalPluginField struct {
-	Key      string                 `json:"key"`
-	Label    string                 `json:"label"`
-	Type     string                 `json:"type"` // string | secret | number | boolean | select | string_list
-	Default  any                    `json:"default,omitempty"`
-	Min      *float64               `json:"min,omitempty"`
-	Max      *float64               `json:"max,omitempty"`
-	Help     string                 `json:"help,omitempty"`
-	Required bool                   `json:"required,omitempty"`
-	Target   string                 `json:"target,omitempty"` // "config" (default) | "agent_env"
-	Env      string                 `json:"env,omitempty"`    // env var name for secret injection
-	Options  []LocalPluginSelectOpt `json:"options,omitempty"`
+	Key                   string                 `json:"key"`
+	Label                 string                 `json:"label"`
+	Type                  string                 `json:"type"` // string | secret | number | boolean | select | string_list
+	Default               any                    `json:"default,omitempty"`
+	Min                   *float64               `json:"min,omitempty"`
+	Max                   *float64               `json:"max,omitempty"`
+	Help                  string                 `json:"help,omitempty"`
+	Required              bool                   `json:"required,omitempty"`
+	PreserveTrailingSpace bool                   `json:"preserve_trailing_space,omitempty"`
+	Target                string                 `json:"target,omitempty"` // "config" (default) | "agent_env"
+	Env                   string                 `json:"env,omitempty"`    // env var name for secret injection
+	Options               []LocalPluginSelectOpt `json:"options,omitempty"`
 }
 
 // LocalPluginRequires declares optional host prerequisites (Manifest v2).

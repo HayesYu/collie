@@ -909,6 +909,7 @@ dialog.int-sheet [aria-invalid="true"] { border-color: var(--danger); }
 .plg-chip-list { display: flex; flex-wrap: wrap; gap: 6px; }
 .plg-chip-item { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 6px 0 9px; border-radius: 7px; border: 1px solid var(--line-2); background: var(--bg-2); font: 12px var(--mono); color: var(--fg-2); max-width: 100%; }
 .plg-chip-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plg-chip-item.has-preserve-space span { white-space: pre; }
 .plg-chip-item button { border: 0; background: transparent; color: var(--fg-3); width: 18px; height: 18px; border-radius: 4px; padding: 0; display: grid; place-items: center; font-size: 14px; line-height: 1; }
 .plg-chip-item button:hover { background: var(--bg-3); color: var(--fg); }
 .plg-log-bar-left, .plg-log-bar-right { display: inline-flex; align-items: center; gap: 6px; }
